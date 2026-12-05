@@ -4,5 +4,3 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-pliron.workspace = true
-pliron-derive.workspace = true

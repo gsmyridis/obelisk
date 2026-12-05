@@ -2,7 +2,7 @@ use pliron::{
     builtin::op_interfaces::{NOpdsInterface, OneResultInterface},
     common_traits::Verify,
     context::Context,
-    derive::op_interface_impl,
+    derive::{op_interface_impl, pliron_op},
     input_err_noloc, input_error_noloc,
     op::Op,
     operation::Operation,
@@ -10,13 +10,11 @@ use pliron::{
     value::Value,
     verify_err, verify_error,
 };
-use pliron_derive::pliron_op;
 use thiserror::Error;
 
 use common::{DType, Dim, fmt_shape};
 
-use crate::interfaces::SingleDeviceInterface;
-use crate::types::TensorType;
+use crate::{interfaces::SingleDeviceInterface, types::TensorType};
 
 /// Matrix product of two tensors, with batch broadcasting.
 ///
@@ -47,7 +45,7 @@ use crate::types::TensorType;
 /// creator (e.g. `bf16 @ bf16 -> f32`). Operands and result share one device.
 #[pliron_op(
     name = "mkg.matmul",
-    format = "`(` operands(CharSpace(`,`)) `)` attr_dict `:` typesig",
+    format = "`(` operands(CharSpace(`,`)) `) ` attr_dict ` : ` typesig",
     operands = (lhs: TensorType, rhs: TensorType),
     results = (res: TensorType),
     interfaces=[
