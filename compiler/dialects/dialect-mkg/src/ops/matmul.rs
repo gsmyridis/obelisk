@@ -206,7 +206,7 @@ fn expand_shapes(lhs: &[Dim], rhs: &[Dim]) -> (Vec<Dim>, Vec<Dim>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::test::{dims, sym, ty, values};
+    use common::test::{parse_dims, ty, values};
     use pliron::{result::ExpectOk, r#type::Typed};
     use rstest::rstest;
 
@@ -222,8 +222,8 @@ mod tests {
     #[case::multi_axis_broadcast(&["2", "1", "4", "8"], &["3", "8", "16"], &["2", "3", "4", "16"])]
     fn infers_shape(#[case] lhs: &[&str], #[case] rhs: &[&str], #[case] expected: &[&str]) {
         assert_eq!(
-            MatmulOp::compute_shape(&dims(lhs), &dims(rhs)),
-            Ok(dims(expected))
+            MatmulOp::compute_shape(&parse_dims(lhs), &parse_dims(rhs)),
+            Ok(parse_dims(expected))
         );
     }
 
@@ -231,19 +231,19 @@ mod tests {
     #[case::scalar_input(&[], &["8"], ShapeError::ScalarInput)]
     #[case::inner_dim_mismatch(
         &["4", "K"], &["J", "16"],
-        ShapeError::InnerDimMismatch { lhs: sym("K"), rhs: sym("J") },
+        ShapeError::InnerDimMismatch { lhs: Dim::sym("K"), rhs: Dim::sym("J") },
     )]
     #[case::batch_dim_mismatch(
         &["A", "4", "8"], &["B", "8", "16"],
-        ShapeError::BatchDimMismatch { axis: 0, lhs: sym("A"), rhs: sym("B") },
+        ShapeError::BatchDimMismatch { axis: 0, lhs: Dim::sym("A"), rhs: Dim::sym("B") },
     )]
     #[case::symbolic_vs_static_inner(
         &["4", "K"], &["8", "16"],
-        ShapeError::InnerDimMismatch { lhs: sym("K"), rhs: Dim::Static(8) },
+        ShapeError::InnerDimMismatch { lhs: Dim::sym("K"), rhs: Dim::Static(8) },
     )]
     #[case::symbolic_vs_static_batch(
         &["B", "4", "8"], &["8", "8", "16"],
-        ShapeError::BatchDimMismatch { axis: 0, lhs: sym("B"), rhs: Dim::Static(8) },
+        ShapeError::BatchDimMismatch { axis: 0, lhs: Dim::sym("B"), rhs: Dim::Static(8) },
     )]
     // `axis` counts positions in the rank-aligned shape: the mismatch is at
     // axis 1 of lhs but axis 0 of rhs, and is reported as axis 1.
@@ -253,7 +253,7 @@ mod tests {
     )]
     fn rejects_shape(#[case] lhs: &[&str], #[case] rhs: &[&str], #[case] expected: ShapeError) {
         assert_eq!(
-            MatmulOp::compute_shape(&dims(lhs), &dims(rhs)),
+            MatmulOp::compute_shape(&parse_dims(lhs), &parse_dims(rhs)),
             Err(expected)
         );
     }

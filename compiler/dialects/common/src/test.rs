@@ -2,7 +2,6 @@ use pliron::{
     basic_block::BasicBlock,
     combine::{Parser, eof},
     context::Context,
-    identifier::Identifier,
     irfmt::parsers::type_parser,
     parsable::parse_from_str,
     result::ExpectOk,
@@ -14,17 +13,13 @@ use crate::shape::Dim;
 
 /// Builds a shape from strings: integers become `Dim::Static`,
 /// anything else becomes `Dim::Symbolic`.
-pub fn dims(s: &[&str]) -> Vec<Dim> {
+pub fn parse_dims(s: &[&str]) -> Vec<Dim> {
     s.iter()
         .map(|d| match d.parse::<i64>() {
             Ok(n) => Dim::Static(n),
-            Err(_) => sym(d),
+            Err(_) => Dim::sym(d),
         })
         .collect()
-}
-
-pub fn sym(name: &str) -> Dim {
-    Dim::Symbolic(Identifier::try_from(name).expect("valid identifier"))
 }
 
 /// Parses a type from its textual form, e.g. `mkg.tensor <[4, 8], f32, gpu:0>`.

@@ -22,6 +22,10 @@ impl_printable_for_display!(Dim);
 
 impl Dim {
     pub const ONE: Dim = Dim::Static(1);
+
+    pub fn sym(name: &str) -> Self {
+        Self::Symbolic(Identifier::try_from(name).expect("valid identifier"))
+    }
 }
 
 impl fmt::Display for Dim {
