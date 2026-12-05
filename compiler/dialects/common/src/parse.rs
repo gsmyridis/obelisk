@@ -23,15 +23,15 @@ pub fn parse_dims(s: &[&str]) -> Vec<Dim> {
 }
 
 /// Parses a type from its textual form, e.g. `mkg.tensor <[4, 8], f32, gpu:0>`.
-pub fn ty(ctx: &mut Context, text: &str) -> TypeHandle {
+pub fn parse_type(ctx: &mut Context, text: &str) -> TypeHandle {
     parse_from_str(type_parser().and(eof()), ctx, text)
         .map(|(ty, _)| ty)
         .expect_ok(ctx)
 }
 
 /// Creates one SSA value per type, as arguments of a detached block.
-pub fn values(ctx: &mut Context, types: &[&str]) -> Vec<Value> {
-    let types = types.iter().map(|t| ty(ctx, t)).collect();
+pub fn parse_values(ctx: &mut Context, types: &[&str]) -> Vec<Value> {
+    let types = types.iter().map(|t| parse_type(ctx, t)).collect();
     let block = BasicBlock::new(ctx, None, types);
     block.deref(ctx).arguments().collect()
 }

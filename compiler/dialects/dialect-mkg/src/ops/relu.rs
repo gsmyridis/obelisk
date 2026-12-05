@@ -74,7 +74,7 @@ impl SideEffects for ReluOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::test::{ty, values};
+    use common::parse::{parse_type, parse_values};
     use pliron::{common_traits::Verify, result::ExpectOk};
 
     const TENSOR: &str = "mkg.tensor <[B, 4096], f16, gpu:0>";
@@ -82,8 +82,8 @@ mod tests {
     /// Builds the op directly, bypassing `new`, so it can be given bad types.
     fn verify_raw(operand: &str, result: &str) -> pliron::result::Result<()> {
         let ctx = &mut Context::new();
-        let operands = values(ctx, &[operand]);
-        let result = ty(ctx, result);
+        let operands = parse_values(ctx, &[operand]);
+        let result = parse_type(ctx, result);
         let op = Operation::new(
             ctx,
             ReluOp::get_concrete_op_info(),
@@ -98,10 +98,13 @@ mod tests {
     #[test]
     fn new_reuses_operand_type() {
         let ctx = &mut Context::new();
-        let v = values(ctx, &[TENSOR]);
+        let v = parse_values(ctx, &[TENSOR]);
         let op = ReluOp::new(ctx, v[0]).expect_ok(ctx);
 
-        assert_eq!(op.get_result_res(ctx).get_type(ctx), ty(ctx, TENSOR));
+        assert_eq!(
+            op.get_result_res(ctx).get_type(ctx),
+            parse_type(ctx, TENSOR)
+        );
         // Anything `new` builds must also pass the verifier.
         op.get_operation().deref(ctx).verify(ctx).expect_ok(ctx);
     }
@@ -109,7 +112,7 @@ mod tests {
     #[test]
     fn new_rejects_non_tensor_operand() {
         let ctx = &mut Context::new();
-        let v = values(ctx, &["builtin.integer si64"]);
+        let v = parse_values(ctx, &["builtin.integer si64"]);
         assert!(ReluOp::new(ctx, v[0]).is_err());
     }
 

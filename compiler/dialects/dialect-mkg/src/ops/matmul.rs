@@ -206,7 +206,7 @@ fn expand_shapes(lhs: &[Dim], rhs: &[Dim]) -> (Vec<Dim>, Vec<Dim>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::test::{parse_dims, ty, values};
+    use common::parse::{parse_dims, parse_type, parse_values};
     use pliron::{result::ExpectOk, r#type::Typed};
     use rstest::rstest;
 
@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn new_infers_result_type() {
         let ctx = &mut Context::new();
-        let v = values(
+        let v = parse_values(
             ctx,
             &[
                 "mkg.tensor <[B, 4, K], bf16, gpu:0>",
@@ -270,7 +270,7 @@ mod tests {
         );
         let op = MatmulOp::new(ctx, v[0], v[1], DType::F32).expect_ok(ctx);
 
-        let expected = ty(ctx, "mkg.tensor <[B, 4, 16], f32, gpu:0>");
+        let expected = parse_type(ctx, "mkg.tensor <[B, 4, 16], f32, gpu:0>");
         assert_eq!(op.get_result_res(ctx).get_type(ctx), expected);
         // Anything `new` builds must also pass the verifier.
         op.get_operation().deref(ctx).verify(ctx).expect_ok(ctx);
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn new_rejects_operands_on_different_devices() {
         let ctx = &mut Context::new();
-        let v = values(
+        let v = parse_values(
             ctx,
             &[
                 "mkg.tensor <[4, 8], f32, gpu:0>",
@@ -295,14 +295,14 @@ mod tests {
     #[case::result_on_other_device("mkg.tensor <[4, 16], f32, gpu:1>")]
     fn verify_rejects_result_type(#[case] result: &str) {
         let ctx = &mut Context::new();
-        let operands = values(
+        let operands = parse_values(
             ctx,
             &[
                 "mkg.tensor <[4, 8], f32, gpu:0>",
                 "mkg.tensor <[8, 16], f32, gpu:0>",
             ],
         );
-        let result = ty(ctx, result);
+        let result = parse_type(ctx, result);
         let op = Operation::new(
             ctx,
             MatmulOp::get_concrete_op_info(),
