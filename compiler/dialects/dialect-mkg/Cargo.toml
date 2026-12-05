@@ -1,0 +1,14 @@
+[package]
+name = "dialect-mkg"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arrayvec.workspace = true
+common = { path = "../common" }
+pliron.workspace = true
+pliron-derive.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true

@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+  # Dialects
+  "compiler/dialects/common",
+  "compiler/dialects/dialect-mkg",
+  "compiler/mkgen",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+arrayvec = "0.7.9"
+pliron = "0.20.0"
+pliron-derive = "0.20.0"
+rstest = "0.29.1"
+thiserror = "2.0.21"
