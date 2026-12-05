@@ -4,3 +4,6 @@
 
 # cargo build output
 /target/
+
+# Agents
+skills/
