@@ -8,3 +8,4 @@ pub mod device;
 pub use device::Device;
 
 pub mod parse;
+pub mod test;

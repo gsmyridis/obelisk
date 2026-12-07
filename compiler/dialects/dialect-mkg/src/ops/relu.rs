@@ -74,7 +74,7 @@ impl SideEffects for ReluOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::parse::{parse_type, parse_values};
+    use common::test::{parse_type, parse_values};
     use pliron::{common_traits::Verify, result::ExpectOk};
 
     const TENSOR: &str = "mkg.tensor <[B, 4096], f16, gpu:0>";

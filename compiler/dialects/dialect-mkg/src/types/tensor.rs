@@ -98,18 +98,8 @@ mod tests {
     use crate::types::tensor::Device::Gpu;
 
     use super::*;
-    use pliron::{
-        combine::{Parser, eof},
-        irfmt::parsers::type_parser,
-        parsable::parse_from_str,
-        printable::Printable,
-        result::ExpectOk,
-        r#type::TypeHandle,
-    };
-
-    fn parse(ctx: &mut Context, input: &str) -> pliron::result::Result<TypeHandle> {
-        parse_from_str(type_parser().and(eof()), ctx, input).map(|(ty, _)| ty)
-    }
+    use common::{parse::parse_from_str, test::parse_type};
+    use pliron::{printable::Printable, r#type::TypeHandle};
 
     #[test]
     fn verify_fail_negative_dim() {
@@ -148,7 +138,7 @@ mod tests {
             "mkg.tensor <[n], f8E4M3FN, cpu:0>",
             "mkg.tensor <[4, _k2], bool, cpu:3>",
         ] {
-            let ty = parse(&mut ctx, input).expect_ok(&ctx);
+            let ty = parse_type(&mut ctx, input);
             assert_eq!(ty.disp(&ctx).to_string(), input);
         }
     }
@@ -163,14 +153,18 @@ mod tests {
             "mkg.tensor <[3,], f32, cpu:0>", // trailing comma
             "mkg.tensor <3, f32, cpu:0>",    // shape not bracketed
         ] {
-            assert!(parse(&mut ctx, input).is_err(), "should reject: {input}");
+            assert!(
+                parse_from_str::<TypeHandle>(&mut ctx, input).is_err(),
+                "should reject: {input}"
+            );
         }
     }
 
     #[test]
     fn unknown_dtype_error_points_at_the_word() {
         let mut ctx = Context::new();
-        let err = parse(&mut ctx, "mkg.tensor <[3], f31, cpu:0>").unwrap_err();
+        let err =
+            parse_from_str::<TypeHandle>(&mut ctx, "mkg.tensor <[3], f31, cpu:0>").unwrap_err();
         assert!(err.to_string().contains("unknown dtype `f31`"), "{err}");
     }
 }

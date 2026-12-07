@@ -481,7 +481,7 @@ impl Verify for OutputOp {
 mod tests {
     use super::*;
     use crate::ops::ReluOp;
-    use common::parse::{parse_type, parse_values};
+    use common::test::{parse_type, parse_values};
     use pliron::{builtin::ops::FuncOp, result::ExpectOk};
 
     const X: &str = "mkg.tensor <[B, 4096], f16, gpu:0>";

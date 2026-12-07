@@ -206,7 +206,7 @@ fn expand_shapes(lhs: &[Dim], rhs: &[Dim]) -> (Vec<Dim>, Vec<Dim>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::parse::{parse_dims, parse_type, parse_values};
+    use common::test::{parse_dims, parse_type, parse_values};
     use pliron::{result::ExpectOk, r#type::Typed};
     use rstest::rstest;
 

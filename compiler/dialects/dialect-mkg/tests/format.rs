@@ -1,6 +1,6 @@
 //! The textual form of the mkg ops must be enough to rebuild them.
 
-use common::{DType, parse::parse_type};
+use common::{DType, test::parse_type};
 use dialect_mkg::ops::{GraphOp, MatmulOp, OutputOp, ReluOp};
 use pliron::{
     common_traits::Verify, context::Context, identifier::Identifier, op::Op, operation::Operation,
