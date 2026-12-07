@@ -41,22 +41,27 @@ impl TensorType {
         )
     }
 
+    /// Returns the shape of the `TensorType`.
     pub fn shape(&self) -> &[Dim] {
         &self.shape
     }
 
+    /// Returns the rank of the `TensorType`.
     pub fn rank(&self) -> usize {
         self.shape.len()
     }
 
+    /// Returns the dtype of the `TensorType`.
     pub fn dtype(&self) -> DType {
         self.dtype
     }
 
+    /// Returns the device the `TensorType` is on.
     pub fn device(&self) -> Device {
         self.device
     }
 
+    /// Gets the `TensorType` from an SSA `Value`.
     pub fn of_value<'a>(
         ctx: &'a Context,
         value: Value,
