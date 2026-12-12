@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   # Dialects
   "compiler/dialects/common",
+  "compiler/dialects/dialect-mkf",
   "compiler/dialects/dialect-mkg",
   "compiler/mkgen",
 ]

@@ -157,6 +157,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dialect-mkf"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "dialect-mkg",
+ "pliron",
+ "pliron-derive",
+ "rstest",
+ "thiserror",
+]
+
+[[package]]
 name = "dialect-mkg"
 version = "0.1.0"
 dependencies = [

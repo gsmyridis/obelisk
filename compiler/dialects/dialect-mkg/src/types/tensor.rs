@@ -1,16 +1,14 @@
 //! MKG dialect types.
-use std::cell::Ref;
 
 use pliron::{
     common_traits::Verify,
     context::Context,
-    r#type::{Type, Typed, TypedHandle},
-    value::Value,
+    r#type::{Type, TypedHandle},
     verify_err_noloc, verify_error_noloc,
 };
 use pliron_derive::pliron_type;
 
-use common::{DType, Device, Dim};
+use common::{DType, Device, Dim, TypeExt};
 
 // ==========================================================================
 // Tensor
@@ -60,16 +58,9 @@ impl TensorType {
     pub fn device(&self) -> Device {
         self.device
     }
-
-    /// Gets the `TensorType` from an SSA `Value`.
-    pub fn of_value<'a>(
-        ctx: &'a Context,
-        value: Value,
-    ) -> pliron::result::Result<Ref<'a, TensorType>> {
-        let handle = TypedHandle::from_handle(value.get_type(ctx), ctx)?;
-        Ok(handle.deref(ctx))
-    }
 }
+
+impl TypeExt for TensorType {}
 
 impl Verify for TensorType {
     fn verify(&self, _ctx: &Context) -> pliron::result::Result<()> {

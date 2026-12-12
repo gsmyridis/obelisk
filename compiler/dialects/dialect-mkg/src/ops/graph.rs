@@ -61,9 +61,9 @@ use graph_op_attr_names::ATTR_KEY_MKG_GRAPH_TYPE;
 ///                                    mkg.tensor <[4096, 4096], f16, gpu:0>)
 ///                                -> (mkg.tensor <[B, 4096], f16, gpu:0>)> {
 ///   ^entry(x: ..., w: ...):
-///     v1 = mkg.matmul (x, w) [] : ...
-///     v2 = mkg.relu (v1) [] : ...
-///     mkg.output (v2) []
+///     v1 = mkg.matmul (x, w) : ...
+///     v2 = mkg.relu (v1) : ...
+///     mkg.output (v2)
 /// }
 /// ```
 ///
@@ -191,7 +191,7 @@ impl GraphOp {
             .expect("mkg.graph must have a function-type signature")
     }
 
-    fn set_signature(&self, ctx: &Context, inputs: Vec<TypeHandle>, results: Vec<TypeHandle>) {
+    fn set_signature(&self, ctx: &mut Context, inputs: Vec<TypeHandle>, results: Vec<TypeHandle>) {
         let ty = FunctionType::get(ctx, inputs, results);
         self.set_attr_mkg_graph_type(ctx, TypeAttr::new(ty.into()));
     }
@@ -454,7 +454,7 @@ impl Parsable for GraphOp {
 /// Ends an [`GraphOp`] body and names the values the graph returns.
 ///
 /// ```text
-/// mkg.output (v2) []
+/// mkg.output (v2)
 /// ```
 ///
 /// The operand types must equal the graph's result types. That check lives
@@ -462,7 +462,7 @@ impl Parsable for GraphOp {
 /// that it is inside a graph.
 #[pliron_op(
     name = "mkg.output",
-    format = "`(` operands(CharSpace(`,`)) `) ` attr_dict",
+    format = "`(` operands(CharSpace(`,`)) `)`",
     interfaces = [IsTerminatorInterface, NResultsInterface<0>],
 )]
 pub struct OutputOp;

@@ -20,7 +20,7 @@ use crate::{interfaces::SingleDeviceInterface, types::TensorType};
 /// device. Because the two always agree, the type is printed once:
 ///
 /// ```text
-/// v3 = mkg.relu (v2) [] : mkg.tensor <[B, 4096], f16, gpu:0>
+/// v3 = mkg.relu (v2) : mkg.tensor <[B, 4096], f16, gpu:0>
 /// ```
 ///
 /// Any shape is accepted, including rank 0 and symbolic dimensions, and so is
@@ -30,7 +30,7 @@ use crate::{interfaces::SingleDeviceInterface, types::TensorType};
 /// tensor operand, one tensor result, and both of the same type.
 #[pliron_op(
     name = "mkg.relu",
-    format = "`(` $0 `) ` attr_dict ` : ` type($0)",
+    format = "`(` $0 `) : ` type($0)",
     operands = (input: TensorType),
     results = (res: TensorType),
     interfaces = [
