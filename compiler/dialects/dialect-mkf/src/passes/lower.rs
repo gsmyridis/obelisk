@@ -194,7 +194,7 @@ fn lower_relu(ctx: &mut Context, relu: MkgReluOp) -> Result<KernelOp> {
         entries.push(AccessEntry::Axis(next_axis(&mut next_id)?));
     }
 
-    let access = AccessesAttr::new(vec![AccessMap::new(entries)]);
+    let access = AccessesAttr::new(vec![AccessMap::new(entries)?]);
     let kernel = KernelOp::new(ctx, vec![input], vec![res_ty], access.clone(), access)?;
 
     let body = kernel.get_body_block(ctx);
@@ -315,10 +315,10 @@ fn lower_matmul(ctx: &mut Context, matmul: MkgMatmulOp, opts: &LowerOptions) -> 
         vec![lhs, rhs],
         vec![res_ty],
         AccessesAttr::new(vec![
-            AccessMap::new(lhs_entries),
-            AccessMap::new(rhs_entries),
+            AccessMap::new(lhs_entries)?,
+            AccessMap::new(rhs_entries)?,
         ]),
-        AccessesAttr::new(vec![AccessMap::new(out_entries)]),
+        AccessesAttr::new(vec![AccessMap::new(out_entries)?]),
     )?;
 
     let body = kernel.get_body_block(ctx);

@@ -1,6 +1,6 @@
 //! Kernel container (`mkf.kernel`) and its terminator (`mkf.yield`).
 
-use common::{DType, Dim, TypeExt};
+use common::{DType, Device, Dim, TypeExt};
 use dialect_mkg::{interfaces::SingleDeviceInterface, types::TensorType};
 use pliron::{
     basic_block::BasicBlock,
@@ -18,7 +18,7 @@ use pliron::{
     ident, input_err_noloc,
     linked_list::ContainsLinkedList,
     location::Location,
-    op::Op,
+    op::{Op, op_impls},
     operation::Operation,
     opts::dce::SideEffects,
     result::{Error, Result},
@@ -32,6 +32,7 @@ use crate::{
     access::{AccessEntry, AccessMap},
     attributes::AccessesAttr,
     axis::{AxisId, AxisSet},
+    interfaces::ElementwiseOpInterface,
     types::FieldType,
 };
 
@@ -282,6 +283,41 @@ impl KernelOp {
     pub fn yield_op(&self, ctx: &Context) -> Option<YieldOp> {
         let terminator = self.get_body_block(ctx).deref(ctx).get_terminator(ctx)?;
         Operation::get_op::<YieldOp>(terminator, ctx)
+    }
+
+    /// Returns the single `Device` shared by all boundary `mkg.tensor` types of
+    /// `kernel`, or `None` if boundary types are missing or span multiple devices.
+    pub fn unique_device(&self, ctx: &Context) -> Option<Device> {
+        let op_ref = self.get_operation().deref(ctx);
+        let mut device: Option<Device> = None;
+        for ty in op_ref.operand_types(ctx).chain(op_ref.result_types()) {
+            let ty_ref = ty.deref(ctx);
+            let tensor = ty_ref.downcast_ref::<TensorType>()?;
+            match device {
+                None => device = Some(tensor.device()),
+                Some(d) if d != tensor.device() => return None,
+                _ => {}
+            }
+        }
+        device
+    }
+
+    /// Returns `true` if every non-`mkf.yield` op in `kernel`'s body is a flat op
+    /// implementing [`ElementwiseOpInterface`].
+    pub fn is_elementwise(&self, ctx: &Context) -> bool {
+        for op in self.get_body_block(ctx).iter(ctx) {
+            if Operation::get_op::<YieldOp>(op, ctx).is_some() {
+                continue;
+            }
+            if op.deref(ctx).num_regions() != 0 {
+                return false;
+            }
+            let op_dyn = Operation::get_op_dyn(op, ctx);
+            if !op_impls::<dyn ElementwiseOpInterface>(&*op_dyn) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -639,6 +675,10 @@ mod tests {
         AccessEntry::axis(i).unwrap()
     }
 
+    fn am(entries: Vec<AccessEntry>) -> AccessMap {
+        AccessMap::new(entries).unwrap()
+    }
+
     fn kernel_err(ctx: &Context, kernel: KernelOp) -> KernelVerifyErr {
         let err = kernel
             .verify(ctx)
@@ -654,7 +694,7 @@ mod tests {
     fn simple_relu_kernel(ctx: &mut Context) -> (KernelOp, Value) {
         let t_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let x = parse_values(ctx, &["mkg.tensor <[B, 4096], f16, gpu:0>"])[0];
-        let access = AccessesAttr::new(vec![AccessMap::new(vec![ae(0), ae(1)])]);
+        let access = AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
         let kernel = KernelOp::new(ctx, vec![x], vec![t_ty], access.clone(), access).expect_ok(ctx);
         let body = kernel.get_body_block(ctx);
         let a = body.deref(ctx).get_argument(0);
@@ -678,13 +718,8 @@ mod tests {
         let gbody = graph.get_entry_block(ctx);
         let [x, w1, w2] = [0, 1, 2].map(|i| gbody.deref(ctx).get_argument(i));
 
-        let matmul_in = || {
-            AccessesAttr::new(vec![
-                AccessMap::new(vec![ae(0), ae(2)]),
-                AccessMap::new(vec![ae(2), ae(1)]),
-            ])
-        };
-        let matmul_out = || AccessesAttr::new(vec![AccessMap::new(vec![ae(0), ae(1)])]);
+        let matmul_in = || AccessesAttr::new(vec![am(vec![ae(0), ae(2)]), am(vec![ae(2), ae(1)])]);
+        let matmul_out = || AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
 
         // Kernel 1: MatMul1 + ReLU
         let k1 =
@@ -752,8 +787,8 @@ mod tests {
             ctx,
             in_vals,
             vec![out_ty],
-            AccessesAttr::new(vec![AccessMap::new(vec![ae(0), ae(1)])]),
-            AccessesAttr::new(vec![AccessMap::new(vec![ae(1), ae(0)])]),
+            AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]),
+            AccessesAttr::new(vec![am(vec![ae(1), ae(0)])]),
         )
         .expect_ok(ctx);
         let a = kernel.get_body_block(ctx).deref(ctx).get_argument(0);
@@ -776,8 +811,8 @@ mod tests {
             ctx,
             in_vals,
             vec![out_ty],
-            AccessesAttr::new(vec![AccessMap::new(vec![AccessEntry::PinnedZero, ae(0)])]),
-            AccessesAttr::new(vec![AccessMap::new(vec![ae(0), AccessEntry::PinnedZero])]),
+            AccessesAttr::new(vec![am(vec![AccessEntry::PinnedZero, ae(0)])]),
+            AccessesAttr::new(vec![am(vec![ae(0), AccessEntry::PinnedZero])]),
         )
         .expect_ok(ctx);
         let body = kernel.get_body_block(ctx);
@@ -823,7 +858,7 @@ mod tests {
         body.insert_at_front(region, ctx);
 
         let kernel = Operation::get_op::<KernelOp>(op, ctx).unwrap();
-        let access = AccessesAttr::new(vec![AccessMap::new(vec![ae(0), ae(1)])]);
+        let access = AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
         kernel.set_attr_out_accesses(ctx, access);
 
         assert_eq!(
@@ -838,36 +873,36 @@ mod tests {
     #[case::non_tensor_operand(
         "builtin.integer si64",
         "mkg.tensor <[B, 4096], f16, gpu:0>",
-        vec![AccessMap::new(vec![ae(0), ae(1)])],
-        vec![AccessMap::new(vec![ae(0), ae(1)])],
+        vec![am(vec![ae(0), ae(1)])],
+        vec![am(vec![ae(0), ae(1)])],
         KernelVerifyErr::NonTensorOperand { index: 0 },
     )]
     #[case::non_tensor_result(
         "mkg.tensor <[B, 4096], f16, gpu:0>",
         "builtin.integer si64",
-        vec![AccessMap::new(vec![ae(0), ae(1)])],
-        vec![AccessMap::new(vec![ae(0), ae(1)])],
+        vec![am(vec![ae(0), ae(1)])],
+        vec![am(vec![ae(0), ae(1)])],
         KernelVerifyErr::NonTensorResult { index: 0 },
     )]
     #[case::access_count_mismatch(
         "mkg.tensor <[B, 4096], f16, gpu:0>",
         "mkg.tensor <[B, 4096], f16, gpu:0>",
         vec![],
-        vec![AccessMap::new(vec![ae(0), ae(1)])],
+        vec![am(vec![ae(0), ae(1)])],
         KernelVerifyErr::AccessCountMismatch { kind: "in_accesses", accesses: 0, tensors: 1 },
     )]
     #[case::access_rank_mismatch(
         "mkg.tensor <[B, 4096], f16, gpu:0>",
         "mkg.tensor <[B, 4096], f16, gpu:0>",
-        vec![AccessMap::new(vec![ae(0)])],
-        vec![AccessMap::new(vec![ae(0), ae(1)])],
+        vec![am(vec![ae(0)])],
+        vec![am(vec![ae(0), ae(1)])],
         KernelVerifyErr::AccessRankMismatch { kind: "in_accesses", index: 0, access_rank: 1, tensor_rank: 2 },
     )]
     #[case::dim_mismatch_across_in_and_out(
         "mkg.tensor <[B, 2048], f16, gpu:0>",
         "mkg.tensor <[B, 4096], f16, gpu:0>",
-        vec![AccessMap::new(vec![ae(0), ae(1)])],
-        vec![AccessMap::new(vec![ae(0), ae(1)])],
+        vec![am(vec![ae(0), ae(1)])],
+        vec![am(vec![ae(0), ae(1)])],
         KernelVerifyErr::DimMismatch {
             kind: "out_accesses",
             index: 0,
@@ -879,8 +914,8 @@ mod tests {
     #[case::pinned_zero_not_unit(
         "mkg.tensor <[2, 4096], f16, gpu:0>",
         "mkg.tensor <[4096], f16, gpu:0>",
-        vec![AccessMap::new(vec![AccessEntry::PinnedZero, ae(0)])],
-        vec![AccessMap::new(vec![ae(0)])],
+        vec![am(vec![AccessEntry::PinnedZero, ae(0)])],
+        vec![am(vec![ae(0)])],
         KernelVerifyErr::PinnedZeroNotUnit {
             kind: "in_accesses",
             index: 0,
@@ -891,8 +926,8 @@ mod tests {
     #[case::axis_gap(
         "mkg.tensor <[B, 4096], f16, gpu:0>",
         "mkg.tensor <[B, 4096], f16, gpu:0>",
-        vec![AccessMap::new(vec![ae(0), ae(2)])],
-        vec![AccessMap::new(vec![ae(0), ae(2)])],
+        vec![am(vec![ae(0), ae(2)])],
+        vec![am(vec![ae(0), ae(2)])],
         KernelVerifyErr::AxisGap { axis: ax(1) },
     )]
     fn verify_rejects_invalid_header(
@@ -944,7 +979,7 @@ mod tests {
         body.insert_at_front(region, ctx);
 
         let kernel = Operation::get_op::<KernelOp>(op, ctx).unwrap();
-        let access = AccessesAttr::new(vec![AccessMap::new(vec![ae(0), ae(1)])]);
+        let access = AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
         kernel.set_attr_in_accesses(ctx, access.clone());
         kernel.set_attr_out_accesses(ctx, access);
 
@@ -956,7 +991,7 @@ mod tests {
         let ctx = &mut Context::new();
         let t_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let x = parse_values(ctx, &["mkg.tensor <[B, 4096], f16, gpu:0>"])[0];
-        let access = AccessesAttr::new(vec![AccessMap::new(vec![ae(0), ae(1)])]);
+        let access = AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
         let kernel = KernelOp::new(ctx, vec![x], vec![t_ty], access.clone(), access).expect_ok(ctx);
         assert_eq!(kernel_err(ctx, kernel), KernelVerifyErr::MissingYield);
     }
@@ -966,7 +1001,7 @@ mod tests {
         let ctx = &mut Context::new();
         let t_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let x = parse_values(ctx, &["mkg.tensor <[B, 4096], f16, gpu:0>"])[0];
-        let access = AccessesAttr::new(vec![AccessMap::new(vec![ae(0), ae(1)])]);
+        let access = AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
         let kernel = KernelOp::new(ctx, vec![x], vec![t_ty], access.clone(), access).expect_ok(ctx);
         let body = kernel.get_body_block(ctx);
         let a = body.deref(ctx).get_argument(0);
@@ -985,7 +1020,7 @@ mod tests {
         let outer = parse_values(ctx, &["mkf.field <{d0, d1}, f16>"])[0];
         let t_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let x = parse_values(ctx, &["mkg.tensor <[B, 4096], f16, gpu:0>"])[0];
-        let access = AccessesAttr::new(vec![AccessMap::new(vec![ae(0), ae(1)])]);
+        let access = AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
         let kernel = KernelOp::new(ctx, vec![x], vec![t_ty], access.clone(), access).expect_ok(ctx);
         let body = kernel.get_body_block(ctx);
         let r = ReluOp::new(ctx, outer).expect_ok(ctx);
@@ -1005,7 +1040,7 @@ mod tests {
         let ctx = &mut Context::new();
         let t_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let x = parse_values(ctx, &["mkg.tensor <[B, 4096], f16, gpu:0>"])[0];
-        let access = AccessesAttr::new(vec![AccessMap::new(vec![ae(0), ae(1)])]);
+        let access = AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
         let kernel = KernelOp::new(ctx, vec![x], vec![t_ty], access.clone(), access).expect_ok(ctx);
         let body = kernel.get_body_block(ctx);
         let a = body.deref(ctx).get_argument(0);
@@ -1029,7 +1064,7 @@ mod tests {
         let ctx = &mut Context::new();
         let t_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let x = parse_values(ctx, &["mkg.tensor <[B, 4096], f16, gpu:0>"])[0];
-        let access = AccessesAttr::new(vec![AccessMap::new(vec![ae(0), ae(1)])]);
+        let access = AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
         let kernel = KernelOp::new(ctx, vec![x], vec![t_ty], access.clone(), access).expect_ok(ctx);
         let body = kernel.get_body_block(ctx);
         let a = body.deref(ctx).get_argument(0);
@@ -1059,7 +1094,7 @@ mod tests {
         let ctx = &mut Context::new();
         let x = parse_values(ctx, &["mkg.tensor <[B, 4096], f16, gpu:0>"])[0];
         let out_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:1>");
-        let access = AccessesAttr::new(vec![AccessMap::new(vec![ae(0), ae(1)])]);
+        let access = AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
         let kernel =
             KernelOp::new(ctx, vec![x], vec![out_ty], access.clone(), access).expect_ok(ctx);
         let a = kernel.get_body_block(ctx).deref(ctx).get_argument(0);
@@ -1092,5 +1127,111 @@ mod tests {
             err.err.downcast_ref::<KernelVerifyErr>(),
             Some(&KernelVerifyErr::YieldOutsideKernel)
         );
+    }
+
+    #[test]
+    fn unique_device_returns_shared_device_or_none() {
+        let ctx = &mut Context::new();
+
+        // All boundary tensors on one device -> Some(gpu:0).
+        let (same_dev, x) = simple_relu_kernel(ctx);
+        assert_eq!(same_dev.unique_device(ctx), Some(Device::Gpu(0)));
+
+        // Mixed devices across boundary -> None.
+        let gpu1_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:1>");
+        let access = AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
+        let mixed =
+            KernelOp::new(ctx, vec![x], vec![gpu1_ty], access.clone(), access).expect_ok(ctx);
+        assert_eq!(mixed.unique_device(ctx), None);
+
+        // Empty boundary (no operands, no results) -> None.
+        let empty = KernelOp::new(
+            ctx,
+            vec![],
+            vec![],
+            AccessesAttr::new(vec![]),
+            AccessesAttr::new(vec![]),
+        )
+        .expect_ok(ctx);
+        assert_eq!(empty.unique_device(ctx), None);
+
+        // Non-tensor boundary operand -> None.
+        let non_tensor = parse_values(ctx, &["builtin.integer si64"]);
+        let raw = Operation::new(
+            ctx,
+            KernelOp::get_concrete_op_info(),
+            vec![],
+            non_tensor,
+            vec![],
+            1,
+        );
+        let raw_kernel = Operation::get_op::<KernelOp>(raw, ctx).unwrap();
+        assert_eq!(raw_kernel.unique_device(ctx), None);
+    }
+
+    #[test]
+    fn is_elementwise_classifies_kernel_bodies() {
+        let ctx = &mut Context::new();
+        let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
+        let x_f32_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f32, gpu:0>");
+        let vals = parse_values(
+            ctx,
+            &[
+                "mkg.tensor <[B, 4096], f16, gpu:0>",
+                "mkg.tensor <[4096, 4096], f16, gpu:0>",
+            ],
+        );
+        let [x, w] = [vals[0], vals[1]];
+        let id_acc = AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
+
+        // Flat elementwise chain (cast + relu + yield) -> true.
+        let elem = KernelOp::new(ctx, vec![x], vec![x_f32_ty], id_acc.clone(), id_acc.clone())
+            .expect_ok(ctx);
+        let eb = elem.get_body_block(ctx);
+        let ea = eb.deref(ctx).get_argument(0);
+        let cast = CastOp::new(ctx, ea, DType::F32).expect_ok(ctx);
+        cast.get_operation().insert_at_back(eb, ctx);
+        let relu = ReluOp::new(ctx, cast.get_result_res(ctx)).expect_ok(ctx);
+        relu.get_operation().insert_at_back(eb, ctx);
+        elem.set_yield(ctx, vec![relu.get_result_res(ctx)])
+            .expect_ok(ctx);
+        assert!(elem.is_elementwise(ctx));
+
+        // Yield-only pass-through (e.g. transpose/copy) -> vacuously true.
+        let passthrough =
+            KernelOp::new(ctx, vec![x], vec![x_ty], id_acc.clone(), id_acc.clone()).expect_ok(ctx);
+        let pa = passthrough.get_body_block(ctx).deref(ctx).get_argument(0);
+        passthrough.set_yield(ctx, vec![pa]).expect_ok(ctx);
+        assert!(passthrough.is_elementwise(ctx));
+
+        // Mixed body containing a non-elementwise op (`mkf.contract`) -> false.
+        let matmul = KernelOp::new(
+            ctx,
+            vec![x, w],
+            vec![x_f32_ty],
+            AccessesAttr::new(vec![am(vec![ae(0), ae(2)]), am(vec![ae(2), ae(1)])]),
+            id_acc.clone(),
+        )
+        .expect_ok(ctx);
+        let mb = matmul.get_body_block(ctx);
+        let [ma, mw] = [0, 1].map(|i| mb.deref(ctx).get_argument(i));
+        let c = ContractOp::new(ctx, ma, mw, AxisSet::singleton(ax(2)), DType::F32).expect_ok(ctx);
+        c.get_operation().insert_at_back(mb, ctx);
+        let mr = ReluOp::new(ctx, c.get_result_res(ctx)).expect_ok(ctx);
+        mr.get_operation().insert_at_back(mb, ctx);
+        matmul
+            .set_yield(ctx, vec![mr.get_result_res(ctx)])
+            .expect_ok(ctx);
+        assert!(!matmul.is_elementwise(ctx));
+
+        // Body op carrying a nested region (`num_regions() != 0`) -> false.
+        let with_region =
+            KernelOp::new(ctx, vec![x], vec![x_ty], id_acc.clone(), id_acc.clone()).expect_ok(ctx);
+        let rb = with_region.get_body_block(ctx);
+        let ra = rb.deref(ctx).get_argument(0);
+        let inner = KernelOp::new(ctx, vec![x], vec![x_ty], id_acc.clone(), id_acc).expect_ok(ctx);
+        inner.get_operation().insert_at_back(rb, ctx);
+        with_region.set_yield(ctx, vec![ra]).expect_ok(ctx);
+        assert!(!with_region.is_elementwise(ctx));
     }
 }

@@ -1,6 +1,6 @@
 //! MKF dialect attributes.
 
-use pliron::{common_traits::Verify, context::Context, derive::pliron_attr};
+use pliron::derive::pliron_attr;
 
 use crate::{access::AccessMap, axis::AxisSet};
 
@@ -11,12 +11,13 @@ use crate::{access::AccessMap, axis::AxisSet};
 /// List of per-tensor [`AccessMap`]s attached to an `mkf.kernel` header
 /// (`in_accesses` or `out_accesses`, e.g. `mkf.accesses [[d0, d2], [d2, d1]]`).
 ///
-/// The verifier checks each [`AccessMap`] locally (no repeated [`AxisId`](crate::axis::AxisId)
-/// within a single access map). Cross-checks against operand/result tensor
-/// shapes and dense axis numbering live in `KernelOp::verify`.
+/// Each [`AccessMap`] enforces distinct [`AxisId`](crate::axis::AxisId)s by
+/// construction. Cross-checks against operand/result tensor shapes and dense
+/// axis numbering live in `KernelOp::verify`.
 #[pliron_attr(
     name = "mkf.accesses",
-    format = "`[` vec($accesses, CharSpace(`,`)) `]`"
+    format = "`[` vec($accesses, CharSpace(`,`)) `]`",
+    verifier = "succ"
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AccessesAttr {
@@ -32,12 +33,6 @@ impl AccessesAttr {
     /// Returns the per-tensor [`AccessMap`]s in operand or result order.
     pub fn accesses(&self) -> &[AccessMap] {
         &self.accesses
-    }
-}
-
-impl Verify for AccessesAttr {
-    fn verify(&self, ctx: &Context) -> pliron::result::Result<()> {
-        self.accesses.iter().try_for_each(|a| a.verify(ctx))
     }
 }
 
@@ -77,33 +72,25 @@ mod tests {
     use super::*;
     use crate::{access::AccessEntry, axis::AxisId};
     use common::parse::parse_from_str;
-    use pliron::{attribute::AttrObj, printable::Printable, result::ExpectOk};
+    use pliron::{
+        attribute::AttrObj, common_traits::Verify, context::Context, printable::Printable,
+        result::ExpectOk,
+    };
 
     #[test]
-    fn accesses_attr_roundtrips_and_verifies() {
+    fn accesses_attr_roundtrips_and_rejects_duplicate_axis_on_parse() {
         let mut ctx = Context::new();
         let attr = AccessesAttr::new(vec![
-            AccessMap::new(vec![AccessEntry::axis(0).unwrap(), AccessEntry::PinnedZero]),
-            AccessMap::new(vec![]),
+            AccessMap::new(vec![AccessEntry::axis(0).unwrap(), AccessEntry::PinnedZero]).unwrap(),
+            AccessMap::new(vec![]).unwrap(),
         ]);
         let obj: AttrObj = Box::new(attr.clone());
         let printed = obj.disp(&ctx).to_string();
         let parsed = parse_from_str::<AttrObj>(&mut ctx, &printed).expect_ok(&ctx);
         parsed.verify(&ctx).expect_ok(&ctx);
         assert_eq!(parsed.downcast_ref::<AccessesAttr>(), Some(&attr));
-    }
 
-    #[test]
-    fn accesses_attr_verify_rejects_duplicate_axis_within_one_access() {
-        let ctx = Context::new();
-        let bad = AccessesAttr::new(vec![
-            AccessMap::new(vec![AccessEntry::axis(0).unwrap()]),
-            AccessMap::new(vec![
-                AccessEntry::axis(1).unwrap(),
-                AccessEntry::axis(1).unwrap(),
-            ]),
-        ]);
-        assert!(bad.verify(&ctx).is_err());
+        assert!(parse_from_str::<AttrObj>(&mut ctx, "mkf.accesses [[d0], [d1, d1]]").is_err());
     }
 
     #[test]

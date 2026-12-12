@@ -6,7 +6,7 @@ states which fusions `mkf` performs and under what conditions. Terms are defined
 [`Design.md`](Design.md); downstream scheduling lives in
 [`dialect-mks/docs/Design.md`](../../dialect-mks/docs/Design.md).
 
-Status: Hero 1 `mkf` IR and `mkg → mkf` lowering are implemented; R1 epilogue fusion is next.
+Status: Hero 1 `mkf` IR, `mkg → mkf` lowering (`LowerMkgToMkf`), and R1 epilogue fusion (`FuseKernels`) are implemented.
 
 ## Where fusion runs
 
@@ -63,10 +63,23 @@ apply a trivial function.
 **Legality.**
 
 - `C`'s body contains only `ElementwiseOpInterface` ops.
-- `C`'s input access map for the shared tensor aligns bijectively with `P`'s output access map.
+- `C`'s input access map for the shared tensor aligns bijectively with `P`'s output access map, and
+  `C` introduces no extra axes outside that aligned tensor (preventing recomputation of `P` across
+  a consumer broadcast axis).
 - Both kernels share one device, and merging creates no cycle in `mkg.graph`.
 
-**Policy (V1):** fuse when the producer's result has a single user.
+**Policy (V1):** fuse when the producer's result has a single user (single-result, single-use `P`,
+which also guarantees dominance and cycle freedom when placing the fused kernel at `C`'s position).
+
+**TODO (post-V1 relaxations):**
+
+- **Multi-use producers:** support multi-output fusion (retaining `P`'s result as an extra
+  `mkf.yield` + `out_access` when it carries the shared free axes, guarded by a graph cycle check)
+  and rematerialization/duplication for cheap elementwise producers (e.g., `mkf.cast`).
+- **Multi-result producers:** index the fused edge by `(prod_res_idx, c_opd_idx)` rather than
+  assuming result `0`, preserving any other live results of `P` on the merged kernel.
+- **Producer priority ordering:** fuse elementwise producers before non-elementwise producers (and
+  add R2/R3 for Hero 2) so multi-input elementwise consumers don't depend on operand order.
 
 **Result.** `C`'s ops move after `P`'s reduction. The shared value becomes a virtual tensor; the
 moved ops sit in the epilogue (their fields no longer carry `d2` and depend on the `d2` reduction).
@@ -174,9 +187,11 @@ once.
 
 ## Order of application
 
-With R1 alone (Hero 1), one reverse-topological pass over `mkg.graph` suffices. Once R2 and R3
-exist, rules run to a fixed point: R2 (elementwise chains & prologue) → R1 (epilogue) → R3
-(shared-stream).
+With R1 alone (Hero 1), a forward fixed-point pass over `mkg.graph` absorbs both elementwise chains
+and epilogues in one pass. Once R2 (prologue) and R3 (shared-stream) exist, rules run to a fixed
+point in priority order: **elementwise chains & R1 (epilogue) → R2 (prologue) → R3 (shared-stream)**,
+so an elementwise op between two reductions attaches to the producer's epilogue (0× recomputation)
+rather than the consumer's prologue.
 
 ## How phases are represented
 

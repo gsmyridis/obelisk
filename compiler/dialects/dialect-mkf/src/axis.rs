@@ -25,10 +25,10 @@ use pliron::{
 pub struct AxisId(u8);
 
 impl AxisId {
-    /// Maximum number of axes in an [`AxisSet`].
+    /// Maximum number of axes in an `AxisSet`.
     pub const MAX: u8 = 32;
 
-    /// Creates a new [`AxisId`] from a raw index.
+    /// Creates a new `AxisId` from a raw index.
     ///
     /// Returns `None` if `index >= AxisId::MAX`.
     pub const fn new(index: u8) -> Option<Self> {
@@ -36,6 +36,15 @@ impl AxisId {
             0..Self::MAX => Some(Self(index)),
             _ => None,
         }
+    }
+
+    /// Creates a new `AxisId` from a raw index.
+    ///
+    /// # Panics
+    ///
+    /// When `index >= AxisId::MAX`.
+    pub fn id(index: u8) -> AxisId {
+        AxisId::new(index).unwrap()
     }
 
     /// Returns the axis-ID as usize index.
