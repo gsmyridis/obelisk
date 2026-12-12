@@ -12,7 +12,7 @@ use pliron::{
 };
 use thiserror::Error;
 
-use common::{DType, Dim, fmt_shape};
+use common::{DType, Dim, TypeExt, fmt_shape};
 
 use crate::{interfaces::SingleDeviceInterface, types::TensorType};
 
@@ -45,7 +45,7 @@ use crate::{interfaces::SingleDeviceInterface, types::TensorType};
 /// creator (e.g. `bf16 @ bf16 -> f32`). Operands and result share one device.
 #[pliron_op(
     name = "mkg.matmul",
-    format = "`(` operands(CharSpace(`,`)) `) ` attr_dict ` : ` typesig",
+    format = "`(` operands(CharSpace(`,`)) `) : ` typesig",
     operands = (lhs: TensorType, rhs: TensorType),
     results = (res: TensorType),
     interfaces=[
@@ -206,7 +206,7 @@ fn expand_shapes(lhs: &[Dim], rhs: &[Dim]) -> (Vec<Dim>, Vec<Dim>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::parse::{parse_dims, parse_type, parse_values};
+    use common::test::{parse_dims, parse_type, parse_values};
     use pliron::{result::ExpectOk, r#type::Typed};
     use rstest::rstest;
 

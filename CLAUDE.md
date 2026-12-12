@@ -9,11 +9,12 @@ the final GPU codegen.
 
 - **Work at the level of a top ML-compiler / GPU-kernel engineer.** Before you propose a design,
   check how the strongest current systems solve the same problem: MLIR (Linalg, Transform,
-  NVGPU), Triton / Gluon, CUTLASS / CuTe, ThunderKittens, FlashAttention-3/4, Mirage / MPK, TVM,
-  Halide, and the literature on equality saturation and polyhedral methods. Recommend the
-  best-known approach, not the first one that works, and say where it comes from and how we
-  differ. If our design is behind the state of the art, say so. If you're unsure what is
-  current, say that and search instead of guessing.
+  NVGPU), Modular MAX, Triton / Gluon, CUTLASS / CuTe, Helion, ThunderKittens, FlashAttention-3/4,
+  Mirage / MPK, HazyResearch-megakernel (mk-v2 branch on GitHub), lithos-metal, TVM, Halide, and
+  the literature on equality saturation and polyhedral methods. Recommend the best-known approach,
+  not the first one that works, and say where it comes from and how we differ. If our design is
+  behind the state of the art, say so. If you're unsure what is current, say that and search
+  instead of guessing.
 - **I'm learning compilers and GPU internals.** Teach progressively and stay concrete: start
   from the problem, define terms when they first appear, use small IR or code examples, then
   generalise. Keep explanations at my level even when the technique is advanced.
@@ -32,13 +33,22 @@ on-device runtime minimal, because runtime logic costs registers and occupancy.
 
 Prior art we combine:
 
-- **Inter-SM — MPK's tGraph:** cross-SM dependencies form a graph of Tasks and Events (atomic
-  counters in global/L2 memory), so there are no whole-GPU barriers.
+- **Inter-SM — MPK's tGraph & Helion / mk-v2 hazards:** cross-SM dependencies form a graph of
+  Tasks and Events (atomic counters in HBM/L2), covering both RAW data dependencies and WAR
+  buffer-reuse releases, so there are no whole-GPU barriers.
 - **Intra-SM — HazyResearch mk-v2:** warp specialisation (loader / consumer / storer roles with
-  explicit register budgets) and paged shared memory, so data movement, math and the switch
-  between ops overlap.
-- **Pipeline shape — Modular MAX GraphCompiler:** mkg / mkt / mkgen mirror MO / MAP / MOGG. We
-  skip KGEN / POP / MLRT, because emitting Mojo hands lower-level codegen to the Mojo compiler.
+  explicit register budgets) and paged SMEM, so data movement, math and the switch between ops
+  overlap.
+- **Pipeline shape & fusion discipline — Modular MAX GraphCompiler & MLIR/IREE:** `mkg / mkf / mks / mkt / mkgen`
+  follow a clean multi-dialect progression (whole-tensor graph → schedule-free structural fusion →
+  attached schedule dialect → task-graph execution IR → target-locked megakernel generation). Unlike
+  MAX's `MAP` (which wraps opaque Mojo library kernels with scalar callbacks), `mkf` draws from MLIR
+  Linalg (projected-permutation access maps, first-class contractions), IREE `dispatch.region`
+  (multi-op fusion containers), and Mirage `threadblock::Graph` (reductions inside the kernel DAG);
+  `mks` follows IREE's `#iree_codegen.lowering_config` / Halide pattern of keeping declarative
+  schedules and box-bound analysis in a separate dialect attached to `mkf.kernel` without
+  duplicating `mkf` ops. We skip KGEN / POP / MLRT, because emitting Mojo hands lower-level codegen
+  to the Mojo compiler.
 
 ## Design criteria (use these to judge every IR decision)
 
@@ -47,7 +57,9 @@ Prior art we combine:
    while MatMul is still a named op, not after it has become loops).
 2. **Semantics separate from schedule:** the math does not depend on SM placement, tile size or
    pipeline depth. A schedule may change results only by reassociating floating-point
-   reductions; any other difference is a bug.
+   reductions; any other difference is a bug. (Algebraic rewrites that change rounding, such as
+   hoisting RMSNorm's `inv_rms` past MatMul, must be explicit, toggleable rewrites in `mkg`, never
+   hidden in `mkf` fusion or `mks` schedules.)
 3. **Explicit asynchrony:** starting a transfer, doing unrelated math and waiting are separate
    steps. An async op returns a token and the wait consumes it. No implicit barriers.
 4. **Role isolation by construction:** SSA values never cross role boundaries; roles share data
@@ -57,12 +69,13 @@ Prior art we combine:
 5. **Provable safety and progress:** a static verifier proves race freedom and deadlock freedom
    before codegen, for every value of the symbolic sizes. To keep that decidable: pages are
    linear (used exactly once, moved through channels), channels have static push/pop rates
-   (synchronous dataflow), and the event graph is acyclic with static trigger counts.
+   (synchronous dataflow), and the event graph (RAW + WAR reuse + per-SM order) is acyclic with
+   static trigger counts.
 6. **Static fast path, isolated dynamism:** static paths emit no runtime branches or lookups on
    shapes or routing. Dynamic control flow (e.g. MoE routing) stays inside isolated regions.
-7. **Hardware-faithful, not hardware-locked:** every mkgen op is defined by its semantics and
+7. **Hardware-faithful, not hardware-locked:** every `mkt` op is defined by its semantics and
    has a documented lowering to TMA, mbarrier and WGMMA/tcgen05. Instruction names and PTX
-   quirks appear only in the target layer.
+   quirks appear only in `mkgen`.
 8. **Measurable:** each hero workload has a baseline (cuBLAS or separate kernels). Tile size,
    pipeline depth and warp counts stay visible as tunable parameters, not constants baked into
    passes.
@@ -70,34 +83,78 @@ Prior art we combine:
 When criteria conflict, correctness (2 and 5) wins. For any other conflict, name both criteria
 and ask me.
 
-## Pipeline: `mkg → mkt → mkgen → target → Mojo`
+## Pipeline: `mkg → mkf → mks → mkt → mkgen → Mojo`
 
-- **mkg:** whole-tensor math, symbolic shape verification, algebraic folding. Type:
-  `mkg.tensor<[B, 4096], f16, gpu:0>`; each dim is a static int or a symbol.
-- **mkt:** loop-nest form for tiling and fusion (e.g. ReLU into the MatMul epilogue), before any
-  SM schedule is fixed. Scope still open.
-- **mkgen:** megakernel execution on a **target-neutral** abstract machine (below).
-- **target layer** (name TBD): all target-specific decisions: GPU architecture, runtime choice,
-  possibly splitting the megakernel into smaller kernels. Everything above it stays
-  architecture-agnostic. Scope still open; build it only when a real target forces a choice.
-- **Mojo emitter:** target-layer IR → `.mojo` source.
+Distinguish **target-independent dialects and passes** (no GPU info, enforced by Cargo crate
+boundaries) from **target-neutral IR and verifiers** (shared across all GPUs even after a
+`TargetSpec` or autotuner picks numeric parameters):
 
-**mkgen V1 abstract machine** (working names, not final):
+```text
+── Target-independent dialects & passes (no GPU info) ────────────────────
+  mkg  (mkgraph)      whole-tensor math, symbolic shapes, algebraic rewrites
+    │
+    ▼
+  mkf  (mkfuse)       kernels, positional axes, access maps, structural fusion
+                      (100% schedule-free and target-free)
+    │
+══ TargetSpec / autotuner enters here (SMEM size, SM count, MMA shapes…) ═
+    │
+    ▼
+  mks  (mksched)      separate schedule dialect: attaches #mks.schedule
+                      onto mkf.kernel (zero op duplication)
+                      ──► target-neutral schedule, phase & static event verifier
+    │
+    ▼
+  mkt  (mktgraph)     Tasks, Events, logical HBM buffers + WAR reuse, roles
+                      ──► target-neutral race & deadlock verifier
+    │
+── Target-locked lowering (GPU-specific instructions) ────────────────────
+    ▼
+  mkgen → Mojo        TMA, mbarrier, WGMMA/tcgen05, TMEM, SMEM swizzles, SM map
+```
 
-- Unit of work: a **Task** that runs on one SM, reads N input tiles and writes M output tiles.
-- Cross-SM sync: `!mk.event`, an atomic counter in global/L2 memory.
-- Intra-SM: isolated `mk.role` blocks (loader / consumer / storer), each with an explicit warp
+- **mkg (`mkgraph`):** whole-tensor math, symbolic shape verification, explicit algebraic rewrites
+  (e.g. toggleable `RMSNorm → MatMul` commutation). Type: `mkg.tensor<[B, 4096], f16, gpu:0>`; each
+  dimension is a static int or a symbol.
+- **mkf (`mkfuse`):** loop-free, value-semantic, **schedule-free** iteration-space IR for structural
+  fusion. Reuses `mkg.graph` and `mkg.tensor` between kernels; introduces `mkf.field <{d0, d2}, f16>`
+  inside `mkf.kernel` with positional axes (`d0, d1, ...`), first-class `mkf.contract` /
+  `mkf.reduce`, and flat elementwise ops (`ElementwiseOpInterface`). Knows nothing about schedules
+  or GPUs (enforced by Cargo dependencies). Full spec in
+  [`compiler/dialects/dialect-mkf/docs/Design.md`](compiler/dialects/dialect-mkf/docs/Design.md).
+- **mks (`mksched`):** separate **target-neutral** scheduling dialect (following IREE's
+  `#iree_codegen.lowering_config` pattern) that composes onto `mkf.kernel` without duplicating
+  `mkf` ops or types. Defines `#mks.schedule` (grid/stream tile sizes, wait granularity, pass
+  reuse) and owns schedule verification (S1–S5), demand-driven phase derivation, and box-footprint
+  / static-event analysis. Full spec in
+  [`compiler/dialects/dialect-mks/docs/Design.md`](compiler/dialects/dialect-mks/docs/Design.md).
+- **mkt (`mktgraph`):** megakernel task-graph execution on a **target-neutral** abstract machine
+  (below). Bufferization is two-stage: 1-to-1 logical HBM buffers (plus zero-copy contiguous view
+  aliases) at `mks → mkt` entry, followed by event-graph-aware arena reuse with explicit WAR
+  release events inside `mkt`.
+- **mkgen:** all architecture-specific lowering and megakernel generation: GPU instructions (TMA,
+  `mbarrier`, WGMMA/`tcgen05`), SMEM swizzles, SM mapping, runtime choice, possibly splitting the
+  megakernel into smaller kernels, and emitting `.mojo` source. Build it only when a real target
+  forces a choice.
+
+**mkt (tGraph) V1 abstract machine** (working names, not final):
+
+- Unit of work: a **Task** family indexed by grid tile coordinates, running on one SM.
+- Cross-SM sync: `!mkt.event` families (atomic counters in HBM/L2) with compile-time constant
+  trigger counts for all symbolic sizes.
+- Intra-SM: isolated `mkt.role` blocks (loader / consumer / storer), each with an explicit warp
   count and register budget. Roles talk **only** through bounded FIFO ring buffers
-  (`!mk.channel`) of paged SMEM slots (`!mk.page`).
-- **Shape rule:** global HBM tensors may be dynamic/symbolic. SMEM and register tiles are
-  always static.
+  (`!mkt.channel`) of paged SMEM slots (`!mkt.page`).
+- **Shape rule:** HBM tensors may be dynamic/symbolic. SMEM and register tiles are always static.
 
 ## Hero workloads (in order)
 
 1. **MatMul → ReLU → MatMul** (2-layer MLP), _current_: tiling, epilogue fusion, SMEM
-   pipelining, cross-SM events.
-2. **RMSNorm → MatMul**: mixed fusion (memory-bound reduction + compute-bound GEMM).
-3. **2-expert MoE**: dynamic routing, data-dependent shapes.
+   pipelining, cross-SM events (including per-stream-step L2-hot pipelining).
+2. **RMSNorm → MatMul**: mixed fusion (memory-bound reduction + compute-bound GEMM), using an
+   explicit `mkg` commutation rewrite for single-pass shared-stream fusion.
+3. **2-expert MoE**: dynamic routing, data-dependent shapes (quarantined in an isolated dynamic
+   region outside `mkf.kernel`).
 
 Don't generalise past what the current hero workload needs unless a later one clearly requires
 it.
@@ -121,8 +178,10 @@ leave it out.
 
 ## Repo notes
 
-- Rust crates live under `compiler/` (`dialects/common`, `dialects/dialect-mkg`, `mkgen`). The
-  Python front-end goes in `obelisk/`, the Mojo runtime in `runtime/`.
+- Rust crates live under `compiler/` (`dialects/common`, `dialects/dialect-mkg`,
+  `dialects/dialect-mkf`, `dialects/dialect-mks` when scheduling is added,
+  `dialects/dialect-mkt` when task-graph execution is added, `mkgen`). The Python front-end goes
+  in `obelisk/`, the Mojo runtime in `runtime/`.
 - The Rust toolchain is pinned in `rust-toolchain.toml`. Mojo/MAX nightly is installed through
   pixi: use `pixi run mojo …`.
 - Run `cargo clippy --all-targets` and `cargo fmt` before considering Rust work done.
