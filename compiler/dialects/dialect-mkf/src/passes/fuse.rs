@@ -34,6 +34,7 @@ use crate::{
     attributes::{AccessesAttr, AxisSetAttr},
     interfaces::ATTR_KEY_REDUCE_AXES,
     ops::kernel::{KernelOp, YieldOp},
+    passes::remove_dead_ops,
     types::FieldType,
 };
 
@@ -57,6 +58,7 @@ pub enum FuseErr {
 /// Each fusion merges a single-use producer `mkf.kernel` with a purely
 /// elementwise consumer `mkf.kernel`, strictly decreasing the kernel count by 1.
 pub fn fuse_graph(ctx: &mut Context, graph: GraphOp) -> Result<IRStatus> {
+    let dce_status = remove_dead_ops(ctx, graph)?;
     let entry = graph.get_entry_block(ctx);
     let mut rewriter = IRRewriter::<DummyListener>::default();
 
@@ -101,11 +103,13 @@ pub fn fuse_graph(ctx: &mut Context, graph: GraphOp) -> Result<IRStatus> {
         }
     }
 
-    Ok(if rewriter.is_modified() {
-        IRStatus::Changed
-    } else {
-        IRStatus::Unchanged
-    })
+    Ok(
+        if rewriter.is_modified() || dce_status == IRStatus::Changed {
+            IRStatus::Changed
+        } else {
+            IRStatus::Unchanged
+        },
+    )
 }
 
 /// Pliron [`Pass`] wrapper around [`fuse_graph`] for composing into a
@@ -580,6 +584,32 @@ mod tests {
             .run(graph.get_operation(), ctx, &mut analyses)
             .expect_ok(ctx);
         assert_eq!(res2.ir_changed, IRStatus::Unchanged);
+    }
+
+    /// Catches a dead second reader of `h` making its producer look multi-use, which
+    /// blocks fusion and leaves a kernel writing a buffer nobody reads.
+    #[test]
+    fn dead_reader_does_not_block_fusion() {
+        let ctx = &mut Context::new();
+        let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
+        let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
+        let graph = GraphOp::new(ctx, ident!("dead"), vec![x_ty, w_ty]).expect_ok(ctx);
+        let entry = graph.get_entry_block(ctx);
+        let [x, w] = [0, 1].map(|i| entry.deref(ctx).get_argument(i));
+
+        let mm = MkgMatmulOp::new(ctx, x, w, DType::F16).expect_ok(ctx);
+        mm.get_operation().insert_at_back(entry, ctx);
+        let h = mm.get_result_res(ctx);
+        let [_dead, live] = [(); 2].map(|()| {
+            let relu = MkgReluOp::new(ctx, h).expect_ok(ctx);
+            relu.get_operation().insert_at_back(entry, ctx);
+            relu.get_result_res(ctx)
+        });
+        graph.set_output(ctx, vec![live]).expect_ok(ctx);
+
+        lower_graph(ctx, graph, &Default::default()).expect_ok(ctx);
+        fuse_graph(ctx, graph).expect_ok(ctx);
+        assert_eq!(entry.iter(ctx).count(), 2); // fused kernel + mkg.output
     }
 
     /// Source locations survive `lower -> fuse` on hero 1: the fused kernel

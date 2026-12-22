@@ -36,7 +36,7 @@ use pliron::{
     },
     location::Location,
     op::Op,
-    operation::Operation,
+    operation::{Operation, verify_operation},
     parsable::parse_from_str,
     pass::{AnalysisManager, PMConfig, Pass, Passes},
     printable::Printable,
@@ -145,19 +145,12 @@ fn clone_mkg_graph(ctx: &mut Context, graph: GraphOp) -> PyResult<GraphOp> {
 
 fn verify_slot(ctx: &Context, slot: GraphSlot) -> Result<(), String> {
     match slot {
-        GraphSlot::Mkg(g) => g
-            .get_operation()
-            .deref(ctx)
-            .verify(ctx)
-            .map_err(|e| format_pliron_err(ctx, e)),
-        GraphSlot::Mkt(g) => {
-            g.get_operation()
-                .deref(ctx)
-                .verify(ctx)
-                .map_err(|e| format_pliron_err(ctx, e))?;
-            verify_mkt_graph(ctx, g).map_err(|e| format_pliron_err(ctx, e))
-        }
+        // `verify_operation` also checks that values are defined before they are used,
+        // which matters for IR parsed from text.
+        GraphSlot::Mkg(g) => verify_operation(g.get_operation(), ctx),
+        GraphSlot::Mkt(g) => verify_mkt_graph(ctx, g),
     }
+    .map_err(|e| format_pliron_err(ctx, e))
 }
 
 // =========================================================================

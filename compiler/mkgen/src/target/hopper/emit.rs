@@ -14,14 +14,14 @@
 //!    audits instructions/spills on any host (including macOS), and runs GPU
 //!    correctness + timing benchmarks when executed on NVIDIA Hopper hardware.
 
-use std::fmt::Write;
+use std::{collections::HashMap, fmt::Write};
 
 use common::DType;
 
 use super::{RUNTIME, check::CtaSpec, config::HopperConfig};
 use crate::{
     EmittedMojo, mojo,
-    plan::{BufRef, MegakernelPlan, TaskSpec, TransferSpec},
+    plan::{BufRef, BufSpec, MegakernelPlan, TaskSpec, TransferSpec},
 };
 
 pub fn emit_source(plan: &MegakernelPlan, cta: &CtaSpec, cfg: &HopperConfig) -> EmittedMojo {
@@ -80,6 +80,13 @@ fn buf_var_name(plan: &MegakernelPlan, bref: BufRef) -> &str {
     }
 }
 
+fn buf_spec(plan: &MegakernelPlan, bref: BufRef) -> &BufSpec {
+    match bref {
+        BufRef::External(i) => &plan.external_bufs[i],
+        BufRef::Alloc(i) => &plan.alloc_bufs[i],
+    }
+}
+
 fn swizzle_inner_elems(dtype: DType) -> i64 {
     128 / (dtype.size_bytes() as i64)
 }
@@ -104,7 +111,7 @@ fn emit_header(out: &mut String, plan: &MegakernelPlan, cta: &CtaSpec, cfg: &Hop
          Graph           : @{name}\n\
          Task families   : {tasks}\n\
          Event families  : {events}\n\
-         Persistent grid : {sms} SMs (GROUP_M = {gm})\n\
+         Persistent grid : up to {sms} SMs, clamped to the device at launch (GROUP_M = {gm})\n\
          CTA layout      : {threads} threads ({swgs} service WG @ {sregs} regs + {cwgs} consumer WGs @ {cregs} regs = {tregs} regs/CTA)\n\
          Dynamic SMEM    : {smem} bytes ({smem_kb} KB)\n\
          \"\"\"\n",
@@ -127,8 +134,9 @@ fn emit_header(out: &mut String, plan: &MegakernelPlan, cta: &CtaSpec, cfg: &Hop
         out,
         "from std.math import ceildiv\n\
          from std.memory import stack_allocation as smem_array\n\
-         from max.gpu import thread_idx, block_idx, grid_dim, warp_id\n\
-         from max.gpu.host import DeviceContext, DeviceBuffer\n\
+         from std.utils.static_tuple import StaticTuple\n\
+         from max.gpu import MAX_THREADS_PER_BLOCK_METADATA, thread_idx, block_idx, grid_dim, warp_id\n\
+         from max.gpu.host import DeviceAttribute, DeviceContext, DeviceBuffer\n\
          from max.gpu.memory import AddressSpace, fence_async_view_proxy, external_memory\n\
          from max.gpu.sync import barrier\n\
          from max.gpu.intrinsics import warpgroup_reg_alloc, warpgroup_reg_dealloc\n\
@@ -147,6 +155,8 @@ fn emit_header(out: &mut String, plan: &MegakernelPlan, cta: &CtaSpec, cfg: &Hop
          \x20   dim_trigger_with_tail,\n\
          \x20   swizzle_grid_2d,\n\
          \x20   write_wgmma_accum_to_smem,\n\
+         \x20   wait_store_visible,\n\
+         \x20   check_buffer,\n\
          )",
         rt = RUNTIME.name,
     );
@@ -158,7 +168,14 @@ fn emit_header(out: &mut String, plan: &MegakernelPlan, cta: &CtaSpec, cfg: &Hop
              from std.sys import has_accelerator, CompilationTarget\n\
              from std.time import perf_counter_ns\n\
              from max.gpu.host import get_gpu_target\n\
-             from {rt} import audit_ptx",
+             from {rt} import (\n\
+             \x20   assert_rows_close,\n\
+             \x20   audit_ptx,\n\
+             \x20   fill_random,\n\
+             \x20   read_as_f32,\n\
+             \x20   reference_matmul_rows,\n\
+             \x20   sample_rows,\n\
+             )",
             rt = RUNTIME.name,
         );
     }
@@ -195,6 +212,9 @@ fn emit_constants_and_types(
     let _ = writeln!(out, "comptime THREADS_PER_CTA = {}", cta.threads_per_cta);
     let _ = writeln!(out, "comptime SMEM_BYTES = {}", cta.smem_bytes);
     let _ = writeln!(out, "comptime MAX_MBARS = {total_mbars}");
+    if cfg.emit_harness {
+        let _ = writeln!(out, "comptime NUM_REFERENCE_ROWS = 32");
+    }
     let _ = writeln!(out);
 
     for t in &plan.tasks {
@@ -255,7 +275,8 @@ fn emit_constants_and_types(
         );
         let _ = writeln!(
             out,
-            "comptime K{id}_TMA_B_T = TMATensorTile[K{id}_IN_DTYPE, Coord(Idx[K{id}_BK], Idx[K{id}_BN]), Coord(Idx[K{id}_BK], Idx[{swiz_elems}]), is_k_major=False]"
+            "# An MN-major tile is spelled `(BN, BK)`; its descriptor box stays in HBM order `(BK, n)`.\n\
+             comptime K{id}_TMA_B_T = TMATensorTile[K{id}_IN_DTYPE, Coord(Idx[K{id}_BN], Idx[K{id}_BK]), Coord(Idx[K{id}_BK], Idx[{swiz_elems}]), is_k_major=False]"
         );
         let _ = writeln!(
             out,
@@ -296,6 +317,7 @@ fn emit_megakernel(out: &mut String, plan: &MegakernelPlan, _cfg: &HopperConfig)
         "# ======================================================================="
     );
 
+    emit_kernel_attributes(out, &plan.tasks);
     let _ = writeln!(out, "def {}_megakernel(", plan.graph_name);
     for t in &plan.tasks {
         let id = t.index;
@@ -307,14 +329,14 @@ fn emit_megakernel(out: &mut String, plan: &MegakernelPlan, _cfg: &HopperConfig)
         let _ = writeln!(out, "    {}: MutPointer[UInt32, MutAnyOrigin],", ev.name);
     }
     for sym in &plan.sym_dims {
-        let _ = writeln!(out, "    {sym}_arg: Int64,");
+        let _ = writeln!(out, "    {}_arg: Int64,", mojo::sym(sym));
     }
     let _ = writeln!(out, "):");
     for sym in &plan.sym_dims {
+        let sym = mojo::sym(sym);
         let _ = writeln!(out, "    var {sym} = Int({sym}_arg)");
     }
 
-    let elem_dt = mojo::dtype(plan.tasks[0].in_dtype);
     let _ = writeln!(out, "    var tid = Int(thread_idx.x)");
     let _ = writeln!(out, "    var wid = Int(warp_id())");
     let _ = writeln!(out, "    var wg_id = wid >> 2");
@@ -327,7 +349,7 @@ fn emit_megakernel(out: &mut String, plan: &MegakernelPlan, _cfg: &HopperConfig)
     );
     let _ = writeln!(
         out,
-        "    var pages = external_memory[Scalar[{elem_dt}], address_space=AddressSpace.shared, alignment=128]()"
+        "    var pages = external_memory[UInt8, address_space=AddressSpace.shared, alignment=128]()"
     );
     let _ = writeln!(
         out,
@@ -346,6 +368,26 @@ fn emit_megakernel(out: &mut String, plan: &MegakernelPlan, _cfg: &HopperConfig)
 
     for t in &plan.tasks {
         emit_task_family_loop(out, plan, t, /*with_events=*/ true, "    ");
+    }
+}
+
+/// Entry-point attributes that `sm_90a` needs for `setmaxnreg` and TMA to work:
+/// - a thread limit (`.maxntid`), from which the driver sizes the register pool;
+/// - `grid_constant` descriptors, so TMA reads them from `.param` space. Without it the
+///   descriptor is copied to the stack, whose address TMA cannot use.
+fn emit_kernel_attributes(out: &mut String, tasks: &[TaskSpec]) {
+    let _ = writeln!(
+        out,
+        "@__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(THREADS_PER_CTA)))"
+    );
+    for t in tasks {
+        for operand in ["a", "b", "out"] {
+            let _ = writeln!(
+                out,
+                "@__llvm_arg_metadata(tma_k{}_{operand}, `nvvm.grid_constant`)",
+                t.index
+            );
+        }
     }
 }
 
@@ -375,10 +417,10 @@ fn emit_task_family_loop(
     let off_out_full = 2 * (t.ch_a.depth + t.ch_b.depth);
     let off_out_empty = off_out_full + t.ch_out.depth;
 
-    // SMEM page offsets (in Scalar elements):
+    // SMEM page offsets in bytes: channels of one CTA may hold different dtypes.
     let a_base = 0usize;
-    let b_base = (t.ch_a.depth as usize) * t.ch_a.page_elems();
-    let out_base = b_base + (t.ch_b.depth as usize) * t.ch_b.page_elems();
+    let b_base = t.ch_a.total_bytes();
+    let out_base = b_base + t.ch_b.total_bytes();
 
     let (a_col, a_row) = tma_coords(&t.load_a);
     let (b_col, b_row) = tma_coords(&t.load_b);
@@ -488,7 +530,7 @@ fn emit_task_family_loop(
     );
     let _ = writeln!(
         out,
-        "{ind}                    var smem_a = TileTensor(pages.unsafe_offset({a_base} + a_stage * K{id}_PAGE_A_ELEMS), K{id}_A_SMEM_LAYOUT)"
+        "{ind}                    var smem_a = TileTensor(pages.unsafe_offset({a_base} + a_stage * K{id}_PAGE_A_BYTES).unsafe_bitcast[Scalar[K{id}_IN_DTYPE]](), K{id}_A_SMEM_LAYOUT)"
     );
     let _ = writeln!(
         out,
@@ -509,7 +551,7 @@ fn emit_task_family_loop(
     );
     let _ = writeln!(
         out,
-        "{ind}                    var smem_b = TileTensor(pages.unsafe_offset({b_base} + b_stage * K{id}_PAGE_B_ELEMS), K{id}_B_SMEM_LAYOUT)"
+        "{ind}                    var smem_b = TileTensor(pages.unsafe_offset({b_base} + b_stage * K{id}_PAGE_B_BYTES).unsafe_bitcast[Scalar[K{id}_IN_DTYPE]](), K{id}_B_SMEM_LAYOUT)"
     );
     let _ = writeln!(
         out,
@@ -537,14 +579,14 @@ fn emit_task_family_loop(
     );
     let _ = writeln!(
         out,
-        "{ind}                var smem_out = TileTensor(pages.unsafe_offset({out_base}), K{id}_OUT_SMEM_LAYOUT)"
+        "{ind}                var smem_out = TileTensor(pages.unsafe_offset({out_base}).unsafe_bitcast[Scalar[K{id}_OUT_DTYPE]](), K{id}_OUT_SMEM_LAYOUT)"
     );
     let _ = writeln!(
         out,
         "{ind}                tma_k{id}_out.async_store(smem_out, ({o_col}, {o_row}))"
     );
     let _ = writeln!(out, "{ind}                tma_k{id}_out.commit_group()");
-    let _ = writeln!(out, "{ind}                tma_k{id}_out.wait_group()");
+    let _ = writeln!(out, "{ind}                wait_store_visible()");
     let _ = writeln!(
         out,
         "{ind}                _ = mbars[unsafe_offset={off_out_empty}].arrive()"
@@ -589,11 +631,11 @@ fn emit_task_family_loop(
     );
     let _ = writeln!(
         out,
-        "{ind}                var smem_a = TileTensor(pages.unsafe_offset({a_base} + a_stage * K{id}_PAGE_A_ELEMS), K{id}_A_SMEM_LAYOUT)"
+        "{ind}                var smem_a = TileTensor(pages.unsafe_offset({a_base} + a_stage * K{id}_PAGE_A_BYTES).unsafe_bitcast[Scalar[K{id}_IN_DTYPE]](), K{id}_A_SMEM_LAYOUT)"
     );
     let _ = writeln!(
         out,
-        "{ind}                var smem_b = TileTensor(pages.unsafe_offset({b_base} + b_stage * K{id}_PAGE_B_ELEMS), K{id}_B_SMEM_LAYOUT)"
+        "{ind}                var smem_b = TileTensor(pages.unsafe_offset({b_base} + b_stage * K{id}_PAGE_B_BYTES).unsafe_bitcast[Scalar[K{id}_IN_DTYPE]](), K{id}_B_SMEM_LAYOUT)"
     );
     let _ = writeln!(out, "{ind}                K{id}_WGMMA.arrive()");
     let _ = writeln!(
@@ -629,7 +671,7 @@ fn emit_task_family_loop(
     );
     let _ = writeln!(
         out,
-        "{ind}            var smem_out = TileTensor(pages.unsafe_offset({out_base}), K{id}_OUT_SMEM_LAYOUT)"
+        "{ind}            var smem_out = TileTensor(pages.unsafe_offset({out_base}).unsafe_bitcast[Scalar[K{id}_OUT_DTYPE]](), K{id}_OUT_SMEM_LAYOUT)"
     );
     let _ = writeln!(
         out,
@@ -656,7 +698,6 @@ fn emit_baseline_kernel(
     _cfg: &HopperConfig,
 ) {
     let id = t.index;
-    let elem_dt = mojo::dtype(t.in_dtype);
 
     let _ = writeln!(
         out,
@@ -671,15 +712,17 @@ fn emit_baseline_kernel(
         out,
         "# ======================================================================="
     );
+    emit_kernel_attributes(out, std::slice::from_ref(t));
     let _ = writeln!(out, "def {}_baseline_k{id}(", plan.graph_name);
     let _ = writeln!(out, "    tma_k{id}_a: K{id}_TMA_A_T,");
     let _ = writeln!(out, "    tma_k{id}_b: K{id}_TMA_B_T,");
     let _ = writeln!(out, "    tma_k{id}_out: K{id}_TMA_OUT_T,");
     for sym in &plan.sym_dims {
-        let _ = writeln!(out, "    {sym}_arg: Int64,");
+        let _ = writeln!(out, "    {}_arg: Int64,", mojo::sym(sym));
     }
     let _ = writeln!(out, "):");
     for sym in &plan.sym_dims {
+        let sym = mojo::sym(sym);
         let _ = writeln!(out, "    var {sym} = Int({sym}_arg)");
     }
     let _ = writeln!(out, "    var tid = Int(thread_idx.x)");
@@ -689,7 +732,7 @@ fn emit_baseline_kernel(
     let _ = writeln!(out, "    var num_sms = Int(grid_dim.x)");
     let _ = writeln!(
         out,
-        "    var pages = external_memory[Scalar[{elem_dt}], address_space=AddressSpace.shared, alignment=128]()"
+        "    var pages = external_memory[UInt8, address_space=AddressSpace.shared, alignment=128]()"
     );
     let _ = writeln!(
         out,
@@ -739,19 +782,28 @@ fn emit_single_launcher(out: &mut String, plan: &MegakernelPlan, is_baseline: bo
         let _ = writeln!(out, "    {}: DeviceBuffer[{dt}],", buf.name);
     }
     for sym in &plan.sym_dims {
-        let _ = writeln!(out, "    {sym}: Int,");
+        let _ = writeln!(out, "    {}: Int,", mojo::sym(sym));
     }
     let _ = writeln!(out, ") raises:");
+
+    // Reject wrong sizes before anything reads or writes out of bounds.
+    for buf in &plan.external_bufs {
+        emit_buffer_check(out, buf, &format!("len({})", buf.name));
+    }
+    for buf in &plan.alloc_bufs {
+        emit_buffer_check(out, buf, &num_elems(buf));
+    }
+
+    // Tasks are striped over CTAs and waiters spin, so every CTA must be resident at once.
+    let _ = writeln!(
+        out,
+        "    var num_ctas = min(NUM_SMS, ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT))"
+    );
 
     // Allocate Stage-1 intermediate HBM buffers (`mkt.alloca`).
     for buf in &plan.alloc_bufs {
         let dt = mojo::dtype(buf.dtype);
-        let elems = buf
-            .shape
-            .iter()
-            .map(mojo::dim)
-            .collect::<Vec<_>>()
-            .join(" * ");
+        let elems = num_elems(buf);
         let _ = writeln!(
             out,
             "    var {} = ctx.enqueue_create_buffer[{dt}]({elems})",
@@ -799,7 +851,8 @@ fn emit_single_launcher(out: &mut String, plan: &MegakernelPlan, is_baseline: bo
         );
         let _ = writeln!(
             out,
-            "    var tma_k{id}_b = create_tensor_tile[Coord(Idx[K{id}_BK], Idx[K{id}_BN]), k_major_tma=False, swizzle_mode=TensorMapSwizzle.SWIZZLE_128B](ctx, {b_buf}_t)"
+            "    var tma_k{id}_b = create_tensor_tile[Coord(Idx[K{id}_BN], Idx[K{id}_BK]), k_major_tma=False, swizzle_mode=TensorMapSwizzle.SWIZZLE_128B, __desc_shape=Coord(Idx[K{id}_BK], Idx[{swiz}])](ctx, {b_buf}_t)",
+            swiz = swizzle_inner_elems(t.in_dtype),
         );
         let _ = writeln!(
             out,
@@ -816,11 +869,11 @@ fn emit_single_launcher(out: &mut String, plan: &MegakernelPlan, is_baseline: bo
                 plan.graph_name
             );
             for sym in &plan.sym_dims {
-                let _ = write!(out, ", Int64({sym})");
+                let _ = write!(out, ", Int64({})", mojo::sym(sym));
             }
             let _ = writeln!(
                 out,
-                ", grid_dim=NUM_SMS, block_dim=THREADS_PER_CTA, shared_mem_bytes=SMEM_BYTES)"
+                ", grid_dim=num_ctas, block_dim=THREADS_PER_CTA, shared_mem_bytes=SMEM_BYTES)"
             );
         }
     } else {
@@ -850,72 +903,281 @@ fn emit_single_launcher(out: &mut String, plan: &MegakernelPlan, is_baseline: bo
                 let _ = write!(out, ", ");
             }
             first = false;
-            let _ = write!(out, "Int64({sym})");
+            let _ = write!(out, "Int64({})", mojo::sym(sym));
         }
         let _ = writeln!(
             out,
-            ", grid_dim=NUM_SMS, block_dim=THREADS_PER_CTA, shared_mem_bytes=SMEM_BYTES)"
+            ", grid_dim=num_ctas, block_dim=THREADS_PER_CTA, shared_mem_bytes=SMEM_BYTES)"
         );
     }
+
+    // Descriptors hold raw addresses, which do not keep a buffer alive: Mojo would otherwise
+    // destroy it right after the descriptor is built, before the launch is enqueued.
+    for buf in &plan.alloc_bufs {
+        let _ = writeln!(out, "    _ = {}^", buf.name);
+    }
+    if !is_baseline {
+        for ev in &plan.events {
+            let _ = writeln!(out, "    _ = {}_buf^", ev.name);
+        }
+    }
     let _ = writeln!(out);
+}
+
+fn num_elems(buf: &BufSpec) -> String {
+    buf.shape
+        .iter()
+        .map(mojo::dim)
+        .collect::<Vec<_>>()
+        .join(" * ")
+}
+
+fn emit_buffer_check(out: &mut String, buf: &BufSpec, len: &str) {
+    let _ = writeln!(
+        out,
+        "    check_buffer(\"{}\", {len}, {}, {}, {})",
+        buf.name,
+        mojo::dim(&buf.shape[0]),
+        mojo::dim(&buf.shape[1]),
+        buf.dtype.size_bytes()
+    );
 }
 
 // =======================================================================
 // Section 6: Verification & Benchmark Harness (`main`)
 // =======================================================================
 
+/// Rows of a buffer the CPU reference must compute.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RowSet {
+    /// Evenly spaced rows, including the first and last.
+    Sampled,
+    /// Every row, because a later matmul reads the buffer as its right operand.
+    All,
+}
+
+/// Works backwards from the graph outputs to the rows each Task's reference needs.
+fn reference_rows(plan: &MegakernelPlan) -> Vec<RowSet> {
+    let mut needed: HashMap<BufRef, RowSet> = HashMap::new();
+    let mut rows = vec![RowSet::Sampled; plan.tasks.len()];
+    for (i, t) in plan.tasks.iter().enumerate().rev() {
+        let set = needed
+            .get(&t.store_out.buf)
+            .copied()
+            .unwrap_or(RowSet::Sampled);
+        rows[i] = set;
+        let a = needed.entry(t.load_a.buf).or_insert(set);
+        *a = (*a).max(set);
+        needed.insert(t.load_b.buf, RowSet::All);
+    }
+    rows
+}
+
 fn emit_harness(out: &mut String, plan: &MegakernelPlan, cfg: &HopperConfig) {
-    let _ = writeln!(
-        out,
-        "# ======================================================================="
-    );
+    let rule = "# =======================================================================";
+    let _ = writeln!(out, "{rule}");
     let _ = writeln!(
         out,
         "# Verification & Benchmark Harness (sm_90a PTX Audit + H100 Execution)"
     );
+    let _ = writeln!(out, "{rule}");
+    emit_verify_fn(out, plan, cfg);
+    emit_benchmark_fn(out, plan, cfg);
+    emit_main(out, plan, cfg);
+}
+
+fn is_output(plan: &MegakernelPlan, buf: &BufSpec) -> bool {
+    plan.tasks
+        .iter()
+        .any(|t| t.store_out.buf == BufRef::External(buf.id))
+}
+
+/// Emits `def <name>(ctx, <symbols>) raises:` and the test buffers it works on.
+fn emit_harness_fn_head(out: &mut String, plan: &MegakernelPlan, cfg: &HopperConfig, name: &str) {
+    let _ = write!(out, "def {name}(ctx: DeviceContext");
+    for sym in &plan.sym_dims {
+        let _ = write!(out, ", {}: Int", mojo::sym(sym));
+    }
+    let _ = writeln!(out, ") raises:");
+    for buf in &plan.external_bufs {
+        let dt = mojo::dtype(buf.dtype);
+        let elems = num_elems(buf);
+        let mut names = vec![buf.name.clone()];
+        if is_output(plan, buf) && cfg.emit_baseline {
+            names.push(format!("base_{}", buf.name));
+        }
+        for n in names {
+            let _ = writeln!(
+                out,
+                "    var {n} = ctx.enqueue_create_buffer[{dt}]({elems})"
+            );
+            if is_output(plan, buf) {
+                let _ = writeln!(out, "    {n}.enqueue_fill(0.0)");
+            } else {
+                let _ = writeln!(out, "    fill_random({n})");
+            }
+        }
+    }
+}
+
+/// `run_<graph>_<which>(...)` on the harness buffers.
+fn launch_call(plan: &MegakernelPlan, is_baseline: bool) -> String {
+    let mut args = vec!["ctx".to_string()];
+    for buf in &plan.external_bufs {
+        if is_baseline && is_output(plan, buf) {
+            args.push(format!("base_{}", buf.name));
+        } else {
+            args.push(buf.name.clone());
+        }
+    }
+    args.extend(plan.sym_dims.iter().map(mojo::sym));
+    format!(
+        "run_{}_{}({})",
+        plan.graph_name,
+        if is_baseline {
+            "baseline"
+        } else {
+            "megakernel"
+        },
+        args.join(", ")
+    )
+}
+
+fn emit_verify_fn(out: &mut String, plan: &MegakernelPlan, cfg: &HopperConfig) {
+    let name = &plan.graph_name;
+    emit_harness_fn_head(out, plan, cfg, &format!("verify_{name}"));
+    let _ = writeln!(out, "    {}", launch_call(plan, false));
+    if cfg.emit_baseline {
+        let _ = writeln!(out, "    {}", launch_call(plan, true));
+    }
+    let _ = writeln!(out, "    ctx.synchronize()");
+    let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "# ======================================================================="
+        "    # CPU reference on sampled rows. It shares no code with the GPU tile path."
     );
+    let host = |plan: &MegakernelPlan, b: BufRef| format!("host_{}", buf_var_name(plan, b));
+    for buf in &plan.external_bufs {
+        if !is_output(plan, buf) {
+            let _ = writeln!(out, "    var host_{0} = read_as_f32({0})", buf.name);
+        }
+    }
+    for (t, rows) in plan.tasks.iter().zip(reference_rows(plan)) {
+        let id = t.index;
+        let a = buf_spec(plan, t.load_a.buf);
+        let o = buf_spec(plan, t.store_out.buf);
+        let (m, k, n) = (
+            mojo::dim(&o.shape[0]),
+            mojo::dim(&a.shape[1]),
+            mojo::dim(&o.shape[1]),
+        );
+        let samples = match rows {
+            RowSet::Sampled => "NUM_REFERENCE_ROWS".to_string(),
+            RowSet::All => m.clone(),
+        };
+        let _ = writeln!(out, "    var rows_k{id} = sample_rows({m}, {samples})");
+        let _ = writeln!(
+            out,
+            "    var {o_host} = reference_matmul_rows[K{id}_OUT_DTYPE, K{id}_APPLY_RELU]({a_host}, {b_host}, {k}, {n}, rows_k{id}, {m})",
+            o_host = host(plan, t.store_out.buf),
+            a_host = host(plan, t.load_a.buf),
+            b_host = host(plan, t.load_b.buf),
+        );
+    }
+    for t in &plan.tasks {
+        let BufRef::External(i) = t.store_out.buf else {
+            continue;
+        };
+        let buf = &plan.external_bufs[i];
+        let (id, b) = (t.index, &buf.name);
+        let (m, n) = (mojo::dim(&buf.shape[0]), mojo::dim(&buf.shape[1]));
+        // About ten units in the last place of the stored dtype.
+        let tol = if buf.dtype == DType::BF16 {
+            "4e-2"
+        } else {
+            "1e-2"
+        };
+        let _ = writeln!(out, "    var got_{b} = read_as_f32({b})");
+        let _ = writeln!(
+            out,
+            "    assert_rows_close(\"megakernel vs CPU reference, {b}\", got_{b}, host_{b}, {n}, rows_k{id}, {tol})"
+        );
+        if cfg.emit_baseline {
+            let _ = writeln!(
+                out,
+                "    assert_rows_close(\"megakernel vs separate kernels, {b}\", got_{b}, read_as_f32(base_{b}), {n}, sample_rows({m}, {m}), {tol})"
+            );
+        }
+    }
+    let _ = writeln!(out);
+}
+
+fn emit_benchmark_fn(out: &mut String, plan: &MegakernelPlan, cfg: &HopperConfig) {
+    emit_harness_fn_head(out, plan, cfg, &format!("benchmark_{}", plan.graph_name));
+    let mut variants = vec![("mk", false)];
+    if cfg.emit_baseline {
+        variants.push(("base", true));
+    }
+    for (var, is_baseline) in variants {
+        let call = launch_call(plan, is_baseline);
+        let _ = writeln!(out, "    for _ in range(5):");
+        let _ = writeln!(out, "        {call}");
+        let _ = writeln!(out, "    ctx.synchronize()");
+        let _ = writeln!(out, "    var {var}_t0 = perf_counter_ns()");
+        let _ = writeln!(out, "    for _ in range(20):");
+        let _ = writeln!(out, "        {call}");
+        let _ = writeln!(out, "    ctx.synchronize()");
+        let _ = writeln!(
+            out,
+            "    var {var}_ms = Float64(perf_counter_ns() - {var}_t0) / 20.0e6"
+        );
+    }
+    let _ = writeln!(out, "    print(\"Megakernel (ms):\", mk_ms)");
+    if cfg.emit_baseline {
+        let _ = writeln!(
+            out,
+            "    # Same tile code launched as separate kernels: measures fusion, not GEMM quality."
+        );
+        let _ = writeln!(
+            out,
+            "    print(\"Separate kernels (ms):\", base_ms, \"| Speedup:\", base_ms / mk_ms)"
+        );
+    }
+    let _ = writeln!(out);
+}
+
+fn emit_main(out: &mut String, plan: &MegakernelPlan, cfg: &HopperConfig) {
+    let name = &plan.graph_name;
     let _ = writeln!(out, "def main() raises:");
     let _ = writeln!(
         out,
         "    # 1. Cross-compile to NVIDIA Hopper (sm_90a) PTX on any host (incl. macOS)."
-    );
-    let _ = writeln!(
-        out,
-        "    var mk_info = compile_info[{}_megakernel, target=get_gpu_target[\"sm_90\"]()]()",
-        plan.graph_name
     );
     let expect_ev = if plan.events.is_empty() {
         "False"
     } else {
         "True"
     };
-    let _ = writeln!(
-        out,
-        "    audit_ptx(\"{}_megakernel\", mk_info.asm, expect_events={expect_ev})",
-        plan.graph_name
-    );
+    let mut kernels = vec![(format!("{name}_megakernel"), expect_ev)];
     if cfg.emit_baseline {
         for t in &plan.tasks {
-            let id = t.index;
-            let _ = writeln!(
-                out,
-                "    var b{id}_info = compile_info[{}_baseline_k{id}, target=get_gpu_target[\"sm_90\"]()]()",
-                plan.graph_name
-            );
-            let _ = writeln!(
-                out,
-                "    audit_ptx(\"{}_baseline_k{id}\", b{id}_info.asm, expect_events=False)",
-                plan.graph_name
-            );
+            kernels.push((format!("{name}_baseline_k{}", t.index), "False"));
         }
+    }
+    for (i, (kernel, expect_events)) in kernels.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "    var ptx_{i} = compile_info[{kernel}, target=get_gpu_target[\"sm_90\"]()]()"
+        );
+        let _ = writeln!(
+            out,
+            "    audit_ptx(\"{kernel}\", ptx_{i}.asm, expect_events={expect_events})"
+        );
     }
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "    # 2. When executed on NVIDIA Hopper hardware, verify & benchmark megakernel vs. baseline."
+        "    # 2. On NVIDIA Hopper hardware, check the results, then time them."
     );
     let _ = writeln!(
         out,
@@ -923,166 +1185,30 @@ fn emit_harness(out: &mut String, plan: &MegakernelPlan, cfg: &HopperConfig) {
     );
     let _ = writeln!(out, "        var ctx = DeviceContext()");
     let _ = writeln!(out, "        if ctx.api() == \"cuda\":");
-    for sym in &plan.sym_dims {
-        let _ = writeln!(out, "            var {sym} = {}", cfg.harness_sym_size);
+    let size = cfg.harness_sym_size;
+    let call_with = |size: i64| {
+        let mut args = vec!["ctx".to_string()];
+        args.extend(plan.sym_dims.iter().map(|_| size.to_string()));
+        args.join(", ")
+    };
+    let _ = writeln!(out, "            verify_{name}({})", call_with(size));
+    // A second size leaves partial tiles. Subtracting 24 keeps every row pitch 16B-aligned.
+    if !plan.sym_dims.is_empty() && size > 24 && size % 8 == 0 {
+        let _ = writeln!(out, "            verify_{name}({})", call_with(size - 24));
     }
-    for buf in &plan.external_bufs {
-        let dt = mojo::dtype(buf.dtype);
-        let elems = buf
-            .shape
-            .iter()
-            .map(mojo::dim)
-            .collect::<Vec<_>>()
-            .join(" * ");
-        let _ = writeln!(
-            out,
-            "            var {} = ctx.enqueue_create_buffer[{dt}]({elems})",
-            buf.name
-        );
-        let _ = writeln!(out, "            {}.enqueue_fill(0.01)", buf.name);
-    }
-    let out_buf = plan.external_bufs.last().unwrap();
-    let out_dt = mojo::dtype(out_buf.dtype);
-    let out_elems = out_buf
-        .shape
-        .iter()
-        .map(mojo::dim)
-        .collect::<Vec<_>>()
-        .join(" * ");
-    if cfg.emit_baseline {
-        let _ = writeln!(
-            out,
-            "            var baseline_out = ctx.enqueue_create_buffer[{out_dt}]({out_elems})"
-        );
-        let _ = writeln!(out, "            baseline_out.enqueue_fill(0.0)");
-    }
-
-    let mut mk_args = vec!["ctx".to_string()];
-    let mut base_args = vec!["ctx".to_string()];
-    for (idx, buf) in plan.external_bufs.iter().enumerate() {
-        mk_args.push(buf.name.clone());
-        if idx + 1 == plan.external_bufs.len() {
-            base_args.push("baseline_out".to_string());
-        } else {
-            base_args.push(buf.name.clone());
-        }
-    }
-    for sym in &plan.sym_dims {
-        mk_args.push(sym.clone());
-        base_args.push(sym.clone());
-    }
-    let mk_args_str = mk_args.join(", ");
-    let base_args_str = base_args.join(", ");
-
     let _ = writeln!(
         out,
-        "            # Correctness check: megakernel output vs. separate-kernel baseline."
+        "            print(\"Correctness checks passed for @{name}.\")"
     );
-    let _ = writeln!(
-        out,
-        "            run_{}_megakernel({mk_args_str})",
-        plan.graph_name
-    );
-    if cfg.emit_baseline {
-        let _ = writeln!(
-            out,
-            "            run_{}_baseline({base_args_str})",
-            plan.graph_name
-        );
-        let _ = writeln!(out, "            ctx.synchronize()");
-        let _ = writeln!(out, "            var max_diff = Float32(0.0)");
-        let _ = writeln!(
-            out,
-            "            with {}.map_to_host() as h_mk:",
-            out_buf.name
-        );
-        let _ = writeln!(
-            out,
-            "                with baseline_out.map_to_host() as h_base:"
-        );
-        let _ = writeln!(out, "                    var n_check = {out_elems}");
-        let _ = writeln!(out, "                    for i in range(n_check):");
-        let _ = writeln!(
-            out,
-            "                        var d = abs(Float32(h_mk[i]) - Float32(h_base[i]))"
-        );
-        let _ = writeln!(out, "                        if d > max_diff:");
-        let _ = writeln!(out, "                            max_diff = d");
-        let _ = writeln!(
-            out,
-            "            print(\"Correctness (megakernel vs baseline) max_abs_diff:\", max_diff)"
-        );
-        let _ = writeln!(out, "            if max_diff > 1e-2:");
-        let _ = writeln!(
-            out,
-            "                raise Error(\"Megakernel output diverged from baseline\")"
-        );
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "            # Latency benchmark (5 warmup + 20 timed iters)."
-        );
-        let _ = writeln!(out, "            for _ in range(5):");
-        let _ = writeln!(
-            out,
-            "                run_{}_megakernel({mk_args_str})",
-            plan.graph_name
-        );
-        let _ = writeln!(out, "            ctx.synchronize()");
-        let _ = writeln!(out, "            var t0 = perf_counter_ns()");
-        let _ = writeln!(out, "            for _ in range(20):");
-        let _ = writeln!(
-            out,
-            "                run_{}_megakernel({mk_args_str})",
-            plan.graph_name
-        );
-        let _ = writeln!(out, "            ctx.synchronize()");
-        let _ = writeln!(
-            out,
-            "            var mk_ms = Float64(perf_counter_ns() - t0) / 20.0e6"
-        );
-        let _ = writeln!(out);
-        let _ = writeln!(out, "            for _ in range(5):");
-        let _ = writeln!(
-            out,
-            "                run_{}_baseline({base_args_str})",
-            plan.graph_name
-        );
-        let _ = writeln!(out, "            ctx.synchronize()");
-        let _ = writeln!(out, "            var t1 = perf_counter_ns()");
-        let _ = writeln!(out, "            for _ in range(20):");
-        let _ = writeln!(
-            out,
-            "                run_{}_baseline({base_args_str})",
-            plan.graph_name
-        );
-        let _ = writeln!(out, "            ctx.synchronize()");
-        let _ = writeln!(
-            out,
-            "            var base_ms = Float64(perf_counter_ns() - t1) / 20.0e6"
-        );
-        let _ = writeln!(
-            out,
-            "            print(\"Megakernel (ms):\", mk_ms, \"| Baseline (ms):\", base_ms, \"| Speedup:\", base_ms / mk_ms)"
-        );
-    } else {
-        let _ = writeln!(out, "            ctx.synchronize()");
-        let _ = writeln!(
-            out,
-            "            print(\"Hopper GPU execution completed for @{}.\")",
-            plan.graph_name
-        );
-    }
+    let _ = writeln!(out, "            benchmark_{name}({})", call_with(size));
     let _ = writeln!(out, "        else:");
     let _ = writeln!(
         out,
-        "            print(\"Non-CUDA GPU host; sm_90a PTX audit passed for @{}.\")",
-        plan.graph_name
+        "            print(\"Non-CUDA GPU host; only the sm_90a PTX audit ran for @{name}.\")"
     );
     let _ = writeln!(out, "    else:");
     let _ = writeln!(
         out,
-        "        print(\"Non-NVIDIA host; sm_90a PTX audit passed for @{}.\")",
-        plan.graph_name
+        "        print(\"Non-NVIDIA host; only the sm_90a PTX audit ran for @{name}.\")"
     );
 }

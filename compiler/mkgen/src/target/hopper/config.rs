@@ -9,11 +9,21 @@ pub const HOPPER_MAX_THREADS_PER_CTA: u32 = 1024;
 pub const HOPPER_MAX_REGS_PER_CTA: u32 = 65_536;
 pub const HOPPER_WARP_SIZE: u32 = 32;
 pub const HOPPER_WARPS_PER_WG: u32 = 4;
+/// Row pitch granularity of a TMA tensor descriptor, in bytes.
+pub const TMA_PITCH_ALIGN: usize = 16;
+/// Largest TMA box extent along one dimension, in elements.
+pub const TMA_MAX_BOX: i64 = 256;
+/// Width of one `SWIZZLE_128B` panel, in bytes.
+pub const SWIZZLE_SPAN: usize = 128;
+/// Register counts `setmaxnreg` accepts.
+pub const SETMAXNREG_RANGE: std::ops::RangeInclusive<u32> = 24..=256;
+pub const SETMAXNREG_STEP: u32 = 8;
 
 /// Tunable target-locked Hopper (`sm_90a`) codegen parameters (Criterion 8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HopperConfig {
-    /// Persistent grid size (number of CTAs launched; typically SM count, e.g. `132` on H100 SXM5).
+    /// Upper bound on the CTAs launched. The launcher clamps it to the device's SM count, because
+    /// a CTA that is not resident can never signal the Events that resident CTAs spin on.
     pub num_sms: u32,
     /// L2 tile swizzle group height (`GROUP_M`) for 2D grid rasterization.
     pub group_m: u32,

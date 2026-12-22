@@ -332,9 +332,43 @@ fn derive_level(
         }
     }
 
+    // A pass may have claimed an op that a non-pass group also needs (e.g. `relu(x)`
+    // over an inner stream axis, read by both a hoisted reduction and this pass).
+    // Inner-axis tiles are not kept across phases, so each group recomputes them.
+    let with_inner_inputs = |group: &[Ptr<Operation>]| -> Vec<Ptr<Operation>> {
+        let mut closed: HashSet<Ptr<Operation>> = group.iter().copied().collect();
+        let mut worklist: Vec<Ptr<Operation>> = group.to_vec();
+        while let Some(op) = worklist.pop() {
+            for opd in op.deref(ctx).operands() {
+                let axes = value_axes(ctx, opd);
+                if axes.contains(s) || axes.intersection(level_axes).is_empty() {
+                    continue;
+                }
+                if let Some(def) = opd.defining_op()
+                    && live_set.contains(&def)
+                    && !reduces_s.contains(&def)
+                    && closed.insert(def)
+                {
+                    worklist.push(def);
+                }
+            }
+        }
+        live_ops
+            .iter()
+            .copied()
+            .filter(|op| closed.contains(op))
+            .collect()
+    };
+
     // 6. Recurse into `inner` for prologue, each pass, each inter-pass, and epilogue.
     let prologue_outputs = subgroup_outputs(ctx, &live_ops, demanded_outputs, &prologue_ops);
-    let prologue = derive_level(ctx, &prologue_ops, &prologue_outputs, inner, arg_index);
+    let prologue = derive_level(
+        ctx,
+        &with_inner_inputs(&prologue_ops),
+        &prologue_outputs,
+        inner,
+        arg_index,
+    );
 
     let passes: Vec<StreamPass> = (0..num_passes)
         .map(|p| {
@@ -355,12 +389,18 @@ fn derive_level(
         .into_iter()
         .map(|ops| {
             let outputs = subgroup_outputs(ctx, &live_ops, demanded_outputs, &ops);
-            derive_level(ctx, &ops, &outputs, inner, arg_index)
+            derive_level(ctx, &with_inner_inputs(&ops), &outputs, inner, arg_index)
         })
         .collect();
 
     let epilogue_outputs = subgroup_outputs(ctx, &live_ops, demanded_outputs, &epilogue_ops);
-    let epilogue = derive_level(ctx, &epilogue_ops, &epilogue_outputs, inner, arg_index);
+    let epilogue = derive_level(
+        ctx,
+        &with_inner_inputs(&epilogue_ops),
+        &epilogue_outputs,
+        inner,
+        arg_index,
+    );
 
     PhaseBody::Stream(Box::new(StreamPlan {
         axis: s,
@@ -943,6 +983,57 @@ mod tests {
         assert_eq!(
             plan.epilogue.as_flat(),
             Some(&[acc_f16.get_operation(), out.get_operation()][..])
+        );
+    }
+
+    /// Catches losing `r = relu(a)` when both the hoisted `ss` and the `d1` pass read
+    /// it: the pass claimed it, and the prologue then reduced a tile nobody computed.
+    #[test]
+    fn hoisted_reduction_keeps_input_it_shares_with_a_pass() {
+        let ctx = &mut Context::new();
+        let in_vals = parse_values(
+            ctx,
+            &[
+                "mkg.tensor <[B, 4096], f16, gpu:0>",
+                "mkg.tensor <[4096, 4096], f16, gpu:0>",
+            ],
+        );
+        let out_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f32, gpu:0>");
+        let kernel = KernelOp::new(
+            ctx,
+            in_vals,
+            vec![out_ty],
+            AccessesAttr::new(vec![am(vec![ae(0), ae(2)]), am(vec![ae(2), ae(1)])]),
+            AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]),
+        )
+        .expect_ok(ctx);
+        let body = kernel.get_body_block(ctx);
+        let [a, b] = [0, 1].map(|i| body.deref(ctx).get_argument(i));
+
+        let relu = ReluOp::new(ctx, a).expect_ok(ctx);
+        relu.get_operation().insert_at_back(body, ctx);
+        let r = relu.get_result_res(ctx);
+        let d2 = AxisSet::singleton(ax(2));
+        let ss = ContractOp::new(ctx, r, r, d2, DType::F32).expect_ok(ctx);
+        ss.get_operation().insert_at_back(body, ctx);
+        let acc = ContractOp::new(ctx, r, b, d2, DType::F32).expect_ok(ctx);
+        acc.get_operation().insert_at_back(body, ctx);
+        let out = TestMulOp::new(ctx, acc.get_result_res(ctx), ss.get_result_res(ctx));
+        out.get_operation().insert_at_back(body, ctx);
+        kernel
+            .set_yield(ctx, vec![out.get_result_res(ctx)])
+            .expect_ok(ctx);
+
+        let sched = ScheduleAttr::new(
+            vec![AxisTile::new(ax(0), 128)],
+            vec![AxisTile::new(ax(1), 128), AxisTile::new(ax(2), 64)],
+        );
+        let phases = derive_phases(ctx, kernel, &sched);
+        let outer = phases.root.as_stream().expect("outer StreamPlan over d1");
+        let hoisted = outer.prologue.as_stream().expect("`ss` streams over d2");
+        assert_eq!(
+            hoisted.passes[0].body.as_flat(),
+            Some(&[relu.get_operation(), ss.get_operation()][..])
         );
     }
 

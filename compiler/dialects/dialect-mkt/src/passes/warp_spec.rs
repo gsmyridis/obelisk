@@ -287,7 +287,6 @@ fn specialize_task(ctx: &mut Context, task: TaskFamilyOp, config: &WarpSpecConfi
         .bound()
         .clone();
     let old_step = loop_op.step_coord(ctx);
-    let old_for_res = loop_op.get_operation().deref(ctx).get_result(0);
     let fb = loop_op.get_body_block(ctx);
 
     let mut step_waits: Vec<EventWaitOp> = Vec::new();
@@ -339,6 +338,23 @@ fn specialize_task(ctx: &mut Context, task: TaskFamilyOp, config: &WarpSpecConfi
                 detail: "mkt.mma rhs must come directly from mkt.load_tile",
             })
         })?;
+
+    // The consumer rebuilds `acc = zero; for { acc += lhs * rhs }`. Anything else the
+    // Stage-A loop could say must be refused here, or it would be silently lost.
+    let accumulates = {
+        let for_ref = loop_op.get_operation().deref(ctx);
+        let tail = fb.deref(ctx).get_tail().expect("verified ForOp has yield");
+        for_ref.get_num_operands() == 1
+            && for_ref.get_operand(0) == zero.get_result_res(ctx)
+            && mma.get_operand_accum(ctx) == fb.deref(ctx).get_argument(1)
+            && tail.deref(ctx).get_operand(0) == mma.get_result_res(ctx)
+    };
+    if !accumulates {
+        return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
+            detail: "stream loop must accumulate one mkt.mma from tile_zero and yield it",
+        });
+    }
+    let old_for_res = loop_op.get_operation().deref(ctx).get_result(0);
 
     // -------------------------------------------------------------------
     // 1. Emit Stage-B `mkt.channel`s (inserted before `tail_yield`).
@@ -559,15 +575,22 @@ fn specialize_task(ctx: &mut Context, task: TaskFamilyOp, config: &WarpSpecConfi
         // Replay epilogue ops inside `@consumer`.
         let mut cons_val_map: HashMap<Value, Value> = HashMap::new();
         cons_val_map.insert(old_for_res, c_for.get_operation().deref(ctx).get_result(0));
+        let rebuilt = |map: &HashMap<Value, Value>, v: Value| {
+            map.get(&v).copied().ok_or_else(|| {
+                pliron::input_error_noloc!(WarpSpecErr::UnsupportedTaskShape {
+                    detail: "epilogue and stores may only use the accumulated tile",
+                })
+            })
+        };
         for &ep_op in &epilogue_ops {
             if let Some(cast) = Operation::get_op::<TileCastOp>(ep_op, ctx) {
-                let src = cons_val_map[&cast.get_operand_input(ctx)];
+                let src = rebuilt(&cons_val_map, cast.get_operand_input(ctx))?;
                 let dst_dtype = TileType::of_value(ctx, cast.get_result_res(ctx))?.dtype();
                 let new_cast = TileCastOp::new(ctx, src, dst_dtype)?;
                 new_cast.get_operation().insert_at_back(cb, ctx);
                 cons_val_map.insert(cast.get_result_res(ctx), new_cast.get_result_res(ctx));
             } else if let Some(relu) = Operation::get_op::<TileReluOp>(ep_op, ctx) {
-                let src = cons_val_map[&relu.get_operand_input(ctx)];
+                let src = rebuilt(&cons_val_map, relu.get_operand_input(ctx))?;
                 let new_relu = TileReluOp::new(ctx, src)?;
                 new_relu.get_operation().insert_at_back(cb, ctx);
                 cons_val_map.insert(relu.get_result_res(ctx), new_relu.get_result_res(ctx));
@@ -577,7 +600,7 @@ fn specialize_task(ctx: &mut Context, task: TaskFamilyOp, config: &WarpSpecConfi
         // Write each output tile into an output channel page and push to `@storer`.
         for (j, &st) in stores.iter().enumerate() {
             let tx_out_arg = cb.deref(ctx).get_argument(cons_tx_offset + j);
-            let tile_val = cons_val_map[&st.tile(ctx)];
+            let tile_val = rebuilt(&cons_val_map, st.tile(ctx))?;
             let acq = ChAcquireOp::new(ctx, tx_out_arg)?;
             acq.get_operation().insert_at_back(cb, ctx);
             let acq_p = acq.get_result_page(ctx);
@@ -882,5 +905,30 @@ mod tests {
         };
         let err = warp_specialize_graph(&mut ctx, stage_a, &bad_cfg).unwrap_err();
         assert!(err.to_string().contains("must be > 0"), "{err}");
+    }
+
+    /// Catches rebuilding the consumer from a template when the Stage-A loop yields
+    /// its incoming accumulator, i.e. computes zero.
+    #[test]
+    fn warp_spec_rejects_loop_that_drops_the_product() {
+        let ctx = &mut Context::new();
+        let text = include_str!("../verify/testdata/two_layer.mkt")
+            .replace("mkt.yield (next)", "mkt.yield (acc)");
+        let op = {
+            let mut stream = state_stream_from_iterator(
+                text.chars(),
+                pliron::parsable::State::new(ctx, pliron::location::Source::InMemory),
+            );
+            let parsed = Operation::top_level_parser().parse_stream(&mut stream);
+            parsed.into_result().expect("fixture parses").0
+        };
+        let graph = Operation::get_op::<MktGraphOp>(op, ctx).expect("mkt.graph");
+        verify_mkt_graph(ctx, graph).expect("safe, just not a matmul");
+
+        let err = warp_specialize_graph(ctx, graph, &WarpSpecConfig::default()).unwrap_err();
+        assert!(matches!(
+            err.err.downcast_ref::<WarpSpecErr>(),
+            Some(WarpSpecErr::UnsupportedTaskShape { .. })
+        ));
     }
 }

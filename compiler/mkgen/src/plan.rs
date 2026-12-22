@@ -2,8 +2,8 @@
 //!
 //! Holds no hardware limits: each target checks a [`MegakernelPlan`] against its own.
 
-use common::{DType, Dim};
-use dialect_mkt::{BoundExpr, DimTrigger, OobFill};
+use common::{DType, Device, Dim};
+use dialect_mkt::{BoundExpr, DimTrigger};
 
 /// Everything a target needs to emit one verified Stage-B `mkt.graph`.
 #[derive(Debug, Clone)]
@@ -28,6 +28,7 @@ pub struct BufSpec {
     pub is_external: bool,
     pub shape: Vec<Dim>,
     pub dtype: DType,
+    pub device: Device,
 }
 
 #[derive(Debug, Clone)]
@@ -82,13 +83,13 @@ pub struct EventSyncSpec {
     pub coord_map: Vec<Option<(CoordSource, i64)>>,
 }
 
-/// One tile copy between a buffer and an SMEM page.
+/// One tile copy between a buffer and an SMEM page. Loads fill out-of-bounds elements
+/// with zero.
 #[derive(Debug, Clone)]
 pub struct TransferSpec {
     pub buf: BufRef,
     /// One entry per 2D buffer dim: `Some((source, stride))` or `None` (`Zero`).
     pub offsets: [Option<(CoordSource, i64)>; 2],
-    pub oob: OobFill,
     pub shape: [i64; 2],
     pub dtype: DType,
 }

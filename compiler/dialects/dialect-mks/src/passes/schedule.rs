@@ -219,16 +219,28 @@ pub fn schedule_graph(
     }
 
     // Step 3: write changed schedules and verify all schedule and static Event rules.
-    let mut changed = false;
+    // On failure, put the old schedules back so a caller can retry another config.
+    let mut replaced: Vec<(KernelOp, Option<ScheduleAttr>)> = Vec::new();
     for (kernel, sched) in kernels.into_iter().zip(schedules) {
-        let same = kernel.schedule(ctx).is_some_and(|cur| *cur == sched);
-        if !same {
+        let current = kernel.schedule(ctx).map(|cur| cur.clone());
+        if current.as_ref() != Some(&sched) {
             kernel.set_schedule(ctx, sched);
-            changed = true;
+            replaced.push((kernel, current));
         }
     }
+    let changed = !replaced.is_empty();
 
-    verify_scheduled_graph(ctx, graph)?;
+    if let Err(err) = verify_scheduled_graph(ctx, graph) {
+        for (kernel, previous) in replaced {
+            match previous {
+                Some(sched) => kernel.set_schedule(ctx, sched),
+                None => {
+                    kernel.remove_schedule(ctx);
+                }
+            }
+        }
+        return Err(err);
+    }
 
     Ok(if changed {
         IRStatus::Changed
@@ -445,7 +457,7 @@ mod tests {
         attributes::AccessesAttr,
         axis::AxisId,
         ops::{elementwise::relu::ReluOp, kernel::KernelOp},
-        passes::{FuseKernels, LowerMkgToMkf},
+        passes::{FuseKernels, LowerMkgToMkf, LowerOptions, lower_graph},
     };
     use dialect_mkg::ops::{GraphOp, MatmulOp as MkgMatmulOp, OutputOp, ReluOp as MkgReluOp};
     use pliron::{
@@ -670,6 +682,41 @@ mod tests {
                 value: 0,
             })
         );
+    }
+
+    /// Catches leaving a rejected schedule attached: an autotuner that tries the next
+    /// config would then start from an illegal graph.
+    #[test]
+    fn failed_schedule_leaves_no_attributes_behind() {
+        let ctx = &mut Context::new();
+        let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
+        let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
+        let v_ty = parse_type(ctx, "mkg.tensor <[128, B], f16, gpu:0>");
+        let graph = GraphOp::new(ctx, ident!("retry"), vec![x_ty, w_ty, v_ty]).expect_ok(ctx);
+        let entry = graph.get_entry_block(ctx);
+        let [x, w, v] = [0, 1, 2].map(|i| entry.deref(ctx).get_argument(i));
+        let h = MkgMatmulOp::new(ctx, x, w, DType::F16).expect_ok(ctx);
+        h.get_operation().insert_at_back(entry, ctx);
+        let y = MkgMatmulOp::new(ctx, v, h.get_result_res(ctx), DType::F16).expect_ok(ctx);
+        y.get_operation().insert_at_back(entry, ctx);
+        graph
+            .set_output(ctx, vec![y.get_result_res(ctx)])
+            .expect_ok(ctx);
+        lower_graph(ctx, graph, &LowerOptions::default()).expect_ok(ctx);
+
+        // Waiting for all of `h` before the stream needs a trigger count that depends
+        // on `B`; waiting step by step does not.
+        let task_wait = ScheduleConfig {
+            enable_stream_step_wait: false,
+            ..ScheduleConfig::default()
+        };
+        schedule_graph(ctx, graph, &task_wait).expect_err("symbolic trigger count");
+        for op in entry.iter(ctx) {
+            if let Some(kernel) = Operation::get_op::<KernelOp>(op, ctx) {
+                assert!(kernel.schedule(ctx).is_none());
+            }
+        }
+        schedule_graph(ctx, graph, &ScheduleConfig::default()).expect_ok(ctx);
     }
 
     /// Catches broken `cluster` attachment, round-trip, or Event alignment for

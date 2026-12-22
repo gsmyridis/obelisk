@@ -39,7 +39,10 @@ mod tests {
     use dialect_mkg::ops::{GraphOp, MatmulOp, ReluOp};
     use dialect_mks::{ScheduleConfig, passes::schedule_graph};
     use dialect_mkt::{RoleBudget, WarpSpecConfig, lower_mks_to_mkt, warp_specialize_graph};
-    use pliron::{context::Context, ident, op::Op};
+    use pliron::{
+        context::Context, ident, op::Op, operation::Operation, parsable::parse_from_str,
+        result::ExpectOk,
+    };
     use rstest::rstest;
 
     use super::*;
@@ -152,5 +155,39 @@ mod tests {
             err_regs,
             MkgenError::RegisterBudgetExceeded { .. }
         ));
+    }
+
+    /// Each case is safe IR that the verifier accepts but the Hopper templates cannot
+    /// express. Catches emitting a kernel that differs from what was verified.
+    #[rstest]
+    #[case::relu_result_is_unused("mkt.write_page (act, o0)", "mkt.write_page (narrow, o0)")]
+    #[case::result_is_rounded_twice(
+        "narrow = mkt.tile_cast (sum) : mkt.tile <[128, 128], f16>;",
+        "coarse = mkt.tile_cast (sum) : mkt.tile <[128, 128], bf16>;
+         narrow = mkt.tile_cast (coarse) : mkt.tile <[128, 128], f16>;"
+    )]
+    #[case::loop_drops_the_product("mkt.yield (wacc)", "mkt.yield (acc)")]
+    #[case::load_fills_with_neg_inf(
+        "[c0 * 128, c1 * 64]> <zero>",
+        "[c0 * 128, c1 * 64]> <neg_inf>"
+    )]
+    #[case::two_loader_warps("<loader, warps = 1,", "<loader, warps = 2,")]
+    #[case::budget_setmaxnreg_cannot_encode("regs = 232", "regs = 228")]
+    #[case::buffers_on_the_host("gpu:0", "cpu:0")]
+    fn refuses_ir_the_templates_cannot_express(#[case] from: &str, #[case] to: &str) {
+        let fixture =
+            include_str!("../../../../dialects/dialect-mkt/src/verify/testdata/two_layer.mkt");
+        let emit = |text: &str| {
+            let ctx = &mut Context::new();
+            let op = parse_from_str(Operation::top_level_parser(), ctx, text).expect_ok(ctx);
+            let graph = Operation::get_op::<MktGraphOp>(op, ctx).expect("mkt.graph");
+            warp_specialize_graph(ctx, graph, &WarpSpecConfig::default()).expect_ok(ctx);
+            emit_hopper_mojo(ctx, graph, &HopperConfig::default())
+        };
+        emit(fixture).expect("the unmodified fixture is supported");
+
+        assert!(fixture.contains(from), "edit does not apply: {from}");
+        let err = emit(&fixture.replace(from, to)).unwrap_err();
+        assert!(matches!(err, MkgenError::Unsupported { .. }), "{err}");
     }
 }

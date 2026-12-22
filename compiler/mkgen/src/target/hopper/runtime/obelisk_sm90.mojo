@@ -5,17 +5,44 @@ Target-locked Mojo building blocks consumed by `mkgen`-emitted megakernels:
   - Grouped-M L2-aware 2D grid rasterization (`swizzle_grid_2d`)
   - Exact Hopper `m64nNk16` WGMMA register-fragment epilogue (`write_wgmma_accum_to_smem`)
   - Static PTX audit helper (`audit_ptx`) for emit-only `sm_90a` verification
+  - Host-side launch checks and a CPU reference matmul for the emitted harness
 """
 
-from std.math import max as math_max
+from std.math import isfinite, max as math_max, sqrt
+from std.random import random_float64
 from std.sys._assembly import inlined_assembly
+from max.gpu.host import DeviceBuffer
 from max.gpu.memory import AddressSpace
+from max.gpu.sync import cp_async_bulk_wait_group
 from layout import TileTensor, TensorLayout
 
 
 # =======================================================================
 # Cross-SM Event Synchronization (MPK tGraph / Obelisk mkt.event_*)
 # =======================================================================
+
+
+@always_inline
+def wait_store_visible():
+    """Blocks until this thread's committed TMA stores have reached global memory.
+
+    `wait_group.read` only retires the shared-memory *source* reads, so signalling
+    an Event after it would let a consumer load stale data. The proxy fence orders
+    the async-proxy writes ahead of the generic-proxy release that follows.
+    """
+    cp_async_bulk_wait_group[0, read=False]()
+    fence_async_global()
+
+
+@always_inline
+def fence_async_global():
+    """Orders generic-proxy and async-proxy (TMA) accesses to global memory."""
+    inlined_assembly[
+        "fence.proxy.async.global;",
+        NoneType,
+        constraints="",
+        has_side_effect=True,
+    ]()
 
 
 @always_inline
@@ -36,7 +63,7 @@ def event_signal_release(
 def event_wait_acquire(
     ev_ptr: MutPointer[UInt32, MutAnyOrigin], idx: Int, trigger: UInt32
 ):
-    """Acquire-spins until `ev_ptr[idx] >= trigger` (GPU-scope visibility)."""
+    """Acquire-spins until `ev_ptr[idx] >= trigger`, then orders later TMA loads after it."""
     var slot = ev_ptr.unsafe_offset(idx)
     while True:
         var val = inlined_assembly[
@@ -47,6 +74,7 @@ def event_wait_acquire(
         ](slot)
         if val >= trigger:
             break
+    fence_async_global()
 
 
 @always_inline
@@ -185,6 +213,8 @@ def audit_ptx(
     var n_reg_dealloc = count_substring(asm, "setmaxnreg.dec")
     var n_atom_rel = count_substring(asm, "atom.add.release.gpu.u32")
     var n_ld_acq = count_substring(asm, "ld.acquire.gpu.u32")
+    var n_store_wait_all = count_substring(asm, "cp.async.bulk.wait_group \t0")
+    var n_stack_ptrs = count_substring(asm, "cvta.local")
     var n_f32_spills = count_substring(asm, "st.local.f32") + count_substring(asm, "ld.local.f32")
 
     print("=== PTX Audit:", name, "===")
@@ -212,5 +242,118 @@ def audit_ptx(
         raise Error(String("PTX audit failed for ") + String(name) + ": missing setmaxnreg.inc/dec")
     if expect_events and (n_atom_rel == 0 or n_ld_acq == 0):
         raise Error(String("PTX audit failed for ") + String(name) + ": missing cross-SM release/acquire events")
+    # TMA descriptors must stay in `.param` space; a stack copy faults at the first TMA.
+    if n_stack_ptrs > 0:
+        raise Error(String("PTX audit failed for ") + String(name) + ": kernel takes the address of stack memory (TMA descriptor not `grid_constant`?)")
+    if expect_events and n_store_wait_all == 0:
+        raise Error(String("PTX audit failed for ") + String(name) + ": Event signalled without waiting for the TMA store to reach global memory")
+    if ".maxntid" not in asm:
+        raise Error(String("PTX audit failed for ") + String(name) + ": missing .maxntid, so setmaxnreg has no register pool to draw from")
     if n_f32_spills > 0:
         raise Error(String("PTX audit failed for ") + String(name) + ": unexpected f32 accumulator spills to .local")
+
+
+# =======================================================================
+# Host-Side Launch Checks
+# =======================================================================
+
+
+def check_buffer(
+    name: StaticString, num_elems: Int, rows: Int, cols: Int, elem_bytes: Int
+) raises:
+    """Rejects a buffer whose length or row pitch does not match its tensor shape."""
+    if rows <= 0 or cols <= 0:
+        raise Error(String(name) + ": every dimension must be positive")
+    if num_elems != rows * cols:
+        raise Error(
+            String(name) + ": buffer holds " + String(num_elems)
+            + " elements but its shape needs " + String(rows * cols)
+        )
+    if (cols * elem_bytes) % 16 != 0:
+        raise Error(String(name) + ": TMA needs a row pitch that is a multiple of 16 bytes")
+
+
+# =======================================================================
+# CPU Reference & Comparison (independent of every GPU tile path)
+# =======================================================================
+
+
+def fill_random[dtype: DType](buf: DeviceBuffer[dtype]) raises:
+    """Fills `buf` with uniform values in [-0.25, 0.25), so misplaced tiles change the result.
+
+    The range keeps a chain of several 4096-wide f16 layers away from overflow.
+    """
+    with buf.map_to_host() as host:
+        for i in range(len(buf)):
+            host[i] = random_float64(-0.25, 0.25).cast[dtype]()
+
+
+def read_as_f32[dtype: DType](buf: DeviceBuffer[dtype]) raises -> List[Float32]:
+    """Copies `buf` to a host list of `Float32`."""
+    var out = List[Float32](length=len(buf), fill=0.0)
+    with buf.map_to_host() as host:
+        for i in range(len(buf)):
+            out[i] = host[i].cast[DType.float32]()
+    return out^
+
+
+def sample_rows(num_rows: Int, max_samples: Int) -> List[Int]:
+    """Evenly spaced row indices that always include the first and last row."""
+    var rows = List[Int]()
+    if num_rows <= max_samples:
+        for i in range(num_rows):
+            rows.append(i)
+        return rows^
+    for i in range(max_samples):
+        rows.append(i * (num_rows - 1) // (max_samples - 1))
+    return rows^
+
+
+def reference_matmul_rows[
+    out_dtype: DType, apply_relu: Bool
+](
+    a: List[Float32], b: List[Float32], k: Int, n: Int, rows: List[Int], num_rows: Int
+) -> List[Float32]:
+    """Computes the listed rows of `relu?(a @ b)` with a plain triple loop.
+
+    Accumulates in f32 and rounds through `out_dtype`, as the kernel does. Rows
+    that are not listed stay zero.
+    """
+    var out = List[Float32](length=num_rows * n, fill=0.0)
+    for r in rows:
+        for kk in range(k):
+            var av = a[r * k + kk]
+            var b_base = kk * n
+            var o_base = r * n
+            for j in range(n):
+                out[o_base + j] += av * b[b_base + j]
+        for j in range(n):
+            var v = out[r * n + j]
+            comptime if apply_relu:
+                v = math_max(v, Float32(0.0))
+            out[r * n + j] = v.cast[out_dtype]().cast[DType.float32]()
+    return out^
+
+
+def assert_rows_close(
+    what: String, got: List[Float32], expected: List[Float32], n: Int, rows: List[Int], tol: Float32
+) raises:
+    """Fails on the first non-finite or out-of-tolerance element of the listed rows.
+
+    The tolerance scales with the row's RMS: dot products cancel, so a purely
+    relative bound would reject correct results near zero.
+    """
+    for r in rows:
+        var sq = Float32(0.0)
+        for j in range(n):
+            sq += expected[r * n + j] * expected[r * n + j]
+        var bound = tol * sqrt(sq / Float32(n)) + Float32(1e-6)
+        for j in range(n):
+            var g = got[r * n + j]
+            var e = expected[r * n + j]
+            # Written so that NaN fails: every comparison with NaN is false.
+            if not (isfinite(g) and abs(g - e) <= bound):
+                raise Error(
+                    what + " mismatch at [" + String(r) + ", " + String(j) + "]: got "
+                    + String(g) + ", expected " + String(e)
+                )

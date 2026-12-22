@@ -72,6 +72,8 @@ pub enum LowerMksErr {
     UnsupportedStructure { detail: &'static str },
     #[error("unsupported mkf op `{op_name}` in Stage-A lowering")]
     UnsupportedOp { op_name: String },
+    #[error("graph output {index} is a graph input or repeats an earlier output; copy it first")]
+    AliasedOutput { index: usize },
     #[error("expected axis `{axis}` to be mapped in lowering coordinate scope")]
     UnmappedAxis { axis: AxisId },
 }
@@ -126,7 +128,11 @@ pub fn lower_mks_to_mkt(ctx: &mut Context, graph: GraphOp) -> Result<MktGraphOp>
     }
     for (j, &out_v) in output_vals.iter().enumerate() {
         let arg = mkt_entry.deref(ctx).get_argument(input_vals.len() + j);
-        val_to_gbuf.entry(out_v).or_insert(arg);
+        // Each value lives in one buffer, so a second output buffer for the same
+        // value would silently never be written.
+        if val_to_gbuf.insert(out_v, arg).is_some() {
+            return input_err_noloc!(LowerMksErr::AliasedOutput { index: j });
+        }
     }
 
     // Collect kernels in topological block order & allocate Stage-1 logical HBM buffers
@@ -402,6 +408,24 @@ fn lower_kernel_to_task_family(
                     detail: "Hero 1 lowering expects 2D contraction tiles",
                 });
             }
+            // `mkt.mma` multiplies [M, K] by [K, N]; a transposed operand would have
+            // the right tile shape and the wrong contents.
+            let (lhs_axes, rhs_axes) = (
+                tiled_axes(&in_accesses[lhs_in_idx]),
+                tiled_axes(&in_accesses[rhs_in_idx]),
+            );
+            let k_axis = plan.axis;
+            let out_axes = [lhs_axes[0], rhs_axes[1]];
+            if lhs_axes[1] != k_axis
+                || rhs_axes[0] != k_axis
+                || out_axes.contains(&k_axis)
+                || out_axes[0] == out_axes[1]
+                || out_accesses.iter().any(|a| tiled_axes(a) != out_axes)
+            {
+                return input_err_noloc!(LowerMksErr::UnsupportedStructure {
+                    detail: "contraction operands must be laid out as [M, K] x [K, N] -> [M, N]",
+                });
+            }
             let acc_tile_ty = TileType::get(ctx, vec![lhs_shape[0], rhs_shape[1]], acc_dtype);
 
             // Initialize accumulator before the stream loop.
@@ -515,12 +539,14 @@ fn lower_kernel_to_task_family(
         let out_gbuf = task_arg(ctx, out_gbufs[out_idx]);
         let st = StoreTileOp::new(ctx, tile, out_gbuf, coords, offset)?;
         st.get_operation().insert_at_back(tbody, ctx);
-
+    }
+    // Signal only after every store: an Event says "this Task is done".
+    for (out_idx, out_access) in out_accesses.iter().enumerate() {
         if let Some(outs) = producer_edges.get(&(k_op, out_idx)) {
             for &(edge_idx, ev_val) in outs {
                 let edge = &edges[edge_idx];
                 let (ev_coords, ev_coord_attr) =
-                    build_event_coords(edge, &out_accesses[out_idx], &schedule, &axis_coords)?;
+                    build_event_coords(edge, out_access, &schedule, &axis_coords)?;
                 let ev_arg = task_arg(ctx, ev_val);
                 let sig = EventSignalOp::new(ctx, ev_arg, ev_coords, ev_coord_attr)?;
                 sig.get_operation().insert_at_back(tbody, ctx);
@@ -589,6 +615,17 @@ fn dim_to_bound(dim: &Dim, tile: i64) -> BoundExpr {
             tile,
         },
     }
+}
+
+/// The axes a buffer is tiled by, in dimension order.
+fn tiled_axes(map: &AccessMap) -> Vec<AxisId> {
+    map.entries()
+        .iter()
+        .filter_map(|e| match e {
+            AccessEntry::Axis(ax) => Some(*ax),
+            AccessEntry::PinnedZero => None,
+        })
+        .collect()
 }
 
 fn access_tile_shape(map: &AccessMap, schedule: &dialect_mks::ScheduleAttr) -> Result<Vec<i64>> {
@@ -678,6 +715,7 @@ mod tests {
     use dialect_mkg::ops::{GraphOp, MatmulOp};
     use dialect_mks::{ScheduleConfig, passes::schedule_graph};
     use pliron::{context::Context, ident, op::Op, result::ExpectOk};
+    use rstest::rstest;
 
     use super::*;
 
@@ -711,6 +749,34 @@ mod tests {
         assert!(matches!(
             err.err.downcast_ref::<LowerMksErr>(),
             Some(LowerMksErr::UnsupportedStructure { .. })
+        ));
+    }
+
+    /// Catches giving one value two buffers: only one would ever be written, and the
+    /// caller would read garbage from the other.
+    #[rstest]
+    #[case::repeated_output(|res, _| vec![res, res])]
+    #[case::passthrough_input(|res, x| vec![res, x])]
+    fn lower_mks_to_mkt_rejects_aliased_outputs(#[case] outputs: fn(Value, Value) -> Vec<Value>) {
+        let ctx = &mut Context::new();
+        let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
+        let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
+        let g = GraphOp::new(ctx, ident!("aliased"), vec![x_ty, w_ty]).expect_ok(ctx);
+        let entry = g.get_entry_block(ctx);
+        let [x, w] = [0, 1].map(|i| entry.deref(ctx).get_argument(i));
+        let mm = MatmulOp::new(ctx, x, w, DType::F16).expect_ok(ctx);
+        mm.get_operation().insert_at_back(entry, ctx);
+        g.set_output(ctx, outputs(mm.get_result_res(ctx), x))
+            .expect_ok(ctx);
+
+        lower_graph(ctx, g, &LowerOptions::default()).expect_ok(ctx);
+        fuse_graph(ctx, g).expect_ok(ctx);
+        schedule_graph(ctx, g, &ScheduleConfig::default()).expect_ok(ctx);
+
+        let err = lower_mks_to_mkt(ctx, g).expect_err("should reject aliased outputs");
+        assert!(matches!(
+            err.err.downcast_ref::<LowerMksErr>(),
+            Some(LowerMksErr::AliasedOutput { index: 1 })
         ));
     }
 }

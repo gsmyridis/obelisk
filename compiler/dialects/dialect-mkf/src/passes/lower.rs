@@ -36,6 +36,7 @@ use crate::{
         elementwise::{cast::CastOp, relu::ReluOp},
         kernel::KernelOp,
     },
+    passes::remove_dead_ops,
 };
 
 // =======================================================================
@@ -59,18 +60,22 @@ impl Default for LowerOptions {
 }
 
 impl LowerOptions {
-    /// Picks the explicit contraction accumulation dtype for an `mkg.matmul`
-    /// with matching operand dtype `input_dtype` and result dtype `res_dtype`.
+    /// Picks the dtype an `mkg.matmul` sums its products in. The sum is cast to
+    /// `res_dtype` once, at the end.
+    ///
+    /// Never narrower than the operands or the result: summing 4096 `f32` products
+    /// in `f16`, or `si8` products in `si8`, would overflow long before that cast.
     pub fn accum_dtype_for(&self, input_dtype: DType, res_dtype: DType) -> DType {
-        match input_dtype {
-            DType::F16 | DType::BF16 | DType::F8E4M3FN | DType::F8E5M2 => {
-                if res_dtype == DType::F64 {
-                    DType::F64
-                } else {
-                    self.low_precision_accum
-                }
-            }
-            _ => res_dtype,
+        use DType::*;
+        match (input_dtype, res_dtype) {
+            (F16 | BF16 | F8E4M3FN | F8E5M2 | F32 | F64, F64) | (F64, _) => F64,
+            (F16 | BF16 | F8E4M3FN | F8E5M2, _) => self.low_precision_accum,
+            (F32, _) => F32,
+            (SI8 | SI16 | SI32, SI64) | (SI64, _) => SI64,
+            (SI8 | SI16 | SI32, _) => SI32,
+            (UI8 | UI16 | UI32, UI64) | (UI64, _) => UI64,
+            (UI8 | UI16 | UI32, _) => UI32,
+            (Bool, _) => res_dtype,
         }
     }
 }
@@ -105,6 +110,7 @@ pub enum LowerErr {
 /// pass idempotent and safe for incremental lowering. Any other unrecognized op
 /// returns [`LowerErr::UnsupportedOp`].
 pub fn lower_graph(ctx: &mut Context, graph: GraphOp, opts: &LowerOptions) -> Result<IRStatus> {
+    let dce_status = remove_dead_ops(ctx, graph)?;
     let ops: Vec<Ptr<Operation>> = graph.get_entry_block(ctx).iter(ctx).collect();
     let mut rewriter = IRRewriter::<DummyListener>::default();
 
@@ -127,11 +133,13 @@ pub fn lower_graph(ctx: &mut Context, graph: GraphOp, opts: &LowerOptions) -> Re
         rewriter.replace_operation(ctx, op, kernel_op);
     }
 
-    Ok(if rewriter.is_modified() {
-        IRStatus::Changed
-    } else {
-        IRStatus::Unchanged
-    })
+    Ok(
+        if rewriter.is_modified() || dce_status == IRStatus::Changed {
+            IRStatus::Changed
+        } else {
+            IRStatus::Unchanged
+        },
+    )
 }
 
 // =======================================================================
@@ -479,6 +487,23 @@ mod tests {
         let kernel = Operation::get_op::<KernelOp>(kernel_op, ctx).expect("mkf.kernel");
         // Only `mkf.contract` + `mkf.yield` (no redundant `mkf.cast`).
         assert_eq!(kernel.get_body_block(ctx).iter(ctx).count(), 2);
+    }
+
+    /// Catches summing in the narrow result dtype (overflow, rounding every step)
+    /// instead of casting once at the end.
+    #[rstest]
+    #[case::narrow_float_result(DType::F32, DType::F16, DType::F32)]
+    #[case::small_int_result(DType::SI8, DType::SI8, DType::SI32)]
+    #[case::wide_result(DType::F16, DType::F64, DType::F64)]
+    fn accumulates_no_narrower_than_operands_or_result(
+        #[case] input: DType,
+        #[case] result: DType,
+        #[case] accum: DType,
+    ) {
+        assert_eq!(
+            LowerOptions::default().accum_dtype_for(input, result),
+            accum
+        );
     }
 
     #[test]

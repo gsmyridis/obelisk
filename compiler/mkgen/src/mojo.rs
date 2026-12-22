@@ -23,17 +23,25 @@ pub fn dtype(dtype: DType) -> &'static str {
     }
 }
 
+/// Mojo identifier of a user-named symbolic dimension.
+///
+/// Prefixed because the name is arbitrary: a bare `k` would be shadowed by the stream loop
+/// variable and silently change every index computed from it.
+pub fn sym(name: impl std::fmt::Display) -> String {
+    format!("sym_{name}")
+}
+
 pub fn dim(dim: &Dim) -> String {
     match dim {
         Dim::Static(n) => n.to_string(),
-        Dim::Symbolic(sym) => sym.to_string(),
+        Dim::Symbolic(name) => sym(name),
     }
 }
 
 pub fn bound(bound: &BoundExpr) -> String {
     match bound {
         BoundExpr::Static(n) => n.to_string(),
-        BoundExpr::CdivSym { sym, tile } => format!("ceildiv({sym}, {tile})"),
+        BoundExpr::CdivSym { sym: name, tile } => format!("ceildiv({}, {tile})", sym(name)),
     }
 }
 
@@ -133,7 +141,7 @@ pub fn buf_layout(buf: &BufSpec) -> String {
             .iter()
             .map(|d| match d {
                 Dim::Static(n) => format!("Idx[{n}]"),
-                Dim::Symbolic(sym) => sym.to_string(),
+                Dim::Symbolic(name) => sym(name),
             })
             .collect::<Vec<_>>()
             .join(", ");

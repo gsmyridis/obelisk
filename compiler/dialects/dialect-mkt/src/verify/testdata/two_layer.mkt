@@ -1,0 +1,79 @@
+mkt.graph [builtin_sym_name: builtin.identifier two_layer]
+{
+  ^graph(x: mkt.gbuffer <[B, 512], f16, gpu:0>, w1: mkt.gbuffer <[512, 512], f16, gpu:0>, w2: mkt.gbuffer <[512, 512], f16, gpu:0>, y: mkt.gbuffer <[B, 512], f16, gpu:0>):
+    h = mkt.alloca : mkt.gbuffer <[B, 512], f16, gpu:0>;
+    ev = mkt.event_family <[uniform(1), uniform(1)]> : mkt.event <[cdiv(B, 128), 4]>;
+    mkt.task_family (x, w1, h, ev) [builtin_sym_name: builtin.identifier first, grid: mkt.bounds <[cdiv(B, 128), 4]>]
+    {
+      ^first(i: mkt.coord , j: mkt.coord , x_: mkt.gbuffer <[B, 512], f16, gpu:0>, w1_: mkt.gbuffer <[512, 512], f16, gpu:0>, h_: mkt.gbuffer <[B, 512], f16, gpu:0>, ev_: mkt.event <[cdiv(B, 128), 4]>):
+        a_tx, a_rx = mkt.channel : (mkt.tx <4, [128, 64], f16>, mkt.rx <4, [128, 64], f16>);
+        b_tx, b_rx = mkt.channel : (mkt.tx <4, [64, 128], f16>, mkt.rx <4, [64, 128], f16>);
+        o_tx, o_rx = mkt.channel : (mkt.tx <2, [128, 128], f16>, mkt.rx <2, [128, 128], f16>);
+        mkt.role (x_, w1_, i, j, a_tx, b_tx) [builtin_sym_name: builtin.identifier loader, cfg: mkt.role_cfg <loader, warps = 1, regs = 40>]
+        {
+          ^loader(lx: mkt.gbuffer <[B, 512], f16, gpu:0>, lw: mkt.gbuffer <[512, 512], f16, gpu:0>, li: mkt.coord , lj: mkt.coord , la: mkt.tx <4, [128, 64], f16>, lb: mkt.tx <4, [64, 128], f16>):
+            mkt.for () <8> : () -> ()
+            {
+              ^load_loop(k: mkt.coord ):
+                a0 = mkt.ch_acquire (la) : mkt.page <[128, 64], f16>;
+                a1, a_tok = mkt.load_async (lx, a0, li, k) <[c0 * 128, c1 * 64]> <zero> : (mkt.page <[128, 64], f16>, mkt.token );
+                mkt.ch_push_async (la, a1, a_tok);
+                b0 = mkt.ch_acquire (lb) : mkt.page <[64, 128], f16>;
+                b1, b_tok = mkt.load_async (lw, b0, k, lj) <[c0 * 64, c1 * 128]> <zero> : (mkt.page <[64, 128], f16>, mkt.token );
+                mkt.ch_push_async (lb, b1, b_tok);
+                mkt.yield ()
+            };
+            mkt.role_end
+        };
+        mkt.role (a_rx, b_rx, o_tx) [builtin_sym_name: builtin.identifier consumer, cfg: mkt.role_cfg <consumer, warps = 8, regs = 232>]
+        {
+          ^consumer(ca: mkt.rx <4, [128, 64], f16>, cb: mkt.rx <4, [64, 128], f16>, co: mkt.tx <2, [128, 128], f16>):
+            zero = mkt.tile_zero : mkt.tile <[128, 128], f32>;
+            sum = mkt.for (zero) <8> : (mkt.tile <[128, 128], f32>) -> (mkt.tile <[128, 128], f32>)
+            {
+              ^mma_loop(ck: mkt.coord , acc: mkt.tile <[128, 128], f32>):
+                pa = mkt.ch_pop (ca) : mkt.page <[128, 64], f16>;
+                pb = mkt.ch_pop (cb) : mkt.page <[64, 128], f16>;
+                ma, mb, macc, m_tok = mkt.mma_async (pa, pb, acc) : (mkt.page <[128, 64], f16>, mkt.page <[64, 128], f16>, mkt.tile <[128, 128], f32>, mkt.token );
+                wa, wb, wacc = mkt.wait (m_tok, ma, mb, macc) : (mkt.token , mkt.page <[128, 64], f16>, mkt.page <[64, 128], f16>, mkt.tile <[128, 128], f32>) -> (mkt.page <[128, 64], f16>, mkt.page <[64, 128], f16>, mkt.tile <[128, 128], f32>);
+                mkt.ch_release (ca, wa);
+                mkt.ch_release (cb, wb);
+                mkt.yield (wacc)
+            };
+            narrow = mkt.tile_cast (sum) : mkt.tile <[128, 128], f16>;
+            act = mkt.tile_relu (narrow) : mkt.tile <[128, 128], f16>;
+            o0 = mkt.ch_acquire (co) : mkt.page <[128, 128], f16>;
+            o1 = mkt.write_page (act, o0) : mkt.page <[128, 128], f16>;
+            mkt.ch_push (co, o1);
+            mkt.role_end
+        };
+        mkt.role (h_, i, j, ev_, o_rx) [builtin_sym_name: builtin.identifier storer, cfg: mkt.role_cfg <storer, warps = 1, regs = 40>]
+        {
+          ^storer(sh: mkt.gbuffer <[B, 512], f16, gpu:0>, si: mkt.coord , sj: mkt.coord , sev: mkt.event <[cdiv(B, 128), 4]>, so: mkt.rx <2, [128, 128], f16>):
+            s0 = mkt.ch_pop (so) : mkt.page <[128, 128], f16>;
+            s1, s_tok = mkt.store_async (s0, sh, si, sj) <[c0 * 128, c1 * 128]> : (mkt.page <[128, 128], f16>, mkt.token );
+            s2 = mkt.wait (s_tok, s1) : (mkt.token , mkt.page <[128, 128], f16>) -> (mkt.page <[128, 128], f16>);
+            mkt.ch_release (so, s2);
+            mkt.event_signal (sev, si, sj) <[c0 / 1, c1 / 1]>;
+            mkt.role_end
+        };
+        mkt.yield ()
+    };
+    mkt.task_family (h, ev, w2, y) [builtin_sym_name: builtin.identifier second, grid: mkt.bounds <[cdiv(B, 128), 4]>]
+    {
+      ^second(i: mkt.coord , j: mkt.coord , h_: mkt.gbuffer <[B, 512], f16, gpu:0>, ev_: mkt.event <[cdiv(B, 128), 4]>, w2_: mkt.gbuffer <[512, 512], f16, gpu:0>, y_: mkt.gbuffer <[B, 512], f16, gpu:0>):
+        zero = mkt.tile_zero : mkt.tile <[128, 128], f32>;
+        sum = mkt.for (zero) <8> : (mkt.tile <[128, 128], f32>) -> (mkt.tile <[128, 128], f32>)
+        {
+          ^loop(k: mkt.coord , acc: mkt.tile <[128, 128], f32>):
+            mkt.event_wait (ev_, i, k) <[c0 / 1, c1 / 2]>;
+            a = mkt.load_tile (h_, i, k) <[c0 * 128, c1 * 64]> <zero> : mkt.tile <[128, 64], f16>;
+            b = mkt.load_tile (w2_, k, j) <[c0 * 64, c1 * 128]> <zero> : mkt.tile <[64, 128], f16>;
+            next = mkt.mma (a, b, acc) : mkt.tile <[128, 128], f32>;
+            mkt.yield (next)
+        };
+        out = mkt.tile_cast (sum) : mkt.tile <[128, 128], f16>;
+        mkt.store_tile (out, y_, i, j) <[c0 * 128, c1 * 128]>;
+        mkt.yield ()
+    }
+}

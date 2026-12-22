@@ -1,14 +1,15 @@
 //! Checks a [`MegakernelPlan`] against Hopper (`sm_90a`) limits before anything is emitted.
 
-use common::DType;
+use common::{DType, Device, Dim};
 
 use super::config::{
     HOPPER_MAX_REGS_PER_CTA, HOPPER_MAX_SMEM_BYTES, HOPPER_MAX_THREADS_PER_CTA, HOPPER_WARP_SIZE,
-    HOPPER_WARPS_PER_WG,
+    HOPPER_WARPS_PER_WG, SETMAXNREG_RANGE, SETMAXNREG_STEP, SWIZZLE_SPAN, TMA_MAX_BOX,
+    TMA_PITCH_ALIGN,
 };
 use crate::{
     MkgenError,
-    plan::{MegakernelPlan, TaskSpec},
+    plan::{BufSpec, MegakernelPlan, TaskSpec},
 };
 
 /// Unified CTA resource allocation shared across the persistent megakernel.
@@ -32,10 +33,44 @@ pub struct CtaSpec {
 
 /// Checks every Task family, then sizes the one CTA they all share.
 pub fn check_plan(plan: &MegakernelPlan) -> Result<CtaSpec, MkgenError> {
+    let mut device = None;
+    for buf in plan.external_bufs.iter().chain(&plan.alloc_bufs) {
+        check_buffer(buf)?;
+        if *device.get_or_insert(buf.device) != buf.device {
+            return Err(MkgenError::Unsupported {
+                detail: "buffers live on different devices; one megakernel runs on one GPU"
+                    .to_string(),
+            });
+        }
+    }
     for task in &plan.tasks {
         check_task(task)?;
     }
     unify_cta_spec(&plan.tasks)
+}
+
+/// TMA reads buffers through a descriptor whose row pitch must be a multiple of 16
+/// bytes. Symbolic widths are checked by the launcher instead.
+fn check_buffer(buf: &BufSpec) -> Result<(), MkgenError> {
+    if !matches!(buf.device, Device::Gpu(_)) {
+        return Err(MkgenError::Unsupported {
+            detail: format!(
+                "buffer `{}` lives on {}, not on a GPU",
+                buf.name, buf.device
+            ),
+        });
+    }
+    if let Some(Dim::Static(cols)) = buf.shape.last()
+        && !(*cols as usize * buf.dtype.size_bytes()).is_multiple_of(TMA_PITCH_ALIGN)
+    {
+        return Err(MkgenError::Unsupported {
+            detail: format!(
+                "buffer `{}` has rows of {cols} x {}; TMA needs a multiple of {TMA_PITCH_ALIGN} bytes",
+                buf.name, buf.dtype
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn check_task(t: &TaskSpec) -> Result<(), MkgenError> {
@@ -73,13 +108,26 @@ fn check_task(t: &TaskSpec) -> Result<(), MkgenError> {
         });
     }
     let consumer_wgs = consumer_warps / HOPPER_WARPS_PER_WG;
-    let service_warps = loader_warps + storer_warps;
-    if service_warps > HOPPER_WARPS_PER_WG {
+    // The service warpgroup runs `@loader` on warp 0 and `@storer` on warp 1.
+    if (loader_warps, storer_warps) != (1, 1) {
         return Err(MkgenError::Unsupported {
             detail: format!(
-                "task `@{task_name}` loader ({loader_warps}) + storer ({storer_warps}) warps exceed 1 service warpgroup (4 warps)"
+                "task `@{task_name}` asks for {loader_warps} loader and {storer_warps} storer warps; Hopper codegen supports one each"
             ),
         });
+    }
+    for (role, regs) in [
+        ("loader", t.loader_regs),
+        ("consumer", t.consumer_regs),
+        ("storer", t.storer_regs),
+    ] {
+        if !SETMAXNREG_RANGE.contains(&regs) || !regs.is_multiple_of(SETMAXNREG_STEP) {
+            return Err(MkgenError::Unsupported {
+                detail: format!(
+                    "task `@{task_name}` {role} budget of {regs} registers is not a multiple of {SETMAXNREG_STEP} in {SETMAXNREG_RANGE:?}, which setmaxnreg requires"
+                ),
+            });
+        }
     }
 
     let min_m = i64::from(consumer_wgs) * 64;
@@ -103,14 +151,24 @@ fn check_task(t: &TaskSpec) -> Result<(), MkgenError> {
             detail: "BN must be 64, 128, or 256 for Hopper WGMMA",
         });
     }
-    if bk <= 0 || bk % 16 != 0 || (bk as usize * in_dtype.size_bytes()) < 128 {
+    if bk <= 0 || !(bk as usize * in_dtype.size_bytes()).is_multiple_of(SWIZZLE_SPAN) {
         return Err(MkgenError::InvalidWgmmaShape {
             task: task_name.to_string(),
             m: bm,
             n: bn,
             k: bk,
             consumer_wgs,
-            detail: "BK must be a multiple of 16 and at least 128 bytes wide for SWIZZLE_128B",
+            detail: "BK must be a multiple of 128 bytes for SWIZZLE_128B",
+        });
+    }
+    if [bm, bn, bk].into_iter().any(|d| d > TMA_MAX_BOX) {
+        return Err(MkgenError::InvalidWgmmaShape {
+            task: task_name.to_string(),
+            m: bm,
+            n: bn,
+            k: bk,
+            consumer_wgs,
+            detail: "a TMA box is at most 256 elements along each dimension",
         });
     }
 
