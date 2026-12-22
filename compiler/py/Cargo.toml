@@ -1,0 +1,28 @@
+[package]
+name = "obelisk-py"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "_obelisk"
+crate-type = ["cdylib"]
+# Python extension modules do not link libpython; test via Python unittest instead.
+test = false
+doctest = false
+
+[features]
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+common = { path = "../dialects/common" }
+dialect-mkf = { path = "../dialects/dialect-mkf" }
+dialect-mkg = { path = "../dialects/dialect-mkg" }
+dialect-mks = { path = "../dialects/dialect-mks" }
+dialect-mkt = { path = "../dialects/dialect-mkt" }
+mkgen = { path = "../mkgen" }
+pliron.workspace = true
+pyo3 = { version = "0.30.1", features = ["abi3-py312"] }
+
+[build-dependencies]
+pyo3-build-config = "0.30.1"

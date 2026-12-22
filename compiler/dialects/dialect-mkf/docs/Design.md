@@ -221,7 +221,7 @@ no nested elementwise regions. Structural passes match two interfaces rather tha
 
 ## 3. Concrete Schedule-Free IR Examples
 
-### 3.1 Hero 1: `MatMul → ReLU → MatMul` (after lowering + R1 epilogue fusion)
+### 3.1 Hero 1: `MatMul → ReLU → MatMul` (after lowering + `SF1` epilogue fusion)
 
 ```text
 mkg.graph @mlp : builtin.function <(
@@ -270,7 +270,7 @@ algebraic rewrite** commutes `inv_rms[i]` past `MatMul`:
 $$Y_{i,j} = r_i \cdot \sum_{k} (x_{i,k} \cdot \gamma_k) W_{k,j}$$
 
 Because the numerical change (different rounding / `f16` dynamic-range behavior vs `bf16`) happens
-explicitly in `mkg`, `mkf` fusion (R2 + R3) remains strictly semantics-preserving and produces one
+explicitly in `mkg`, `mkf` fusion (`SF2` + `SF3`) remains strictly semantics-preserving and produces one
 fused kernel:
 
 ```text
@@ -308,11 +308,12 @@ _(If exact un-commuted `RMSNorm → MatMul` is requested instead, the same IR al
 
 ## 4. Views & Hero 3 (MoE) Readiness
 
-- **Views:** `transpose` and `broadcast` fold directly into `mkf.kernel` access maps at zero cost.
-  Contiguous `reshape` stays out of `mkf` access maps (avoids div/mod breaking exact box footprints
-  in `mks`) and lowers to a zero-copy buffer reinterpretation at `mks → mkt`. `slice` (`d_a + c`)
-  and `concat` (disjoint-slice destination writes at bufferization) wait until a workload requires
-  them.
+- **Views:** `transpose`, `broadcast`, and size-1 `reshape` fold directly into `mkf.kernel` access
+  maps at zero cost via a dedicated `FoldViews` canonicalization pass before `FuseKernels` (see
+  [`FusionRules.md`](FusionRules.md)). Contiguous general `reshape` stays out of `mkf` access maps
+  (avoids div/mod breaking exact box footprints in `mks`) and lowers to a zero-copy buffer
+  reinterpretation at `mks → mkt`. `slice` (`d_a + c`) and `concat` (disjoint-slice destination
+  writes at bufferization) wait until a workload requires them.
 - **Hero 3 (2-expert MoE — deferred until Heroes 1–2 work):** `mkf.kernel` stays strictly static
   projected-permutation. When Hero 3 arrives, dynamism is quarantined (Criterion 6) in an isolated
   `mkf.ragged_region` wrapping the 2 expert MLPs over contiguous gathered segments `x_sorted` (so

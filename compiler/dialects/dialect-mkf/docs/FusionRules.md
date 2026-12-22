@@ -6,21 +6,25 @@ states which fusions `mkf` performs and under what conditions. Terms are defined
 [`Design.md`](Design.md); downstream scheduling lives in
 [`dialect-mks/docs/Design.md`](../../dialect-mks/docs/Design.md).
 
-Status: Hero 1 `mkf` IR, `mkg → mkf` lowering (`LowerMkgToMkf`), and R1 epilogue fusion (`FuseKernels`) are implemented.
+Status: Hero 1 `mkf` IR, `mkg → mkf` lowering (`LowerMkgToMkf`), and `SF1` epilogue fusion (`FuseKernels`) are implemented.
 
 ## Where fusion runs
 
-Fusion is the second stage of the middle pipeline, before scheduling enters in `dialect-mks`:
+View canonicalization and structural fusion are the second and third stages of the middle pipeline,
+before scheduling enters in `dialect-mks`:
 
 1. **Lower (`mkg → mkf`)** _(target-independent)_: each `mkg` op becomes its own `mkf.kernel`.
-2. **Fuse (`mkf → mkf`)** _(target-independent legality; pluggable policy)_: kernels are merged by
-   the rules below.
-3. **Schedule (`dialect-mks`)** _(target-informed via `TargetSpec` / autotuner)_: each kernel gets
+2. **Fold views (`FoldViews`)** _(target-independent canonicalization)_: 0-op view kernels
+   (`transpose`, `broadcast`, size-1 `reshape`) fold unconditionally into neighbor access maps via
+   `inline_producer`, even when multi-use on the producer side.
+3. **Fuse (`FuseKernels`: `SF1–SF3`)** _(target-independent legality; pluggable policy)_: compute
+   kernels are merged by the structural fusion rules below.
+4. **Schedule (`dialect-mks`)** _(target-informed via `TargetSpec` / autotuner)_: each kernel gets
    `schedule: mks.schedule <...>` (grid axes, stream axes, tile sizes, wait granularity).
 
-Fusion runs before scheduling because a fused kernel gets one schedule, and `dialect-mkf` stays
-100% schedule-free and target-free. It runs after lowering because the fused result needs an op
-that can hold several ops, and `mkf.kernel` is that op.
+View folding and fusion run before scheduling because a fused kernel gets one schedule, and
+`dialect-mkf` stays 100% schedule-free and target-free. They run after lowering because the fused
+result needs an op that can hold several ops, and `mkf.kernel` is that op.
 
 ## Principles
 
@@ -28,8 +32,9 @@ that can hold several ops, and `mkf.kernel` is that op.
   `ReduceOpInterface`), never op names (`relu`, `add`). Adding a new elementwise op needs no new
   rule.
 - **No named composite patterns.** There is no rule of the form "MatMul followed by Add becomes
-  MatMulAdd". Algebraic rewrites that change the math (such as hoisting RMSNorm's `inv_rms` past
-  MatMul) belong explicitly in `mkg`.
+  MatMulAdd". Algebraic rewrites that change the math (such as hoisting reduction-invariant scales
+  like RMSNorm's `inv_rms` past linear ops) belong explicitly in `mkg` (see
+  [`dialect-mkg/docs/AlgebraicRewrites.md`](../../dialect-mkg/docs/AlgebraicRewrites.md)).
 - **Legality separate from policy.** One pure function `can_fuse(P, C, edge)` decides whether a
   fusion is structurally valid. A separate policy decides whether to take it.
 - **Predictable.** Rules are deterministic and applied in a fixed order. Adding or removing one op
@@ -51,9 +56,28 @@ All fusion rules share one rewrite:
    operand/access (or retain `P`'s output as an extra yield if `P` has other users and policy
    allows multi-output fusion), and deduplicate identical `(operand, access)` pairs.
 
-## Rules
+## Canonicalization: 0-Op View Folding (`FoldViews`)
 
-### R1. Epilogue fusion
+Before policy-driven compute fusion (`SF1–SF3`), a dedicated canonicalization pass (`FoldViews`)
+eliminates 0-op view kernels (`transpose`, `broadcast`, size-1 `reshape` — kernels whose body is
+solely `mkf.yield`) using the same `inline_producer` rewrite:
+
+- **Producer views (`view → anything`):** fold **unconditionally into every consumer**, even when
+  the view has **multiple users**, then DCE the dead view. Inlining a 0-op view duplicates zero
+  compute and prevents materializing a transposed or broadcasted copy in HBM. (This also ensures
+  side-input broadcasts such as `matmul(x, w) + broadcast(bias)` fold into `add(h, bias[d1])`
+  before `SF1` even runs.)
+- **Consumer views (`anything → transpose / size-1 reshape`):** fold into the producer's
+  `out_accesses` when the producer is single-use and the view introduces **no new axes**.
+  Expanding consumer views (`reduction → broadcast`) are deliberately **excluded** so reductions
+  are never recomputed along a broadcast axis.
+
+Separating `FoldViews` from `FuseKernels` keeps always-win canonicalization distinct from
+cost-driven compute fusion (`SF1–SF3`), matching MLIR Linalg / IREE practice.
+
+## Structural Fusion Rules (`SF1–SF3`)
+
+### SF1. Epilogue fusion
 
 Needed for Hero 1 (`MatMul → ReLU → MatMul`).
 
@@ -79,7 +103,7 @@ which also guarantees dominance and cycle freedom when placing the fused kernel 
 - **Multi-result producers:** index the fused edge by `(prod_res_idx, c_opd_idx)` rather than
   assuming result `0`, preserving any other live results of `P` on the merged kernel.
 - **Producer priority ordering:** fuse elementwise producers before non-elementwise producers (and
-  add R2/R3 for Hero 2) so multi-input elementwise consumers don't depend on operand order.
+  add `SF2`/`SF3` for Hero 2) so multi-input elementwise consumers don't depend on operand order.
 
 **Result.** `C`'s ops move after `P`'s reduction. The shared value becomes a virtual tensor; the
 moved ops sit in the epilogue (their fields no longer carry `d2` and depend on the `d2` reduction).
@@ -122,7 +146,7 @@ r = mkf.kernel (x, w1) [
 }
 ```
 
-### R2. Elementwise & prologue fusion
+### SF2. Elementwise & prologue fusion
 
 Needed for Hero 2 (`RMSNorm → MatMul`: `x^2` before `reduce<add>`, and `x * gamma` before
 `contract`).
@@ -142,9 +166,10 @@ vector.
 reduction (prologue/mainloop fusion), fuse when recomputation across `C`'s free axes is cheaper
 than an HBM round-trip (e.g. cheap casts, squaring, or scaling by a 1D vector like `gamma[d2]`).
 
-### R3. Shared-stream fusion
+### SF3. Shared-stream fusion
 
-Needed for Hero 2 (`RMSNorm → MatMul`, after `mkg`'s `commute-rmsnorm` rewrite).
+Needed for Hero 2 (`RMSNorm → MatMul`, after `mkg`'s Rule `AR1` invariant-scale hoisting in
+[`AlgebraicRewrites.md`](../../dialect-mkg/docs/AlgebraicRewrites.md)).
 
 **Problem.** Two reductions over the same input (`sum_k(x^2)` and `contract(x * gamma, W)`) would
 each load `x` from HBM separately.
@@ -158,8 +183,22 @@ each load `x` from HBM separately.
   the `mkf.kernel` verifier with a consistent free/reduced axis split.
 - Both kernels share one device, and merging creates no cycle in `mkg.graph`.
 
+**Policy.**
+
+- **1-pass shared-stream merges (independent reductions sharing an input):** fuse (e.g., commuted
+  `RMSNorm → MatMul`, where both `sum_k(x^2)` and `contract(x * gamma, W)` run in a single pass
+  over `d2`).
+- **2-pass dependent merges (one reduction feeds another over the same axis):**
+  - **Fuse** when both kernels share the same free axes (no new wide grid fan-out—e.g., standalone
+    `RMSNorm`, `LayerNorm`, or `Softmax`), because Pass 0 runs once per row and avoids writing the
+    intermediate to HBM.
+  - **Decline** when the consumer introduces a wide new free axis (e.g., uncommuted
+    `RMSNorm → MatMul` with wide `N`), because duplicating a memory-bound Pass 0 across every
+    `N`-tile burns L2 bandwidth with idle Tensor Cores; leaving them as two `stream_step`-pipelined
+    kernels is faster (unless the consumer's new free axis is streamed so Pass 0 hoists once).
+
 **Result.** One kernel performing both reductions over a shared reduced axis `d2`, loading `x`
-once.
+once (for 1-pass merges).
 
 ## Conditions that apply to every rule
 
@@ -177,21 +216,23 @@ once.
 
 ## Views & what is not fused here
 
-- **Transpose and broadcast** _are_ folded directly into `mkf.kernel` access maps (`[d2, d1]`,
-  `[d2]`, or pinned `0` for size-1 dimensions)—no op and no copy needed.
-- **Reshape** is **not** folded into access maps (div/mod would break exact box footprints in
-  `mks`); contiguous reshapes are lowered to zero-copy buffer reinterpretations at `mks → mkt`.
+- **Transpose, broadcast, and size-1 reshape** are folded into `mkf.kernel` access maps (`[d2, d1]`,
+  `[d2]`, or pinned `0` for size-1 dimensions) by `FoldViews`—no op and no copy needed (except
+  consumer-side `reduction → broadcast`, which stays unfused to avoid recomputing the reduction).
+- **General reshape** is **not** folded into access maps (div/mod would break exact box footprints
+  in `mks`); contiguous reshapes are lowered to zero-copy buffer reinterpretations at `mks → mkt`.
 - **Two contractions in sequence (`MatMul1 → MatMul2`)** cannot fuse because `MatMul1`'s free
   output axis `d1` becomes `MatMul2`'s reduced axis `d2`. Each Task of `MatMul2` needs tiles
   produced by multiple SMs, so the intermediate crosses via HBM and cross-SM Events.
 
 ## Order of application
 
-With R1 alone (Hero 1), a forward fixed-point pass over `mkg.graph` absorbs both elementwise chains
-and epilogues in one pass. Once R2 (prologue) and R3 (shared-stream) exist, rules run to a fixed
-point in priority order: **elementwise chains & R1 (epilogue) → R2 (prologue) → R3 (shared-stream)**,
-so an elementwise op between two reductions attaches to the producer's epilogue (0× recomputation)
-rather than the consumer's prologue.
+`FoldViews` runs first to a fixed point (unconditionally folding 0-op views), followed by
+`FuseKernels`. With `SF1` alone (Hero 1), a forward fixed-point pass over `mkg.graph` absorbs both
+elementwise chains and epilogues in one pass. Once `SF2` (prologue) and `SF3` (shared-stream)
+exist, rules run to a fixed point in priority order: **elementwise chains & `SF1` (epilogue) →
+`SF2` (prologue) → `SF3` (shared-stream)**, so an elementwise op between two reductions attaches to
+the producer's epilogue (0× recomputation) rather than the consumer's prologue.
 
 ## How phases are represented
 

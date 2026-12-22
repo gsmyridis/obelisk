@@ -7,9 +7,10 @@ and owns schedule verification, demand-driven task phase derivation, split-reduc
 statically decidable cross-SM footprints and event trigger counts.
 
 Shared terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md). The schedule-free math and
-fusion IR lives in [`dialect-mkf/docs/Design.md`](../../dialect-mkf/docs/Design.md).
+fusion IR lives in [`dialect-mkf/docs/Design.md`](../../dialect-mkf/docs/Design.md). Tile selection
+policy and hardware/runtime constraints live in [`TileSelection.md`](TileSelection.md).
 
-Status: design. Implementation starts after `dialect-mkf` Milestone 5 (lowering + R1 fusion).
+Status: Hero 1 implemented.
 
 ---
 
@@ -23,7 +24,7 @@ IR and all analyses remain **target-neutral** (shared across every GPU architect
 2. **`mks` (target-informed parameters, target-neutral IR & verifier):**
    - Attach `schedule: mks.schedule <...>` onto each `mkf.kernel`'s `attr_dict` (grid/stream tile
      sizes, wait granularity, multi-pass reuse policy).
-   - Run target-neutral schedule verification (S1–S5), demand-driven phase derivation, box-footprint
+   - Run target-neutral schedule verification, demand-driven phase derivation, box-footprint
      extraction, and static trigger-count verification.
 3. **`mkt` (target-neutral execution IR):** lower scheduled `mkf.kernel`s to parametric Task
    families, Event families, logical HBM buffers (and later WAR buffer reuse), and isolated
@@ -49,24 +50,51 @@ share them across every GPU target.
 
 ---
 
-## 2. Declarative Schedule & Split-K
+## 2. Declarative Schedule, Axis Partition, & Split-K
 
 ```text
 mks.schedule <
-  grid   = [d0: 128, d1: 128],
-  stream = [d2: 64],
-  wait   = { in 0: stream_step },   // optional; default = task
-  reuse  = { in 0: reload }         // optional for multi-pass: reload | retain
+  grid    = [d0: 128, d1: 128],
+  cluster = [d0: 2, d1: 1],          // optional; default = 1 per grid axis (single SM)
+  stream  = [d2: 64],
+  wait    = { in 0: stream_step },   // optional; default = task
+  reuse   = { in 0: reload }         // optional for multi-pass: reload | retain
 >
 ```
 
 - **Attribute safety in Pliron:** `mks.schedule` references kernel inputs by **operand index**
   (`in 0`), never by SSA value names (attributes are context-interned and cannot hold `Value`s).
+- **Optional `cluster` (multi-SM cooperation):** every `cluster` axis must be a `grid` axis with a
+  strictly positive CTA count dividing that axis's `grid` tile size (`grid_tile % cluster_size ==
+  0`). Any omitted `grid` axis defaults to `1` (single SM). One `grid` tile remains one logical
+  cooperative Task for Event footprints and symbolic trigger counts, while `mkt` / `mkgen` lower
+  each cluster Task across `cluster_size` cooperating CTAs (e.g. Blackwell `tcgen05` `cta_group::2`
+  or Hopper TMA multicast), each owning a static `grid_tile / cluster_size` sub-tile.
 - **Strictly iteration-space only:** warp counts, register budgets, SMEM pipeline depth, SM count,
   and SM assignment live in `mkt` / `mkgen`, never in `mks`.
 - **Padded axes allowed:** both static and symbolic axes may be non-divisible by their tile size.
   Out-of-bounds reads along a reduction axis are masked to the reduction's identity element (`0.0`
   for `add`/`contract`, `-inf` for `max`); out-of-bounds stores are clipped.
+- **Axis partition freedom (`reduced ⊆ stream`, _not_ `reduced == stream`):**
+  The legal space/time partition of a kernel's axes is bounded by two subset invariants:
+  ```text
+  reduced ⊆ stream           (every reduction axis runs sequentially inside one Task)
+  grid    ⊆ common_outputs   (every grid axis appears in every yielded output for disjoint writes)
+  grid ⊔ stream = all_axes
+  ```
+  Notice `stream` is **not** restricted to reduction axes — free axes legitimately belong in
+  `stream` in two situations:
+  1. **Multi-output kernels with differing output ranks (mandatory for correctness):** if a kernel
+     yields both `out0: [B, 4096]` (`{d0, d1}`) and `out1: [B]` (`{d0}`)—even with zero reductions
+     (`reduced = ∅`)—`d1` cannot go in `grid` because distinct `(ti, tj)` Tasks would race writing
+     the same `out1[ti]` slice. `d1` **must** be placed in `stream` (`grid = [d0: 128], stream = [d1: 64]`).
+  2. **Streaming a free axis inside one Task (space-vs-time scheduling choice):** any free axis in
+     `common_outputs \ reduced` may legally sit in either `grid` (parallel across SMs) or `stream`
+     (sequential inside one SM). For example:
+     - Elementwise row-streaming (`grid = [d0: 128], stream = [d1: 64]` on `[B, 4096]`,
+       `reduced = ∅`) walks a whole row per Task instead of spawning `32×` more tiny Tasks.
+     - Nested MatMul streaming (`grid = [d0: 128], stream = [d1: 128, d2: 64]`, `reduced = {d2}`)
+       sweeps output columns `d1` sequentially on one SM while keeping the `A` row hot in L1/SMEM.
 - **Split-K (when small-`B` decode needs it):** reduction axes never appear in `grid`. Instead, a
   deterministic **Split-Reduction pass** in `dialect-mks` (like Halide/TVM `rfactor` and MLIR
   `PartialReductionOpInterface`) splits a single-pass reduction into `@k_partial` (adds grid axis
@@ -109,7 +137,7 @@ mkg.graph @mlp : builtin.function <(
       out_accesses: mkf.accesses [[d0, d1]],
       schedule: mks.schedule <
         grid   = [d0: 128, d1: 128],
-        stream = [d2: 128],
+        stream = [d2: 64],
         wait   = { in 0: stream_step }
       >
     ] : (mkg.tensor <[B, 4096], f16, gpu:0>, mkg.tensor <[4096, 4096], f16, gpu:0>)
@@ -207,28 +235,38 @@ footprint is an **exact axis-aligned box**—one independent `[lo, hi)` interval
 with no diagonals, skews, or over-approximation:
 
 - `grid` axis `a` with tile $T_a$: $[g_a T_a,\, \min((g_a + 1) T_a, E_a))$.
-- `stream` axis `a` with tile $T_a$: $[0, E_a)$ under `wait = task`, or
+- `stream` axis `a` with tile $T_a$: synchronization footprint at `event_wait` is $[0, E_a)$ under
+  `wait = task` (the loop itself is still tiled by $T_a$), or
   $[s \cdot T_a,\, \min((s + 1) T_a, E_a))$ under `wait = stream_step`.
 - Pinned `0`: $[0, 1)$.
 
-Because box overlap decomposes into independent 1D interval checks per dimension, for a gated
-operand written by producer `P` (tile $T_p$) and read by consumer `C` (effective grain $T_c$), per
+Because box overlap decomposes into independent 1D interval checks per dimension, Obelisk V1
+enforces a **Single-Event-Per-Edge Constraint** (each producer Task signals **1** Event coordinate
+and each consumer synchronization point polls **1** Event coordinate, with a compile-time constant
+trigger count for all symbolic sizes $\ge 1$; see [`EventPlanning.md` §4](EventPlanning.md#tradeoff-on-straddling-tiles-false-waiting-vs-multi-event-polling)
+for the false-waiting vs. multi-Event polling tradeoff on non-dividing tile pairs). For a gated
+operand written by producer `P` (tile $T_p$) and read by consumer `C` (wait span $T_c$), per
 tensor dimension:
 
-| Producer on dim        | Consumer on dim                                 | Extent             | Event grain $G$        | Trigger factor                                                                          |
-| ---------------------- | ----------------------------------------------- | ------------------ | ---------------------- | --------------------------------------------------------------------------------------- |
-| Untiled (stream / `0`) | Anything                                        | Any                | Whole dim              | `1`                                                                                     |
-| Tile $T_p$             | Tile $T_c$ with $T_p = m \cdot T_c$ ($m \ge 1$) | Symbolic or static | $T_p$                  | `1` (exact for every $B \ge 1$, including unaligned tails)                              |
-| Tile $T_p$             | Tile $T_c$ or whole dim ($T_c = N$)             | Static $N$         | $\text{lcm}(T_p, T_c)$ | Interior: $G / T_p$; tail: $\lceil N/T_p \rceil - \lfloor N/G \rfloor (G/T_p)$          |
-| Tile $T_p$             | Tile $T_c = m \cdot T_p$ ($m > 1$)              | Symbolic           | _Rejected (V1)_        | Tail count would depend on $B$ (relaxable later to host-computed closed form if needed) |
-| Tile $T_p$             | Whole dim                                       | Symbolic           | _Rejected_             | Fan-in over symbolic axis                                                               |
+| Producer on dim        | Consumer on dim                                 | Extent             | Event span $G$                   | Trigger factor                                                                                 |
+| ---------------------- | ----------------------------------------------- | ------------------ | -------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Untiled (stream / `0`) | Anything                                        | Any                | Whole dim                        | `1`                                                                                            |
+| Tile $T_p$             | Tile $T_c$ with $T_p = m \cdot T_c$ ($m \ge 1$) | Symbolic or static | $T_p$                            | `1` (exact for every $B \ge 1$, including unaligned tails)                                     |
+| Tile $T_p$             | Whole dim (`wait = task`)                       | Static $N$         | Whole dim                        | $\lceil N / T_p \rceil$                                                                        |
+| Tile $T_p$             | Tile $T_c$ with $T_p \bmod T_c \neq 0$          | Static $N$         | $\text{lcm}(T_p, T_c)$ (or whole dim if $\ge N$) | Interior: $G / T_p$; tail (when $N \bmod G \neq 0$): $\lceil N/T_p \rceil - \lfloor N/G \rfloor (G/T_p)$ |
+| Tile $T_p$             | Tile $T_c$ with $T_p \bmod T_c \neq 0$          | Symbolic           | _Rejected (V1)_                  | Tail count would depend on $B$ (relaxable later to host-computed closed form if needed)        |
+| Tile $T_p$             | Whole dim                                       | Symbolic           | _Rejected_                       | Fan-in over symbolic axis                                                                      |
 
 Total trigger count = product of per-dimension factors—a **compile-time constant integer** for
 every Event family and every value of every symbolic dimension (Criterion 5).
 
+![1D Cross-SM Event Alignment Rules](../../../../docs/assets/EventAlignmentCases.png)
+
+![Combining 1D Event Spans into a 2D Event Family](../../../../docs/assets/Event2DProduct.png)
+
 - **L2-hot K-loop pipelining (Hero 1):** setting `wait = { in 0: stream_step }` on `MatMul2` with
-  `MatMul1`'s `d1` tile `128 == MatMul2`'s `d2` tile `128` yields per-`(ti, tk)` events with
-  `trigger_count = 1`. `MatMul2`'s Loader streams `r[ti, tk]` while it is still hot in L2.
+  `MatMul1`'s `d1` tile `128 = 2 × 64` (`MatMul2`'s `d2` tile `64`) yields per-`(ti, tk)` events
+  with `trigger_count = 1`. `MatMul2`'s Loader streams `r[ti, tk]` while it is still hot in L2.
 - **`mks → mkt` handoff:** parametric **Task families** and **Event families** indexed by grid
   coordinates (never flattened concrete task lists).
 
@@ -246,7 +284,7 @@ Write-After-Read (WAR) data race (violating Criterion 5).
 Bufferization therefore runs in **two stages**:
 
 1. **`mks → mkt` entry (Logical Bufferization, no reuse):** assign one logical HBM buffer
-   (`!mkt.gbuf`) per crossing tensor (with zero-copy alias views for contiguous `mkg.reshape`,
+   (`mkt.gbuffer`) per crossing tensor (with zero-copy alias views for contiguous `mkg.reshape`,
    `slice`, `concat`), and build the exact **RAW event graph**. _(Hero 1 has only one intermediate
    `r`, so Stage 1 alone is optimal for V1.)_
 2. **Inside `mkt` (Event-Graph-Aware Arena Planning, post-Hero 1):** compute interference on the
@@ -262,15 +300,22 @@ All checks are `O(ops + rank)` structural/algebraic checks in Rust (no SMT solve
 `mks.schedule` is attached to every `mkf.kernel` in an `mkg.graph`:
 
 1. **Per-kernel schedule (`mks.schedule`):**
-   - **S1:** `grid ∪ stream == all_axes`, `grid ∩ stream == ∅`.
-   - **S2:** every axis eliminated by a `ReduceOpInterface` op (`mkf.contract` or `mkf.reduce`) is
-     in `stream`.
-   - **S3:** every `grid` axis appears in **every** yielded `mkf.field` (disjoint writes across
-     Tasks).
-   - **S4:** all tile sizes are static integers $> 0$.
-   - **S5:** `wait = { in p: stream_step }` requires operand `p` to be gated and carry a consumer
-     `stream` axis matching a producer `grid` axis; `reuse = { in p: ... }` requires operand `p` to
-     be consumed in $\ge 2$ passes.
+   - **Exact axis partition:** `grid ∪ stream == all_axes`, `grid ∩ stream == ∅` (no missing,
+     duplicate, or out-of-bounds axes).
+   - **Reductions in `stream` (`reduced ⊆ stream`):** every axis eliminated by a `ReduceOpInterface`
+     op (`mkf.contract` or `mkf.reduce`) must sit in `stream` (free axes may also sit in `stream`;
+     see §2).
+   - **Disjoint output writes (`grid ⊆ common_outputs`):** every `grid` axis must appear in
+     **every** yielded `mkf.field`.
+   - **Positive extents & tiles:** every static axis extent and every tile size is a static integer
+     $> 0$.
+   - **Valid `cluster` (if present):** every `cluster` axis is unique, appears in `grid`, has a
+     strictly positive CTA count, and evenly divides that axis's `grid` tile size
+     (`grid_tile % cluster_size == 0`) so each CTA receives an equal static sub-tile.
+   - **Operand policy legality:** every `in <idx>` is in bounds; `wait = { in p: stream_step }`
+     requires operand `p` to be gated and carry a consumer `stream` axis matching a producer `grid`
+     axis; `reuse = { in p: ... }` requires operand `p` to be consumed in $\ge 2$ passes, and
+     `reuse = retain` requires static extents along every retained stream axis.
 2. **Graph-level events:** every producer → consumer edge satisfies an accepted row of the §5
    alignment table.
 

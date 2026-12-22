@@ -306,7 +306,7 @@ impl KernelOp {
     /// implementing [`ElementwiseOpInterface`].
     pub fn is_elementwise(&self, ctx: &Context) -> bool {
         for op in self.get_body_block(ctx).iter(ctx) {
-            if Operation::get_op::<YieldOp>(op, ctx).is_some() {
+            if Operation::is_op::<YieldOp>(op, ctx) {
                 continue;
             }
             if op.deref(ctx).num_regions() != 0 {
@@ -641,7 +641,7 @@ impl YieldOp {
 impl Verify for YieldOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let parent = self.get_operation().deref(ctx).get_parent_op(ctx);
-        if !parent.is_some_and(|p| Operation::get_op::<KernelOp>(p, ctx).is_some()) {
+        if !parent.is_some_and(|p| Operation::is_op::<KernelOp>(p, ctx)) {
             return verify_err!(self.loc(ctx), KernelVerifyErr::YieldOutsideKernel);
         }
         Ok(())

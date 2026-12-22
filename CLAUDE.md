@@ -1,7 +1,6 @@
 # Obelisk
 
-A general-purpose **GPU megakernel compiler** for tensor programs. Python front-end (plus a Rust
-one) → multi-dialect compiler in Rust on [Pliron](https://github.com/vaivaswatha/pliron)
+A general-purpose **GPU megakernel compiler** for tensor programs. Python (and Rust) front-end → multi-dialect compiler in Rust on [Pliron](https://github.com/vaivaswatha/pliron)
 (an MLIR-like framework) → emits **Mojo** source for kernels and runtime → `mojo build` does
 the final GPU codegen.
 
@@ -181,7 +180,10 @@ leave it out.
 - Rust crates live under `compiler/` (`dialects/common`, `dialects/dialect-mkg`,
   `dialects/dialect-mkf`, `dialects/dialect-mks` when scheduling is added,
   `dialects/dialect-mkt` when task-graph execution is added, `mkgen`). The Python front-end goes
-  in `obelisk/`, the Mojo runtime in `runtime/`.
+  in `obelisk/`, the Mojo runtime in `compiler/mkgen/src/target/<arch>/runtime/`
+  (embedded in the crate and written next to the emitted kernel).
 - The Rust toolchain is pinned in `rust-toolchain.toml`. Mojo/MAX nightly is installed through
   pixi: use `pixi run mojo …`.
+- In Pliron Rust code, check an operation's kind with `Operation::is_op::<SomeOp>(op, ctx)` (not
+  `Operation::get_op::<SomeOp>(op, ctx).is_some()` / `.is_none()`).
 - Run `cargo clippy --all-targets` and `cargo fmt` before considering Rust work done.

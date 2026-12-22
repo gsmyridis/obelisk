@@ -1,12 +1,13 @@
 //! Structural fusion passes over `mkf.kernel` ops inside `mkg.graph`.
 //!
-//! Currently implements **R1 (Epilogue fusion)**: absorbs a purely elementwise
+//! Currently implements **SF1 (Epilogue fusion)**: absorbs a purely elementwise
 //! consumer kernel (`ElementwiseOpInterface` ops only) into its single-use
 //! producer kernel so the intermediate tensor becomes a virtual tensor and never
 //! touches HBM.
 
 use std::collections::HashSet;
 
+use common::ir::find_producer_in_block;
 use dialect_mkg::ops::GraphOp;
 use pliron::{
     basic_block::BasicBlock,
@@ -18,6 +19,7 @@ use pliron::{
         listener::DummyListener,
         rewriter::{IRRewriter, Rewriter},
     },
+    location::Location,
     op::Op,
     operation::Operation,
     pass::{AnalysisManager, Pass, PassResult},
@@ -50,7 +52,7 @@ pub enum FuseErr {
 // Fuse graph / Pass
 // =======================================================================
 
-/// Applies R1 epilogue fusion across `graph` to a fixed point.
+/// Applies SF1 epilogue fusion across `graph` to a fixed point.
 ///
 /// Each fusion merges a single-use producer `mkf.kernel` with a purely
 /// elementwise consumer `mkf.kernel`, strictly decreasing the kernel count by 1.
@@ -74,15 +76,12 @@ pub fn fuse_graph(ctx: &mut Context, graph: GraphOp) -> Result<IRStatus> {
             let num_opds = cons_op.deref(ctx).get_num_operands();
             for c_opd_idx in 0..num_opds {
                 let opd = cons_op.deref(ctx).get_operand(c_opd_idx);
-                let Some(prod_op) = opd.defining_op() else {
+                if opd.defining_op().is_some_and(|op| dead.contains(&op)) {
+                    continue;
+                }
+                let Some((prod_op, _prod_res_idx)) = find_producer_in_block(ctx, opd, entry) else {
                     continue;
                 };
-                if dead.contains(&prod_op) {
-                    continue;
-                }
-                if prod_op.deref(ctx).get_parent_block() != Some(entry) {
-                    continue;
-                }
                 let Some(producer) = Operation::get_op::<KernelOp>(prod_op, ctx) else {
                     continue;
                 };
@@ -136,11 +135,11 @@ impl Pass for FuseKernels {
 }
 
 // =======================================================================
-// Legality & Policy (R1: Epilogue fusion)
+// Legality & Policy (SF1: Epilogue fusion)
 // =======================================================================
 
 /// Decides whether `producer` and `consumer` (connected at `consumer`'s
-/// operand `c_opd_idx`) are legally and profitably fusable under R1 (epilogue
+/// operand `c_opd_idx`) are legally and profitably fusable under SF1 (epilogue
 /// fusion), returning the `consumer -> producer` [`AxisRemap`] if so.
 ///
 /// Legality + V1 policy:
@@ -331,6 +330,10 @@ fn fuse_epilogue_pair(
         AccessesAttr::new(merged_out_accesses),
     )?;
     merged.get_operation().insert_before(ctx, cons_op);
+    // Record that the merged kernel comes from both kernels. The cloned body
+    // ops below keep their own locations.
+    let loc = fused_loc(prod_op.deref(ctx).loc(), cons_op.deref(ctx).loc());
+    merged.get_operation().deref_mut(ctx).set_loc(loc.clone());
 
     let merged_body = merged.get_body_block(ctx);
 
@@ -371,13 +374,44 @@ fn fuse_epilogue_pair(
                 .expect("consumer yield operand must be defined in consumer body")
         })
         .collect();
-    merged.set_yield(ctx, merged_yields)?;
+    let merged_yield = merged.set_yield(ctx, merged_yields)?;
+    // The terminator belongs to the kernel as a whole, as after lowering.
+    merged_yield.get_operation().deref_mut(ctx).set_loc(loc);
 
     // - Replace consumer with merged, then erase the now-dead producer.
     rewriter.replace_operation(ctx, cons_op, merged.get_operation());
     rewriter.erase_operation(ctx, prod_op);
 
     Ok(merged)
+}
+
+/// The location of an op built from ops at `a` and `b`: `Fused[a, b]`,
+/// flattened so that repeated fusion stays one level deep (as MLIR's
+/// `FusedLoc::get` does), with unknown parts and duplicates dropped.
+fn fused_loc(a: &Location, b: &Location) -> Location {
+    let mut parts: Vec<Location> = Vec::new();
+    for loc in [a, b] {
+        let flat = match loc {
+            Location::Fused {
+                metadata: None,
+                locations,
+            } => locations.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        for part in flat {
+            if !part.is_unknown() && !parts.contains(part) {
+                parts.push(part.clone());
+            }
+        }
+    }
+    match parts.len() {
+        0 => Location::Unknown,
+        1 => parts.remove(0),
+        _ => Location::Fused {
+            metadata: None,
+            locations: parts,
+        },
+    }
 }
 
 /// Clones a flat `mkf` body op into `target_block` via Pliron's
@@ -457,7 +491,7 @@ mod tests {
         },
         passes::lower::{LowerMkgToMkf, lower_graph},
     };
-    use common::{DType, test::parse_type};
+    use common::{DType, test::parse_type, viz::provenance};
     use dialect_mkg::ops::{MatmulOp as MkgMatmulOp, OutputOp, ReluOp as MkgReluOp};
     use pliron::{
         common_traits::Verify,
@@ -528,16 +562,16 @@ mod tests {
 
         let k0 = Operation::get_op::<KernelOp>(ops[0], ctx).expect("fused MatMul1+ReLU");
         let k1 = Operation::get_op::<KernelOp>(ops[1], ctx).expect("MatMul2");
-        assert!(Operation::get_op::<OutputOp>(ops[2], ctx).is_some());
+        assert!(Operation::is_op::<OutputOp>(ops[2], ctx));
 
         // k0: contract, cast, relu, yield (4 ops)
         // k1: contract, cast, yield (3 ops)
         let k0_body: Vec<_> = k0.get_body_block(ctx).iter(ctx).collect();
         assert_eq!(k0_body.len(), 4);
-        assert!(Operation::get_op::<ContractOp>(k0_body[0], ctx).is_some());
-        assert!(Operation::get_op::<CastOp>(k0_body[1], ctx).is_some());
-        assert!(Operation::get_op::<ReluOp>(k0_body[2], ctx).is_some());
-        assert!(Operation::get_op::<YieldOp>(k0_body[3], ctx).is_some());
+        assert!(Operation::is_op::<ContractOp>(k0_body[0], ctx));
+        assert!(Operation::is_op::<CastOp>(k0_body[1], ctx));
+        assert!(Operation::is_op::<ReluOp>(k0_body[2], ctx));
+        assert!(Operation::is_op::<YieldOp>(k0_body[3], ctx));
 
         assert_eq!(k1.get_body_block(ctx).iter(ctx).count(), 3);
 
@@ -546,6 +580,82 @@ mod tests {
             .run(graph.get_operation(), ctx, &mut analyses)
             .expect_ok(ctx);
         assert_eq!(res2.ir_changed, IRStatus::Unchanged);
+    }
+
+    /// Source locations survive `lower -> fuse` on hero 1: the fused kernel
+    /// records both sources, while each body op keeps its own, and the
+    /// unfused kernel keeps its single source.
+    #[test]
+    fn lower_and_fuse_preserve_provenance() {
+        let ctx = &mut Context::new();
+        let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
+        let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
+        let graph = GraphOp::new(ctx, ident!("mlp"), vec![x_ty, w_ty, w_ty]).expect_ok(ctx);
+        let entry = graph.get_entry_block(ctx);
+        let [x, w1, w2] = [0, 1, 2].map(|i| entry.deref(ctx).get_argument(i));
+
+        let place = |ctx: &Context, op: Ptr<Operation>, name: &str| {
+            op.deref_mut(ctx).set_loc(named_loc(name));
+            op.insert_at_back(entry, ctx);
+        };
+        let mm1 = MkgMatmulOp::new(ctx, x, w1, DType::F16).expect_ok(ctx);
+        place(ctx, mm1.get_operation(), "matmul1");
+        let relu = MkgReluOp::new(ctx, mm1.get_result_res(ctx)).expect_ok(ctx);
+        place(ctx, relu.get_operation(), "relu1");
+        let mm2 = MkgMatmulOp::new(ctx, relu.get_result_res(ctx), w2, DType::F16).expect_ok(ctx);
+        place(ctx, mm2.get_operation(), "matmul2");
+        graph
+            .set_output(ctx, vec![mm2.get_result_res(ctx)])
+            .expect_ok(ctx);
+
+        lower_graph(ctx, graph, &Default::default()).expect_ok(ctx);
+        fuse_graph(ctx, graph).expect_ok(ctx);
+
+        let names = |op: Ptr<Operation>| provenance(op.deref(ctx).loc());
+        let ops: Vec<_> = entry.iter(ctx).collect();
+        let fused = Operation::get_op::<KernelOp>(ops[0], ctx).expect("fused kernel");
+        assert_eq!(names(ops[0]), ["matmul1", "relu1"]);
+        let body: Vec<Vec<String>> = fused
+            .get_body_block(ctx)
+            .iter(ctx)
+            .map(|op| provenance(op.deref(ctx).loc()))
+            .collect();
+        // contract, cast, relu, yield
+        assert_eq!(
+            body,
+            [
+                vec!["matmul1"],
+                vec!["matmul1"],
+                vec!["relu1"],
+                vec!["matmul1", "relu1"]
+            ]
+        );
+        assert_eq!(names(ops[1]), ["matmul2"]);
+    }
+
+    /// Repeated fusion must not nest `Fused[Fused[..], ..]` or repeat a
+    /// source, and unknown parts carry no information.
+    #[test]
+    fn fused_loc_flattens_dedups_and_drops_unknown() {
+        let [a, b, c] = ["a", "b", "c"].map(named_loc);
+        let ab = fused_loc(&a, &b);
+        assert_eq!(provenance(&ab), ["a", "b"]);
+
+        let abc = fused_loc(&ab, &c);
+        let Location::Fused { locations, .. } = &abc else {
+            panic!("expected a fused location, got {abc:?}");
+        };
+        assert_eq!(locations, &[a.clone(), b, c]);
+
+        assert_eq!(fused_loc(&a, &a), a);
+        assert_eq!(fused_loc(&Location::Unknown, &a), a);
+    }
+
+    fn named_loc(name: &str) -> Location {
+        Location::Named {
+            name: name.to_string(),
+            child_loc: Box::new(Location::Unknown),
+        }
     }
 
     /// Exercises non-identity axis remapping (including axis-ID collision where

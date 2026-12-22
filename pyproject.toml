@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "obelisk"
+version = "0.1.0"
+description = "Obelisk GPU megakernel compiler Python frontend"
+requires-python = ">=3.12"
+
+[tool.maturin]
+manifest-path = "compiler/py/Cargo.toml"
+module-name = "obelisk._obelisk"
+python-source = "."
+features = ["extension-module"]
