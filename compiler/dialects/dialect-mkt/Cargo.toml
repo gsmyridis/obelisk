@@ -1,0 +1,16 @@
+[package]
+name = "dialect-mkt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common = { path = "../common" }
+dialect-mkf = { path = "../dialect-mkf" }
+dialect-mkg = { path = "../dialect-mkg" }
+dialect-mks = { path = "../dialect-mks" }
+pliron.workspace = true
+pliron-derive.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true

@@ -54,9 +54,10 @@ _Avoid_: indexing map, subscript
 
 **Projected permutation**:
 An access map that drops unused axes (**projection**) and reorders the kept axes (**permutation**),
-using each axis at most once. Allows identity (`[d0, d2]`), transpose (`[d2, d1]`), and
-rank-lowering broadcast (`[d2]`); forbids diagonals (`[d0, d0]`) and affine combinations
-(`[d0 + d1]`).
+using each axis at most once (plus optional pinned `0` entries for size-1 dimensions). Allows
+identity (`[d0, d2]`), transpose (`[d2, d1]`), and rank-lowering broadcast (`[d2]`); forbids
+diagonals (`[d0, d0]`) and affine combinations (`[d0 + d1]`).
+_Avoid_: projective permutation
 
 **Pinned zero**:
 A constant `0` entry in an access map for a size-1 tensor dimension (e.g. `bias[0, d1]` on
@@ -153,6 +154,17 @@ _Avoid_: barrier, readiness counter, semaphore
 **Trigger count**:
 The number of Task completions an event needs before the Tasks waiting on it may start.
 
+**Wait span**:
+The element width along one tensor dimension that a consumer's `event_wait` requires to be ready
+(its tile size under `grid` or `wait = stream_step`, or the whole dimension under `wait = task`).
+_Avoid_: effective grain
+
+**Event span**:
+The element width along one tensor dimension covered by a single Event counter (either a static
+span `G` or the whole dimension), chosen so each producer signals one Event and each consumer wait
+polls one Event.
+_Avoid_: event grain
+
 **Gated operand**:
 A kernel input written by another kernel, so reading it must wait for an event.
 _Avoid_: activation
@@ -160,3 +172,26 @@ _Avoid_: activation
 **Ungated operand**:
 A kernel input that no kernel writes, so it can be read at any time.
 _Avoid_: weight
+
+**Role**:
+A warp-specialized partition inside a Task (`loader`, `consumer`, or `storer`) with an explicit warp
+count and register budget. Roles are isolated: no SSA value defined in one role may be used in
+another; roles communicate only through Channels.
+_Avoid_: warp group, partition
+
+**Channel**:
+A bounded, typed FIFO pipe connecting one producer Role (`tx`) to one consumer Role (`rx`) inside a
+Task. Moves SMEM Pages with static push/pop rates; `mkgen` lowers a Channel to a circular SMEM ring
+buffer or a shared physical SMEM page pool.
+_Avoid_: ring, queue (in IR names)
+
+**Page**:
+A linear ownership handle to one fixed-size SMEM slot holding a static tile (`mkt.page <[128, 64], f16>`).
+Each Page SSA value is used exactly once, preventing data races between Roles by construction.
+_Avoid_: smem buffer, staging slot
+
+**Token**:
+A linear receipt (`mkt.token`) returned by an asynchronous operation (`load_async`, `store_async`,
+`mma_async`). Must be redeemed exactly once by `mkt.wait` or transferred across a Channel via
+`mkt.ch_push_async`.
+_Avoid_: future, handle, barrier

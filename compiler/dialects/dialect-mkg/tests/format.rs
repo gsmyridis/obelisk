@@ -41,8 +41,8 @@ fn printed_graph_parses_back_and_verifies() {
     assert_eq!(parsed.signature(ctx), graph.signature(ctx));
     let ops: Vec<_> = parsed.get_entry_block(ctx).iter(ctx).collect();
     assert_eq!(ops.len(), 4);
-    assert!(Operation::get_op::<MatmulOp>(ops[0], ctx).is_some());
-    assert!(Operation::get_op::<ReluOp>(ops[1], ctx).is_some());
-    assert!(Operation::get_op::<MatmulOp>(ops[2], ctx).is_some());
-    assert!(Operation::get_op::<OutputOp>(ops[3], ctx).is_some());
+    assert!(Operation::is_op::<MatmulOp>(ops[0], ctx));
+    assert!(Operation::is_op::<ReluOp>(ops[1], ctx));
+    assert!(Operation::is_op::<MatmulOp>(ops[2], ctx));
+    assert!(Operation::is_op::<OutputOp>(ops[3], ctx));
 }

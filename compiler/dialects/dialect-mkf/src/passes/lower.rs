@@ -18,6 +18,7 @@ use pliron::{
         listener::DummyListener,
         rewriter::{IRRewriter, Rewriter},
     },
+    location::Location,
     op::Op,
     operation::Operation,
     pass::{AnalysisManager, Pass, PassResult},
@@ -112,15 +113,15 @@ pub fn lower_graph(ctx: &mut Context, graph: GraphOp, opts: &LowerOptions) -> Re
             lower_matmul(ctx, matmul, opts)?
         } else if let Some(relu) = Operation::get_op::<MkgReluOp>(op, ctx) {
             lower_relu(ctx, relu)?
-        } else if Operation::get_op::<OutputOp>(op, ctx).is_some()
-            || Operation::get_op::<KernelOp>(op, ctx).is_some()
-        {
+        } else if Operation::is_op::<OutputOp>(op, ctx) || Operation::is_op::<KernelOp>(op, ctx) {
             continue;
         } else {
             let op_name = Operation::get_opid(op, ctx).to_string();
             return input_err_noloc!(LowerErr::UnsupportedOp { op_name });
         };
 
+        let loc = op.deref(ctx).loc().clone();
+        inherit_loc(ctx, kernel, &loc);
         let kernel_op = kernel.get_operation();
         kernel_op.insert_before(ctx, op);
         rewriter.replace_operation(ctx, op, kernel_op);
@@ -169,6 +170,16 @@ impl Pass for LowerMkgToMkf {
         let mut result = PassResult::default();
         result.ir_changed = lower_graph(ctx, graph, &self.options)?;
         Ok(result)
+    }
+}
+
+/// Gives `kernel` and every op in its body the location of the `mkg` op it
+/// replaces, so each `mkf` op can be traced back to its source op.
+fn inherit_loc(ctx: &Context, kernel: KernelOp, loc: &Location) {
+    kernel.get_operation().deref_mut(ctx).set_loc(loc.clone());
+    let body_ops: Vec<Ptr<Operation>> = kernel.get_body_block(ctx).iter(ctx).collect();
+    for op in body_ops {
+        op.deref_mut(ctx).set_loc(loc.clone());
     }
 }
 
@@ -397,7 +408,7 @@ mod tests {
         let k0 = Operation::get_op::<KernelOp>(ops[0], ctx).expect("matmul1 kernel");
         let k1 = Operation::get_op::<KernelOp>(ops[1], ctx).expect("relu kernel");
         let k2 = Operation::get_op::<KernelOp>(ops[2], ctx).expect("matmul2 kernel");
-        assert!(Operation::get_op::<OutputOp>(ops[3], ctx).is_some());
+        assert!(Operation::is_op::<OutputOp>(ops[3], ctx));
 
         // MatMul kernels have contract + cast + yield; ReLU kernel has relu + yield.
         assert_eq!(k0.get_body_block(ctx).iter(ctx).count(), 3);

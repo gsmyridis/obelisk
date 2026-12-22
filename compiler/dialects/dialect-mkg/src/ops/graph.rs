@@ -470,7 +470,7 @@ pub struct OutputOp;
 impl Verify for OutputOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let parent = self.get_operation().deref(ctx).get_parent_op(ctx);
-        if !parent.is_some_and(|p| Operation::get_op::<GraphOp>(p, ctx).is_some()) {
+        if !parent.is_some_and(|p| Operation::is_op::<GraphOp>(p, ctx)) {
             return verify_err!(self.loc(ctx), GraphVerifyErr::OutputOutsideGraph);
         }
         Ok(())

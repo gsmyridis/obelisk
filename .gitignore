@@ -7,3 +7,14 @@
 
 # Agents
 skills/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+
+# Benchmark outputs and pod-side venvs
+/bench/results/
+/bench/envs/
+/bench/
+/docs/

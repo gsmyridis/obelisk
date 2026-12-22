@@ -5,7 +5,10 @@ members = [
   "compiler/dialects/common",
   "compiler/dialects/dialect-mkf",
   "compiler/dialects/dialect-mkg",
+  "compiler/dialects/dialect-mks",
+  "compiler/dialects/dialect-mkt",
   "compiler/mkgen",
+  "compiler/py",
 ]
 
 [workspace.package]
