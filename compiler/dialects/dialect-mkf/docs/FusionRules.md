@@ -6,7 +6,7 @@ states which fusions `mkf` performs and under what conditions. Terms are defined
 [`Design.md`](Design.md); downstream scheduling lives in
 [`dialect-mks/docs/Design.md`](../../dialect-mks/docs/Design.md).
 
-Status: Hero 1 `mkf` IR, `mkg → mkf` lowering (`LowerMkgToMkf`), and `SF1` epilogue fusion (`FuseKernels`) are implemented.
+Status: `mkf` IR, `mkg → mkf` lowering (`LowerMkgToMkf`), and `SF1` epilogue fusion (`FuseKernels`) are implemented.
 
 ## Where fusion runs
 
@@ -79,8 +79,6 @@ cost-driven compute fusion (`SF1–SF3`), matching MLIR Linalg / IREE practice.
 
 ### SF1. Epilogue fusion
 
-Needed for Hero 1 (`MatMul → ReLU → MatMul`).
-
 **Problem.** An elementwise op after a reduction would read the whole result back from HBM just to
 apply a trivial function.
 
@@ -103,7 +101,7 @@ which also guarantees dominance and cycle freedom when placing the fused kernel 
 - **Multi-result producers:** index the fused edge by `(prod_res_idx, c_opd_idx)` rather than
   assuming result `0`, preserving any other live results of `P` on the merged kernel.
 - **Producer priority ordering:** fuse elementwise producers before non-elementwise producers (and
-  add `SF2`/`SF3` for Hero 2) so multi-input elementwise consumers don't depend on operand order.
+  add `SF2`/`SF3`) so multi-input elementwise consumers don't depend on operand order.
 
 **Result.** `C`'s ops move after `P`'s reduction. The shared value becomes a virtual tensor; the
 moved ops sit in the epilogue (their fields no longer carry `d2` and depend on the `d2` reduction).
@@ -148,8 +146,7 @@ r = mkf.kernel (x, w1) [
 
 ### SF2. Elementwise & prologue fusion
 
-Needed for Hero 2 (`RMSNorm → MatMul`: `x^2` before `reduce<add>`, and `x * gamma` before
-`contract`).
+Example: `RMSNorm → MatMul` (`x^2` before `reduce<add>`, and `x * gamma` before `contract`).
 
 **Problem.** Two elementwise kernels in a row—or an elementwise op feeding a reduction (`x * gamma`
 into `contract`)—would materialize an entire `[B, 4096]` tensor to HBM just to multiply by a small
@@ -168,7 +165,7 @@ than an HBM round-trip (e.g. cheap casts, squaring, or scaling by a 1D vector li
 
 ### SF3. Shared-stream fusion
 
-Needed for Hero 2 (`RMSNorm → MatMul`, after `mkg`'s Rule `AR1` invariant-scale hoisting in
+Example: `RMSNorm → MatMul` (after `mkg`'s Rule `AR1` invariant-scale hoisting in
 [`AlgebraicRewrites.md`](../../dialect-mkg/docs/AlgebraicRewrites.md)).
 
 **Problem.** Two reductions over the same input (`sum_k(x^2)` and `contract(x * gamma, W)`) would
@@ -228,7 +225,7 @@ once (for 1-pass merges).
 ## Order of application
 
 `FoldViews` runs first to a fixed point (unconditionally folding 0-op views), followed by
-`FuseKernels`. With `SF1` alone (Hero 1), a forward fixed-point pass over `mkg.graph` absorbs both
+`FuseKernels`. With `SF1` alone, a forward fixed-point pass over `mkg.graph` absorbs both
 elementwise chains and epilogues in one pass. Once `SF2` (prologue) and `SF3` (shared-stream)
 exist, rules run to a fixed point in priority order: **elementwise chains & `SF1` (epilogue) →
 `SF2` (prologue) → `SF3` (shared-stream)**, so an elementwise op between two reductions attaches to

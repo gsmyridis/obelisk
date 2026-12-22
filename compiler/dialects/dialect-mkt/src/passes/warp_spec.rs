@@ -239,14 +239,14 @@ fn specialize_task(ctx: &mut Context, task: TaskFamilyOp, config: &WarpSpecConfi
         } else if let Some(z) = Operation::get_op::<TileZeroOp>(op, ctx) {
             if zero_op.is_some() {
                 return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
-                    detail: "multiple tile_zero accumulators are not supported in Hero 1",
+                    detail: "multiple tile_zero accumulators are not supported",
                 });
             }
             zero_op = Some(z);
         } else if let Some(f) = Operation::get_op::<ForOp>(op, ctx) {
             if for_op.is_some() {
                 return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
-                    detail: "multiple stream loops in one task are not supported in Hero 1",
+                    detail: "multiple stream loops in one task are not supported",
                 });
             }
             for_op = Some(f);
@@ -702,208 +702,69 @@ fn specialize_task(ctx: &mut Context, task: TaskFamilyOp, config: &WarpSpecConfi
     Ok(())
 }
 
-// =======================================================================
-// Hero 1 End-to-End Pipeline Tests (`mkg → mkf → mks → mkt A → mkt B`)
-// =======================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        attributes::{BoundExpr, DimTrigger},
-        ops::{AllocaOp, EventFamilyOp, MktGraphOp, TaskFamilyOp},
-        passes::lower_mks::lower_mks_to_mkt,
-    };
-    use common::{DType, Device, Dim};
-    use dialect_mkf::passes::{FuseKernels, LowerMkgToMkf};
-    use dialect_mkg::{
-        ops::{GraphOp, MatmulOp, ReluOp},
-        types::TensorType,
-    };
-    use dialect_mks::{ScheduleConfig, ScheduleKernels};
+    use crate::ops::{MktGraphOp, TaskFamilyOp};
     use pliron::{
-        combine::Parser,
-        ident,
-        parsable::state_stream_from_iterator,
-        pass::{AnalysisManager, Pass, Passes},
+        parsable::parse_from_str,
+        pass::{AnalysisManager, Pass},
         printable::Printable,
+        result::ExpectOk,
     };
-    use rstest::rstest;
 
-    /// Builds Hero 1 `mkg.graph @mlp`: `MatMul(X, W1) → ReLU → MatMul(_, W2)`
-    /// over symbolic batch `B` and `4096` hidden/output features.
-    fn build_hero1_mkg(ctx: &mut Context) -> GraphOp {
-        let gpu0 = Device::Gpu(0);
-        let x_ty = TensorType::get(
-            ctx,
-            vec![Dim::sym("B"), Dim::Static(4096)],
-            DType::F16,
-            gpu0,
-        );
-        let w_ty = TensorType::get(
-            ctx,
-            vec![Dim::Static(4096), Dim::Static(4096)],
-            DType::F16,
-            gpu0,
-        );
+    const TWO_LAYER: &str = include_str!("../verify/testdata/two_layer.mkt");
 
-        let graph = GraphOp::new(
-            ctx,
-            ident!("mlp"),
-            vec![x_ty.into(), w_ty.into(), w_ty.into()],
-        )
-        .unwrap();
-        let entry = graph.get_entry_block(ctx);
-        let x = entry.deref(ctx).get_argument(0);
-        let w1 = entry.deref(ctx).get_argument(1);
-        let w2 = entry.deref(ctx).get_argument(2);
-
-        let mm1 = MatmulOp::new(ctx, x, w1, DType::F16).unwrap();
-        mm1.get_operation().insert_at_back(entry, ctx);
-        let relu = ReluOp::new(ctx, mm1.get_result_res(ctx)).unwrap();
-        relu.get_operation().insert_at_back(entry, ctx);
-        let mm2 = MatmulOp::new(ctx, relu.get_result_res(ctx), w2, DType::F16).unwrap();
-        mm2.get_operation().insert_at_back(entry, ctx);
-        let out = mm2.get_result_res(ctx);
-        graph.set_output(ctx, vec![out]).unwrap();
-        graph
+    fn parse_mkt_graph(ctx: &mut Context, text: &str) -> MktGraphOp {
+        let op = parse_from_str(Operation::top_level_parser(), ctx, text).expect_ok(ctx);
+        Operation::get_op::<MktGraphOp>(op, ctx).expect("mkt.graph")
     }
 
-    fn roundtrip_and_verify(ctx: &mut Context, graph: MktGraphOp) -> MktGraphOp {
-        verify_mkt_graph(ctx, graph).unwrap();
-        let printed = graph.get_operation().disp(ctx).to_string();
-        let parsed_op = {
-            let mut stream = state_stream_from_iterator(
-                printed.chars(),
-                pliron::parsable::State::new(ctx, pliron::location::Source::InMemory),
-            );
-            Operation::top_level_parser()
-                .parse_stream(&mut stream)
-                .into_result()
-                .unwrap_or_else(|e| {
-                    panic!("failed to parse printed mkt.graph:\n{printed}\nerr: {e:?}")
-                })
-                .0
-        };
-        let parsed = Operation::get_op::<MktGraphOp>(parsed_op, ctx).expect("mkt.graph");
-        verify_mkt_graph(ctx, parsed).unwrap();
-        parsed
-    }
+    /// Verifies `WarpSpecialize` transforms an unspecialized Stage-A task
+    /// family into verified Stage-B roles/channels, round-trips through
+    /// print/parse/verify, and is idempotent on a second run.
+    #[test]
+    fn warp_specialize_specializes_stage_a_roundtrips_and_is_idempotent() {
+        let ctx = &mut Context::new();
+        let graph = parse_mkt_graph(ctx, TWO_LAYER);
+        verify_mkt_graph(ctx, graph).expect_ok(ctx);
 
-    /// Full Hero 1 pipeline test covering both `stream_step` and `task` wait
-    /// modes:
-    /// `mkg → LowerMkgToMkf → FuseKernels → ScheduleKernels → lower_mks_to_mkt
-    ///  → verify Stage A → print/parse/verify → WarpSpecialize
-    ///  → verify Stage B → print/parse/verify → idempotent second run`.
-    #[rstest]
-    #[case::stream_step(true, vec![DimTrigger::Uniform(1), DimTrigger::Uniform(1)], BoundExpr::Static(32))]
-    #[case::task_wait(false, vec![DimTrigger::Uniform(1), DimTrigger::Uniform(32)], BoundExpr::Static(1))]
-    fn hero1_end_to_end_stage_a_and_stage_b(
-        #[case] enable_stream_step_wait: bool,
-        #[case] expected_triggers: Vec<DimTrigger>,
-        #[case] expected_ev_dim1: BoundExpr,
-    ) {
-        let mut ctx = Context::new();
-        let mkg = build_hero1_mkg(&mut ctx);
-
-        let sched_cfg = ScheduleConfig {
-            enable_stream_step_wait,
-            ..ScheduleConfig::default()
-        };
-        let mut pipeline = Passes::default();
-        pipeline.add_pass(LowerMkgToMkf::default());
-        pipeline.add_pass(FuseKernels);
-        pipeline.add_pass(ScheduleKernels::new(sched_cfg));
-        let mut analyses = AnalysisManager::default();
-        pipeline
-            .run(mkg.get_operation(), &mut ctx, &mut analyses)
-            .unwrap();
-
-        // Stage A: lower `mks` → unspecialized `mkt.graph` + verify + round-trip.
-        let stage_a = lower_mks_to_mkt(&mut ctx, mkg).unwrap();
-        let stage_a_rt = roundtrip_and_verify(&mut ctx, stage_a);
-
-        // Verify exact Stage-A structure: 1 intermediate HBM buffer, 1 Event family,
-        // 2 unspecialized Task families.
-        let entry_a = stage_a_rt.get_entry_block(&ctx);
-        let allocs: Vec<AllocaOp> = entry_a
-            .deref(&ctx)
-            .iter(&ctx)
-            .filter_map(|op| Operation::get_op::<AllocaOp>(op, &ctx))
-            .collect();
-        let events: Vec<EventFamilyOp> = entry_a
-            .deref(&ctx)
-            .iter(&ctx)
-            .filter_map(|op| Operation::get_op::<EventFamilyOp>(op, &ctx))
-            .collect();
-        let tasks_a: Vec<TaskFamilyOp> = entry_a
-            .deref(&ctx)
-            .iter(&ctx)
-            .filter_map(|op| Operation::get_op::<TaskFamilyOp>(op, &ctx))
-            .collect();
-        assert_eq!(allocs.len(), 1, "Hero 1 has 1 intermediate HBM buffer H");
-        assert_eq!(events.len(), 1, "Hero 1 has 1 cross-SM Event family");
-        assert_eq!(tasks_a.len(), 2, "Hero 1 has 2 fused Task families");
-        assert!(tasks_a.iter().all(|&t| !is_task_warp_specialized(&ctx, t)));
-
-        // Check Event triggers and bounds match `stream_step` vs `task` wait.
-        let triggers = events[0]
-            .get_attr_triggers(&ctx)
-            .unwrap()
-            .triggers()
-            .to_vec();
-        assert_eq!(triggers, expected_triggers);
-        let ev_ty =
-            crate::types::EventType::of_value(&ctx, events[0].get_result_event(&ctx)).unwrap();
-        assert_eq!(
-            ev_ty.bounds(),
-            &[BoundExpr::cdiv_sym("B", 128), expected_ev_dim1]
-        );
-        drop(ev_ty);
-
-        // Stage B: WarpSpecialize + verify + round-trip.
         let mut ws = WarpSpecialize::new(WarpSpecConfig::default());
+        let mut analyses = AnalysisManager::default();
         let res = ws
-            .run(stage_a_rt.get_operation(), &mut ctx, &mut analyses)
-            .unwrap();
+            .run(graph.get_operation(), ctx, &mut analyses)
+            .expect_ok(ctx);
         assert_eq!(res.ir_changed, IRStatus::Changed);
+        verify_mkt_graph(ctx, graph).expect_ok(ctx);
 
-        let stage_b_rt = roundtrip_and_verify(&mut ctx, stage_a_rt);
-        let tasks_b: Vec<TaskFamilyOp> = stage_b_rt
-            .get_entry_block(&ctx)
-            .deref(&ctx)
-            .iter(&ctx)
-            .filter_map(|op| Operation::get_op::<TaskFamilyOp>(op, &ctx))
+        let printed = graph.get_operation().disp(ctx).to_string();
+        let reparsed = parse_mkt_graph(ctx, &printed);
+        verify_mkt_graph(ctx, reparsed).expect_ok(ctx);
+
+        let tasks: Vec<TaskFamilyOp> = reparsed
+            .get_entry_block(ctx)
+            .deref(ctx)
+            .iter(ctx)
+            .filter_map(|op| Operation::get_op::<TaskFamilyOp>(op, ctx))
             .collect();
-        assert_eq!(tasks_b.len(), 2);
-        assert!(tasks_b.iter().all(|&t| is_task_warp_specialized(&ctx, t)));
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().all(|&t| is_task_warp_specialized(ctx, t)));
 
-        // Idempotency: a second run of WarpSpecialize returns Unchanged.
         let res2 = ws
-            .run(stage_b_rt.get_operation(), &mut ctx, &mut analyses)
-            .unwrap();
+            .run(reparsed.get_operation(), ctx, &mut analyses)
+            .expect_ok(ctx);
         assert_eq!(res2.ir_changed, IRStatus::Unchanged);
     }
 
     #[test]
     fn warp_spec_rejects_zero_config_parameter() {
-        let mut ctx = Context::new();
-        let mkg = build_hero1_mkg(&mut ctx);
-        let mut pipeline = Passes::default();
-        pipeline.add_pass(LowerMkgToMkf::default());
-        pipeline.add_pass(FuseKernels);
-        pipeline.add_pass(ScheduleKernels::default());
-        let mut analyses = AnalysisManager::default();
-        pipeline
-            .run(mkg.get_operation(), &mut ctx, &mut analyses)
-            .unwrap();
-
-        let stage_a = lower_mks_to_mkt(&mut ctx, mkg).unwrap();
+        let ctx = &mut Context::new();
+        let graph = parse_mkt_graph(ctx, TWO_LAYER);
         let bad_cfg = WarpSpecConfig {
             input_channel_depth: 0,
             ..WarpSpecConfig::default()
         };
-        let err = warp_specialize_graph(&mut ctx, stage_a, &bad_cfg).unwrap_err();
+        let err = warp_specialize_graph(ctx, graph, &bad_cfg).unwrap_err();
         assert!(err.to_string().contains("must be > 0"), "{err}");
     }
 
@@ -912,17 +773,8 @@ mod tests {
     #[test]
     fn warp_spec_rejects_loop_that_drops_the_product() {
         let ctx = &mut Context::new();
-        let text = include_str!("../verify/testdata/two_layer.mkt")
-            .replace("mkt.yield (next)", "mkt.yield (acc)");
-        let op = {
-            let mut stream = state_stream_from_iterator(
-                text.chars(),
-                pliron::parsable::State::new(ctx, pliron::location::Source::InMemory),
-            );
-            let parsed = Operation::top_level_parser().parse_stream(&mut stream);
-            parsed.into_result().expect("fixture parses").0
-        };
-        let graph = Operation::get_op::<MktGraphOp>(op, ctx).expect("mkt.graph");
+        let text = TWO_LAYER.replace("mkt.yield (next)", "mkt.yield (acc)");
+        let graph = parse_mkt_graph(ctx, &text);
         verify_mkt_graph(ctx, graph).expect("safe, just not a matmul");
 
         let err = warp_specialize_graph(ctx, graph, &WarpSpecConfig::default()).unwrap_err();

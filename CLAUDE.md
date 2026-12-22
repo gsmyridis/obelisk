@@ -75,7 +75,7 @@ Prior art we combine:
 7. **Hardware-faithful, not hardware-locked:** every `mkt` op is defined by its semantics and
    has a documented lowering to TMA, mbarrier and WGMMA/tcgen05. Instruction names and PTX
    quirks appear only in `mkgen`.
-8. **Measurable:** each hero workload has a baseline (cuBLAS or separate kernels). Tile size,
+8. **Measurable:** each benchmarked workload has a baseline (cuBLAS or separate kernels). Tile size,
    pipeline depth and warp counts stay visible as tunable parameters, not constants baked into
    passes.
 
@@ -145,18 +145,6 @@ boundaries) from **target-neutral IR and verifiers** (shared across all GPUs eve
   count and register budget. Roles talk **only** through bounded FIFO ring buffers
   (`!mkt.channel`) of paged SMEM slots (`!mkt.page`).
 - **Shape rule:** HBM tensors may be dynamic/symbolic. SMEM and register tiles are always static.
-
-## Hero workloads (in order)
-
-1. **MatMul → ReLU → MatMul** (2-layer MLP), _current_: tiling, epilogue fusion, SMEM
-   pipelining, cross-SM events (including per-stream-step L2-hot pipelining).
-2. **RMSNorm → MatMul**: mixed fusion (memory-bound reduction + compute-bound GEMM), using an
-   explicit `mkg` commutation rewrite for single-pass shared-stream fusion.
-3. **2-expert MoE**: dynamic routing, data-dependent shapes (quarantined in an isolated dynamic
-   region outside `mkf.kernel`).
-
-Don't generalise past what the current hero workload needs unless a later one clearly requires
-it.
 
 ## Tests
 

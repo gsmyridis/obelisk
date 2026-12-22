@@ -706,53 +706,35 @@ mod tests {
         (kernel, x)
     }
 
-    /// Builds Hero 1 (`MatMul1 + ReLU -> MatMul2`) as two `mkf.kernel` ops
-    /// inside an `mkg.graph`, prints it, parses it back, and verifies the full IR.
+    /// Builds a fused `mkf.kernel` (`contract -> cast -> relu`) inside an
+    /// `mkg.graph`, prints it, parses it back, and verifies the full IR.
     #[test]
-    fn hero1_graph_with_kernels_roundtrips_and_verifies() {
+    fn kernel_in_graph_roundtrips_and_verifies() {
         let ctx = &mut Context::new();
         let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
 
-        let graph = GraphOp::new(ctx, ident!("mlp"), vec![x_ty, w_ty, w_ty]).expect_ok(ctx);
+        let graph = GraphOp::new(ctx, ident!("mm_relu"), vec![x_ty, w_ty]).expect_ok(ctx);
         let gbody = graph.get_entry_block(ctx);
-        let [x, w1, w2] = [0, 1, 2].map(|i| gbody.deref(ctx).get_argument(i));
+        let [x, w] = [0, 1].map(|i| gbody.deref(ctx).get_argument(i));
 
-        let matmul_in = || AccessesAttr::new(vec![am(vec![ae(0), ae(2)]), am(vec![ae(2), ae(1)])]);
-        let matmul_out = || AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
+        let matmul_in = AccessesAttr::new(vec![am(vec![ae(0), ae(2)]), am(vec![ae(2), ae(1)])]);
+        let matmul_out = AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
 
-        // Kernel 1: MatMul1 + ReLU
-        let k1 =
-            KernelOp::new(ctx, vec![x, w1], vec![x_ty], matmul_in(), matmul_out()).expect_ok(ctx);
-        k1.get_operation().insert_at_back(gbody, ctx);
-        let b1 = k1.get_body_block(ctx);
-        let [a1, w1_f] = [0, 1].map(|i| b1.deref(ctx).get_argument(i));
-        let acc1 =
-            ContractOp::new(ctx, a1, w1_f, AxisSet::singleton(ax(2)), DType::F32).expect_ok(ctx);
-        acc1.get_operation().insert_at_back(b1, ctx);
-        let f16_1 = CastOp::new(ctx, acc1.get_result_res(ctx), DType::F16).expect_ok(ctx);
-        f16_1.get_operation().insert_at_back(b1, ctx);
-        let rel1 = ReluOp::new(ctx, f16_1.get_result_res(ctx)).expect_ok(ctx);
-        rel1.get_operation().insert_at_back(b1, ctx);
-        k1.set_yield(ctx, vec![rel1.get_result_res(ctx)])
+        let k = KernelOp::new(ctx, vec![x, w], vec![x_ty], matmul_in, matmul_out).expect_ok(ctx);
+        k.get_operation().insert_at_back(gbody, ctx);
+        let body = k.get_body_block(ctx);
+        let [a, b] = [0, 1].map(|i| body.deref(ctx).get_argument(i));
+        let acc = ContractOp::new(ctx, a, b, AxisSet::singleton(ax(2)), DType::F32).expect_ok(ctx);
+        acc.get_operation().insert_at_back(body, ctx);
+        let narrowed = CastOp::new(ctx, acc.get_result_res(ctx), DType::F16).expect_ok(ctx);
+        narrowed.get_operation().insert_at_back(body, ctx);
+        let rel = ReluOp::new(ctx, narrowed.get_result_res(ctx)).expect_ok(ctx);
+        rel.get_operation().insert_at_back(body, ctx);
+        k.set_yield(ctx, vec![rel.get_result_res(ctx)])
             .expect_ok(ctx);
 
-        // Kernel 2: MatMul2
-        let r_val = k1.get_operation().deref(ctx).get_result(0);
-        let k2 = KernelOp::new(ctx, vec![r_val, w2], vec![x_ty], matmul_in(), matmul_out())
-            .expect_ok(ctx);
-        k2.get_operation().insert_at_back(gbody, ctx);
-        let b2 = k2.get_body_block(ctx);
-        let [a2, w2_f] = [0, 1].map(|i| b2.deref(ctx).get_argument(i));
-        let acc2 =
-            ContractOp::new(ctx, a2, w2_f, AxisSet::singleton(ax(2)), DType::F32).expect_ok(ctx);
-        acc2.get_operation().insert_at_back(b2, ctx);
-        let f16_2 = CastOp::new(ctx, acc2.get_result_res(ctx), DType::F16).expect_ok(ctx);
-        f16_2.get_operation().insert_at_back(b2, ctx);
-        k2.set_yield(ctx, vec![f16_2.get_result_res(ctx)])
-            .expect_ok(ctx);
-
-        let y_val = k2.get_operation().deref(ctx).get_result(0);
+        let y_val = k.get_operation().deref(ctx).get_result(0);
         graph.set_output(ctx, vec![y_val]).expect_ok(ctx);
         graph.get_operation().deref(ctx).verify(ctx).expect_ok(ctx);
 
@@ -763,13 +745,11 @@ mod tests {
 
         let parsed_graph = Operation::get_op::<GraphOp>(parsed, ctx).expect("mkg.graph");
         let gops: Vec<_> = parsed_graph.get_entry_block(ctx).iter(ctx).collect();
-        assert_eq!(gops.len(), 3);
-        let pk1 = Operation::get_op::<KernelOp>(gops[0], ctx).expect("first mkf.kernel");
-        let pk2 = Operation::get_op::<KernelOp>(gops[1], ctx).expect("second mkf.kernel");
-        assert_eq!(pk1.get_body_block(ctx).iter(ctx).count(), 4);
-        assert_eq!(pk2.get_body_block(ctx).iter(ctx).count(), 3);
+        assert_eq!(gops.len(), 2);
+        let pk = Operation::get_op::<KernelOp>(gops[0], ctx).expect("mkf.kernel");
+        assert_eq!(pk.get_body_block(ctx).iter(ctx).count(), 4);
         assert_eq!(
-            pk1.axis_dims(ctx),
+            pk.axis_dims(ctx),
             Some(vec![Dim::sym("B"), Dim::Static(4096), Dim::Static(4096)])
         );
     }

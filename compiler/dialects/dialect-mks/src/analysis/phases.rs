@@ -596,8 +596,8 @@ mod tests {
     use crate::attributes::AxisTile;
 
     // Test-only elementwise ops exercising 0-ary prologue constants and binary
-    // broadcast joins (multi-pass / outer-invariant reduction) before Hero 2
-    // adds `mkf.const` and `mkf.mul` to `dialect-mkf`.
+    // broadcast joins (multi-pass / outer-invariant reduction) before `mkf.const`
+    // and `mkf.mul` are added to `dialect-mkf`.
     #[pliron_op(
         name = "test_phases.const",
         format = "` : ` type($0)",
@@ -732,10 +732,10 @@ mod tests {
         )
     }
 
-    /// Hero 1 `MatMul + ReLU`: single pass over `d2`, `contract` in Pass 0
+    /// Single-pass `MatMul + ReLU`: single pass over `d2`, `contract` in Pass 0
     /// demanding `{0, 1}`, `cast` + `relu` in epilogue, `input_pass_counts = [1, 1]`.
     #[test]
-    fn hero1_matmul_relu_single_pass() {
+    fn single_pass_contraction_with_epilogue() {
         let ctx = &mut Context::new();
         let (kernel, acc, cast, relu) = build_matmul_relu(ctx);
         let sched = ScheduleAttr::new(

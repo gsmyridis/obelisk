@@ -9,7 +9,7 @@ downstream dialects (`mkf`, `mks`).
 
 Shared terms ("Dimension" vs. "Axis", "Kernel", "Virtual tensor", etc.) are defined in
 [`CONTEXT.md`](../../../../CONTEXT.md). Graph-level algebraic rewrites (such as commuting
-reduction-invariant scales past linear ops for Hero 2) are specified in
+reduction-invariant scales past linear ops) are specified in
 [`AlgebraicRewrites.md`](AlgebraicRewrites.md). Downstream lowering into iteration-space kernels
 lives in [`dialect-mkf/docs/Design.md`](../../dialect-mkf/docs/Design.md).
 
@@ -293,13 +293,12 @@ body. Its operand/result type constraints (`TensorType`) plus its interface list
 invariant (1 tensor operand, 1 tensor result, identical type, single device). Any shape (including
 rank-0 and symbolic) and any dtype are accepted.
 
-### 4.4 Planned Op Surface (Hero 2 & Hero 3 Roadmap)
+### 4.4 Planned Op Surface
 
-`mkg` grows strictly on demand with the hero benchmarks defined in
-[`CONTEXT.md`](../../../../CONTEXT.md):
+`mkg` grows strictly on demand:
 
-- **Hero 1 (implemented):** `mkg.graph`, `mkg.output`, `mkg.matmul`, `mkg.relu`.
-- **Hero 2 (next — `RMSNorm → Linear → SwiGLU → Linear`):**
+- **Implemented:** `mkg.graph`, `mkg.output`, `mkg.matmul`, `mkg.relu`.
+- **Planned (normalization & elementwise workloads, e.g. `RMSNorm → Linear → SwiGLU → Linear`):**
   - Elementwise ops: `mkg.add`, `mkg.mul`, `mkg.silu` (or decomposed `sigmoid` + `mul`),
     `mkg.rsqrt`, `mkg.cast`, `mkg.const`.
   - Reduction op: `mkg.reduce` (attributes for reduced dimensions, combiner such as `sum`/`max`,
@@ -307,7 +306,7 @@ rank-0 and symbolic) and any dtype are accepted.
   - Graph-level algebraic rewrite pass: Rule `AR1` in [`AlgebraicRewrites.md`](AlgebraicRewrites.md)
     (commuting reduction-invariant `inv_rms` scaling past `mkg.matmul` so RMSNorm + MatMul can fuse
     into a single-pass kernel in `mkf` without an HBM round-trip or redundant second pass).
-- **Hero 3 (future — MoE Decode):**
+- **Future (dynamic routing / MoE):**
   - Quarantined dynamic routing / gather-scatter region ops whose boundary preserves static shapes
     outside the dynamic expert-dispatch region.
 
@@ -315,7 +314,7 @@ rank-0 and symbolic) and any dtype are accepted.
 
 ## 5. Concrete IR Examples
 
-### 5.1 Hero 1: Two-Layer MLP (`relu(x @ w1) @ w2`)
+### 5.1 Two-Layer MLP (`relu(x @ w1) @ w2`)
 
 This is the exact canonical IR produced and round-trip tested in
 [`tests/format.rs`](../tests/format.rs):
@@ -357,7 +356,7 @@ mkg.graph @batched_proj: builtin.function <(mkg.tensor <[B, 1, 128, K], bf16, gp
 
 Because `mkg` represents pure whole-tensor math before fusion or tiling, algebraic transformations
 that depend on mathematical properties (such as bilinearity of `matmul`) live cleanly as explicit
-`mkg → mkg` passes—see [`AlgebraicRewrites.md`](AlgebraicRewrites.md) for the full Hero 2
+`mkg → mkg` passes—see [`AlgebraicRewrites.md`](AlgebraicRewrites.md) for the full
 `RMSNorm → MatMul` commutation example (`((x * inv_rms) * gamma) @ W  ==>  ((x * gamma) @ W) * inv_rms`).
 
 ---

@@ -7,7 +7,7 @@ Shared terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md). Downstream s
 lives in [`dialect-mkf/docs/FusionRules.md`](../../dialect-mkf/docs/FusionRules.md), and Task phase
 derivation lives in [`dialect-mks/docs/PhaseDerivation.md`](../../dialect-mks/docs/PhaseDerivation.md).
 
-Status: design spec for Hero 2 (`RMSNorm → MatMul`).
+Status: design spec.
 
 ---
 
@@ -85,7 +85,7 @@ dimension corresponding to $K$ dropped or matched to the output shape of $L$).
    eligible linear ops), so hoisting actually eliminates `mul(a, s)` rather than keeping it alive.
 4. **Explicitly enabled:** controlled by a pass flag in the `mkg` rewrite pipeline (Criterion 2).
 
-### Concrete `mkg` IR example: Hero 2 (`RMSNorm → MatMul`)
+### Concrete `mkg` IR example: `RMSNorm → MatMul`
 
 **Before AR1** (uncommuted; lowers to 2 passes over `K`):
 
@@ -131,12 +131,12 @@ contraction/reduction) rather than op names, the exact same rule covers multiple
 
 | Pattern                                                         | Invariant scale `s`                  | Linear op `L`          | Effect                                                               |
 | --------------------------------------------------------------- | ------------------------------------ | ---------------------- | -------------------------------------------------------------------- |
-| **`RMSNorm → MatMul`** (Hero 2)                                 | `inv_rms[B, 1]`                      | `matmul(_, W)`         | Collapses 2 passes → 1 pass; eliminates `X_norm` HBM traffic         |
+| **`RMSNorm → MatMul`**                                          | `inv_rms[B, 1]`                      | `matmul(_, W)`         | Collapses 2 passes → 1 pass; eliminates `X_norm` HBM traffic         |
 | **Per-row / per-column quantized `MatMul`** (FP8 / INT8 / INT4) | `scale_x[B, 1]`, `scale_w[1, N]`     | `matmul(X_q, W_q)`     | Tensor Cores run raw quantized MMA; scales hoist into epilogue       |
 | **Attention `Softmax → P @ V`**                                 | `1 / sum_k(exp(S))` (`[B, H, Q, 1]`) | `matmul(P, V)`         | Hoists Softmax denominator past `P @ V` (one half of FlashAttention) |
 | **Scaled `reduce<add>` / `Conv`**                               | Any `s` invariant along reduced dim  | `reduce<add>` / `conv` | Moves broadcast multiply out of the inner reduction loop             |
 
-### Natural future extensions (not needed before Hero 2, noted for completeness)
+### Natural future extensions (noted for completeness)
 
 - **Positively homogeneous ops (`s > 0`):** when `s` is provably positive (e.g. `rsqrt(...)` or
   `exp(...)`), `s` also commutes past `relu` (`relu(s * x) = s * relu(x)`) and `reduce<max>`.

@@ -83,7 +83,7 @@ fn check_task(t: &TaskSpec) -> Result<(), MkgenError> {
     if !matches!(in_dtype, DType::F16 | DType::BF16) {
         return Err(MkgenError::Unsupported {
             detail: format!(
-                "task `@{task_name}` input dtype `{in_dtype}` unsupported; Hopper WGMMA Hero 1 expects f16 or bf16"
+                "task `@{task_name}` input dtype `{in_dtype}` unsupported; Hopper WGMMA expects f16 or bf16"
             ),
         });
     }

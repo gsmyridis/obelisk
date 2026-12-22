@@ -345,13 +345,13 @@ fn lower_kernel_to_task_family(
         PhaseBody::Stream(plan) => {
             if !plan.prologue.is_empty() || plan.passes.len() != 1 {
                 return input_err_noloc!(LowerMksErr::UnsupportedStructure {
-                    detail: "only single-pass stream plans without prologue are supported in Hero 1",
+                    detail: "only single-pass stream plans without prologue are supported",
                 });
             }
             let pass = &plan.passes[0];
             let Some(pass_ops) = pass.body.as_flat() else {
                 return input_err_noloc!(LowerMksErr::UnsupportedStructure {
-                    detail: "nested stream axes are not supported in Hero 1",
+                    detail: "nested stream axes are not supported",
                 });
             };
             let Some(epilogue_ops) = plan.epilogue.as_flat() else {
@@ -389,7 +389,7 @@ fn lower_kernel_to_task_family(
                 .position(|&a| a == c_lhs)
                 .ok_or_else(|| {
                     pliron::input_error_noloc!(LowerMksErr::UnsupportedStructure {
-                        detail: "contract lhs must be a direct streamed kernel input in Hero 1",
+                        detail: "contract lhs must be a direct streamed kernel input",
                     })
                 })?;
             let rhs_in_idx = k_body_args
@@ -397,7 +397,7 @@ fn lower_kernel_to_task_family(
                 .position(|&a| a == c_rhs)
                 .ok_or_else(|| {
                     pliron::input_error_noloc!(LowerMksErr::UnsupportedStructure {
-                        detail: "contract rhs must be a direct streamed kernel input in Hero 1",
+                        detail: "contract rhs must be a direct streamed kernel input",
                     })
                 })?;
 
@@ -405,7 +405,7 @@ fn lower_kernel_to_task_family(
             let rhs_shape = access_tile_shape(&in_accesses[rhs_in_idx], &schedule)?;
             if lhs_shape.len() != 2 || rhs_shape.len() != 2 {
                 return input_err_noloc!(LowerMksErr::UnsupportedStructure {
-                    detail: "Hero 1 lowering expects 2D contraction tiles",
+                    detail: "lowering expects 2D contraction tiles",
                 });
             }
             // `mkt.mma` multiplies [M, K] by [K, N]; a transposed operand would have
@@ -714,10 +714,89 @@ mod tests {
     use dialect_mkf::passes::{LowerOptions, fuse_graph, lower_graph};
     use dialect_mkg::ops::{GraphOp, MatmulOp};
     use dialect_mks::{ScheduleConfig, passes::schedule_graph};
-    use pliron::{context::Context, ident, op::Op, result::ExpectOk};
+    use pliron::{
+        context::Context, ident, op::Op, parsable::parse_from_str, printable::Printable,
+        result::ExpectOk,
+    };
     use rstest::rstest;
 
     use super::*;
+    use crate::verify::{is_task_warp_specialized, verify_mkt_graph};
+
+    /// Verifies Stage-A lowering (`lower_mks_to_mkt`) under both `stream_step`
+    /// and `task` wait modes: intermediate HBM allocation, cross-SM Event
+    /// bounds/triggers, unspecialized Task families, and print/parse/verify
+    /// round-trip.
+    #[rstest]
+    #[case::stream_step(true, vec![DimTrigger::Uniform(1), DimTrigger::Uniform(1)], BoundExpr::Static(32))]
+    #[case::task_wait(false, vec![DimTrigger::Uniform(1), DimTrigger::Uniform(32)], BoundExpr::Static(1))]
+    fn lower_mks_to_mkt_emits_and_roundtrips_stage_a(
+        #[case] enable_stream_step_wait: bool,
+        #[case] expected_triggers: Vec<DimTrigger>,
+        #[case] expected_ev_dim1: BoundExpr,
+    ) {
+        let ctx = &mut Context::new();
+        let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
+        let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
+        let g = GraphOp::new(ctx, ident!("two_mm"), vec![x_ty, w_ty, w_ty]).expect_ok(ctx);
+        let entry = g.get_entry_block(ctx);
+        let [x, w1, w2] = [0, 1, 2].map(|i| entry.deref(ctx).get_argument(i));
+
+        let mm1 = MatmulOp::new(ctx, x, w1, DType::F16).expect_ok(ctx);
+        mm1.get_operation().insert_at_back(entry, ctx);
+        let mm2 = MatmulOp::new(ctx, mm1.get_result_res(ctx), w2, DType::F16).expect_ok(ctx);
+        mm2.get_operation().insert_at_back(entry, ctx);
+        g.set_output(ctx, vec![mm2.get_result_res(ctx)])
+            .expect_ok(ctx);
+
+        lower_graph(ctx, g, &LowerOptions::default()).expect_ok(ctx);
+        let cfg = ScheduleConfig {
+            enable_stream_step_wait,
+            ..ScheduleConfig::default()
+        };
+        schedule_graph(ctx, g, &cfg).expect_ok(ctx);
+
+        let stage_a = lower_mks_to_mkt(ctx, g).expect_ok(ctx);
+        verify_mkt_graph(ctx, stage_a).expect_ok(ctx);
+
+        let printed = stage_a.get_operation().disp(ctx).to_string();
+        let parsed_op = parse_from_str(Operation::top_level_parser(), ctx, &printed).expect_ok(ctx);
+        let parsed = Operation::get_op::<MktGraphOp>(parsed_op, ctx).expect("mkt.graph");
+        verify_mkt_graph(ctx, parsed).expect_ok(ctx);
+
+        let entry_a = parsed.get_entry_block(ctx);
+        let allocs: Vec<AllocaOp> = entry_a
+            .deref(ctx)
+            .iter(ctx)
+            .filter_map(|op| Operation::get_op::<AllocaOp>(op, ctx))
+            .collect();
+        let events: Vec<EventFamilyOp> = entry_a
+            .deref(ctx)
+            .iter(ctx)
+            .filter_map(|op| Operation::get_op::<EventFamilyOp>(op, ctx))
+            .collect();
+        let tasks: Vec<TaskFamilyOp> = entry_a
+            .deref(ctx)
+            .iter(ctx)
+            .filter_map(|op| Operation::get_op::<TaskFamilyOp>(op, ctx))
+            .collect();
+        assert_eq!(allocs.len(), 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().all(|&t| !is_task_warp_specialized(ctx, t)));
+
+        let triggers = events[0]
+            .get_attr_triggers(ctx)
+            .unwrap()
+            .triggers()
+            .to_vec();
+        assert_eq!(triggers, expected_triggers);
+        let ev_ty = EventType::of_value(ctx, events[0].get_result_event(ctx)).unwrap();
+        assert_eq!(
+            ev_ty.bounds(),
+            &[BoundExpr::cdiv_sym("B", 128), expected_ev_dim1]
+        );
+    }
 
     /// Catches silently dropping a non-trivial `cluster` clause during Stage-A
     /// lowering before multi-CTA cluster lowering is implemented in `mkt`.

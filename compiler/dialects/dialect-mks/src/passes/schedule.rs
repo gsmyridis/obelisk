@@ -91,11 +91,10 @@ pub struct ScheduleConfig {
 }
 
 impl Default for ScheduleConfig {
-    /// Hero 1 default (`128 × 128 × 64`, single-SM `1 × 1` cluster,
-    /// `stream_step` enabled): gives `MatMul1 BN = 128 → MatMul2 BK = 64`
+    /// Default schedule (`128 × 128 × 64`, single-SM `1 × 1` cluster,
+    /// `stream_step` enabled): gives producer `BN = 128 → consumer BK = 64`
     /// single-producer Event alignment (`trigger_count = 1`) for every
-    /// symbolic `B` while keeping both kernels on uniform `128 × 64` (`16 KB`
-    /// f16) SMEM tiles.
+    /// symbolic `B` while keeping uniform `128 × 64` (`16 KB` f16) SMEM tiles.
     fn default() -> Self {
         Self {
             tile_batch: 1,
@@ -449,15 +448,13 @@ fn should_use_stream_step_wait(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use common::{DType, test::parse_type};
     use dialect_mkf::{
         access::{AccessEntry, AccessMap},
         attributes::AccessesAttr,
         axis::AxisId,
         ops::{elementwise::relu::ReluOp, kernel::KernelOp},
-        passes::{FuseKernels, LowerMkgToMkf, LowerOptions, lower_graph},
+        passes::{LowerMkgToMkf, LowerOptions, lower_graph},
     };
     use dialect_mkg::ops::{GraphOp, MatmulOp as MkgMatmulOp, OutputOp, ReluOp as MkgReluOp};
     use pliron::{
@@ -474,10 +471,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        analysis::{
-            events::{DimTriggerFactor, EventSpan},
-            phases::{PhaseBody, derive_phases},
-        },
+        analysis::events::{DimTriggerFactor, EventSpan},
         attributes::{AxisTile, KernelScheduleExt, ScheduleAttr, WaitGranularity},
         verify::verify_scheduled_graph,
     };
@@ -494,35 +488,30 @@ mod tests {
         AccessMap::new(entries).unwrap()
     }
 
-    /// Hero 1 end-to-end (`MatMul -> ReLU -> MatMul` over symbolic `B`):
-    /// runs `LowerMkgToMkf -> FuseKernels -> ScheduleKernels`, verifies the
-    /// attached schedules, derived Task phases, and cross-SM Event plan
-    /// (`trigger_count = 1` with `stream_step`, `32` with `task`), round-trips
-    /// `print -> parse -> verify`, and checks pass idempotency.
+    /// Schedules two chained contractions (`MatMul1 -> MatMul2` over symbolic `B`)
+    /// through `ScheduleKernels`, verifies the attached schedules and cross-SM
+    /// Event plan (`trigger_count = 1` with `stream_step`, `32` with `task`),
+    /// round-trips `print -> parse -> verify`, and checks pass idempotency.
     #[test]
-    fn hero1_end_to_end_mkg_to_mks_stream_step_and_task_wait() {
+    fn schedule_kernels_stream_step_task_wait_and_idempotency() {
         let ctx = &mut Context::new();
         let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
 
-        let graph = GraphOp::new(ctx, ident!("mlp"), vec![x_ty, w_ty, w_ty]).expect_ok(ctx);
+        let graph = GraphOp::new(ctx, ident!("two_mm"), vec![x_ty, w_ty, w_ty]).expect_ok(ctx);
         let entry = graph.get_entry_block(ctx);
         let [x, w1, w2] = [0, 1, 2].map(|i| entry.deref(ctx).get_argument(i));
 
         let mm1 = MkgMatmulOp::new(ctx, x, w1, DType::F16).expect_ok(ctx);
         mm1.get_operation().insert_at_back(entry, ctx);
-        let relu = MkgReluOp::new(ctx, mm1.get_result_res(ctx)).expect_ok(ctx);
-        relu.get_operation().insert_at_back(entry, ctx);
-        let mm2 = MkgMatmulOp::new(ctx, relu.get_result_res(ctx), w2, DType::F16).expect_ok(ctx);
+        let mm2 = MkgMatmulOp::new(ctx, mm1.get_result_res(ctx), w2, DType::F16).expect_ok(ctx);
         mm2.get_operation().insert_at_back(entry, ctx);
         graph
             .set_output(ctx, vec![mm2.get_result_res(ctx)])
             .expect_ok(ctx);
 
-        // Full pipeline: mkg -> mkf -> fused mkf -> scheduled mks.
         let mut pipeline = Passes::default();
         pipeline.add_pass(LowerMkgToMkf::default());
-        pipeline.add_pass(FuseKernels);
         pipeline.add_pass(ScheduleKernels::default());
 
         let mut analyses = AnalysisManager::default();
@@ -538,13 +527,13 @@ mod tests {
         parsed.deref(ctx).verify(ctx).expect_ok(ctx);
         let pgraph = Operation::get_op::<GraphOp>(parsed, ctx).expect("parsed mkg.graph");
 
-        // Verify schedules, phases, and Event plan on the parsed graph.
+        // Verify schedules and Event plan on the parsed graph.
         let plan = verify_scheduled_graph(ctx, pgraph).expect_ok(ctx);
         let ops: Vec<_> = pgraph.get_entry_block(ctx).iter(ctx).collect();
-        assert_eq!(ops.len(), 3); // MatMul1+ReLU, MatMul2, mkg.output
+        assert_eq!(ops.len(), 3); // MatMul1, MatMul2, mkg.output
         assert!(Operation::is_op::<OutputOp>(ops[2], ctx));
 
-        let k1 = Operation::get_op::<KernelOp>(ops[0], ctx).expect("MatMul1+ReLU");
+        let k1 = Operation::get_op::<KernelOp>(ops[0], ctx).expect("MatMul1");
         let k2 = Operation::get_op::<KernelOp>(ops[1], ctx).expect("MatMul2");
 
         let expected_k1 = ScheduleAttr::new(
@@ -557,17 +546,7 @@ mod tests {
         assert_eq!(k1.schedule(ctx).as_deref(), Some(&expected_k1));
         assert_eq!(k2.schedule(ctx).as_deref(), Some(&expected_k2));
 
-        // Derived phases: MatMul1+ReLU has contract in stream pass 0, cast+relu in epilogue.
-        let k1_phases = derive_phases(ctx, k1, &expected_k1);
-        let PhaseBody::Stream(k1_stream) = &k1_phases.root else {
-            panic!("expected streamed MatMul1+ReLU");
-        };
-        assert_eq!(k1_stream.axis, ax(2));
-        assert_eq!(k1_stream.passes.len(), 1);
-        assert_eq!(k1_stream.passes[0].demanded_inputs, BTreeSet::from([0, 1]));
-        assert!(matches!(&k1_stream.epilogue, PhaseBody::Flat(ops) if ops.len() == 2));
-
-        // Cross-SM Event plan: single gated edge MatMul1+ReLU -> MatMul2 (in 0)
+        // Cross-SM Event plan: single gated edge MatMul1 -> MatMul2 (in 0)
         // with `trigger_count = 1` for every symbolic B.
         assert_eq!(plan.edges.len(), 1);
         let edge = &plan.edges[0];
@@ -722,20 +701,18 @@ mod tests {
     /// Catches broken `cluster` attachment, round-trip, or Event alignment for
     /// a Blackwell-style 2-CTA cooperative schedule (`256×256×64`, `cluster_m = 2`).
     #[test]
-    fn hero1_two_cta_cluster_schedule_preserves_symbolic_unit_events() {
+    fn two_cta_cluster_schedule_preserves_symbolic_unit_events() {
         let ctx = &mut Context::new();
         let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
 
-        let graph = GraphOp::new(ctx, ident!("mlp_2cta"), vec![x_ty, w_ty, w_ty]).expect_ok(ctx);
+        let graph = GraphOp::new(ctx, ident!("two_mm_2cta"), vec![x_ty, w_ty, w_ty]).expect_ok(ctx);
         let entry = graph.get_entry_block(ctx);
         let [x, w1, w2] = [0, 1, 2].map(|i| entry.deref(ctx).get_argument(i));
 
         let mm1 = MkgMatmulOp::new(ctx, x, w1, DType::F16).expect_ok(ctx);
         mm1.get_operation().insert_at_back(entry, ctx);
-        let relu = MkgReluOp::new(ctx, mm1.get_result_res(ctx)).expect_ok(ctx);
-        relu.get_operation().insert_at_back(entry, ctx);
-        let mm2 = MkgMatmulOp::new(ctx, relu.get_result_res(ctx), w2, DType::F16).expect_ok(ctx);
+        let mm2 = MkgMatmulOp::new(ctx, mm1.get_result_res(ctx), w2, DType::F16).expect_ok(ctx);
         mm2.get_operation().insert_at_back(entry, ctx);
         graph
             .set_output(ctx, vec![mm2.get_result_res(ctx)])
@@ -753,7 +730,6 @@ mod tests {
 
         let mut pipeline = Passes::default();
         pipeline.add_pass(LowerMkgToMkf::default());
-        pipeline.add_pass(FuseKernels);
         pipeline.add_pass(ScheduleKernels::new(blackwell_cfg));
 
         let mut analyses = AnalysisManager::default();
@@ -769,7 +745,7 @@ mod tests {
 
         let plan = verify_scheduled_graph(ctx, pgraph).expect_ok(ctx);
         let ops: Vec<_> = pgraph.get_entry_block(ctx).iter(ctx).collect();
-        let k1 = Operation::get_op::<KernelOp>(ops[0], ctx).expect("MatMul1+ReLU");
+        let k1 = Operation::get_op::<KernelOp>(ops[0], ctx).expect("MatMul1");
         let k2 = Operation::get_op::<KernelOp>(ops[1], ctx).expect("MatMul2");
 
         let expected_k1 = ScheduleAttr::new(

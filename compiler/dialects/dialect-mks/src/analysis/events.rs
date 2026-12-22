@@ -490,7 +490,7 @@ mod tests {
     }
 
     /// §5 Row 2: `T_p = m * T_c` (`m >= 1`) yields exact `Uniform(1)` even on a
-    /// symbolic extent (Hero 1 `MatMul1 BN=128 -> MatMul2 BK=64` over `B`).
+    /// symbolic extent (e.g. `BN=128 -> BK=64` over symbolic `B`).
     #[test]
     fn align_dim_exact_multiple_on_symbolic_and_static() {
         let (span, trig) = align_dim(0, 0, &Dim::sym("B"), tiled(0, 128), tiled(0, 64)).unwrap();

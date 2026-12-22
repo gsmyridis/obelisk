@@ -7,9 +7,9 @@ how that policy stays cleanly separated from `dialect-mks`'s target-neutral IR a
 Shared terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md). The `mks` IR specification,
 phase derivation, box-footprint / event math, and verifier rules live in [`Design.md`](Design.md).
 
-Status: design note. For Hero 1 (`MatMul → ReLU → MatMul`), `dialect-mks` exposes a tunable
-`ScheduleConfig` (Criterion 8); the `TargetSpec`-driven analytical filter and autotuner plug into
-the same config once `mkt` and `mkgen` execute on hardware.
+Status: design note. `dialect-mks` exposes a tunable `ScheduleConfig` (Criterion 8); the
+`TargetSpec`-driven analytical filter and autotuner plug into the same config once `mkt` and
+`mkgen` execute on hardware.
 
 ---
 
@@ -77,7 +77,7 @@ invariants:
 
 ## 3. Computing MatMul Tiles `(BM, BN, BK)`
 
-For a MatMul $C[M, N] = A[M, K] \cdot B[K, N]$ (e.g. Hero 1 with `f16` inputs, `f32` accumulators,
+For a MatMul $C[M, N] = A[M, K] \cdot B[K, N]$ (e.g. `f16` inputs, `f32` accumulators,
 `N = K = 4096`), valid Task tiles `(BM, BN, BK)` are governed by five constraints. Numeric
 examples below assume a Hopper H100-class warp-specialized runtime (`2` consumer warpgroups + `1`
 loader/storer warpgroup, `228 KB` SMEM carved into uniform `16 KB` pages).
@@ -158,7 +158,7 @@ small integer number of pages:
     `128 == 128`).
   - Along the connecting `4096` dimension (`MatMul1.d1 → MatMul2.d2`): `MatMul1.BN` must be an
     integer multiple of `MatMul2.BK` ($T_p = m \cdot T_c$, $m \ge 1$).
-  - **Key Hero 1 optimization:** setting `MatMul1` to `grid = [d0: 128, d1: 128], stream = [d2: 64]`
+  - **Key optimization:** setting `MatMul1` to `grid = [d0: 128, d1: 128], stream = [d2: 64]`
     and `MatMul2` to `grid = [d0: 128, d1: 128], stream = [d2: 64], wait = { in 0: stream_step }`
     gives $T_p = 128 = 2 \cdot 64 = 2 \cdot T_c$:
     - Still **`trigger_count = 1`** (each pair of `MatMul2` stream steps `2*tj`, `2*tj + 1` maps

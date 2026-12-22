@@ -373,26 +373,24 @@ mod tests {
     };
     use rstest::rstest;
 
-    /// Hero 1 (`MatMul1 -> ReLU -> MatMul2`): lowers via `LowerMkgToMkf`,
-    /// verifies, and round-trips through print -> parse -> verify.
+    /// Lowers a `MatMul -> ReLU` `mkg.graph` via `LowerMkgToMkf`, verifies,
+    /// and round-trips through print -> parse -> verify.
     #[test]
-    fn lowers_hero1_graph_and_roundtrips() {
+    fn lowers_matmul_relu_graph_and_roundtrips() {
         let ctx = &mut Context::new();
         let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
 
-        let graph = GraphOp::new(ctx, ident!("mlp"), vec![x_ty, w_ty, w_ty]).expect_ok(ctx);
+        let graph = GraphOp::new(ctx, ident!("mm_relu"), vec![x_ty, w_ty]).expect_ok(ctx);
         let entry = graph.get_entry_block(ctx);
-        let [x, w1, w2] = [0, 1, 2].map(|i| entry.deref(ctx).get_argument(i));
+        let [x, w] = [0, 1].map(|i| entry.deref(ctx).get_argument(i));
 
-        let mm1 = MkgMatmulOp::new(ctx, x, w1, DType::F16).expect_ok(ctx);
-        mm1.get_operation().insert_at_back(entry, ctx);
-        let relu = MkgReluOp::new(ctx, mm1.get_result_res(ctx)).expect_ok(ctx);
+        let mm = MkgMatmulOp::new(ctx, x, w, DType::F16).expect_ok(ctx);
+        mm.get_operation().insert_at_back(entry, ctx);
+        let relu = MkgReluOp::new(ctx, mm.get_result_res(ctx)).expect_ok(ctx);
         relu.get_operation().insert_at_back(entry, ctx);
-        let mm2 = MkgMatmulOp::new(ctx, relu.get_result_res(ctx), w2, DType::F16).expect_ok(ctx);
-        mm2.get_operation().insert_at_back(entry, ctx);
         graph
-            .set_output(ctx, vec![mm2.get_result_res(ctx)])
+            .set_output(ctx, vec![relu.get_result_res(ctx)])
             .expect_ok(ctx);
         graph.get_operation().deref(ctx).verify(ctx).expect_ok(ctx);
 
@@ -412,16 +410,14 @@ mod tests {
 
         let pgraph = Operation::get_op::<GraphOp>(parsed, ctx).expect("mkg.graph");
         let ops: Vec<_> = pgraph.get_entry_block(ctx).iter(ctx).collect();
-        assert_eq!(ops.len(), 4); // 3 kernels + mkg.output
-        let k0 = Operation::get_op::<KernelOp>(ops[0], ctx).expect("matmul1 kernel");
+        assert_eq!(ops.len(), 3); // 2 kernels + mkg.output
+        let k0 = Operation::get_op::<KernelOp>(ops[0], ctx).expect("matmul kernel");
         let k1 = Operation::get_op::<KernelOp>(ops[1], ctx).expect("relu kernel");
-        let k2 = Operation::get_op::<KernelOp>(ops[2], ctx).expect("matmul2 kernel");
-        assert!(Operation::is_op::<OutputOp>(ops[3], ctx));
+        assert!(Operation::is_op::<OutputOp>(ops[2], ctx));
 
-        // MatMul kernels have contract + cast + yield; ReLU kernel has relu + yield.
+        // MatMul kernel has contract + cast + yield; ReLU kernel has relu + yield.
         assert_eq!(k0.get_body_block(ctx).iter(ctx).count(), 3);
         assert_eq!(k1.get_body_block(ctx).iter(ctx).count(), 2);
-        assert_eq!(k2.get_body_block(ctx).iter(ctx).count(), 3);
     }
 
     #[rstest]

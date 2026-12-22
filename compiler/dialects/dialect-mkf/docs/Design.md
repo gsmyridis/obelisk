@@ -81,7 +81,7 @@ yielded output—has type `mkf.field <{d0, d2}, f16>`: an **unordered** `AxisSet
 - **Why not reuse `mkg.tensor` inside the body?**
   1. **Positional shapes lose axis identity:** for a square weight `[4096, 4096]`, `mkg.tensor`
      cannot distinguish `[d2, d1]` from transposed `[d1, d2]`.
-  2. **Broadcasting breaks:** in Hero 2, multiplying `x[d0, d2]` (`[B, 4096]`) by `inv_rms[d0]`
+  2. **Broadcasting breaks:** in `RMSNorm → MatMul`, multiplying `x[d0, d2]` (`[B, 4096]`) by `inv_rms[d0]`
      (`[B]`) fails right-aligned positional broadcasting, and `[4096, 4096] * [4096]` is ambiguous.
      With `mkf.field`, broadcasting matches by `AxisId` unambiguously.
   3. **Local verification:** every op checks its operand and result axes in `O(1)` without walking
@@ -196,10 +196,10 @@ no nested elementwise regions. Structural passes match two interfaces rather tha
 | `mkf.contract (a, b) reduce {d2}`      | **Implemented** | Bilinear contraction $\sum_{d2} a \cdot b$; result dtype IS the **accumulation dtype**     | `(axes(a) ∪ axes(b)) \ {d2}` | `ReduceOpInterface`      |
 | `mkf.cast (a) : (...) -> (...)`        | **Implemented** | Explicit dtype conversion (`verifier = "succ"`, checked by `ElementwiseOpInterface`)       | `axes(a)`                    | `ElementwiseOpInterface` |
 | `mkf.relu (a) : mkf.field <...>`       | **Implemented** | Unary `max(a, 0)` (identical operand and result `FieldType`)                               | `axes(a)`                    | `ElementwiseOpInterface` |
-| `mkf.reduce<add\|max> (a) reduce {d2}` | _Hero 2_        | Unary associative/commutative reduction; named combiner supplies identity (`0.0` / `-inf`) | `axes(a) \ {d2}`             | `ReduceOpInterface`      |
-| `mkf.rsqrt (a)`                        | _Hero 2_        | Unary elementwise reciprocal square root                                                   | `axes(a)`                    | `ElementwiseOpInterface` |
-| `mkf.add (a, b)`, `mkf.mul (a, b)`     | _Hero 2_        | Binary elementwise (broadcasts by `AxisId`)                                                | `axes(a) ∪ axes(b)`          | `ElementwiseOpInterface` |
-| `mkf.const <val>`                      | _Hero 2_        | Kernel-wide scalar constant                                                                | `{}`                         | `ElementwiseOpInterface` |
+| `mkf.reduce<add\|max> (a) reduce {d2}` | _Planned_       | Unary associative/commutative reduction; named combiner supplies identity (`0.0` / `-inf`) | `axes(a) \ {d2}`             | `ReduceOpInterface`      |
+| `mkf.rsqrt (a)`                        | _Planned_       | Unary elementwise reciprocal square root                                                   | `axes(a)`                    | `ElementwiseOpInterface` |
+| `mkf.add (a, b)`, `mkf.mul (a, b)`     | _Planned_       | Binary elementwise (broadcasts by `AxisId`)                                                | `axes(a) ∪ axes(b)`          | `ElementwiseOpInterface` |
+| `mkf.const <val>`                      | _Planned_       | Kernel-wide scalar constant                                                                | `{}`                         | `ElementwiseOpInterface` |
 
 - **Why keep `mkf.contract` first-class?** Satisfies **Criterion 1 (no raising)**: contractions
   survive fusion intact all the way to `mkt` / `mkgen` WGMMA and `tcgen05` lowering, avoiding
@@ -221,7 +221,7 @@ no nested elementwise regions. Structural passes match two interfaces rather tha
 
 ## 3. Concrete Schedule-Free IR Examples
 
-### 3.1 Hero 1: `MatMul → ReLU → MatMul` (after lowering + `SF1` epilogue fusion)
+### 3.1 Two-Layer MLP: `MatMul → ReLU → MatMul` (after lowering + `SF1` epilogue fusion)
 
 ```text
 mkg.graph @mlp : builtin.function <(
@@ -262,7 +262,7 @@ mkg.graph @mlp : builtin.function <(
 }
 ```
 
-### 3.2 Hero 2: `RMSNorm → MatMul` (1-pass via explicit `mkg` commutation)
+### 3.2 `RMSNorm → MatMul` (1-pass via explicit `mkg` commutation)
 
 To achieve a single pass over `x` without violating Criterion 2, an **explicit, toggleable `mkg`
 algebraic rewrite** commutes `inv_rms[i]` past `MatMul`:
@@ -306,7 +306,7 @@ _(If exact un-commuted `RMSNorm → MatMul` is requested instead, the same IR al
 
 ---
 
-## 4. Views & Hero 3 (MoE) Readiness
+## 4. Views & Dynamic Routing (MoE) Readiness
 
 - **Views:** `transpose`, `broadcast`, and size-1 `reshape` fold directly into `mkf.kernel` access
   maps at zero cost via a dedicated `FoldViews` canonicalization pass before `FuseKernels` (see
@@ -314,11 +314,11 @@ _(If exact un-commuted `RMSNorm → MatMul` is requested instead, the same IR al
   (avoids div/mod breaking exact box footprints in `mks`) and lowers to a zero-copy buffer
   reinterpretation at `mks → mkt`. `slice` (`d_a + c`) and `concat` (disjoint-slice destination
   writes at bufferization) wait until a workload requires them.
-- **Hero 3 (2-expert MoE — deferred until Heroes 1–2 work):** `mkf.kernel` stays strictly static
-  projected-permutation. When Hero 3 arrives, dynamism is quarantined (Criterion 6) in an isolated
-  `mkf.ragged_region` wrapping the 2 expert MLPs over contiguous gathered segments `x_sorted` (so
-  TMA loads stay contiguous), lowered in `mkt` to a fixed-worker pool exposing one static-count
-  completion event to the outer static graph.
+- **Dynamic routing (MoE):** `mkf.kernel` stays strictly static projected-permutation. When dynamic
+  routing is added, dynamism is quarantined (Criterion 6) in an isolated `mkf.ragged_region`
+  wrapping the expert MLPs over contiguous gathered segments `x_sorted` (so TMA loads stay
+  contiguous), lowered in `mkt` to a fixed-worker pool exposing one static-count completion event
+  to the outer static graph.
 
 ---
 

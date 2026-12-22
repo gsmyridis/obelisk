@@ -25,7 +25,7 @@ from obelisk import (
 
 
 class FrontendTests(unittest.TestCase):
-    def test_max_style_hero1_roundtrip_and_full_pipeline(self) -> None:
+    def test_max_style_graph_roundtrip_and_compile_stages(self) -> None:
         """Exercises MAX-style Graph building, Rust type readback, IR round-trip,
         and non-destructive compilation across every stage through mkt Stage B."""
         x_ty = TensorType(DType.F16, ["B", 4096], Device.gpu(0))
@@ -63,7 +63,7 @@ class FrontendTests(unittest.TestCase):
         self.assertIn("mkf.kernel", fused.to_ir())
         self.assertIn("mkt.role", mkt_b.to_ir())
 
-    def test_pytorch_module_hero1_binds_parameters_dedups_tied_weights_and_traces(self) -> None:
+    def test_module_trace_binds_parameters_dedups_tied_weights_and_exports_trace(self) -> None:
         """Exercises PyTorch-style nn.Module tracing, parameter binding/dedup,
         provenance scoping, and full pipeline DOT/PLIR trace output."""
 
@@ -109,7 +109,7 @@ class FrontendTests(unittest.TestCase):
 
         # Full trace export writes all 6 pipeline stage snapshots.
         with tempfile.TemporaryDirectory() as tmp:
-            out_dir = graph.trace(Path(tmp) / "hero1")
+            out_dir = graph.trace(Path(tmp) / "trace")
             for stage in (
                 "0-mkg",
                 "1-lowered",
@@ -181,8 +181,8 @@ class FrontendTests(unittest.TestCase):
                 g.output(layer(g.inputs[0]))
         self.assertIn("not bound", str(unbound_err.exception))
 
-    def test_hero1_emit_hopper_mojo_and_stage_a_rejection(self) -> None:
-        """Verifies full Hero 1 Python -> mkg -> mkf -> mks -> mkt Stage B -> Hopper Mojo
+    def test_emit_hopper_mojo_and_stage_rejection(self) -> None:
+        """Verifies Python -> mkg -> mkf -> mks -> mkt Stage B -> Hopper Mojo
         emission, file export, and rejection of non-Stage-B graphs."""
 
         class MLP(nn.Module):
@@ -210,7 +210,7 @@ class FrontendTests(unittest.TestCase):
         self.assertIn("def run_mlp_baseline(", emitted.source)
 
         with tempfile.TemporaryDirectory() as tmp:
-            mojo_path = emitted.write(Path(tmp) / "hero1.mojo")
+            mojo_path = emitted.write(Path(tmp) / "mlp.mojo")
             self.assertTrue(mojo_path.is_file())
             self.assertEqual(mojo_path.read_text(encoding="utf-8"), emitted.source)
             # The kernel only compiles with its runtime module beside it.

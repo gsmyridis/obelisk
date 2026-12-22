@@ -612,9 +612,9 @@ mod tests {
         assert_eq!(entry.iter(ctx).count(), 2); // fused kernel + mkg.output
     }
 
-    /// Source locations survive `lower -> fuse` on hero 1: the fused kernel
-    /// records both sources, while each body op keeps its own, and the
-    /// unfused kernel keeps its single source.
+    /// Source locations survive `lower -> fuse`: the fused kernel records both
+    /// sources, while each body op keeps its own, and the unfused kernel keeps
+    /// its single source.
     #[test]
     fn lower_and_fuse_preserve_provenance() {
         let ctx = &mut Context::new();

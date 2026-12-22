@@ -296,7 +296,7 @@ within any single `StreamPlan` that demand input `i`:
 | Value | Meaning for kernel input `in i` | Example |
 | --- | --- | --- |
 | **`0`** | **Not streamed** (carries no stream axis; loaded once per Task outside the stream loop) | Grid-only `bias: {d1}` in Example 2 (`[2, 1, 0]`) |
-| **`1`** | Streamed in **one pass** only (no cross-pass reuse needed) | `a` and `b` in Hero 1 (`[1, 1]`); `w` in Pass 1 of Example 2 |
+| **`1`** | Streamed in **one pass** only (no cross-pass reuse needed) | `a` and `b` in Example 1 (`[1, 1]`); `w` in Pass 1 of Example 2 |
 | **`≥ 2`** | Demanded in **multiple passes over the same stream axis** | `x` in Example 2 (`[2, 1, 0]` — needed in both Pass 0 and Pass 1 over `d2`) |
 
 `dialect-mks` uses `input_pass_counts` to verify `reuse = { in p: reload | retain }` (requiring
@@ -361,7 +361,7 @@ Given `active_ops`, `demanded_outputs` (`mkf.yield` operands at the top level), 
 
 ## 5. Concrete IR Walkthroughs
 
-### Example 1: Single-Pass `MatMul → ReLU` (Hero 1)
+### Example 1: Single-Pass `MatMul → ReLU`
 
 ```text
 r = mkf.kernel (x, w1) [

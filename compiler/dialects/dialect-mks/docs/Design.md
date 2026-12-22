@@ -10,7 +10,7 @@ Shared terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md). The schedule
 fusion IR lives in [`dialect-mkf/docs/Design.md`](../../dialect-mkf/docs/Design.md). Tile selection
 policy and hardware/runtime constraints live in [`TileSelection.md`](TileSelection.md).
 
-Status: Hero 1 implemented.
+Status: V1 implemented.
 
 ---
 
@@ -106,7 +106,7 @@ mks.schedule <
 
 ## 3. Concrete Scheduled IR Examples
 
-### 3.1 Hero 1: `MatMul → ReLU → MatMul` (scheduled via `mks.schedule` in `attr_dict`)
+### 3.1 Two-Layer MLP: `MatMul → ReLU → MatMul` (scheduled via `mks.schedule` in `attr_dict`)
 
 ```text
 mkg.graph @mlp : builtin.function <(
@@ -153,7 +153,7 @@ mkg.graph @mlp : builtin.function <(
 }
 ```
 
-### 3.2 Hero 2: `RMSNorm → MatMul` (1-pass single-stream schedule)
+### 3.2 `RMSNorm → MatMul` (1-pass single-stream schedule)
 
 ```text
 y = mkf.kernel (x, g, w) [
@@ -264,7 +264,7 @@ every Event family and every value of every symbolic dimension (Criterion 5).
 
 ![Combining 1D Event Spans into a 2D Event Family](../../../../docs/assets/Event2DProduct.png)
 
-- **L2-hot K-loop pipelining (Hero 1):** setting `wait = { in 0: stream_step }` on `MatMul2` with
+- **L2-hot K-loop pipelining:** setting `wait = { in 0: stream_step }` on `MatMul2` with
   `MatMul1`'s `d1` tile `128 = 2 × 64` (`MatMul2`'s `d2` tile `64`) yields per-`(ti, tk)` events
   with `trigger_count = 1`. `MatMul2`'s Loader streams `r[ti, tk]` while it is still hot in L2.
 - **`mks → mkt` handoff:** parametric **Task families** and **Event families** indexed by grid
@@ -285,9 +285,9 @@ Bufferization therefore runs in **two stages**:
 
 1. **`mks → mkt` entry (Logical Bufferization, no reuse):** assign one logical HBM buffer
    (`mkt.gbuffer`) per crossing tensor (with zero-copy alias views for contiguous `mkg.reshape`,
-   `slice`, `concat`), and build the exact **RAW event graph**. _(Hero 1 has only one intermediate
-   `r`, so Stage 1 alone is optimal for V1.)_
-2. **Inside `mkt` (Event-Graph-Aware Arena Planning, post-Hero 1):** compute interference on the
+   `slice`, `concat`), and build the exact **RAW event graph**. _(For a single intermediate like
+   `r`, Stage 1 alone is optimal.)_
+2. **Inside `mkt` (Event-Graph-Aware Arena Planning, planned):** compute interference on the
    Task/event partial order, inject explicit **WAR release `!mkt.event`s** (fired by readers of the
    old occupant, waited on by the next writer's Storer role), compute symbolic arena offsets on the
    host at launch, and verify acyclicity of **(RAW $\cup$ WAR $\cup$ per-SM Task order)**.

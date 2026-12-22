@@ -224,7 +224,7 @@ closed-form range `[floor(c*Tc / Tp) ..= floor((min((c+1)*Tc, E) - 1) / Tp)]` ov
 producer Events—matching MPK's exact dependencies while preserving $O(\text{rank})$ compile time and
 symbolic `B`.
 
-### Post-Hero-1 Cross-Edge Event Fusion Opportunity
+### Planned Cross-Edge Event Fusion Opportunity
 
 When a multi-use producer $P$ feeds two consumers $C_1$ and $C_2$ with identical `(span, trigger)`
 (e.g., `RMSNorm` feeding separate `Q_proj` and `K_proj` kernels), both edges have identical
@@ -237,7 +237,7 @@ summing their trigger counts.
 
 ---
 
-## 5. Data Structures, `mkt` / `mkgen` Handoff, & Hero 1 Walkthroughs
+## 5. Data Structures, `mkt` / `mkgen` Handoff, & Walkthroughs
 
 ```text
 EventPlan
@@ -259,7 +259,7 @@ EventPlan
 directly to GPU-scope `atom.add.release.gpu.u32` / `ld.acquire.gpu.u32` (and
 `dim_trigger_with_tail` for `WithTail` dims).
 
-### Walkthrough 1: Hero 1 (`r: [B, 4096]`) with `wait = { in 0: stream_step }`
+### Walkthrough 1: Two-Layer MLP (`r: [B, 4096]`) with `wait = { in 0: stream_step }`
 
 ![Combining 1D Event Spans into a 2D Event Family](../../../../docs/assets/Event2DProduct.png)
 
@@ -270,7 +270,7 @@ directly to GPU-scope `atom.add.release.gpu.u32` / `ld.acquire.gpu.u32` (and
 - **Result:** `mkt.event <[cdiv(B, 128), 32]>`, total trigger `1 × 1 = 1`; producer signals
   `ev_r[ti, tj]`, consumer step `k` waits on `ev_r[ti, k // 2]`.
 
-### Walkthrough 2: Hero 1 (`r: [B, 4096]`) with `wait = task`
+### Walkthrough 2: Two-Layer MLP (`r: [B, 4096]`) with `wait = task`
 - Same schedules with `wait = task` → Consumer access on `r` is `[Tiled(128), Untiled]`.
 - Dim 0 (`B`): Case 2 → `Tiled(128)`, `Uniform(1)`.
 - Dim 1 (`4096`): Case 3a → `WholeDim`, `Uniform(ceil(4096 / 128) = 32)`.

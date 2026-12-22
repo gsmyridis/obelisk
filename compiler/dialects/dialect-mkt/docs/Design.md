@@ -35,7 +35,7 @@ mks (scheduled mkf.kernel + KernelPhases + EventPlan)
        `mkt.store_tile`, `mkt.event_signal`)
      ──► Verifies Inter-SM Event safety & progress (T4, T5)
   │
-  ▼  [Post-Hero 1] Pass 2: PlanBufferReuse  (Stage-2 HBM Bufferization)
+  ▼  [Planned] Pass 2: PlanBufferReuse  (Stage-2 HBM Bufferization)
      • Event-graph-aware HBM arena reuse + explicit WAR `mkt.event_family`s
      • Runs on the clean unspecialized tGraph (before roles/channels exist),
        inserting `wait %ev_war` before `store_tile` and `signal %ev_war`
@@ -115,7 +115,7 @@ invoking an SMT solver (Criteria 1 & 5).
 
 ---
 
-## 3. Concrete Hero 1 IR (`MatMul → ReLU → MatMul`)
+## 3. Concrete IR Example: Two-Layer MLP (`MatMul → ReLU → MatMul`)
 
 ### Stage A — After `LowerMksToMkt` (Inter-SM tGraph, Unspecialized)
 
@@ -301,28 +301,3 @@ program order. The launcher must guarantee the first; code generation must guara
    - Every `mkt.page` and `mkt.tile` has strictly positive static dimensions.
    - Every `mkt.role` has `warps > 0` and `regs > 0`.
    - Every `BoundExpr` static value and `TileOffsetAttr`/`EventCoordAttr` stride/divisor is `> 0`.
-
----
-
-## 6. Hero 1 Implementation Milestones
-
-- **M1 — Crate, Types & Attributes:** add `dialect-mkt` to workspace; implement `GBufferType`,
-  `EventType`, `TileType`, `PageType`, `TokenType`, `ChannelTxType`, `ChannelRxType`, `CoordType`
-  and `BoundExpr`, `DimTrigger`, `TileOffsetAttr`, `EventCoordAttr`, `OobFill`, `RoleKind` with
-  parse/print round-trips and verification.
-- **M2 — Operations (Stage A & Stage B):** implement all inter-SM (`mkt.graph`, `mkt.alloca`,
-  `mkt.event_family`, `mkt.task_family`, `mkt.event_wait`, `mkt.event_signal`), control flow
-  (`mkt.for`, `mkt.yield`), Stage A tile ops (`mkt.load_tile`, `mkt.store_tile`, `mkt.tile_zero`,
-  `mkt.mma`, `mkt.tile_cast`, `mkt.tile_relu`), and Stage B role/channel/async ops (`mkt.channel`,
-  `mkt.role`, `mkt.role_end`, `mkt.ch_acquire`, `mkt.ch_push`, `mkt.ch_push_async`, `mkt.ch_pop`,
-  `mkt.ch_release`, `mkt.load_async`, `mkt.store_async`, `mkt.mma_async`, `mkt.write_page`,
-  `mkt.wait`).
-- **M3 — Target-Neutral Static Verifiers (`verify.rs`):** implement `verify_mkt_graph` covering
-  `T1–T5` (both Stage A unspecialized and Stage B warp-specialized graphs) with targeted negative
-  tests catching every named hazard (leaked/double-used page, dropped token, role escape, channel
-  deadlock, wrong trigger count, uncovered load, signal-before-wait).
-- **M4 — Lowering Passes & Hero 1 End-to-End:** implement `LowerMksToMkt` (Stage A) and
-  `WarpSpecialize` (Stage B with tunable `WarpSpecConfig`), plus full Hero 1 pipeline test:
-  `mkg → LowerMkgToMkf → FuseKernels → ScheduleKernels → LowerMksToMkt → verify (Stage A) →
-   round-trip → WarpSpecialize → verify (Stage B) → round-trip` (covering both `stream_step` and
-  `task` wait).

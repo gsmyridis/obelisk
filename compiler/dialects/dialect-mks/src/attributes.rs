@@ -1047,60 +1047,61 @@ mod tests {
         );
     }
 
-    /// Attaches `mks.schedule` onto Hero 1 `mkf.kernel` ops via `attr_dict`,
+    /// Attaches `mks.schedule` onto `mkf.kernel` ops via `attr_dict`,
     /// round-trips the full `mkg.graph` (print -> parse -> verify), and reads
-    /// the schedules back through `KernelScheduleExt`.
+    /// / removes the schedules through `KernelScheduleExt`.
     #[test]
-    fn hero1_scheduled_graph_roundtrips_through_kernel_attr_dict() {
+    fn scheduled_kernels_roundtrip_through_attr_dict() {
         let ctx = &mut Context::new();
         let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
 
-        let graph = GraphOp::new(ctx, ident!("mlp"), vec![x_ty, w_ty, w_ty]).expect_ok(ctx);
+        let graph = GraphOp::new(ctx, ident!("scheduled"), vec![x_ty, w_ty]).expect_ok(ctx);
         let gbody = graph.get_entry_block(ctx);
-        let [x, w1, w2] = [0, 1, 2].map(|i| gbody.deref(ctx).get_argument(i));
+        let [x, w] = [0, 1].map(|i| gbody.deref(ctx).get_argument(i));
 
         let am = |ids: &[u8]| {
             AccessMap::new(ids.iter().map(|&i| AccessEntry::axis(i).unwrap()).collect()).unwrap()
         };
-        let matmul_in = || AccessesAttr::new(vec![am(&[0, 2]), am(&[2, 1])]);
-        let matmul_out = || AccessesAttr::new(vec![am(&[0, 1])]);
+        let matmul_in = AccessesAttr::new(vec![am(&[0, 2]), am(&[2, 1])]);
+        let elem_access = AccessesAttr::new(vec![am(&[0, 1])]);
 
-        // Kernel 1: MatMul1 + ReLU
-        let k1 =
-            KernelOp::new(ctx, vec![x, w1], vec![x_ty], matmul_in(), matmul_out()).expect_ok(ctx);
+        // Producer: MatMul
+        let k1 = KernelOp::new(ctx, vec![x, w], vec![x_ty], matmul_in, elem_access.clone())
+            .expect_ok(ctx);
         k1.get_operation().insert_at_back(gbody, ctx);
         let b1 = k1.get_body_block(ctx);
-        let [a1, w1_f] = [0, 1].map(|i| b1.deref(ctx).get_argument(i));
-        let acc1 = ContractOp::new(ctx, a1, w1_f, AxisSet::singleton(AxisId::id(2)), DType::F32)
+        let [a1, w_f] = [0, 1].map(|i| b1.deref(ctx).get_argument(i));
+        let acc = ContractOp::new(ctx, a1, w_f, AxisSet::singleton(AxisId::id(2)), DType::F32)
             .expect_ok(ctx);
-        acc1.get_operation().insert_at_back(b1, ctx);
-        let f16_1 = CastOp::new(ctx, acc1.get_result_res(ctx), DType::F16).expect_ok(ctx);
-        f16_1.get_operation().insert_at_back(b1, ctx);
-        let rel1 = ReluOp::new(ctx, f16_1.get_result_res(ctx)).expect_ok(ctx);
-        rel1.get_operation().insert_at_back(b1, ctx);
-        k1.set_yield(ctx, vec![rel1.get_result_res(ctx)])
+        acc.get_operation().insert_at_back(b1, ctx);
+        let f16 = CastOp::new(ctx, acc.get_result_res(ctx), DType::F16).expect_ok(ctx);
+        f16.get_operation().insert_at_back(b1, ctx);
+        k1.set_yield(ctx, vec![f16.get_result_res(ctx)])
             .expect_ok(ctx);
 
         let sched1 = ScheduleAttr::new(vec![tile(0, 128), tile(1, 128)], vec![tile(2, 64)]);
         k1.set_schedule(ctx, sched1.clone());
 
-        // Kernel 2: MatMul2 with stream_step wait on gated operand 0
-        let r_val = k1.get_operation().deref(ctx).get_result(0);
-        let k2 = KernelOp::new(ctx, vec![r_val, w2], vec![x_ty], matmul_in(), matmul_out())
-            .expect_ok(ctx);
+        // Consumer: ReLU with a `wait` clause on operand 0
+        let h_val = k1.get_operation().deref(ctx).get_result(0);
+        let k2 = KernelOp::new(
+            ctx,
+            vec![h_val],
+            vec![x_ty],
+            elem_access.clone(),
+            elem_access,
+        )
+        .expect_ok(ctx);
         k2.get_operation().insert_at_back(gbody, ctx);
         let b2 = k2.get_body_block(ctx);
-        let [a2, w2_f] = [0, 1].map(|i| b2.deref(ctx).get_argument(i));
-        let acc2 = ContractOp::new(ctx, a2, w2_f, AxisSet::singleton(AxisId::id(2)), DType::F32)
-            .expect_ok(ctx);
-        acc2.get_operation().insert_at_back(b2, ctx);
-        let f16_2 = CastOp::new(ctx, acc2.get_result_res(ctx), DType::F16).expect_ok(ctx);
-        f16_2.get_operation().insert_at_back(b2, ctx);
-        k2.set_yield(ctx, vec![f16_2.get_result_res(ctx)])
+        let a2 = b2.deref(ctx).get_argument(0);
+        let rel = ReluOp::new(ctx, a2).expect_ok(ctx);
+        rel.get_operation().insert_at_back(b2, ctx);
+        k2.set_yield(ctx, vec![rel.get_result_res(ctx)])
             .expect_ok(ctx);
 
-        let sched2 = ScheduleAttr::new(vec![tile(0, 128), tile(1, 128)], vec![tile(2, 64)])
+        let sched2 = ScheduleAttr::new(vec![tile(0, 128)], vec![tile(1, 64)])
             .with_wait(0, WaitGranularity::StreamStep);
         k2.set_schedule(ctx, sched2.clone());
 

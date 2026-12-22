@@ -61,10 +61,7 @@ pub fn extract_plan(ctx: &Context, graph: MktGraphOp) -> Result<MegakernelPlan, 
         drop(gbuf);
         if shape.len() != 2 {
             return Err(MkgenError::Unsupported {
-                detail: format!(
-                    "only 2D mkt.gbuffer supported in Hero 1, got rank {}",
-                    shape.len()
-                ),
+                detail: format!("only 2D mkt.gbuffer is supported, got rank {}", shape.len()),
             });
         }
         collect_dim_syms(&shape, &mut sym_set);
@@ -93,10 +90,7 @@ pub fn extract_plan(ctx: &Context, graph: MktGraphOp) -> Result<MegakernelPlan, 
             drop(gbuf);
             if shape.len() != 2 {
                 return Err(MkgenError::Unsupported {
-                    detail: format!(
-                        "only 2D alloca supported in Hero 1, got rank {}",
-                        shape.len()
-                    ),
+                    detail: format!("only 2D alloca is supported, got rank {}", shape.len()),
                 });
             }
             collect_dim_syms(&shape, &mut sym_set);
@@ -876,7 +870,7 @@ fn extract_transfer(
     })?;
     if attr.entries().len() != 2 {
         return Err(MkgenError::Unsupported {
-            detail: "only 2D tile offsets supported in Hero 1".to_string(),
+            detail: "only 2D tile offsets are supported".to_string(),
         });
     }
     let mut offsets = [None, None];
