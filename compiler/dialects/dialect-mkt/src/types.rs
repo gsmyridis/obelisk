@@ -125,21 +125,21 @@ impl Verify for GBufferType {
 }
 
 // =======================================================================
-// Cross-SM Event Family Handle (`mkt.event`)
+// Cross-SM Events Handle (`mkt.events`)
 // =======================================================================
 
-/// Handle to a parametric cross-SM Event family
-/// (`mkt.event <[cdiv(B, 128), 32]>`).
+/// Handle to a parametric cross-SM Event grid
+/// (`mkt.events <[cdiv(B, 128), 32]>`).
 #[pliron_type(
-    name = "mkt.event",
+    name = "mkt.events",
     format = "`<` `[` vec($bounds, CharSpace(`,`)) `]` `>`"
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct EventType {
+pub struct EventsType {
     bounds: Vec<BoundExpr>,
 }
 
-impl EventType {
+impl EventsType {
     pub fn get(ctx: &Context, bounds: Vec<BoundExpr>) -> TypedHandle<Self> {
         Self::instantiate(Self { bounds }, ctx)
     }
@@ -153,9 +153,9 @@ impl EventType {
     }
 }
 
-impl TypeExt for EventType {}
+impl TypeExt for EventsType {}
 
-impl Verify for EventType {
+impl Verify for EventsType {
     fn verify(&self, _ctx: &Context) -> Result<()> {
         for b in &self.bounds {
             b.verify_bound()?;
@@ -423,7 +423,7 @@ mod tests {
                 Device::Gpu(0),
             )
             .into(),
-            EventType::get(
+            EventsType::get(
                 ctx,
                 vec![BoundExpr::cdiv_sym("B", 128), BoundExpr::Static(32)],
             )

@@ -1,6 +1,6 @@
 //! Kernel container (`mkf.kernel`) and its terminator (`mkf.yield`).
 
-use common::{DType, Device, Dim, TypeExt};
+use common::{DType, Device, Dim, TypeExt, impl_no_side_effects};
 use dialect_mkg::{interfaces::SingleDeviceInterface, types::TensorType};
 use pliron::{
     basic_block::BasicBlock,
@@ -10,7 +10,7 @@ use pliron::{
     },
     common_traits::{Named, Verify},
     context::{Context, Ptr},
-    derive::{op_interface_impl, pliron_op},
+    derive::pliron_op,
     graph::walkers::{
         IRNode, WALKCONFIG_PREORDER_FORWARD,
         interruptible::{WalkResult, immutable::walk_op, walk_advance, walk_break},
@@ -20,7 +20,6 @@ use pliron::{
     location::Location,
     op::{Op, op_impls},
     operation::Operation,
-    opts::dce::SideEffects,
     result::{Error, Result},
     r#type::TypeHandle,
     value::Value,
@@ -35,6 +34,10 @@ use crate::{
     interfaces::ElementwiseOpInterface,
     types::FieldType,
 };
+
+// =======================================================================
+// Errors
+// =======================================================================
 
 /// Errors from the `mkf.kernel` and `mkf.yield` verifiers and builders.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -99,6 +102,10 @@ pub enum KernelVerifyErr {
     YieldOutsideKernel,
 }
 
+// =======================================================================
+// KernelOp (`mkf.kernel`)
+// =======================================================================
+
 /// Schedule-free fusion container holding a flat SSA DAG of [`FieldType`] ops
 /// over one shared iteration space.
 ///
@@ -141,6 +148,8 @@ pub enum KernelVerifyErr {
 )]
 #[derive(Debug)]
 pub struct KernelOp;
+
+impl_no_side_effects!(KernelOp);
 
 impl KernelOp {
     /// Creates an `mkf.kernel` with an empty `^body` block whose arguments are
@@ -321,12 +330,9 @@ impl KernelOp {
     }
 }
 
-#[op_interface_impl]
-impl SideEffects for KernelOp {
-    fn has_side_effects(&self, _: &Context) -> bool {
-        false
-    }
-}
+// =======================================================================
+// KernelOp Verification
+// =======================================================================
 
 impl Verify for KernelOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
@@ -611,6 +617,10 @@ fn defined_under(ctx: &Context, value: Value, ancestor: Ptr<Operation>) -> bool 
     false
 }
 
+// =======================================================================
+// YieldOp (`mkf.yield`)
+// =======================================================================
+
 /// Terminates a [`KernelOp`] body and yields the output [`FieldType`] values
 /// that become the kernel's `mkg.tensor` results.
 ///
@@ -648,12 +658,16 @@ impl Verify for YieldOp {
     }
 }
 
+// =======================================================================
+// Tests
+// =======================================================================
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ops::{
         contract::ContractOp,
-        elementwise::{cast::CastOp, relu::ReluOp},
+        elementwise::{CastOp, ReluOp},
     };
     use common::test::{parse_type, parse_values};
     use dialect_mkg::ops::{GraphOp, ReluOp as MkgReluOp};

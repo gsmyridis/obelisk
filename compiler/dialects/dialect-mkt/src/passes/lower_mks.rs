@@ -1,6 +1,6 @@
 //! Stage A lowering: scheduled `mkg.graph` (`mkf.kernel` + `#mks.schedule`) →
 //! unspecialized `mkt.graph` (logical HBM buffers, exact cross-SM Events, and
-//! sequential tiled `mkt.task_family` bodies).
+//! sequential tiled `mkt.tasks` bodies).
 //!
 //! Zero raising (Design Criterion 1): consumes `dialect-mks`'s verified
 //! [`EventPlan`] and demand-driven [`KernelPhases`] directly without
@@ -12,49 +12,54 @@ type EdgeRef = (usize, Value);
 type ProducerEdgeMap = HashMap<(Ptr<Operation>, usize), Vec<EdgeRef>>;
 type ConsumerEdgeMap = HashMap<(Ptr<Operation>, usize), EdgeRef>;
 
-use common::{Dim, TypeExt};
+use common::{Combiner, Dim, TypeExt};
 use dialect_mkf::{
     access::{AccessEntry, AccessMap},
-    axis::AxisId,
+    axis::{AxisId, AxisSet},
+    interfaces::ReduceOpInterface,
     ops::{
+        constant::ConstOp,
         contract::ContractOp,
-        elementwise::{cast::CastOp, relu::ReluOp},
+        elementwise::{AddOp, CastOp, MulOp, ReluOp, RsqrtOp, SiluOp},
         kernel::KernelOp,
+        reduce::ReduceOp,
     },
     types::FieldType,
 };
 use dialect_mkg::{
-    ops::{GraphOp, OutputOp},
+    ops::{GraphOp as MkgGraphOp, OutputOp},
     types::TensorType,
 };
 use dialect_mks::{
-    AxisPlacement, DimTriggerFactor, EdgeEventSpec, EventSpan, PhaseBody, WaitGranularity,
+    AxisPlacement, EdgeEventSpec, EventSpan, PhaseBody, ScheduleAttr, WaitGranularity,
     attributes::KernelScheduleExt, derive_phases, verify_scheduled_graph,
 };
 use pliron::{
+    basic_block::BasicBlock,
     builtin::op_interfaces::SymbolOpInterface,
     context::{Context, Ptr},
     identifier::Identifier,
     input_err_noloc,
     linked_list::ContainsLinkedList,
-    op::Op,
+    op::{Op, op_cast},
     operation::Operation,
     result::Result,
-    r#type::TypeHandle,
+    r#type::{TypeHandle, TypedHandle},
     value::Value,
 };
 use thiserror::Error;
 
 use crate::{
     attributes::{
-        BoundExpr, BoundsAttr, DimTrigger, EventCoordAttr, EventCoordEntry, EventTriggerAttr,
-        OobFill, TileOffsetAttr, TileOffsetEntry,
+        BoundExpr, BoundsAttr, EventCoordAttr, EventCoordEntry, EventTriggerAttr, PadFill,
+        TileOffsetAttr, TileOffsetEntry,
     },
     ops::{
-        AllocaOp, EventFamilyOp, EventSignalOp, EventWaitOp, ForOp, LoadTileOp, MktGraphOp, MmaOp,
-        StoreTileOp, TaskFamilyOp, TileCastOp, TileReluOp, TileZeroOp, YieldOp,
+        AllocaOp, EventSignalOp, EventWaitOp, EventsOp, ForOp, GraphOp, LoadTileOp, MmaOp,
+        StoreTileOp, TasksOp, TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMulOp,
+        TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp, YieldOp,
     },
-    types::{EventType, GBufferType, TileType},
+    types::{EventsType, GBufferType, TileType},
     verify::verify_mkt_graph,
 };
 
@@ -83,33 +88,23 @@ pub enum LowerMksErr {
 // =======================================================================
 
 /// Lowers a verified, scheduled `mkg.graph` into a verified Stage-A
-/// [`MktGraphOp`] with 1-to-1 logical HBM buffers, exact cross-SM
-/// [`EventFamilyOp`]s, and sequential tiled [`TaskFamilyOp`]s.
-pub fn lower_mks_to_mkt(ctx: &mut Context, graph: GraphOp) -> Result<MktGraphOp> {
+/// [`GraphOp`] with 1-to-1 logical HBM buffers, exact cross-SM
+/// [`EventsOp`]s, and sequential tiled [`TasksOp`]s.
+pub fn lower_mks_to_mkt(ctx: &mut Context, graph: MkgGraphOp) -> Result<GraphOp> {
     let event_plan = verify_scheduled_graph(ctx, graph)?;
 
     let mkg_entry = graph.get_entry_block(ctx);
     let graph_name = graph.get_symbol_name(ctx);
 
     // 1. Collect external inputs and outputs from `mkg.graph` to build `mkt.graph` signature.
-    let input_vals: Vec<Value> = {
-        let b = mkg_entry.deref(ctx);
-        (0..b.get_num_arguments())
-            .map(|i| b.get_argument(i))
-            .collect()
-    };
+    let input_vals: Vec<Value> = mkg_entry.deref(ctx).arguments().collect();
     let Some(term) = mkg_entry.deref(ctx).get_terminator(ctx) else {
         return input_err_noloc!(LowerMksErr::MissingGraphOutput);
     };
     let Some(output_op) = Operation::get_op::<OutputOp>(term, ctx) else {
         return input_err_noloc!(LowerMksErr::MissingGraphOutput);
     };
-    let output_vals: Vec<Value> = {
-        let op_ref = output_op.get_operation().deref(ctx);
-        (0..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect()
-    };
+    let output_vals: Vec<Value> = output_op.get_operation().deref(ctx).operands().collect();
 
     let mut gbuf_arg_tys: Vec<TypeHandle> =
         Vec::with_capacity(input_vals.len() + output_vals.len());
@@ -117,7 +112,7 @@ pub fn lower_mks_to_mkt(ctx: &mut Context, graph: GraphOp) -> Result<MktGraphOp>
         gbuf_arg_tys.push(tensor_val_to_gbuf_type(ctx, v)?);
     }
 
-    let mkt_graph = MktGraphOp::new(ctx, graph_name, gbuf_arg_tys)?;
+    let mkt_graph = GraphOp::new(ctx, graph_name, gbuf_arg_tys)?;
     let mkt_entry = mkt_graph.get_entry_block(ctx);
 
     // Map every mkg SSA tensor Value -> mkt GBuf Value.
@@ -155,7 +150,7 @@ pub fn lower_mks_to_mkt(ctx: &mut Context, graph: GraphOp) -> Result<MktGraphOp>
         }
     }
 
-    // 2. Materialize exact `mkt.event_family` ops from `EventPlan`.
+    // 2. Materialize exact `mkt.events` ops from `EventPlan`.
     let mut producer_edges: ProducerEdgeMap = HashMap::new();
     let mut consumer_edge: ConsumerEdgeMap = HashMap::new();
 
@@ -167,19 +162,13 @@ pub fn lower_mks_to_mkt(ctx: &mut Context, graph: GraphOp) -> Result<MktGraphOp>
                 EventSpan::WholeDim => BoundExpr::Static(1),
                 EventSpan::Tiled(g) => dim_to_bound(&d.extent, g),
             };
-            let t = match d.trigger {
-                DimTriggerFactor::Uniform(u) => DimTrigger::Uniform(u),
-                DimTriggerFactor::WithTail { interior, tail } => {
-                    DimTrigger::WithTail { interior, tail }
-                }
-            };
             ev_bounds.push(b);
-            ev_triggers.push(t);
+            ev_triggers.push(d.trigger);
         }
-        let ev_ty = EventType::get(ctx, ev_bounds);
-        let ev_op = EventFamilyOp::new(ctx, ev_ty, EventTriggerAttr::new(ev_triggers))?;
+        let ev_ty = EventsType::get(ctx, ev_bounds);
+        let ev_op = EventsOp::new(ctx, ev_ty, EventTriggerAttr::new(ev_triggers))?;
         ev_op.get_operation().insert_at_back(mkt_entry, ctx);
-        let ev_val = ev_op.get_result_event(ctx);
+        let ev_val = ev_op.get_result_events(ctx);
 
         producer_edges
             .entry((edge.producer, edge.producer_result_idx))
@@ -191,9 +180,9 @@ pub fn lower_mks_to_mkt(ctx: &mut Context, graph: GraphOp) -> Result<MktGraphOp>
         );
     }
 
-    // 3. Lower each scheduled `mkf.kernel` to a Stage-A `mkt.task_family`.
+    // 3. Lower each scheduled `mkf.kernel` to a Stage-A `mkt.tasks`.
     for (k_idx, &kernel) in kernels.iter().enumerate() {
-        lower_kernel_to_task_family(
+        lower_kernel_to_tasks(
             ctx,
             mkt_entry,
             k_idx,
@@ -214,9 +203,9 @@ pub fn lower_mks_to_mkt(ctx: &mut Context, graph: GraphOp) -> Result<MktGraphOp>
 // =======================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn lower_kernel_to_task_family(
+fn lower_kernel_to_tasks(
     ctx: &mut Context,
-    mkt_entry: Ptr<pliron::basic_block::BasicBlock>,
+    mkt_entry: Ptr<BasicBlock>,
     k_idx: usize,
     kernel: KernelOp,
     val_to_gbuf: &HashMap<Value, Value>,
@@ -257,7 +246,7 @@ fn lower_kernel_to_task_family(
         grid_bounds.push(dim_to_bound(&axis_dims[at.axis.index()], at.tile_size));
     }
 
-    // Collect deduplicated graph-level operands for this TaskFamilyOp.
+    // Collect deduplicated graph-level operands for this TasksOp.
     let mut task_operands: Vec<Value> = Vec::new();
     let mut outer_to_pos: HashMap<Value, usize> = HashMap::new();
     let mut add_operand = |v: Value| {
@@ -290,7 +279,7 @@ fn lower_kernel_to_task_family(
     }
 
     let task_name = Identifier::try_from(format!("task_{k_idx}")).expect("valid task identifier");
-    let task = TaskFamilyOp::new(ctx, task_name, task_operands, BoundsAttr::new(grid_bounds))?;
+    let task = TasksOp::new(ctx, task_name, task_operands, BoundsAttr::new(grid_bounds))?;
     task.get_operation().insert_at_back(mkt_entry, ctx);
     let tbody = task.get_body_block(ctx);
     let grid_len = schedule.grid().len();
@@ -308,15 +297,11 @@ fn lower_kernel_to_task_family(
 
     // Map mkf kernel body block args -> (input_idx, dtype).
     let k_body = kernel.get_body_block(ctx);
-    let k_body_args: Vec<Value> = {
-        let b = k_body.deref(ctx);
-        (0..b.get_num_arguments())
-            .map(|i| b.get_argument(i))
-            .collect()
-    };
-    let in_dtypes: Vec<common::DType> = (0..num_inputs)
-        .map(|i| {
-            let v = k_op.deref(ctx).get_operand(i);
+    let k_body_args: Vec<Value> = k_body.deref(ctx).arguments().collect();
+    let in_dtypes: Vec<common::DType> = k_op
+        .deref(ctx)
+        .operands()
+        .map(|v| {
             TensorType::of_value(ctx, v)
                 .expect("verified tensor")
                 .dtype()
@@ -339,99 +324,62 @@ fn lower_kernel_to_task_family(
 
     // Derive sequential Task phases from `dialect-mks`.
     let phases = derive_phases(ctx, kernel, &schedule);
-    let mut field_to_tile: HashMap<Value, Value> = HashMap::new();
+    let mut tiles = FieldTiles::new(ctx, kernel, &in_accesses, &schedule)?;
+    let load_input = |ctx: &mut Context,
+                      block: Ptr<BasicBlock>,
+                      i: usize,
+                      coords: &HashMap<AxisId, Value>|
+     -> Result<Value> {
+        let (coords, offset, shape) = build_tile_offset(&in_accesses[i], &schedule, coords)?;
+        let tile_ty = TileType::get(ctx, shape, in_dtypes[i]);
+        let gbuf_arg = task_arg(ctx, in_gbufs[i]);
+        let ld = LoadTileOp::new(ctx, gbuf_arg, coords, offset, PadFill::Zero, tile_ty)?;
+        ld.get_operation().insert_at_back(block, ctx);
+        Ok(ld.get_result_tile(ctx))
+    };
 
     match &phases.root {
         PhaseBody::Stream(plan) => {
-            if !plan.prologue.is_empty() || plan.passes.len() != 1 {
-                return input_err_noloc!(LowerMksErr::UnsupportedStructure {
-                    detail: "only single-pass stream plans without prologue are supported",
-                });
-            }
-            let pass = &plan.passes[0];
-            let Some(pass_ops) = pass.body.as_flat() else {
-                return input_err_noloc!(LowerMksErr::UnsupportedStructure {
-                    detail: "nested stream axes are not supported",
-                });
+            let [pass] = plan.passes.as_slice() else {
+                return unsupported("only single-pass stream plans are supported");
             };
-            let Some(epilogue_ops) = plan.epilogue.as_flat() else {
-                return input_err_noloc!(LowerMksErr::UnsupportedStructure {
-                    detail: "nested stream epilogue is not supported",
-                });
+            let (Some(prologue), Some(pass_ops), Some(epilogue)) = (
+                plan.prologue.as_flat(),
+                pass.body.as_flat(),
+                plan.epilogue.as_flat(),
+            ) else {
+                return unsupported("nested stream axes are not supported");
             };
 
-            // Find the contraction op inside the stream pass.
-            let mut contract_op: Option<ContractOp> = None;
-            for &op in pass_ops {
-                if let Some(c) = Operation::get_op::<ContractOp>(op, ctx) {
-                    if contract_op.is_some() {
-                        return input_err_noloc!(LowerMksErr::UnsupportedStructure {
-                            detail: "multiple contractions in one stream pass are not supported",
-                        });
-                    }
-                    contract_op = Some(c);
+            // Inputs that do not depend on the stream step are loaded once, before
+            // the loop, so that their transfer overlaps with it.
+            for (i, &arg) in k_body_args.iter().enumerate() {
+                if !pass.demanded_inputs.contains(&i) && arg.is_used(ctx) {
+                    let tile = load_input(ctx, tbody, i, &axis_coords)?;
+                    tiles.insert(arg, tile);
                 }
             }
-            let Some(contract) = contract_op else {
-                return input_err_noloc!(LowerMksErr::UnsupportedStructure {
-                    detail: "stream pass must contain an mkf.contract op",
-                });
-            };
-
-            // Compute accumulator tile shape directly from lhs/rhs input access maps.
-            let c_lhs = contract.get_operand_lhs(ctx);
-            let c_rhs = contract.get_operand_rhs(ctx);
-            let c_res = contract.get_result_res(ctx);
-            let acc_dtype = FieldType::of_value(ctx, c_res)?.dtype();
-
-            let lhs_in_idx = k_body_args
-                .iter()
-                .position(|&a| a == c_lhs)
-                .ok_or_else(|| {
-                    pliron::input_error_noloc!(LowerMksErr::UnsupportedStructure {
-                        detail: "contract lhs must be a direct streamed kernel input",
-                    })
-                })?;
-            let rhs_in_idx = k_body_args
-                .iter()
-                .position(|&a| a == c_rhs)
-                .ok_or_else(|| {
-                    pliron::input_error_noloc!(LowerMksErr::UnsupportedStructure {
-                        detail: "contract rhs must be a direct streamed kernel input",
-                    })
-                })?;
-
-            let lhs_shape = access_tile_shape(&in_accesses[lhs_in_idx], &schedule)?;
-            let rhs_shape = access_tile_shape(&in_accesses[rhs_in_idx], &schedule)?;
-            if lhs_shape.len() != 2 || rhs_shape.len() != 2 {
-                return input_err_noloc!(LowerMksErr::UnsupportedStructure {
-                    detail: "lowering expects 2D contraction tiles",
-                });
+            for &op in prologue {
+                tiles.lower_elementwise(ctx, tbody, op)?;
             }
-            // `mkt.mma` multiplies [M, K] by [K, N]; a transposed operand would have
-            // the right tile shape and the wrong contents.
-            let (lhs_axes, rhs_axes) = (
-                tiled_axes(&in_accesses[lhs_in_idx]),
-                tiled_axes(&in_accesses[rhs_in_idx]),
-            );
-            let k_axis = plan.axis;
-            let out_axes = [lhs_axes[0], rhs_axes[1]];
-            if lhs_axes[1] != k_axis
-                || rhs_axes[0] != k_axis
-                || out_axes.contains(&k_axis)
-                || out_axes[0] == out_axes[1]
-                || out_accesses.iter().any(|a| tiled_axes(a) != out_axes)
-            {
-                return input_err_noloc!(LowerMksErr::UnsupportedStructure {
-                    detail: "contraction operands must be laid out as [M, K] x [K, N] -> [M, N]",
-                });
-            }
-            let acc_tile_ty = TileType::get(ctx, vec![lhs_shape[0], rhs_shape[1]], acc_dtype);
 
-            // Initialize accumulator before the stream loop.
-            let zero = TileZeroOp::new(ctx, acc_tile_ty);
-            zero.get_operation().insert_at_back(tbody, ctx);
-            let acc_init = zero.get_result_res(ctx);
+            // One accumulator per reduction, in body order.
+            let mut reductions: Vec<Value> = Vec::new();
+            let mut inits = Vec::new();
+            for &op in pass_ops {
+                if !is_reduction(ctx, op) {
+                    continue;
+                }
+                let res = op.deref(ctx).get_result(0);
+                let acc_ty = tiles.tile_type(ctx, res)?;
+                // An accumulator starts from the value its combiner leaves unchanged.
+                let init = match combiner(ctx, op) {
+                    Combiner::Add => TileZeroOp::new(ctx, acc_ty),
+                };
+                init.get_operation().insert_at_back(tbody, ctx);
+                inits.push(init.get_result_res(ctx));
+                reductions.push(res);
+            }
 
             // Stream loop `mkt.for`.
             let stream_tile = match schedule.placement(plan.axis) {
@@ -439,15 +387,12 @@ fn lower_kernel_to_task_family(
                 _ => return input_err_noloc!(LowerMksErr::MalformedKernel),
             };
             let stream_bound = dim_to_bound(&axis_dims[plan.axis.index()], stream_tile);
-            let for_op = ForOp::new(ctx, stream_bound, vec![acc_init])?;
+            let for_op = ForOp::new(ctx, stream_bound, inits)?;
             for_op.get_operation().insert_at_back(tbody, ctx);
 
             let fb = for_op.get_body_block(ctx);
-            let step_coord = for_op.step_coord(ctx);
-            let acc_iter = fb.deref(ctx).get_argument(1);
-
             let mut loop_coords = axis_coords.clone();
-            loop_coords.insert(plan.axis, step_coord);
+            loop_coords.insert(plan.axis, for_op.step_coord(ctx));
 
             // Emit stream-step EventWaits inside the loop before loads.
             for &in_idx in &pass.demanded_inputs {
@@ -466,58 +411,40 @@ fn lower_kernel_to_task_family(
                     }
                 }
             }
-
-            // Load demanded stream inputs via `mkt.load_tile`.
-            let mut loop_tiles: HashMap<Value, Value> = HashMap::new();
             for &in_idx in &pass.demanded_inputs {
-                let (coords, offset, tile_shape) =
-                    build_tile_offset(&in_accesses[in_idx], &schedule, &loop_coords)?;
-                let tile_ty = TileType::get(ctx, tile_shape, in_dtypes[in_idx]);
-                let gbuf_arg = task_arg(ctx, in_gbufs[in_idx]);
-                let ld = LoadTileOp::new(ctx, gbuf_arg, coords, offset, OobFill::Zero, tile_ty)?;
-                ld.get_operation().insert_at_back(fb, ctx);
-                loop_tiles.insert(k_body_args[in_idx], ld.get_result_tile(ctx));
+                let tile = load_input(ctx, fb, in_idx, &loop_coords)?;
+                tiles.insert(k_body_args[in_idx], tile);
             }
 
-            // Lower ops inside the stream pass.
-            let mut acc_next = acc_iter;
+            let mut next = Vec::with_capacity(reductions.len());
             for &op in pass_ops {
-                if let Some(c) = Operation::get_op::<ContractOp>(op, ctx) {
-                    let l_tile = loop_tiles[&c.get_operand_lhs(ctx)];
-                    let r_tile = loop_tiles[&c.get_operand_rhs(ctx)];
-                    let mma = MmaOp::new(ctx, l_tile, r_tile, acc_next)?;
-                    mma.get_operation().insert_at_back(fb, ctx);
-                    acc_next = mma.get_result_res(ctx);
+                if is_reduction(ctx, op) {
+                    let acc = fb.deref(ctx).get_argument(1 + next.len());
+                    next.push(tiles.lower_reduction(ctx, fb, op, acc)?);
                 } else {
-                    lower_flat_tile_op(ctx, fb, op, &mut loop_tiles)?;
+                    tiles.lower_elementwise(ctx, fb, op)?;
                 }
             }
-
-            YieldOp::new(ctx, vec![acc_next])
+            YieldOp::new(ctx, next)
                 .get_operation()
                 .insert_at_back(fb, ctx);
 
-            let acc_final = for_op.get_operation().deref(ctx).get_result(0);
-            field_to_tile.insert(c_res, acc_final);
-
-            // Lower epilogue ops after `mkt.for`.
-            for &op in epilogue_ops {
-                lower_flat_tile_op(ctx, tbody, op, &mut field_to_tile)?;
+            for (i, &res) in reductions.iter().enumerate() {
+                let total = for_op.get_operation().deref(ctx).get_result(i);
+                tiles.insert(res, total);
+            }
+            for &op in epilogue {
+                tiles.lower_elementwise(ctx, tbody, op)?;
             }
         }
         PhaseBody::Flat(ops) => {
             // Standalone non-stream kernel (e.g. elementwise with `stream = []`).
-            for i in 0..num_inputs {
-                let (coords, offset, tile_shape) =
-                    build_tile_offset(&in_accesses[i], &schedule, &axis_coords)?;
-                let tile_ty = TileType::get(ctx, tile_shape, in_dtypes[i]);
-                let gbuf_arg = task_arg(ctx, in_gbufs[i]);
-                let ld = LoadTileOp::new(ctx, gbuf_arg, coords, offset, OobFill::Zero, tile_ty)?;
-                ld.get_operation().insert_at_back(tbody, ctx);
-                field_to_tile.insert(k_body_args[i], ld.get_result_tile(ctx));
+            for (i, &arg) in k_body_args.iter().enumerate() {
+                let tile = load_input(ctx, tbody, i, &axis_coords)?;
+                tiles.insert(arg, tile);
             }
             for &op in ops {
-                lower_flat_tile_op(ctx, tbody, op, &mut field_to_tile)?;
+                tiles.lower_elementwise(ctx, tbody, op)?;
             }
         }
     }
@@ -526,14 +453,9 @@ fn lower_kernel_to_task_family(
     let yield_op = kernel
         .yield_op(ctx)
         .ok_or_else(|| pliron::input_error_noloc!(LowerMksErr::MalformedKernel))?;
-    let yielded_vals: Vec<Value> = {
-        let op_ref = yield_op.get_operation().deref(ctx);
-        (0..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect()
-    };
+    let yielded_vals: Vec<Value> = yield_op.get_operation().deref(ctx).operands().collect();
     for (out_idx, &y_field) in yielded_vals.iter().enumerate() {
-        let tile = field_to_tile[&y_field];
+        let tile = tiles.get(ctx, tbody, y_field, &out_accesses[out_idx].axis_ids())?;
         let (coords, offset, _) =
             build_tile_offset(&out_accesses[out_idx], &schedule, &axis_coords)?;
         let out_gbuf = task_arg(ctx, out_gbufs[out_idx]);
@@ -564,37 +486,214 @@ fn lower_kernel_to_task_family(
 // Helpers
 // =======================================================================
 
-fn lower_flat_tile_op(
-    ctx: &mut Context,
-    block: Ptr<pliron::basic_block::BasicBlock>,
-    op: Ptr<Operation>,
-    val_map: &mut HashMap<Value, Value>,
-) -> Result<()> {
-    if let Some(cast) = Operation::get_op::<CastOp>(op, ctx) {
-        let src = val_map[&cast.get_operand_input(ctx)];
-        let res_field = cast.get_result_res(ctx);
-        let dst_dtype = FieldType::of_value(ctx, res_field)?.dtype();
-        let tc = TileCastOp::new(ctx, src, dst_dtype)?;
-        tc.get_operation().insert_at_back(block, ctx);
-        val_map.insert(res_field, tc.get_result_res(ctx));
-        return Ok(());
-    }
-    if let Some(relu) = Operation::get_op::<ReluOp>(op, ctx) {
-        let src = val_map[&relu.get_operand_input(ctx)];
-        let res_field = relu.get_result_res(ctx);
-        let tr = TileReluOp::new(ctx, src)?;
-        tr.get_operation().insert_at_back(block, ctx);
-        val_map.insert(res_field, tr.get_result_res(ctx));
-        return Ok(());
-    }
-    let op_name = Operation::get_opid(op, ctx).to_string();
-    input_err_noloc!(LowerMksErr::UnsupportedOp { op_name })
+fn unsupported<T>(detail: &'static str) -> Result<T> {
+    input_err_noloc!(LowerMksErr::UnsupportedStructure { detail })
 }
 
-fn tensor_val_to_typed_gbuf(
-    ctx: &Context,
-    val: Value,
-) -> Result<pliron::r#type::TypedHandle<GBufferType>> {
+fn is_reduction(ctx: &Context, op: Ptr<Operation>) -> bool {
+    op_cast::<dyn ReduceOpInterface>(&*Operation::get_op_dyn(op, ctx)).is_some()
+}
+
+/// How the reduction `op` combines elements. A contraction sums its products.
+fn combiner(ctx: &Context, op: Ptr<Operation>) -> Combiner {
+    Operation::get_op::<ReduceOp>(op, ctx).map_or(Combiner::Add, |r| r.combiner(ctx))
+}
+
+/// The tile that holds each `mkf.field` of one kernel body.
+///
+/// A field knows which axes it has but not their order; a tile is an array, so
+/// it needs one. The order is fixed here for every field up front: inputs take
+/// it from their access map and results from their operands.
+struct FieldTiles<'a> {
+    schedule: &'a ScheduleAttr,
+    axes: HashMap<Value, Vec<AxisId>>,
+    tiles: HashMap<Value, Value>,
+    /// Constants become tiles only where they are used, in the shape needed.
+    consts: HashMap<Value, f64>,
+}
+
+impl<'a> FieldTiles<'a> {
+    fn new(
+        ctx: &Context,
+        kernel: KernelOp,
+        in_accesses: &[AccessMap],
+        schedule: &'a ScheduleAttr,
+    ) -> Result<Self> {
+        let body = kernel.get_body_block(ctx);
+        let mut axes: HashMap<Value, Vec<AxisId>> = body
+            .deref(ctx)
+            .arguments()
+            .zip(in_accesses.iter().map(AccessMap::axis_ids))
+            .collect();
+        let mut consts = HashMap::new();
+        for op in body.iter(ctx) {
+            let op_ref = op.deref(ctx);
+            if op_ref.get_num_results() != 1 {
+                continue;
+            }
+            let res = op_ref.get_result(0);
+            let operands: Vec<&[AxisId]> = op_ref.operands().map(|v| &axes[&v][..]).collect();
+            let order = if let Some(c) = Operation::get_op::<ContractOp>(op, ctx) {
+                // `mkt.mma` multiplies [M, K] by [K, N]; a transposed operand would
+                // have the right tile shape and the wrong contents.
+                let reduced = c.reduced_axes(ctx).unwrap_or_default();
+                match (operands[0], operands[1]) {
+                    (&[m, k], &[k2, n])
+                        if k == k2 && m != n && reduced == AxisSet::singleton(k) =>
+                    {
+                        vec![m, n]
+                    }
+                    _ => {
+                        return unsupported(
+                            "contraction operands must be laid out as [M, K] x [K, N] -> [M, N]",
+                        );
+                    }
+                }
+            } else {
+                if let Some(c) = Operation::get_op::<ConstOp>(op, ctx) {
+                    consts.insert(res, c.value(ctx));
+                }
+                let wanted = FieldType::of_value(ctx, res)?.axes();
+                // Keep the order of an operand that has every axis of the result.
+                match operands
+                    .iter()
+                    .find(|o| wanted.iter().all(|a| o.contains(&a)))
+                {
+                    Some(o) => o.iter().copied().filter(|&a| wanted.contains(a)).collect(),
+                    None => wanted.iter().collect(),
+                }
+            };
+            axes.insert(res, order);
+        }
+        Ok(Self {
+            schedule,
+            axes,
+            tiles: HashMap::new(),
+            consts,
+        })
+    }
+
+    fn insert(&mut self, field: Value, tile: Value) {
+        self.tiles.insert(field, tile);
+    }
+
+    fn shape(&self, axes: &[AxisId]) -> Result<Vec<i64>> {
+        axes.iter()
+            .map(|&a| match self.schedule.placement(a) {
+                Some(p) => Ok(p.tile()),
+                None => input_err_noloc!(LowerMksErr::UnmappedAxis { axis: a }),
+            })
+            .collect()
+    }
+
+    fn tile_type(&self, ctx: &Context, field: Value) -> Result<TypedHandle<TileType>> {
+        let dtype = FieldType::of_value(ctx, field)?.dtype();
+        Ok(TileType::get(ctx, self.shape(&self.axes[&field])?, dtype))
+    }
+
+    /// `field` as a tile with exactly the dimensions `axes`, inserting a
+    /// constant or broadcast into `block` if needed.
+    fn get(
+        &self,
+        ctx: &mut Context,
+        block: Ptr<BasicBlock>,
+        field: Value,
+        axes: &[AxisId],
+    ) -> Result<Value> {
+        let shape = self.shape(axes)?;
+        if let Some(&value) = self.consts.get(&field) {
+            let dtype = FieldType::of_value(ctx, field)?.dtype();
+            let op = TileConstOp::new(ctx, value, shape, dtype)?;
+            op.get_operation().insert_at_back(block, ctx);
+            return Ok(op.get_result_res(ctx));
+        }
+        let tile = self.tiles[&field];
+        let from = &self.axes[&field];
+        if from == axes {
+            return Ok(tile);
+        }
+        let dims = from
+            .iter()
+            .map(|a| axes.iter().position(|b| a == b))
+            .collect::<Option<Vec<_>>>();
+        let Some(dims) = dims else {
+            return unsupported("a tile has an axis that its user does not have");
+        };
+        let op = TileBroadcastOp::new(ctx, tile, shape, dims)?;
+        op.get_operation().insert_at_back(block, ctx);
+        Ok(op.get_result_res(ctx))
+    }
+
+    fn lower_elementwise(
+        &mut self,
+        ctx: &mut Context,
+        block: Ptr<BasicBlock>,
+        op: Ptr<Operation>,
+    ) -> Result<()> {
+        if Operation::is_op::<ConstOp>(op, ctx) {
+            return Ok(());
+        }
+        let res = op.deref(ctx).get_result(0);
+        let axes = self.axes[&res].clone();
+        let fields: Vec<Value> = op.deref(ctx).operands().collect();
+        let args = fields
+            .iter()
+            .map(|&f| self.get(ctx, block, f, &axes))
+            .collect::<Result<Vec<_>>>()?;
+
+        let tile_op = if Operation::is_op::<CastOp>(op, ctx) {
+            let dtype = FieldType::of_value(ctx, res)?.dtype();
+            TileCastOp::new(ctx, args[0], dtype)?.get_operation()
+        } else if Operation::is_op::<ReluOp>(op, ctx) {
+            TileReluOp::new(ctx, args[0])?.get_operation()
+        } else if Operation::is_op::<SiluOp>(op, ctx) {
+            TileSiluOp::new(ctx, args[0])?.get_operation()
+        } else if Operation::is_op::<RsqrtOp>(op, ctx) {
+            TileRsqrtOp::new(ctx, args[0])?.get_operation()
+        } else if Operation::is_op::<AddOp>(op, ctx) {
+            TileAddOp::new(ctx, args[0], args[1])?.get_operation()
+        } else if Operation::is_op::<MulOp>(op, ctx) {
+            TileMulOp::new(ctx, args[0], args[1])?.get_operation()
+        } else {
+            let op_name = Operation::get_opid(op, ctx).to_string();
+            return input_err_noloc!(LowerMksErr::UnsupportedOp { op_name });
+        };
+        tile_op.insert_at_back(block, ctx);
+        let tile = tile_op.deref(ctx).get_result(0);
+        self.insert(res, tile);
+        Ok(())
+    }
+
+    /// One step of a streamed reduction. Returns the updated accumulator.
+    fn lower_reduction(
+        &mut self,
+        ctx: &mut Context,
+        block: Ptr<BasicBlock>,
+        op: Ptr<Operation>,
+        acc: Value,
+    ) -> Result<Value> {
+        let tile_op = if let Some(c) = Operation::get_op::<ContractOp>(op, ctx) {
+            let [l, r] = [c.get_operand_lhs(ctx), c.get_operand_rhs(ctx)].map(|v| self.tiles[&v]);
+            MmaOp::new(ctx, l, r, acc)?.get_operation()
+        } else if let Some(r) = Operation::get_op::<ReduceOp>(op, ctx) {
+            let input = r.get_operand_input(ctx);
+            let reduced = r.reduced_axes(ctx).unwrap_or_default();
+            let axes = self.axes[&input].clone();
+            let dims = (0..axes.len())
+                .filter(|&d| reduced.contains(axes[d]))
+                .collect();
+            let tile = self.get(ctx, block, input, &axes)?;
+            TileReduceOp::new(ctx, r.combiner(ctx), tile, acc, dims)?.get_operation()
+        } else {
+            let op_name = Operation::get_opid(op, ctx).to_string();
+            return input_err_noloc!(LowerMksErr::UnsupportedOp { op_name });
+        };
+        tile_op.insert_at_back(block, ctx);
+        Ok(tile_op.deref(ctx).get_result(0))
+    }
+}
+
+fn tensor_val_to_typed_gbuf(ctx: &Context, val: Value) -> Result<TypedHandle<GBufferType>> {
     let t = TensorType::of_value(ctx, val)?;
     let shape = t.shape().to_vec();
     let dtype = t.dtype();
@@ -617,34 +716,9 @@ fn dim_to_bound(dim: &Dim, tile: i64) -> BoundExpr {
     }
 }
 
-/// The axes a buffer is tiled by, in dimension order.
-fn tiled_axes(map: &AccessMap) -> Vec<AxisId> {
-    map.entries()
-        .iter()
-        .filter_map(|e| match e {
-            AccessEntry::Axis(ax) => Some(*ax),
-            AccessEntry::PinnedZero => None,
-        })
-        .collect()
-}
-
-fn access_tile_shape(map: &AccessMap, schedule: &dialect_mks::ScheduleAttr) -> Result<Vec<i64>> {
-    let mut shape = Vec::new();
-    for &entry in map.entries() {
-        if let AccessEntry::Axis(ax) = entry {
-            let tile = schedule
-                .placement(ax)
-                .ok_or_else(|| pliron::input_error_noloc!(LowerMksErr::MalformedKernel))?
-                .tile();
-            shape.push(tile);
-        }
-    }
-    Ok(shape)
-}
-
 fn build_tile_offset(
     map: &AccessMap,
-    schedule: &dialect_mks::ScheduleAttr,
+    schedule: &ScheduleAttr,
     coords_by_axis: &HashMap<AxisId, Value>,
 ) -> Result<(Vec<Value>, TileOffsetAttr, Vec<i64>)> {
     let mut coords = Vec::new();
@@ -675,7 +749,7 @@ fn build_tile_offset(
 fn build_event_coords(
     edge: &EdgeEventSpec,
     map: &AccessMap,
-    schedule: &dialect_mks::ScheduleAttr,
+    schedule: &ScheduleAttr,
     coords_by_axis: &HashMap<AxisId, Value>,
 ) -> Result<(Vec<Value>, EventCoordAttr)> {
     let mut coords = Vec::new();
@@ -712,8 +786,8 @@ fn build_event_coords(
 mod tests {
     use common::{DType, test::parse_type};
     use dialect_mkf::passes::{LowerOptions, fuse_graph, lower_graph};
-    use dialect_mkg::ops::{GraphOp, MatmulOp};
-    use dialect_mks::{ScheduleConfig, passes::schedule_graph};
+    use dialect_mkg::ops::{GraphOp as MkgGraphOp, MatmulOp};
+    use dialect_mks::{DimTriggerCount, ScheduleConfig, passes::schedule_graph};
     use pliron::{
         context::Context, ident, op::Op, parsable::parse_from_str, printable::Printable,
         result::ExpectOk,
@@ -728,17 +802,17 @@ mod tests {
     /// bounds/triggers, unspecialized Task families, and print/parse/verify
     /// round-trip.
     #[rstest]
-    #[case::stream_step(true, vec![DimTrigger::Uniform(1), DimTrigger::Uniform(1)], BoundExpr::Static(32))]
-    #[case::task_wait(false, vec![DimTrigger::Uniform(1), DimTrigger::Uniform(32)], BoundExpr::Static(1))]
+    #[case::stream_step(true, vec![DimTriggerCount::Uniform(1), DimTriggerCount::Uniform(1)], BoundExpr::Static(32))]
+    #[case::task_wait(false, vec![DimTriggerCount::Uniform(1), DimTriggerCount::Uniform(32)], BoundExpr::Static(1))]
     fn lower_mks_to_mkt_emits_and_roundtrips_stage_a(
         #[case] enable_stream_step_wait: bool,
-        #[case] expected_triggers: Vec<DimTrigger>,
+        #[case] expected_triggers: Vec<DimTriggerCount>,
         #[case] expected_ev_dim1: BoundExpr,
     ) {
         let ctx = &mut Context::new();
         let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
-        let g = GraphOp::new(ctx, ident!("two_mm"), vec![x_ty, w_ty, w_ty]).expect_ok(ctx);
+        let g = MkgGraphOp::new(ctx, ident!("two_mm"), vec![x_ty, w_ty, w_ty]).expect_ok(ctx);
         let entry = g.get_entry_block(ctx);
         let [x, w1, w2] = [0, 1, 2].map(|i| entry.deref(ctx).get_argument(i));
 
@@ -761,7 +835,7 @@ mod tests {
 
         let printed = stage_a.get_operation().disp(ctx).to_string();
         let parsed_op = parse_from_str(Operation::top_level_parser(), ctx, &printed).expect_ok(ctx);
-        let parsed = Operation::get_op::<MktGraphOp>(parsed_op, ctx).expect("mkt.graph");
+        let parsed = Operation::get_op::<GraphOp>(parsed_op, ctx).expect("mkt.graph");
         verify_mkt_graph(ctx, parsed).expect_ok(ctx);
 
         let entry_a = parsed.get_entry_block(ctx);
@@ -770,15 +844,15 @@ mod tests {
             .iter(ctx)
             .filter_map(|op| Operation::get_op::<AllocaOp>(op, ctx))
             .collect();
-        let events: Vec<EventFamilyOp> = entry_a
+        let events: Vec<EventsOp> = entry_a
             .deref(ctx)
             .iter(ctx)
-            .filter_map(|op| Operation::get_op::<EventFamilyOp>(op, ctx))
+            .filter_map(|op| Operation::get_op::<EventsOp>(op, ctx))
             .collect();
-        let tasks: Vec<TaskFamilyOp> = entry_a
+        let tasks: Vec<TasksOp> = entry_a
             .deref(ctx)
             .iter(ctx)
-            .filter_map(|op| Operation::get_op::<TaskFamilyOp>(op, ctx))
+            .filter_map(|op| Operation::get_op::<TasksOp>(op, ctx))
             .collect();
         assert_eq!(allocs.len(), 1);
         assert_eq!(events.len(), 1);
@@ -791,7 +865,7 @@ mod tests {
             .triggers()
             .to_vec();
         assert_eq!(triggers, expected_triggers);
-        let ev_ty = EventType::of_value(ctx, events[0].get_result_event(ctx)).unwrap();
+        let ev_ty = EventsType::of_value(ctx, events[0].get_result_events(ctx)).unwrap();
         assert_eq!(
             ev_ty.bounds(),
             &[BoundExpr::cdiv_sym("B", 128), expected_ev_dim1]
@@ -805,7 +879,7 @@ mod tests {
         let ctx = &mut Context::new();
         let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
-        let g = GraphOp::new(ctx, ident!("clustered"), vec![x_ty, w_ty]).expect_ok(ctx);
+        let g = MkgGraphOp::new(ctx, ident!("clustered"), vec![x_ty, w_ty]).expect_ok(ctx);
         let entry = g.get_entry_block(ctx);
         let [x, w] = [0, 1].map(|i| entry.deref(ctx).get_argument(i));
         let mm = MatmulOp::new(ctx, x, w, DType::F16).expect_ok(ctx);
@@ -840,7 +914,7 @@ mod tests {
         let ctx = &mut Context::new();
         let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
         let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
-        let g = GraphOp::new(ctx, ident!("aliased"), vec![x_ty, w_ty]).expect_ok(ctx);
+        let g = MkgGraphOp::new(ctx, ident!("aliased"), vec![x_ty, w_ty]).expect_ok(ctx);
         let entry = g.get_entry_block(ctx);
         let [x, w] = [0, 1].map(|i| entry.deref(ctx).get_argument(i));
         let mm = MatmulOp::new(ctx, x, w, DType::F16).expect_ok(ctx);

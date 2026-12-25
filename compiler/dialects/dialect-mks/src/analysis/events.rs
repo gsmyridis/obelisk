@@ -8,20 +8,27 @@
 //! derives compile-time constant Event spans and trigger counts (Design
 //! Criterion 5; `Design.md` §5).
 
-use common::{Dim, ir::find_producer_in_block};
+use std::fmt;
+
+use common::{Dim, TypeExt, ceil_div, ir::find_producer_in_block, lcm};
 use dialect_mkf::{access::AccessEntry, axis::AxisId, ops::kernel::KernelOp};
 use dialect_mkg::{
     ops::{GraphOp, OutputOp},
     types::TensorType,
 };
 use pliron::{
+    combine::{self, Parser, attempt, choice, token},
     context::{Context, Ptr},
+    identifier::Identifier,
+    impl_printable_for_display, input_error,
+    irfmt::parsers::{int_parser, location, spaced},
+    location::Location,
     op::Op,
     operation::Operation,
+    parsable::{IntoParseResult, Parsable, ParseResult, StateStream},
     result::Result,
-    r#type::Typed,
     value::Value,
-    verify_err,
+    verify_err, verify_error,
 };
 use thiserror::Error;
 
@@ -74,7 +81,7 @@ pub enum EventAnalysisErr {
 
 /// How one kernel's Task (or stream step) tiles a single tensor dimension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DimAccess {
+pub enum DimAccessPattern {
     /// Whole dimension (`[0, E)`) or pinned zero (`[0, 1)`): one Task covers
     /// the entire dimension (or a single stream/wait covers the whole dim).
     Untiled,
@@ -93,24 +100,24 @@ pub enum EventSpan {
 
 /// Compile-time constant producer completion count along one tensor dimension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DimTriggerFactor {
+pub enum DimTriggerCount {
     /// Every Event along this dimension (interior and tail) has the exact same
-    /// trigger factor.
+    /// trigger count.
     Uniform(u64),
     /// Static padded dimension where the final partial Event span covers fewer
     /// producer tiles than interior spans (`N % G != 0`).
     WithTail { interior: u64, tail: u64 },
 }
 
-impl DimTriggerFactor {
-    /// Interior trigger factor along this dimension.
+impl DimTriggerCount {
+    /// Interior trigger count along this dimension.
     pub const fn interior(self) -> u64 {
         match self {
             Self::Uniform(n) | Self::WithTail { interior: n, .. } => n,
         }
     }
 
-    /// Tail trigger factor along this dimension (equal to `interior` when uniform).
+    /// Tail trigger count along this dimension (equal to `interior` when uniform).
     pub const fn tail(self) -> u64 {
         match self {
             Self::Uniform(n) => n,
@@ -119,14 +126,76 @@ impl DimTriggerFactor {
     }
 }
 
+impl fmt::Display for DimTriggerCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uniform(n) => write!(f, "uniform({n})"),
+            Self::WithTail { interior, tail } => write!(f, "with_tail({interior}, {tail})"),
+        }
+    }
+}
+
+impl_printable_for_display!(DimTriggerCount);
+
+impl Parsable for DimTriggerCount {
+    type Arg = ();
+    type Parsed = Self;
+
+    fn parse<'a>(state_stream: &mut StateStream<'a>, _arg: ()) -> ParseResult<'a, Self> {
+        let uniform_p = attempt(
+            location()
+                .and(Identifier::parser(()))
+                .then(|(loc, kw): (Location, Identifier)| {
+                    combine::parser(move |_: &mut StateStream<'a>| {
+                        if kw.as_ref() == "uniform" {
+                            Ok(()).into_parse_result()
+                        } else {
+                            Err(input_error!(loc.clone(), "expected `uniform`")).into_parse_result()
+                        }
+                    })
+                })
+                .with(spaced(token('(')))
+                .with(spaced(int_parser::<u64>()))
+                .skip(spaced(token(')')))
+                .map(Self::Uniform),
+        );
+
+        let with_tail_p = location()
+            .and(Identifier::parser(()))
+            .then(|(loc, kw): (Location, Identifier)| {
+                combine::parser(move |_: &mut StateStream<'a>| {
+                    if kw.as_ref() == "with_tail" {
+                        Ok(()).into_parse_result()
+                    } else {
+                        Err(input_error!(
+                            loc.clone(),
+                            "expected `uniform` or `with_tail`, got `{kw}`"
+                        ))
+                        .into_parse_result()
+                    }
+                })
+            })
+            .with(spaced(token('(')))
+            .with(spaced(int_parser::<u64>()))
+            .skip(spaced(token(',')))
+            .and(spaced(int_parser::<u64>()))
+            .skip(spaced(token(')')))
+            .map(|(interior, tail)| Self::WithTail { interior, tail });
+
+        choice((uniform_p, with_tail_p))
+            .parse_stream(state_stream)
+            .into()
+    }
+}
+
 /// Derived Event specification for one tensor dimension of a gated edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DimEventSpec {
     pub extent: Dim,
-    pub producer_access: DimAccess,
-    pub consumer_access: DimAccess,
+    pub producer_access: DimAccessPattern,
+    pub consumer_access: DimAccessPattern,
     pub span: EventSpan,
-    pub trigger: DimTriggerFactor,
+    pub trigger: DimTriggerCount,
 }
 
 /// Derived cross-SM Event family for one gated `producer -> consumer` edge.
@@ -142,12 +211,12 @@ pub struct EdgeEventSpec {
 
 impl EdgeEventSpec {
     /// Returns the total compile-time constant trigger count if every dimension
-    /// has a [`DimTriggerFactor::Uniform`] factor (exact for all coordinates,
+    /// has a [`DimTriggerCount::Uniform`] factor (exact for all coordinates,
     /// including unaligned tails).
     pub fn uniform_trigger_count(&self) -> Option<u64> {
         let mut prod = 1u64;
         for dim in &self.dims {
-            let DimTriggerFactor::Uniform(f) = dim.trigger else {
+            let DimTriggerCount::Uniform(f) = dim.trigger else {
                 return None;
             };
             prod = prod.checked_mul(f)?;
@@ -225,7 +294,7 @@ pub fn analyze_graph_events(ctx: &Context, graph: GraphOp) -> Result<EventPlan> 
                 return verify_err!(producer.loc(ctx), EventAnalysisErr::MissingSchedule);
             };
 
-            let edge = analyze_edge(
+            let edge = analyze_producer_consumer_edge(
                 ctx,
                 producer,
                 &prod_sched,
@@ -246,72 +315,81 @@ pub fn analyze_graph_events(ctx: &Context, graph: GraphOp) -> Result<EventPlan> 
 // Edge & 1D Alignment Analysis (§5)
 // =======================================================================
 
+/// Derives the cross-SM [`EdgeEventSpec`] for one gated dataflow edge in
+/// `mkg.graph` (`producer` result -> `consumer` operand, carrying
+/// `gated_tensor`).
+///
+/// Because every `mkf.kernel` access map is a projected permutation, each
+/// tensor dimension is aligned independently via [`align_dim`] to obtain its
+/// 1D [`EventSpan`] and [`DimTriggerCount`].
 #[allow(clippy::too_many_arguments)]
-fn analyze_edge(
+fn analyze_producer_consumer_edge(
     ctx: &Context,
     producer: KernelOp,
-    prod_sched: &ScheduleAttr,
-    prod_res_idx: usize,
+    producer_schedule: &ScheduleAttr,
+    producer_result_idx: usize,
     consumer: KernelOp,
-    cons_sched: &ScheduleAttr,
-    cons_opd_idx: usize,
-    crossing_val: Value,
+    consumer_schedule: &ScheduleAttr,
+    consumer_operand_idx: usize,
+    gated_tensor: Value,
 ) -> Result<EdgeEventSpec> {
     let loc = consumer.loc(ctx);
-    let shape: Vec<Dim> = {
-        let ty = crossing_val.get_type(ctx);
-        let ty_ref = ty.deref(ctx);
-        let Some(tensor) = ty_ref.downcast_ref::<TensorType>() else {
-            return verify_err!(loc, EventAnalysisErr::MalformedKernel);
-        };
-        tensor.shape().to_vec()
-    };
+    let shape = TensorType::of_value(ctx, gated_tensor)
+        .map_err(|_| verify_error!(loc.clone(), EventAnalysisErr::MalformedKernel))?
+        .shape()
+        .to_vec();
 
-    let p_out_entries = {
-        let Some(p_outs) = producer.get_attr_out_accesses(ctx) else {
-            return verify_err!(producer.loc(ctx), EventAnalysisErr::MalformedKernel);
-        };
-        let Some(map) = p_outs.accesses().get(prod_res_idx) else {
-            return verify_err!(producer.loc(ctx), EventAnalysisErr::MalformedKernel);
-        };
-        map.entries().to_vec()
-    };
+    let p_out_entries = producer
+        .get_attr_out_accesses(ctx)
+        .and_then(|outs| {
+            outs.accesses()
+                .get(producer_result_idx)
+                .map(|m| m.entries().to_vec())
+        })
+        .ok_or_else(|| verify_error!(producer.loc(ctx), EventAnalysisErr::MalformedKernel))?;
 
-    let c_in_entries = {
-        let Some(c_ins) = consumer.get_attr_in_accesses(ctx) else {
-            return verify_err!(loc, EventAnalysisErr::MalformedKernel);
-        };
-        let Some(map) = c_ins.accesses().get(cons_opd_idx) else {
-            return verify_err!(loc, EventAnalysisErr::MalformedKernel);
-        };
-        map.entries().to_vec()
-    };
+    let c_in_entries = consumer
+        .get_attr_in_accesses(ctx)
+        .and_then(|ins| {
+            ins.accesses()
+                .get(consumer_operand_idx)
+                .map(|m| m.entries().to_vec())
+        })
+        .ok_or_else(|| verify_error!(loc.clone(), EventAnalysisErr::MalformedKernel))?;
 
     if p_out_entries.len() != shape.len() || c_in_entries.len() != shape.len() {
         return verify_err!(loc, EventAnalysisErr::MalformedKernel);
     }
 
-    let wait_granularity = cons_sched.wait_granularity(cons_opd_idx);
+    let wait_granularity = consumer_schedule.wait_granularity(consumer_operand_idx);
     let mut dims = Vec::with_capacity(shape.len());
 
     for (dim_idx, extent) in shape.into_iter().enumerate() {
-        let prod_access =
-            producer_dim_access(p_out_entries[dim_idx], prod_sched).ok_or_else(|| {
+        let producer_access = producer_dim_access(p_out_entries[dim_idx], producer_schedule)
+            .ok_or_else(|| {
                 pliron::verify_error!(producer.loc(ctx), EventAnalysisErr::MalformedKernel)
             })?;
-        let cons_access = consumer_dim_access(c_in_entries[dim_idx], cons_sched, wait_granularity)
-            .ok_or_else(|| pliron::verify_error!(loc.clone(), EventAnalysisErr::MalformedKernel))?;
+        let consumer_access =
+            consumer_dim_access(c_in_entries[dim_idx], consumer_schedule, wait_granularity)
+                .ok_or_else(|| {
+                    pliron::verify_error!(loc.clone(), EventAnalysisErr::MalformedKernel)
+                })?;
 
-        let (span, trigger) =
-            match align_dim(cons_opd_idx, dim_idx, &extent, prod_access, cons_access) {
-                Ok(pair) => pair,
-                Err(err) => return verify_err!(loc, err),
-            };
+        let (span, trigger) = match align_dim(
+            consumer_operand_idx,
+            dim_idx,
+            &extent,
+            producer_access,
+            consumer_access,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => return verify_err!(loc, err),
+        };
 
         dims.push(DimEventSpec {
             extent,
-            producer_access: prod_access,
-            consumer_access: cons_access,
+            producer_access,
+            consumer_access,
             span,
             trigger,
         });
@@ -319,9 +397,9 @@ fn analyze_edge(
 
     Ok(EdgeEventSpec {
         producer: producer.get_operation(),
-        producer_result_idx: prod_res_idx,
+        producer_result_idx,
         consumer: consumer.get_operation(),
-        consumer_operand_idx: cons_opd_idx,
+        consumer_operand_idx,
         wait_granularity,
         dims,
     })
@@ -331,15 +409,18 @@ fn analyze_edge(
 ///
 /// Only `grid` axes split writes across producer Tasks; `stream` axes and
 /// pinned `0` are written wholly by one producer Task (`Untiled`).
-pub(crate) fn producer_dim_access(entry: AccessEntry, sched: &ScheduleAttr) -> Option<DimAccess> {
+pub(crate) fn producer_dim_access(
+    entry: AccessEntry,
+    sched: &ScheduleAttr,
+) -> Option<DimAccessPattern> {
     match entry {
-        AccessEntry::PinnedZero => Some(DimAccess::Untiled),
+        AccessEntry::PinnedZero => Some(DimAccessPattern::Untiled),
         AccessEntry::Axis(axis) => match sched.placement(axis)? {
-            AxisPlacement::Grid { tile, .. } => Some(DimAccess::Tiled {
+            AxisPlacement::Grid { tile, .. } => Some(DimAccessPattern::Tiled {
                 axis,
                 tile_size: tile,
             }),
-            AxisPlacement::Stream { .. } => Some(DimAccess::Untiled),
+            AxisPlacement::Stream { .. } => Some(DimAccessPattern::Untiled),
         },
     }
 }
@@ -353,17 +434,17 @@ pub(crate) fn consumer_dim_access(
     entry: AccessEntry,
     sched: &ScheduleAttr,
     wait: WaitGranularity,
-) -> Option<DimAccess> {
+) -> Option<DimAccessPattern> {
     match entry {
-        AccessEntry::PinnedZero => Some(DimAccess::Untiled),
+        AccessEntry::PinnedZero => Some(DimAccessPattern::Untiled),
         AccessEntry::Axis(axis) => match sched.placement(axis)? {
-            AxisPlacement::Grid { tile, .. } => Some(DimAccess::Tiled {
+            AxisPlacement::Grid { tile, .. } => Some(DimAccessPattern::Tiled {
                 axis,
                 tile_size: tile,
             }),
             AxisPlacement::Stream { tile, .. } => match wait {
-                WaitGranularity::Task => Some(DimAccess::Untiled),
-                WaitGranularity::StreamStep => Some(DimAccess::Tiled {
+                WaitGranularity::Task => Some(DimAccessPattern::Untiled),
+                WaitGranularity::StreamStep => Some(DimAccessPattern::Tiled {
                     axis,
                     tile_size: tile,
                 }),
@@ -372,14 +453,32 @@ pub(crate) fn consumer_dim_access(
     }
 }
 
-/// Applies the `Design.md` §5 1D alignment table to a single tensor dimension.
+/// Computes the 1D `(EventSpan, DimTriggerCount)` for a single tensor dimension
+/// of a producer → consumer edge (see `docs/EventPlanning.md`).
+///
+/// Chooses the smallest Event span `G` so each producer signals one Event and
+/// each consumer wait polls one Event with a compile-time constant trigger count:
+/// - **Producer `Untiled`:** `WholeDim` with `Uniform(1)`.
+/// - **`T_p % T_c == 0`:** `Tiled(T_p)` with `Uniform(1)` (exact for any static
+///   or symbolic extent, including partial tails).
+/// - **Consumer `Untiled` (static `N`):** `WholeDim` with `Uniform(ceil(N / T_p))`.
+/// - **Non-multiple `T_p`, `T_c` (static `N`):** `G = lcm(T_p, T_c)` (or
+///   `WholeDim` when `G >= N`), emitting `WithTail` when the final partial span
+///   covers fewer producer tiles than interior spans.
+///
+/// # Errors
+///
+/// Returns [`EventAnalysisErr::NonPositiveExtent`] if a static extent is `<= 0`,
+/// [`EventAnalysisErr::SymbolicFanIn`] if an untiled consumer waits on a tiled
+/// producer over a symbolic dimension, or [`EventAnalysisErr::MisalignedSymbolicDim`]
+/// if `T_p % T_c != 0` on a symbolic dimension.
 pub(crate) fn align_dim(
     operand_index: usize,
     dim: usize,
     extent: &Dim,
-    producer: DimAccess,
-    consumer: DimAccess,
-) -> std::result::Result<(EventSpan, DimTriggerFactor), EventAnalysisErr> {
+    producer: DimAccessPattern,
+    consumer: DimAccessPattern,
+) -> std::result::Result<(EventSpan, DimTriggerCount), EventAnalysisErr> {
     if let Dim::Static(n) = *extent
         && n <= 0
     {
@@ -387,88 +486,66 @@ pub(crate) fn align_dim(
     }
 
     match (producer, consumer) {
-        // Row 1: Producer untiled (stream or pinned 0) -> single completion.
-        (DimAccess::Untiled, _) => Ok((EventSpan::WholeDim, DimTriggerFactor::Uniform(1))),
-
-        // Row 2: T_p = m * T_c (m >= 1) -> exact trigger_count = 1 for every
-        // static or symbolic extent (including unaligned tails).
-        (DimAccess::Tiled { tile_size: tp, .. }, DimAccess::Tiled { tile_size: tc, .. })
-            if tp % tc == 0 =>
-        {
-            Ok((EventSpan::Tiled(tp), DimTriggerFactor::Uniform(1)))
-        }
-
-        // Row 3a: Static N, consumer reads whole dimension -> direct ceil(N / T_p)
-        // without computing lcm(T_p, N).
-        (DimAccess::Tiled { tile_size: tp, .. }, DimAccess::Untiled) => match extent {
-            Dim::Static(n) => {
-                let count = ceil_div(*n as i128, tp as i128) as u64;
-                Ok((EventSpan::WholeDim, DimTriggerFactor::Uniform(count)))
-            }
-            Dim::Symbolic(sym) => Err(EventAnalysisErr::SymbolicFanIn {
-                operand_index,
-                dim,
-                symbol: sym.to_string(),
-                producer_tile: tp,
-            }),
-        },
-
-        // Row 3b & Row 4: T_p is NOT a multiple of T_c.
-        (DimAccess::Tiled { tile_size: tp, .. }, DimAccess::Tiled { tile_size: tc, .. }) => {
+        (DimAccessPattern::Untiled, _) => Ok((EventSpan::WholeDim, DimTriggerCount::Uniform(1))),
+        (
+            DimAccessPattern::Tiled { tile_size: tp, .. },
+            DimAccessPattern::Tiled { tile_size: tc, .. },
+        ) if tp % tc == 0 => Ok((EventSpan::Tiled(tp), DimTriggerCount::Uniform(1))),
+        (DimAccessPattern::Tiled { tile_size: tp, .. }, DimAccessPattern::Untiled) => {
             match extent {
                 Dim::Static(n) => {
-                    let n128 = *n as i128;
-                    let tp128 = tp as i128;
-                    let tc128 = tc as i128;
-                    let g = lcm(tp128, tc128);
-                    if g >= n128 {
-                        let count = ceil_div(n128, tp128) as u64;
-                        Ok((EventSpan::WholeDim, DimTriggerFactor::Uniform(count)))
-                    } else {
-                        let interior = (g / tp128) as u64;
-                        let total_prod_tiles = ceil_div(n128, tp128) as u64;
-                        let full_spans = (n128 / g) as u64;
-                        let rem = n128 % g;
-                        let trigger = if rem == 0 {
-                            DimTriggerFactor::Uniform(interior)
-                        } else {
-                            let tail = total_prod_tiles - full_spans * interior;
-                            if tail == interior {
-                                DimTriggerFactor::Uniform(interior)
-                            } else {
-                                DimTriggerFactor::WithTail { interior, tail }
-                            }
-                        };
-                        Ok((EventSpan::Tiled(g as i64), trigger))
-                    }
+                    let count = ceil_div(*n as i128, tp as i128) as u64;
+                    Ok((EventSpan::WholeDim, DimTriggerCount::Uniform(count)))
                 }
-                Dim::Symbolic(sym) => Err(EventAnalysisErr::MisalignedSymbolicDim {
+                Dim::Symbolic(sym) => Err(EventAnalysisErr::SymbolicFanIn {
                     operand_index,
                     dim,
                     symbol: sym.to_string(),
                     producer_tile: tp,
-                    consumer_tile: tc,
                 }),
             }
         }
+
+        // Tp is NOT a multiple of Tc.
+        (
+            DimAccessPattern::Tiled { tile_size: tp, .. },
+            DimAccessPattern::Tiled { tile_size: tc, .. },
+        ) => match extent {
+            Dim::Static(n) => {
+                let n128 = *n as i128;
+                let tp128 = tp as i128;
+                let tc128 = tc as i128;
+                let g = lcm(tp128, tc128);
+                if g >= n128 {
+                    let count = ceil_div(n128, tp128) as u64;
+                    Ok((EventSpan::WholeDim, DimTriggerCount::Uniform(count)))
+                } else {
+                    let interior = (g / tp128) as u64;
+                    let total_prod_tiles = ceil_div(n128, tp128) as u64;
+                    let full_spans = (n128 / g) as u64;
+                    let rem = n128 % g;
+                    let trigger = if rem == 0 {
+                        DimTriggerCount::Uniform(interior)
+                    } else {
+                        let tail = total_prod_tiles - full_spans * interior;
+                        if tail == interior {
+                            DimTriggerCount::Uniform(interior)
+                        } else {
+                            DimTriggerCount::WithTail { interior, tail }
+                        }
+                    };
+                    Ok((EventSpan::Tiled(g as i64), trigger))
+                }
+            }
+            Dim::Symbolic(sym) => Err(EventAnalysisErr::MisalignedSymbolicDim {
+                operand_index,
+                dim,
+                symbol: sym.to_string(),
+                producer_tile: tp,
+                consumer_tile: tc,
+            }),
+        },
     }
-}
-
-fn gcd(mut a: i128, mut b: i128) -> i128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
-fn lcm(a: i128, b: i128) -> i128 {
-    (a / gcd(a, b)) * b
-}
-
-fn ceil_div(num: i128, den: i128) -> i128 {
-    (num + den - 1) / den
 }
 
 // =======================================================================
@@ -482,8 +559,8 @@ mod tests {
 
     use super::*;
 
-    fn tiled(axis: u8, tile_size: i64) -> DimAccess {
-        DimAccess::Tiled {
+    fn tiled(axis: u8, tile_size: i64) -> DimAccessPattern {
+        DimAccessPattern::Tiled {
             axis: AxisId::new(axis).unwrap(),
             tile_size,
         }
@@ -495,17 +572,23 @@ mod tests {
     fn align_dim_exact_multiple_on_symbolic_and_static() {
         let (span, trig) = align_dim(0, 0, &Dim::sym("B"), tiled(0, 128), tiled(0, 64)).unwrap();
         assert_eq!(span, EventSpan::Tiled(128));
-        assert_eq!(trig, DimTriggerFactor::Uniform(1));
+        assert_eq!(trig, DimTriggerCount::Uniform(1));
     }
 
     /// §5 Row 3a: static whole-dim consumer computes `ceil(N / T_p)` directly
     /// (catches computing `lcm(T_p, N)` when `T_p` does not divide `N`).
     #[test]
     fn align_dim_static_whole_dim_uses_ceil_div() {
-        let (span, trig) =
-            align_dim(0, 1, &Dim::Static(300), tiled(1, 128), DimAccess::Untiled).unwrap();
+        let (span, trig) = align_dim(
+            0,
+            1,
+            &Dim::Static(300),
+            tiled(1, 128),
+            DimAccessPattern::Untiled,
+        )
+        .unwrap();
         assert_eq!(span, EventSpan::WholeDim);
-        assert_eq!(trig, DimTriggerFactor::Uniform(3));
+        assert_eq!(trig, DimTriggerCount::Uniform(3));
     }
 
     /// §5 Row 3b: static padded dim with `T_p = 64, T_c = 128, N = 320` yields
@@ -517,7 +600,7 @@ mod tests {
         assert_eq!(span, EventSpan::Tiled(128));
         assert_eq!(
             trig,
-            DimTriggerFactor::WithTail {
+            DimTriggerCount::WithTail {
                 interior: 2,
                 tail: 1
             }
@@ -531,7 +614,7 @@ mod tests {
         let (span, trig) =
             align_dim(0, 1, &Dim::Static(200), tiled(1, 128), tiled(2, 192)).unwrap();
         assert_eq!(span, EventSpan::WholeDim);
-        assert_eq!(trig, DimTriggerFactor::Uniform(2));
+        assert_eq!(trig, DimTriggerCount::Uniform(2));
     }
 
     /// §5 Row 4 & Row 5: rejects symbolic misalignment (`T_p < T_c`) and
@@ -550,7 +633,13 @@ mod tests {
         );
 
         assert_eq!(
-            align_dim(0, 0, &Dim::sym("B"), tiled(0, 128), DimAccess::Untiled),
+            align_dim(
+                0,
+                0,
+                &Dim::sym("B"),
+                tiled(0, 128),
+                DimAccessPattern::Untiled
+            ),
             Err(EventAnalysisErr::SymbolicFanIn {
                 operand_index: 0,
                 dim: 0,

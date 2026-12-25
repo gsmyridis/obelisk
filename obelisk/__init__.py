@@ -1,46 +1,24 @@
-"""Obelisk Python frontend: MAX-style Graph IR + PyTorch-style Module layer."""
+"""Python front end of the Obelisk megakernel compiler.
 
-from . import nn, ops
-from .errors import (
-    CompileError,
-    GraphBuildError,
-    NativeLibraryError,
-    ObeliskError,
-    VerificationError,
-)
-from .graph import CompiledGraph, EmittedMojo, Graph, Stage, TensorValue, current_graph, parse_ir
-from .nn import Linear, Module, Parameter, ReLU, Sequential, trace
-from .ops import matmul, relu
-from .types import DType, Device, Dim, Shape, StaticDim, SymbolicDim, TensorType
+Describe a model with :mod:`obelisk.nn`, trace it into a :class:`~obelisk.graph.Graph`,
+and compile the graph into one persistent GPU program:
 
-__all__ = [
-    "CompiledGraph",
-    "CompileError",
-    "DType",
-    "Device",
-    "Dim",
-    "EmittedMojo",
-    "Graph",
-    "GraphBuildError",
-    "Linear",
-    "Module",
-    "NativeLibraryError",
-    "ObeliskError",
-    "Parameter",
-    "ReLU",
-    "Sequential",
-    "Shape",
-    "Stage",
-    "StaticDim",
-    "SymbolicDim",
-    "TensorType",
-    "TensorValue",
-    "VerificationError",
-    "current_graph",
-    "matmul",
-    "nn",
-    "ops",
-    "parse_ir",
-    "relu",
-    "trace",
-]
+.. code-block:: python
+
+    from obelisk.graph import TensorType
+    from obelisk.nn import SwiGLUBlock
+
+    block = SwiGLUBlock(2048, 6144)
+    x_type = TensorType(block.dtype, ["B", 2048], device=block.device)
+    graph = block.trace(x_type)
+    print(graph.emit_mojo().source)
+
+The package has one module per concern:
+
+- :mod:`obelisk.nn`: modules, the building blocks of models.
+- :mod:`obelisk.functional`: operations on :class:`~obelisk.tensor.Tensor`.
+- :mod:`obelisk.tensor`: the tensor type that modules are written against.
+- :mod:`obelisk.graph`: the graph under them, its types and its operations.
+- :mod:`obelisk.compiler`: compilation stages, rewrites and compiled artifacts.
+- :mod:`obelisk.dtype`: element types.
+"""

@@ -7,7 +7,11 @@
 
 use common::{DType, Dim, TypeExt};
 use dialect_mkg::{
-    ops::{GraphOp, MatmulOp as MkgMatmulOp, OutputOp, ReluOp as MkgReluOp},
+    ops::{
+        AddOp as MkgAddOp, BroadcastOp as MkgBroadcastOp, CastOp as MkgCastOp,
+        ConstOp as MkgConstOp, GraphOp, MatmulOp as MkgMatmulOp, MulOp as MkgMulOp, OutputOp,
+        ReduceOp as MkgReduceOp, ReluOp as MkgReluOp, RsqrtOp as MkgRsqrtOp, SiluOp as MkgSiluOp,
+    },
     types::TensorType,
 };
 use pliron::{
@@ -24,6 +28,7 @@ use pliron::{
     pass::{AnalysisManager, Pass, PassResult},
     result::Result,
     r#type::Typed,
+    value::Value,
 };
 use thiserror::Error;
 
@@ -32,9 +37,11 @@ use crate::{
     attributes::AccessesAttr,
     axis::{AxisId, AxisSet},
     ops::{
+        constant::ConstOp,
         contract::ContractOp,
-        elementwise::{cast::CastOp, relu::ReluOp},
+        elementwise::{AddOp, CastOp, MulOp, ReluOp, RsqrtOp, SiluOp},
         kernel::KernelOp,
+        reduce::ReduceOp,
     },
     passes::remove_dead_ops,
 };
@@ -93,6 +100,8 @@ pub enum LowerErr {
     UnsupportedOp { op_name: String },
     #[error("mixed operand dtypes ({lhs}, {rhs}) in mkg.matmul are not supported in V1")]
     MixedMatmulInputDtypes { lhs: DType, rhs: DType },
+    #[error("operands of `{op_name}` are all broadcast along result dimension {dim}")]
+    BroadcastResult { op_name: String, dim: usize },
     #[error(
         "lowered kernel requires {count} axes, exceeding AxisId::MAX ({})",
         AxisId::MAX
@@ -106,6 +115,11 @@ pub enum LowerErr {
 
 /// Lowers every `mkg` compute op in `graph` into its own 1-op `mkf.kernel`.
 ///
+/// `mkg.broadcast` and `mkg.const` get no kernel. A broadcast folds into the
+/// access map of each elementwise kernel that reads it, and a constant is
+/// recreated inside the body, so neither is ever written to memory. Any other
+/// reader of a broadcast or constant returns [`LowerErr::UnsupportedOp`].
+///
 /// Existing `mkf.kernel` ops and `mkg.output` are left untouched, making the
 /// pass idempotent and safe for incremental lowering. Any other unrecognized op
 /// returns [`LowerErr::UnsupportedOp`].
@@ -117,13 +131,17 @@ pub fn lower_graph(ctx: &mut Context, graph: GraphOp, opts: &LowerOptions) -> Re
     for op in ops {
         let kernel = if let Some(matmul) = Operation::get_op::<MkgMatmulOp>(op, ctx) {
             lower_matmul(ctx, matmul, opts)?
-        } else if let Some(relu) = Operation::get_op::<MkgReluOp>(op, ctx) {
-            lower_relu(ctx, relu)?
-        } else if Operation::is_op::<OutputOp>(op, ctx) || Operation::is_op::<KernelOp>(op, ctx) {
+        } else if let Some(kind) = Elementwise::of(ctx, op)? {
+            lower_elementwise(ctx, op, kind)?
+        } else if let Some(reduce) = Operation::get_op::<MkgReduceOp>(op, ctx) {
+            lower_reduce(ctx, reduce)?
+        } else if is_view(ctx, op)
+            || Operation::is_op::<OutputOp>(op, ctx)
+            || Operation::is_op::<KernelOp>(op, ctx)
+        {
             continue;
         } else {
-            let op_name = Operation::get_opid(op, ctx).to_string();
-            return input_err_noloc!(LowerErr::UnsupportedOp { op_name });
+            return unsupported(ctx, op);
         };
 
         let loc = op.deref(ctx).loc().clone();
@@ -131,6 +149,16 @@ pub fn lower_graph(ctx: &mut Context, graph: GraphOp, opts: &LowerOptions) -> Re
         let kernel_op = kernel.get_operation();
         kernel_op.insert_before(ctx, op);
         rewriter.replace_operation(ctx, op, kernel_op);
+    }
+
+    remove_dead_ops(ctx, graph)?;
+    // A view that is still alive feeds an op that cannot absorb it.
+    let left = graph
+        .get_entry_block(ctx)
+        .iter(ctx)
+        .find(|&op| is_view(ctx, op));
+    if let Some(op) = left {
+        return unsupported(ctx, op);
     }
 
     Ok(
@@ -201,26 +229,203 @@ fn next_axis(next_id: &mut usize) -> Result<AxisId> {
     Ok(id)
 }
 
-/// Lowers `mkg.relu` to a 1-op `mkf.kernel` with identity access maps.
-fn lower_relu(ctx: &mut Context, relu: MkgReluOp) -> Result<KernelOp> {
-    let input = relu.get_operand_input(ctx);
-    let res_ty = relu.get_result_res(ctx).get_type(ctx);
-    let rank = TensorType::of_value(ctx, input)?.rank();
+fn unsupported<T>(ctx: &Context, op: Ptr<Operation>) -> Result<T> {
+    let op_name = Operation::get_opid(op, ctx).to_string();
+    input_err_noloc!(LowerErr::UnsupportedOp { op_name })
+}
 
-    let mut next_id = 0;
-    let mut entries = Vec::with_capacity(rank);
-    for _ in 0..rank {
-        entries.push(AccessEntry::Axis(next_axis(&mut next_id)?));
+/// Whether `op` only says how to read another value.
+fn is_view(ctx: &Context, op: Ptr<Operation>) -> bool {
+    Operation::is_op::<MkgBroadcastOp>(op, ctx) || Operation::is_op::<MkgConstOp>(op, ctx)
+}
+
+/// The elementwise `mkg` ops and the `mkf` op each one becomes.
+#[derive(Debug, Clone, Copy)]
+enum Elementwise {
+    Relu,
+    Silu,
+    Rsqrt,
+    Add,
+    Mul,
+    Cast(DType),
+}
+
+impl Elementwise {
+    fn of(ctx: &Context, op: Ptr<Operation>) -> Result<Option<Self>> {
+        Ok(
+            if let Some(cast) = Operation::get_op::<MkgCastOp>(op, ctx) {
+                let dtype = TensorType::of_value(ctx, cast.get_result_res(ctx))?.dtype();
+                Some(Self::Cast(dtype))
+            } else if Operation::is_op::<MkgReluOp>(op, ctx) {
+                Some(Self::Relu)
+            } else if Operation::is_op::<MkgSiluOp>(op, ctx) {
+                Some(Self::Silu)
+            } else if Operation::is_op::<MkgRsqrtOp>(op, ctx) {
+                Some(Self::Rsqrt)
+            } else if Operation::is_op::<MkgAddOp>(op, ctx) {
+                Some(Self::Add)
+            } else if Operation::is_op::<MkgMulOp>(op, ctx) {
+                Some(Self::Mul)
+            } else {
+                None
+            },
+        )
     }
 
-    let access = AccessesAttr::new(vec![AccessMap::new(entries)?]);
-    let kernel = KernelOp::new(ctx, vec![input], vec![res_ty], access.clone(), access)?;
+    fn build(self, ctx: &mut Context, args: &[Value]) -> Result<Ptr<Operation>> {
+        Ok(match (self, args) {
+            (Self::Relu, &[x]) => ReluOp::new(ctx, x)?.get_operation(),
+            (Self::Silu, &[x]) => SiluOp::new(ctx, x)?.get_operation(),
+            (Self::Rsqrt, &[x]) => RsqrtOp::new(ctx, x)?.get_operation(),
+            (Self::Cast(dtype), &[x]) => CastOp::new(ctx, x, dtype)?.get_operation(),
+            (Self::Add, &[x, y]) => AddOp::new(ctx, x, y)?.get_operation(),
+            (Self::Mul, &[x, y]) => MulOp::new(ctx, x, y)?.get_operation(),
+            _ => unreachable!("the mkg op has a verified operand count"),
+        })
+    }
+}
 
+/// What an operand is once the broadcasts in front of it are folded away.
+enum Source {
+    Tensor(Value, AccessMap),
+    Const(f64, DType),
+}
+
+/// Follows `value` through `mkg.broadcast` ops. `entries[i]` is where dimension
+/// `i` of `value` is read; each broadcast on the way selects the entries of its
+/// own operand's dimensions.
+fn resolve_views(ctx: &Context, mut value: Value, mut entries: Vec<AccessEntry>) -> Result<Source> {
+    while let Some(op) = value.defining_op() {
+        if let Some(c) = Operation::get_op::<MkgConstOp>(op, ctx) {
+            let dtype = TensorType::of_value(ctx, value)?.dtype();
+            return Ok(Source::Const(c.value(ctx), dtype));
+        }
+        let Some(broadcast) = Operation::get_op::<MkgBroadcastOp>(op, ctx) else {
+            break;
+        };
+        let input = broadcast.get_operand_input(ctx);
+        let (from, to) = (
+            TensorType::of_value(ctx, input)?,
+            TensorType::of_value(ctx, value)?,
+        );
+        entries = broadcast
+            .dims(ctx)
+            .iter()
+            .zip(from.shape())
+            .map(|(&d, size)| {
+                if *size == Dim::ONE && to.shape()[d] != Dim::ONE {
+                    AccessEntry::PinnedZero
+                } else {
+                    entries[d]
+                }
+            })
+            .collect();
+        value = input;
+    }
+    Ok(Source::Tensor(value, AccessMap::new(entries)?))
+}
+
+/// Lowers an elementwise op to a 1-op `mkf.kernel` with one axis per result
+/// dimension. Operands read the same way (as in `mul(x, x)`) become one.
+fn lower_elementwise(ctx: &mut Context, op: Ptr<Operation>, kind: Elementwise) -> Result<KernelOp> {
+    let res = op.deref(ctx).get_result(0);
+    let res_ty = res.get_type(ctx);
+    let rank = TensorType::of_value(ctx, res)?.rank();
+    let mut next_id = 0;
+    let axes = (0..rank)
+        .map(|_| next_axis(&mut next_id))
+        .collect::<Result<Vec<_>>>()?;
+    let entries: Vec<_> = axes.iter().copied().map(AccessEntry::Axis).collect();
+
+    let operands: Vec<Value> = op.deref(ctx).operands().collect();
+    let sources = operands
+        .into_iter()
+        .map(|v| resolve_views(ctx, v, entries.clone()))
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut inputs: Vec<(Value, AccessMap)> = Vec::new();
+    for source in &sources {
+        if let Source::Tensor(v, access) = source
+            && !inputs.iter().any(|(w, a)| w == v && a == access)
+        {
+            inputs.push((*v, access.clone()));
+        }
+    }
+    let covered = inputs
+        .iter()
+        .fold(AxisSet::EMPTY, |acc, (_, a)| acc.union(a.axis_set()));
+    if let Some(dim) = axes.iter().position(|&a| !covered.contains(a)) {
+        let op_name = Operation::get_opid(op, ctx).to_string();
+        return input_err_noloc!(LowerErr::BroadcastResult { op_name, dim });
+    }
+
+    let (values, accesses): (Vec<_>, Vec<_>) = inputs.iter().cloned().unzip();
+    let kernel = KernelOp::new(
+        ctx,
+        values,
+        vec![res_ty],
+        AccessesAttr::new(accesses),
+        AccessesAttr::new(vec![AccessMap::new(entries)?]),
+    )?;
+    let body = kernel.get_body_block(ctx);
+    let mut args = Vec::with_capacity(sources.len());
+    for source in &sources {
+        args.push(match source {
+            Source::Tensor(v, access) => {
+                let index = inputs
+                    .iter()
+                    .position(|(w, a)| w == v && a == access)
+                    .expect("collected above");
+                body.deref(ctx).get_argument(index)
+            }
+            Source::Const(value, dtype) => {
+                let c = ConstOp::new(ctx, *value, *dtype);
+                c.get_operation().insert_at_back(body, ctx);
+                c.get_result_res(ctx)
+            }
+        });
+    }
+    let body_op = kind.build(ctx, &args)?;
+    body_op.insert_at_back(body, ctx);
+    let result = body_op.deref(ctx).get_result(0);
+    kernel.set_yield(ctx, vec![result])?;
+    Ok(kernel)
+}
+
+/// Lowers `mkg.reduce`. The kept dimensions get the first axes and the
+/// reduced ones the last, the order `lower_matmul` uses.
+fn lower_reduce(ctx: &mut Context, reduce: MkgReduceOp) -> Result<KernelOp> {
+    let input = reduce.get_operand_input(ctx);
+    let res_ty = reduce.get_result_res(ctx).get_type(ctx);
+    let rank = TensorType::of_value(ctx, input)?.rank();
+    let dims = reduce.dims(ctx);
+
+    let mut next_id = 0;
+    let mut in_entries = vec![AccessEntry::PinnedZero; rank];
+    let mut out_entries = Vec::new();
+    let mut reduced = AxisSet::EMPTY;
+    for d in (0..rank).filter(|d| !dims.contains(d)) {
+        in_entries[d] = AccessEntry::Axis(next_axis(&mut next_id)?);
+        out_entries.push(in_entries[d]);
+    }
+    for &d in &dims {
+        let axis = next_axis(&mut next_id)?;
+        in_entries[d] = AccessEntry::Axis(axis);
+        reduced.insert(axis);
+    }
+
+    let kernel = KernelOp::new(
+        ctx,
+        vec![input],
+        vec![res_ty],
+        AccessesAttr::new(vec![AccessMap::new(in_entries)?]),
+        AccessesAttr::new(vec![AccessMap::new(out_entries)?]),
+    )?;
     let body = kernel.get_body_block(ctx);
     let arg = body.deref(ctx).get_argument(0);
-    let body_relu = ReluOp::new(ctx, arg)?;
-    body_relu.get_operation().insert_at_back(body, ctx);
-    kernel.set_yield(ctx, vec![body_relu.get_result_res(ctx)])?;
+    let combined = ReduceOp::new(ctx, reduce.combiner(ctx), arg, reduced)?;
+    combined.get_operation().insert_at_back(body, ctx);
+    kernel.set_yield(ctx, vec![combined.get_result_res(ctx)])?;
     Ok(kernel)
 }
 

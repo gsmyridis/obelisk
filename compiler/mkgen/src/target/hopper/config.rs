@@ -5,6 +5,11 @@ use crate::MkgenError;
 /// Hopper (`sm_90a`, e.g. H100 SXM5) hardware ceilings checked statically before
 /// emitting Mojo source.
 pub const HOPPER_MAX_SMEM_BYTES: usize = 227 * 1024;
+/// SMEM a schedule may spend on pages. The rest holds the channels' mbarriers, which come out
+/// of the same per-CTA limit, and the padding that aligns the page pool to 128 bytes.
+pub const HOPPER_PAGE_POOL_BYTES: usize = HOPPER_MAX_SMEM_BYTES - 1024;
+/// Size of one `mbarrier` object.
+pub const MBARRIER_BYTES: usize = 8;
 pub const HOPPER_MAX_THREADS_PER_CTA: u32 = 1024;
 pub const HOPPER_MAX_REGS_PER_CTA: u32 = 65_536;
 pub const HOPPER_WARP_SIZE: u32 = 32;

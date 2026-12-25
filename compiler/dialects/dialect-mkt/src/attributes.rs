@@ -1,10 +1,11 @@
 //! MKT (`mktgraph`) dialect attributes: parametric bounds, trigger counts,
-//! structured tile offsets, Event coordinate maps, OOB fill policies, and
+//! structured tile offsets, Event coordinate maps, padding fill policies, and
 //! role resource budgets.
 
 use std::fmt;
 
-use dialect_mks::DimTriggerFactor;
+use common::Combiner;
+pub use dialect_mks::DimTriggerCount;
 use pliron::{
     combine::{self, Parser, attempt, choice, token},
     common_traits::Verify,
@@ -40,6 +41,53 @@ pub enum MktAttrVerifyErr {
     ZeroWarps { kind: RoleKind },
     #[error("role `{kind}` must declare regs > 0, got 0")]
     ZeroRegs { kind: RoleKind },
+}
+
+// =======================================================================
+// DimsAttr
+// =======================================================================
+
+/// An ordered list of tile dimension numbers, e.g. `[0]`. The op that carries
+/// it says what they mean.
+#[pliron_attr(
+    name = "mkt.dims",
+    format = "`[` vec($dims, CharSpace(`,`)) `]`",
+    verifier = "succ"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DimsAttr {
+    dims: Vec<usize>,
+}
+
+impl DimsAttr {
+    pub fn new(dims: Vec<usize>) -> Self {
+        Self { dims }
+    }
+
+    pub fn dims(&self) -> &[usize] {
+        &self.dims
+    }
+}
+
+// =======================================================================
+// CombinerAttr
+// =======================================================================
+
+/// How a reduction op combines elements, e.g. `mkt.combiner add`.
+#[pliron_attr(name = "mkt.combiner", format = "$combiner", verifier = "succ")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CombinerAttr {
+    combiner: Combiner,
+}
+
+impl CombinerAttr {
+    pub const fn new(combiner: Combiner) -> Self {
+        Self { combiner }
+    }
+
+    pub const fn combiner(self) -> Combiner {
+        self.combiner
+    }
 }
 
 // =======================================================================
@@ -124,11 +172,8 @@ impl Parsable for BoundExpr {
     }
 }
 
-/// Vector of [`BoundExpr`]s (e.g. `mkt.bounds <[cdiv(B, 128), 32]>`).
-#[pliron_attr(
-    name = "mkt.bounds",
-    format = "`<` `[` vec($bounds, CharSpace(`,`)) `]` `>`"
-)]
+/// Vector of [`BoundExpr`]s (e.g. `mkt.bounds [cdiv(B, 128), 32]`).
+#[pliron_attr(name = "mkt.bounds", format = "`[` vec($bounds, CharSpace(`,`)) `]`")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BoundsAttr {
     bounds: Vec<BoundExpr>,
@@ -153,8 +198,8 @@ impl Verify for BoundsAttr {
     }
 }
 
-/// Single [`BoundExpr`] attribute (e.g. `mkt.bound <64>` for `mkt.for`).
-#[pliron_attr(name = "mkt.bound", format = "`<` $bound `>`")]
+/// Single [`BoundExpr`] attribute (e.g. `mkt.bound 64` for `mkt.for`).
+#[pliron_attr(name = "mkt.bound", format = "$bound")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BoundAttr {
     bound: BoundExpr,
@@ -177,136 +222,34 @@ impl Verify for BoundAttr {
 }
 
 // =======================================================================
-// DimTrigger & EventTriggerAttr
+// EventTriggerAttr
 // =======================================================================
 
-/// Per-dimension compile-time constant Event trigger factor, mirroring
-/// [`dialect_mks::DimTriggerFactor`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DimTrigger {
-    Uniform(u64),
-    WithTail { interior: u64, tail: u64 },
-}
-
-impl DimTrigger {
-    pub fn from_mks(f: DimTriggerFactor) -> Self {
-        match f {
-            DimTriggerFactor::Uniform(n) => Self::Uniform(n),
-            DimTriggerFactor::WithTail { interior, tail } => Self::WithTail { interior, tail },
-        }
-    }
-
-    pub const fn interior(self) -> u64 {
-        match self {
-            Self::Uniform(n) | Self::WithTail { interior: n, .. } => n,
-        }
-    }
-
-    pub const fn tail(self) -> u64 {
-        match self {
-            Self::Uniform(n) => n,
-            Self::WithTail { tail, .. } => tail,
-        }
-    }
-
-    pub fn verify_trigger(self) -> pliron::result::Result<()> {
-        match self {
-            Self::Uniform(0) => verify_err_noloc!(MktAttrVerifyErr::ZeroTriggerCount { value: 0 }),
-            Self::WithTail { interior: 0, .. } | Self::WithTail { tail: 0, .. } => {
-                verify_err_noloc!(MktAttrVerifyErr::ZeroTriggerCount { value: 0 })
-            }
-            _ => Ok(()),
-        }
-    }
-}
-
-impl fmt::Display for DimTrigger {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Uniform(n) => write!(f, "uniform({n})"),
-            Self::WithTail { interior, tail } => write!(f, "with_tail({interior}, {tail})"),
-        }
-    }
-}
-
-impl_printable_for_display!(DimTrigger);
-
-impl Parsable for DimTrigger {
-    type Arg = ();
-    type Parsed = Self;
-
-    fn parse<'a>(state_stream: &mut StateStream<'a>, _arg: ()) -> ParseResult<'a, Self> {
-        let uniform_p = attempt(
-            location()
-                .and(Identifier::parser(()))
-                .then(|(loc, kw): (Location, Identifier)| {
-                    combine::parser(move |_: &mut StateStream<'a>| {
-                        if kw.as_ref() == "uniform" {
-                            Ok(()).into_parse_result()
-                        } else {
-                            Err(input_error!(loc.clone(), "expected `uniform`")).into_parse_result()
-                        }
-                    })
-                })
-                .with(spaced(token('(')))
-                .with(spaced(int_parser::<u64>()))
-                .skip(spaced(token(')')))
-                .map(Self::Uniform),
-        );
-
-        let with_tail_p = location()
-            .and(Identifier::parser(()))
-            .then(|(loc, kw): (Location, Identifier)| {
-                combine::parser(move |_: &mut StateStream<'a>| {
-                    if kw.as_ref() == "with_tail" {
-                        Ok(()).into_parse_result()
-                    } else {
-                        Err(input_error!(
-                            loc.clone(),
-                            "expected `uniform` or `with_tail`, got `{kw}`"
-                        ))
-                        .into_parse_result()
-                    }
-                })
-            })
-            .with(spaced(token('(')))
-            .with(spaced(int_parser::<u64>()))
-            .skip(spaced(token(',')))
-            .and(spaced(int_parser::<u64>()))
-            .skip(spaced(token(')')))
-            .map(|(interior, tail)| Self::WithTail { interior, tail });
-
-        choice((uniform_p, with_tail_p))
-            .parse_stream(state_stream)
-            .into()
-    }
-}
-
-/// Per-dimension Event trigger counts for an `mkt.event_family`
-/// (e.g. `mkt.triggers <[uniform(1), uniform(1)]>`).
+/// Per-dimension Event trigger counts for an `mkt.events` op
+/// (e.g. `mkt.triggers [uniform(1), uniform(1)]`).
 #[pliron_attr(
     name = "mkt.triggers",
-    format = "`<` `[` vec($triggers, CharSpace(`,`)) `]` `>`"
+    format = "`[` vec($triggers, CharSpace(`,`)) `]`"
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EventTriggerAttr {
-    triggers: Vec<DimTrigger>,
+    triggers: Vec<DimTriggerCount>,
 }
 
 impl EventTriggerAttr {
-    pub fn new(triggers: Vec<DimTrigger>) -> Self {
+    pub fn new(triggers: Vec<DimTriggerCount>) -> Self {
         Self { triggers }
     }
 
-    pub fn triggers(&self) -> &[DimTrigger] {
+    pub fn triggers(&self) -> &[DimTriggerCount] {
         &self.triggers
     }
 
-    /// Total uniform trigger count if every dimension is [`DimTrigger::Uniform`].
+    /// Total uniform trigger count if every dimension is [`DimTriggerCount::Uniform`].
     pub fn uniform_total(&self) -> Option<u64> {
         let mut prod = 1u64;
         for t in &self.triggers {
-            let DimTrigger::Uniform(n) = *t else {
+            let DimTriggerCount::Uniform(n) = *t else {
                 return None;
             };
             prod = prod.checked_mul(n)?;
@@ -318,7 +261,9 @@ impl EventTriggerAttr {
 impl Verify for EventTriggerAttr {
     fn verify(&self, _ctx: &Context) -> pliron::result::Result<()> {
         for &t in &self.triggers {
-            t.verify_trigger()?;
+            if t.interior() == 0 || t.tail() == 0 {
+                return verify_err_noloc!(MktAttrVerifyErr::ZeroTriggerCount { value: 0 });
+            }
         }
         Ok(())
     }
@@ -406,10 +351,10 @@ impl Parsable for TileOffsetEntry {
 }
 
 /// Structured per-dimension HBM tile offset map
-/// (e.g. `mkt.tile_offset <[c0 * 128, c1 * 64]>`).
+/// (e.g. `mkt.tile_offset [c0 * 128, c1 * 64]`).
 #[pliron_attr(
     name = "mkt.tile_offset",
-    format = "`<` `[` vec($entries, CharSpace(`,`)) `]` `>`"
+    format = "`[` vec($entries, CharSpace(`,`)) `]`"
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TileOffsetAttr {
@@ -493,10 +438,10 @@ impl Parsable for EventCoordEntry {
 }
 
 /// Structured per-dimension Event coordinate map
-/// (e.g. `mkt.event_coord <[c0 / 1, c1 / 2]>`).
+/// (e.g. `mkt.event_coord [c0 / 1, c1 / 2]`).
 #[pliron_attr(
     name = "mkt.event_coord",
-    format = "`<` `[` vec($entries, CharSpace(`,`)) `]` `>`"
+    format = "`[` vec($entries, CharSpace(`,`)) `]`"
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EventCoordAttr {
@@ -527,18 +472,18 @@ impl Verify for EventCoordAttr {
 }
 
 // =======================================================================
-// OobFill & OobFillAttr
+// PadFill & PadFillAttr
 // =======================================================================
 
-/// Out-of-bounds element fill policy on tiled HBM loads (for padded axes).
+/// Padding fill policy for partial edge tiles on HBM loads (for padded axes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OobFill {
+pub enum PadFill {
     Zero,
     NegInf,
     Undef,
 }
 
-impl fmt::Display for OobFill {
+impl fmt::Display for PadFill {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Zero => write!(f, "zero"),
@@ -548,9 +493,9 @@ impl fmt::Display for OobFill {
     }
 }
 
-impl_printable_for_display!(OobFill);
+impl_printable_for_display!(PadFill);
 
-impl Parsable for OobFill {
+impl Parsable for PadFill {
     type Arg = ();
     type Parsed = Self;
 
@@ -564,7 +509,7 @@ impl Parsable for OobFill {
                     "undef" => Ok(Self::Undef).into_parse_result(),
                     other => Err(input_error!(
                         loc.clone(),
-                        "unknown oob fill `{other}`, expected `zero`, `neg_inf`, or `undef`"
+                        "unknown pad fill `{other}`, expected `zero`, `neg_inf`, or `undef`"
                     ))
                     .into_parse_result(),
                 })
@@ -574,19 +519,19 @@ impl Parsable for OobFill {
     }
 }
 
-/// Out-of-bounds fill policy attribute (e.g. `mkt.oob <zero>`).
-#[pliron_attr(name = "mkt.oob", format = "`<` $fill `>`", verifier = "succ")]
+/// Padding fill policy attribute (e.g. `mkt.pad zero`).
+#[pliron_attr(name = "mkt.pad", format = "$fill", verifier = "succ")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct OobFillAttr {
-    fill: OobFill,
+pub struct PadFillAttr {
+    fill: PadFill,
 }
 
-impl OobFillAttr {
-    pub const fn new(fill: OobFill) -> Self {
+impl PadFillAttr {
+    pub const fn new(fill: PadFill) -> Self {
         Self { fill }
     }
 
-    pub const fn fill(self) -> OobFill {
+    pub const fn fill(self) -> PadFill {
         self.fill
     }
 }
@@ -595,7 +540,7 @@ impl OobFillAttr {
 // RoleKind & RoleConfigAttr
 // =======================================================================
 
-/// Warp-specialized execution role inside a warp-specialized `mkt.task_family`.
+/// Warp-specialized execution role inside a warp-specialized `mkt.tasks`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoleKind {
     Loader,
@@ -640,10 +585,10 @@ impl Parsable for RoleKind {
 }
 
 /// Role kind + warp count + register budget attribute on `mkt.role`
-/// (e.g. `mkt.role_cfg <loader, warps = 1, regs = 40>`).
+/// (e.g. `mkt.role_cfg <kind = loader, warps = 1, regs = 40>`).
 #[pliron_attr(
     name = "mkt.role_cfg",
-    format = "`<` $kind `, warps = ` $warps `, regs = ` $regs `>`"
+    format = "`<kind = ` $kind `, warps = ` $warps `, regs = ` $regs `>`"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RoleConfigAttr {
@@ -697,7 +642,7 @@ mod tests {
     use super::*;
 
     /// Round-trips every `mkt` attribute (`bounds`, `bound`, `triggers`,
-    /// `tile_offset`, `event_coord`, `oob`, `role_cfg`) through print -> parse -> verify.
+    /// `tile_offset`, `event_coord`, `pad`, `role_cfg`) through print -> parse -> verify.
     #[test]
     fn mkt_attributes_roundtrip_and_verify() {
         let ctx = &mut Context::new();
@@ -705,8 +650,8 @@ mod tests {
             BoundsAttr::new(vec![BoundExpr::cdiv_sym("B", 128), BoundExpr::Static(32)]).into(),
             BoundAttr::new(BoundExpr::Static(64)).into(),
             EventTriggerAttr::new(vec![
-                DimTrigger::Uniform(1),
-                DimTrigger::WithTail {
+                DimTriggerCount::Uniform(1),
+                DimTriggerCount::WithTail {
                     interior: 2,
                     tail: 1,
                 },
@@ -732,7 +677,7 @@ mod tests {
                 EventCoordEntry::Zero,
             ])
             .into(),
-            OobFillAttr::new(OobFill::Zero).into(),
+            PadFillAttr::new(PadFill::Zero).into(),
             RoleConfigAttr::new(RoleKind::Consumer, 8, 232).into(),
         ];
 
@@ -759,7 +704,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            EventTriggerAttr::new(vec![DimTrigger::Uniform(0)])
+            EventTriggerAttr::new(vec![DimTriggerCount::Uniform(0)])
                 .verify(&ctx)
                 .is_err()
         );

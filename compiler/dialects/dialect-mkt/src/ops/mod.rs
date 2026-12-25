@@ -3,17 +3,22 @@
 
 pub mod control;
 pub mod graph;
+pub mod math;
 pub mod role;
 pub mod tile;
 
 pliron::dict_key!(ATTR_KEY_COORD, "coord");
 pliron::dict_key!(ATTR_KEY_OFFSET, "offset");
-pliron::dict_key!(ATTR_KEY_OOB, "oob");
+pliron::dict_key!(ATTR_KEY_PAD, "pad");
 
 pub use control::{ForOp, YieldOp};
-pub use graph::{AllocaOp, EventFamilyOp, EventSignalOp, EventWaitOp, MktGraphOp, TaskFamilyOp};
+pub use graph::{AllocaOp, EventSignalOp, EventWaitOp, EventsOp, GraphOp, TasksOp};
+pub use math::{
+    TileAddOp, TileBroadcastOp, TileConstOp, TileMathOpInterface, TileMulOp, TileReduceOp,
+    TileRsqrtOp, TileSiluOp, is_tile_math,
+};
 pub use role::{
     ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp, LoadAsyncOp, MmaAsyncOp,
-    RoleEndOp, RoleOp, StoreAsyncOp, WaitOp, WritePageOp,
+    ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, WaitOp, WritePageOp,
 };
 pub use tile::{LoadTileOp, MmaOp, StoreTileOp, TileCastOp, TileReluOp, TileZeroOp};

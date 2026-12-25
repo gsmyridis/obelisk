@@ -275,7 +275,7 @@ the caller to specify `result_dtype` explicitly (e.g., `bf16 @ bf16 -> f32`, `f1
 
 ### 4.3 `mkg.relu`
 
-Defined in [`ops/relu.rs`](../src/ops/relu.rs). Elementwise rectified linear unit:
+Defined in [`ops/elementwise/unary.rs`](../src/ops/elementwise/unary.rs). Elementwise rectified linear unit:
 $\text{relu}(x) = \max(x, 0)$.
 
 ```text
@@ -293,19 +293,37 @@ body. Its operand/result type constraints (`TensorType`) plus its interface list
 invariant (1 tensor operand, 1 tensor result, identical type, single device). Any shape (including
 rank-0 and symbolic) and any dtype are accepted.
 
-### 4.4 Planned Op Surface
+### 4.4 Normalization and Gated-MLP Ops
+
+These are what a pre-norm SwiGLU block needs (`RMSNorm → gate/up → SiLU · mul → down → residual`).
+
+| Op | Meaning |
+| --- | --- |
+| `mkg.silu (x)`, `mkg.rsqrt (x)` | Elementwise `x · sigmoid(x)` and `1 / sqrt(x)` |
+| `mkg.add (a, b)`, `mkg.mul (a, b)` | Elementwise on two tensors of the **same type** |
+| `mkg.cast (x)` | Changes the dtype, nothing else |
+| `mkg.const <v>` | Rank-0 constant |
+| `mkg.broadcast (x) dims [..]` | Dimension `i` of `x` becomes dimension `dims[i]` of the result; `x` is repeated along the others |
+| `mkg.reduce <add> (x) dims [..]` | Combines the elements along `dims` with `add` and drops those dimensions |
+
+- **Broadcasting is an op, not a rule of `add` and `mul`.** A scale per row and a gain per column of a
+  `[B, 2048]` tensor differ only in `dims`, and both rewrites in
+  [`AlgebraicRewrites.md`](AlgebraicRewrites.md) turn on that difference. It costs nothing at runtime:
+  lowering folds every broadcast into an access map.
+- **`silu` stays one op.** Split into `sigmoid` and `mul`, it would be two roundings in `bf16`.
+- **`reduce` drops its dimensions**, so there is one way to write a norm, not one with and one
+  without a trailing `1`.
+- **The combiner of a `reduce` is an attribute.** Shape rules, lowering and fusion are the same for every
+  combiner, so they are written once, on one op. Only three things depend on it: the value an
+  accumulator starts from, the rewrites that may move an op past the reduction, and the emitted code.
+  `mkf.reduce` and `mkt.tile_reduce` carry the same attribute. `argmax` will be its own op, because it
+  returns an index and not a combined element.
+
+### 4.5 Planned Op Surface
 
 `mkg` grows strictly on demand:
 
-- **Implemented:** `mkg.graph`, `mkg.output`, `mkg.matmul`, `mkg.relu`.
-- **Planned (normalization & elementwise workloads, e.g. `RMSNorm → Linear → SwiGLU → Linear`):**
-  - Elementwise ops: `mkg.add`, `mkg.mul`, `mkg.silu` (or decomposed `sigmoid` + `mul`),
-    `mkg.rsqrt`, `mkg.cast`, `mkg.const`.
-  - Reduction op: `mkg.reduce` (attributes for reduced dimensions, combiner such as `sum`/`max`,
-    and `keepdims`; [`attributes.rs`](../src/attributes.rs) is reserved for these).
-  - Graph-level algebraic rewrite pass: Rule `AR1` in [`AlgebraicRewrites.md`](AlgebraicRewrites.md)
-    (commuting reduction-invariant `inv_rms` scaling past `mkg.matmul` so RMSNorm + MatMul can fuse
-    into a single-pass kernel in `mkf` without an HBM round-trip or redundant second pass).
+- **Planned:** `reduce<max>` and the ops attention needs.
 - **Future (dynamic routing / MoE):**
   - Quarantined dynamic routing / gather-scatter region ops whose boundary preserves static shapes
     outside the dynamic expert-dispatch region.

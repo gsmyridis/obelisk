@@ -1,4 +1,4 @@
-//! Reads a verified Stage-B (warp-specialized) [`MktGraphOp`] into a target-neutral
+//! Reads a verified Stage-B (warp-specialized) [`GraphOp`] into a target-neutral
 //! [`MegakernelPlan`].
 //!
 //! Targets emit each role from a template, so the plan must say everything the IR
@@ -7,33 +7,39 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use common::{DType, Dim, TypeExt};
+use common::{Combiner, DType, Dim, TypeExt};
 use dialect_mkt::{
     AllocaOp, BoundExpr, ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp,
-    ChannelTxType, EventCoordAttr, EventCoordEntry, EventFamilyOp, EventSignalOp, EventType,
-    EventWaitOp, ForOp, GBufferType, LoadAsyncOp, MktGraphOp, MmaAsyncOp, OobFill, RoleEndOp,
-    RoleKind, RoleOp, StoreAsyncOp, TaskFamilyOp, TileCastOp, TileOffsetAttr, TileOffsetEntry,
-    TileReluOp, TileType, TileZeroOp, WaitOp, WritePageOp, YieldOp, is_task_warp_specialized,
-    verify_mkt_graph,
+    ChannelTxType, EventCoordAttr, EventCoordEntry, EventSignalOp, EventWaitOp, EventsOp,
+    EventsType, ForOp, GBufferType, GraphOp, LoadAsyncOp, MmaAsyncOp, PadFill, ReadPageOp,
+    RoleEndOp, RoleKind, RoleOp, StoreAsyncOp, TasksOp, TileAddOp, TileBroadcastOp, TileCastOp,
+    TileConstOp, TileMulOp, TileOffsetAttr, TileOffsetEntry, TileReduceOp, TileReluOp, TileRsqrtOp,
+    TileSiluOp, TileType, TileZeroOp, WaitOp, WritePageOp, YieldOp, is_task_warp_specialized,
+    is_tile_math, verify_mkt_graph,
 };
 use pliron::{
-    builtin::op_interfaces::SymbolOpInterface, context::Context, op::Op, operation::Operation,
-    printable::Printable, value::Value,
+    builtin::op_interfaces::SymbolOpInterface,
+    context::{Context, Ptr},
+    op::Op,
+    operation::Operation,
+    printable::Printable,
+    value::Value,
 };
 
 use crate::{
     MkgenError,
     plan::{
-        BufRef, BufSpec, ChannelSpec, CoordSource, EventSpec, EventSyncSpec, MegakernelPlan,
-        TaskSpec, TransferSpec,
+        BufRef, BufSpec, ChannelSpec, CoordSource, EventSpec, EventSyncSpec, InputSpec,
+        MegakernelPlan, ScalarKind, ScalarProgram, TaskSpec, TransferSpec,
     },
+    scalar::ScalarBuilder,
 };
 
 // =======================================================================
 // Extraction Entry Point
 // =======================================================================
 
-pub fn extract_plan(ctx: &Context, graph: MktGraphOp) -> Result<MegakernelPlan, MkgenError> {
+pub fn extract_plan(ctx: &Context, graph: GraphOp) -> Result<MegakernelPlan, MkgenError> {
     // Always verify before codegen (Criterion 5).
     verify_mkt_graph(ctx, graph).map_err(|e| MkgenError::VerifyFailed {
         message: e.disp(ctx).to_string(),
@@ -77,8 +83,8 @@ pub fn extract_plan(ctx: &Context, graph: MktGraphOp) -> Result<MegakernelPlan, 
         });
     }
 
-    // 2. Walk graph body ops: alloca, event_family, task_family.
-    let mut task_ops: Vec<TaskFamilyOp> = Vec::new();
+    // 2. Walk graph body ops: alloca, events, tasks.
+    let mut task_ops: Vec<TasksOp> = Vec::new();
     for op in entry.iter(ctx) {
         if let Some(alloc) = Operation::get_op::<AllocaOp>(op, ctx) {
             let val = alloc.get_result_buf(ctx);
@@ -104,10 +110,10 @@ pub fn extract_plan(ctx: &Context, graph: MktGraphOp) -> Result<MegakernelPlan, 
                 dtype,
                 device,
             });
-        } else if let Some(ev) = Operation::get_op::<EventFamilyOp>(op, ctx) {
-            let val = ev.get_result_event(ctx);
-            let ev_ty = EventType::of_value(ctx, val).map_err(|_| MkgenError::Unsupported {
-                detail: "event_family result is not mkt.event".to_string(),
+        } else if let Some(ev) = Operation::get_op::<EventsOp>(op, ctx) {
+            let val = ev.get_result_events(ctx);
+            let ev_ty = EventsType::of_value(ctx, val).map_err(|_| MkgenError::Unsupported {
+                detail: "mkt.events result is not mkt.events".to_string(),
             })?;
             let bounds = ev_ty.bounds().to_vec();
             drop(ev_ty);
@@ -117,7 +123,7 @@ pub fn extract_plan(ctx: &Context, graph: MktGraphOp) -> Result<MegakernelPlan, 
             let triggers = ev
                 .get_attr_triggers(ctx)
                 .ok_or_else(|| MkgenError::Unsupported {
-                    detail: "event_family missing triggers attribute".to_string(),
+                    detail: "mkt.events missing triggers attribute".to_string(),
                 })?
                 .triggers()
                 .to_vec();
@@ -129,7 +135,7 @@ pub fn extract_plan(ctx: &Context, graph: MktGraphOp) -> Result<MegakernelPlan, 
                 bounds,
                 triggers,
             });
-        } else if let Some(task) = Operation::get_op::<TaskFamilyOp>(op, ctx) {
+        } else if let Some(task) = Operation::get_op::<TasksOp>(op, ctx) {
             task_ops.push(task);
         } else {
             return Err(MkgenError::Unsupported {
@@ -143,11 +149,11 @@ pub fn extract_plan(ctx: &Context, graph: MktGraphOp) -> Result<MegakernelPlan, 
 
     if task_ops.is_empty() {
         return Err(MkgenError::Unsupported {
-            detail: "mkt.graph contains no mkt.task_family ops".to_string(),
+            detail: "mkt.graph contains no mkt.tasks ops".to_string(),
         });
     }
 
-    // 3. Extract each Stage-B TaskFamilyOp.
+    // 3. Extract each Stage-B TasksOp.
     let mut tasks = Vec::with_capacity(task_ops.len());
     for (index, task) in task_ops.into_iter().enumerate() {
         let spec = extract_task(ctx, index, task, &buf_map, &event_map, &mut sym_set)?;
@@ -194,7 +200,7 @@ enum TaskValueKind {
 fn extract_task(
     ctx: &Context,
     index: usize,
-    task: TaskFamilyOp,
+    task: TasksOp,
     buf_map: &HashMap<Value, BufRef>,
     event_map: &HashMap<Value, usize>,
     sym_set: &mut BTreeSet<String>,
@@ -317,72 +323,90 @@ fn extract_task(
     let consumer_cfg = consumer.get_attr_cfg(ctx).unwrap();
     let storer_cfg = storer.get_attr_cfg(ctx).unwrap();
 
-    // Parse @consumer first so we know which channel is A (lhs), B (rhs), and Out.
-    if channels.len() != 3 {
+    // The consumer says what each channel is for; the loader says what fills it.
+    let cons = extract_consumer(ctx, &task_name, consumer, &task_vals)?;
+    collect_bound_sym(&cons.stream.bound, sym_set);
+    let mut load = extract_loader(ctx, &task_name, loader, &task_vals)?;
+    let store = extract_storer(ctx, &task_name, storer, &task_vals, cons.ch_out)?;
+
+    let mut take = |ch: usize, per_step: bool| {
+        let (in_loop, load) = load
+            .loads
+            .remove(&ch)
+            .ok_or_else(|| MkgenError::Unsupported {
+                detail: format!("@loader of `@{task_name}` never fills a channel @consumer pops"),
+            })?;
+        if in_loop != per_step {
+            return Err(MkgenError::Unsupported {
+                detail: format!(
+                    "`@{task_name}` loads a channel at a different rate than it pops it"
+                ),
+            });
+        }
+        Ok(InputSpec {
+            channel: channels[ch].clone(),
+            load,
+        })
+    };
+    let a = take(cons.stream.ch_a, true)?;
+    let b = cons
+        .stream
+        .ch_b
+        .iter()
+        .map(|&ch| take(ch, true))
+        .collect::<Result<Vec<_>, _>>()?;
+    let side = cons
+        .ch_side
+        .iter()
+        .map(|&ch| take(ch, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !load.loads.is_empty() {
         return Err(MkgenError::Unsupported {
-            detail: format!(
-                "task `@{task_name}` must have 3 channels (A, B, out), got {}",
-                channels.len()
-            ),
+            detail: format!("@loader of `@{task_name}` fills an unused channel"),
         });
     }
-    let cons_info = extract_consumer(ctx, &task_name, consumer, &task_vals)?;
-    collect_bound_sym(&cons_info.k_bound, sym_set);
 
-    // Parse @loader using the A/B channel ids discovered from @consumer.
-    let load_info = extract_loader(
-        ctx,
-        &task_name,
-        loader,
-        &task_vals,
-        cons_info.ch_a_id,
-        cons_info.ch_b_id,
-    )?;
-
-    // Parse @storer using the Out channel id discovered from @consumer.
-    let store_info = extract_storer(ctx, &task_name, storer, &task_vals, cons_info.ch_out_id)?;
-
-    let ch_a = channels[cons_info.ch_a_id].clone();
-    let ch_b = channels[cons_info.ch_b_id].clone();
-    let ch_out = channels[cons_info.ch_out_id].clone();
-
-    let bm = ch_a.shape[0];
-    let bk = ch_a.shape[1];
-    let bn = ch_b.shape[1];
-    let in_dtype = ch_a.dtype;
-    let out_dtype = ch_out.dtype;
-    let accum_dtype = cons_info.accum_dtype;
-
-    let smem_bytes = ch_a.total_bytes() + ch_b.total_bytes() + ch_out.total_bytes();
+    let ch_out = channels[cons.ch_out].clone();
+    let [bm, bk] = a.channel.shape;
+    let bn = b[0].channel.shape[1];
+    let in_dtype = a.channel.dtype;
+    if b.iter()
+        .any(|b| b.channel.shape != [bk, bn] || b.channel.dtype != in_dtype)
+        || side.iter().any(|s| s.channel.shape != [bm, bn])
+        || ch_out.shape != [bm, bn]
+    {
+        return Err(MkgenError::Unsupported {
+            detail: format!("`@{task_name}` mixes tile shapes or product dtypes"),
+        });
+    }
 
     Ok(TaskSpec {
         index,
         name: task_name,
         grid,
-        k_bound: cons_info.k_bound,
+        k_bound: cons.stream.bound,
         bm,
         bn,
         bk,
         in_dtype,
-        accum_dtype,
-        out_dtype,
-        ch_a,
-        ch_b,
+        accum_dtype: cons.stream.accum_dtype,
+        out_dtype: ch_out.dtype,
+        a,
+        b,
+        side,
         ch_out,
-        task_waits: load_info.task_waits,
-        step_waits: load_info.step_waits,
-        load_a: load_info.load_a,
-        load_b: load_info.load_b,
-        apply_relu: cons_info.apply_relu,
-        store_out: store_info.store_out,
-        signals: store_info.signals,
+        row_sums: cons.stream.row_sums,
+        epilogue: cons.epilogue,
+        task_waits: load.task_waits,
+        step_waits: load.step_waits,
+        store_out: store.store_out,
+        signals: store.signals,
         loader_warps: loader_cfg.warps(),
         loader_regs: loader_cfg.regs(),
         consumer_warps: consumer_cfg.warps(),
         consumer_regs: consumer_cfg.regs(),
         storer_warps: storer_cfg.warps(),
         storer_regs: storer_cfg.regs(),
-        smem_bytes,
     })
 }
 
@@ -420,16 +444,88 @@ fn set_once<T>(
 }
 
 struct ConsumerInfo {
-    k_bound: BoundExpr,
-    ch_a_id: usize,
-    ch_b_id: usize,
-    ch_out_id: usize,
-    accum_dtype: DType,
-    apply_relu: bool,
+    stream: StreamLoop,
+    /// Channels popped once, outside the stream loop.
+    ch_side: Vec<usize>,
+    ch_out: usize,
+    epilogue: ScalarProgram,
 }
 
-/// Reads `@consumer`, which must compute exactly
-/// `out = epilogue(sum over k of pop(A) @ pop(B))`, starting from zero.
+/// Follows pages through the ops that hand them on, back to the channel they came from.
+#[derive(Default)]
+struct PageTracker(HashMap<Value, usize>);
+
+impl PageTracker {
+    /// Notes `op`'s effect if it pops, reads, waits for or releases pages. Returns whether
+    /// it was such an op.
+    fn visit(
+        &mut self,
+        ctx: &Context,
+        op: Ptr<Operation>,
+        role_vals: &HashMap<Value, TaskValueKind>,
+    ) -> bool {
+        if let Some(pop) = Operation::get_op::<ChPopOp>(op, ctx) {
+            if let Some(&TaskValueKind::ChannelRx(ch)) = role_vals.get(&pop.get_operand_rx(ctx)) {
+                self.0.insert(pop.get_result_page(ctx), ch);
+            }
+        } else if let Some(read) = Operation::get_op::<ReadPageOp>(op, ctx) {
+            self.pass_on(read.get_operand_page(ctx), read.get_result_out_page(ctx));
+        } else if Operation::is_op::<WaitOp>(op, ctx) {
+            // Result `i` is operand `i + 1`; operand 0 is the token.
+            let op_ref = op.deref(ctx);
+            for i in 0..op_ref.get_num_results() {
+                self.pass_on(op_ref.get_operand(i + 1), op_ref.get_result(i));
+            }
+        } else {
+            return Operation::is_op::<ChReleaseOp>(op, ctx);
+        }
+        true
+    }
+
+    fn pass_on(&mut self, from: Value, to: Value) {
+        if let Some(&ch) = self.0.get(&from) {
+            self.0.insert(to, ch);
+        }
+    }
+
+    fn channel(&self, page: Value) -> Option<usize> {
+        self.0.get(&page).copied()
+    }
+}
+
+/// Adds an elementwise tile op to `scope`. Returns `None` if the op or one of its operands
+/// has no elementwise meaning there.
+fn define_tile_math(ctx: &Context, scope: &mut ScalarBuilder, op: Ptr<Operation>) -> Option<()> {
+    let res = op.deref(ctx).get_result(0);
+    if let Some(b) = Operation::get_op::<TileBroadcastOp>(op, ctx) {
+        // `[m] -> [m, n]`: one value per row, which every column of the row reads.
+        let keeps_leading_dims = b.dims(ctx).iter().enumerate().all(|(i, &d)| i == d);
+        return keeps_leading_dims.then(|| scope.alias(res, b.get_operand_input(ctx)))?;
+    }
+    let dtype = TileType::of_value(ctx, res).ok()?.dtype();
+    let arg = |i| scope.get(op.deref(ctx).get_operand(i));
+    let kind = if let Some(c) = Operation::get_op::<TileConstOp>(op, ctx) {
+        ScalarKind::Const(c.value(ctx))
+    } else if Operation::is_op::<TileCastOp>(op, ctx) {
+        ScalarKind::Cast(arg(0)?)
+    } else if Operation::is_op::<TileReluOp>(op, ctx) {
+        ScalarKind::Relu(arg(0)?)
+    } else if Operation::is_op::<TileSiluOp>(op, ctx) {
+        ScalarKind::Silu(arg(0)?)
+    } else if Operation::is_op::<TileRsqrtOp>(op, ctx) {
+        ScalarKind::Rsqrt(arg(0)?)
+    } else if Operation::is_op::<TileAddOp>(op, ctx) {
+        ScalarKind::Add(arg(0)?, arg(1)?)
+    } else if Operation::is_op::<TileMulOp>(op, ctx) {
+        ScalarKind::Mul(arg(0)?, arg(1)?)
+    } else {
+        return None;
+    };
+    scope.define(res, kind, dtype);
+    Some(())
+}
+
+/// Reads `@consumer`, which must have the shape documented on [`TaskSpec`].
 fn extract_consumer(
     ctx: &Context,
     task_name: &str,
@@ -441,49 +537,71 @@ fn extract_consumer(
         detail: format!("@consumer of `@{task_name}`: {detail}"),
     };
 
-    let mut zero: Option<Value> = None;
-    let mut mma_loop: Option<MmaLoop> = None;
-    // The tile the epilogue has produced so far; every op must continue this chain.
-    let mut current: Option<Value> = None;
-    let mut casts = 0;
-    let mut apply_relu = false;
-    let mut written = false;
-    let mut ch_out_id: Option<usize> = None;
+    let mut zeros: Vec<Value> = Vec::new();
+    let mut stream: Option<StreamLoop> = None;
+    let mut pages = PageTracker::default();
+    let mut ch_side: Vec<usize> = Vec::new();
+    let mut scope = ScalarBuilder::default();
+    let mut epilogue: Option<ScalarProgram> = None;
+    let mut ch_out: Option<usize> = None;
 
     for op in role.get_entry_block(ctx).iter(ctx) {
         if let Some(z) = Operation::get_op::<TileZeroOp>(op, ctx) {
-            set_once(&mut zero, z.get_result_res(ctx), "mkt.tile_zero", task_name)?;
+            zeros.push(z.get_result_res(ctx));
         } else if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {
-            let info = extract_mma_loop(ctx, task_name, for_op, &role_vals)?;
-            if Some(info.init) != zero {
-                return Err(unsupported("the accumulator must start from mkt.tile_zero"));
+            let info = extract_stream_loop(ctx, task_name, for_op, &role_vals)?;
+            let for_ref = op.deref(ctx);
+            if for_ref.operands().any(|init| !zeros.contains(&init)) {
+                return Err(unsupported("accumulators must start from mkt.tile_zero"));
             }
-            current = Some(info.result);
-            set_once(&mut mma_loop, info, "mkt.for", task_name)?;
-        } else if let Some(cast) = Operation::get_op::<TileCastOp>(op, ctx) {
-            if Some(cast.get_operand_input(ctx)) != current || written {
-                return Err(unsupported("mkt.tile_cast is not part of the output chain"));
+            for (i, carried) in info.carried.iter().enumerate() {
+                let input = match *carried {
+                    Carried::Product(p) => p,
+                    Carried::RowSum(s) => info.ch_b.len() + s,
+                };
+                scope.define(
+                    for_ref.get_result(i),
+                    ScalarKind::Input(input),
+                    info.accum_dtype,
+                );
             }
-            casts += 1;
-            current = Some(cast.get_result_res(ctx));
-        } else if let Some(relu) = Operation::get_op::<TileReluOp>(op, ctx) {
-            if Some(relu.get_operand_input(ctx)) != current || written {
-                return Err(unsupported("mkt.tile_relu is not part of the output chain"));
-            }
-            apply_relu = true;
-            current = Some(relu.get_result_res(ctx));
+            set_once(&mut stream, info, "mkt.for", task_name)?;
+        } else if let Some(read) = Operation::get_op::<ReadPageOp>(op, ctx) {
+            let stream = stream
+                .as_ref()
+                .ok_or_else(|| unsupported("mkt.read_page before the stream loop"))?;
+            let ch = pages
+                .channel(read.get_operand_page(ctx))
+                .ok_or_else(|| unsupported("mkt.read_page of an unknown page"))?;
+            let side = ch_side.iter().position(|&c| c == ch).unwrap_or_else(|| {
+                ch_side.push(ch);
+                ch_side.len() - 1
+            });
+            let tile = read.get_result_tile(ctx);
+            let dtype = TileType::of_value(ctx, tile)
+                .map_err(|_| unsupported("mkt.read_page result is not mkt.tile"))?
+                .dtype();
+            let input = stream.ch_b.len() + stream.row_sums.len() + side;
+            scope.define(tile, ScalarKind::Input(input), dtype);
+            pages.visit(ctx, op, &role_vals);
         } else if let Some(write) = Operation::get_op::<WritePageOp>(op, ctx) {
-            if Some(write.get_operand_tile(ctx)) != current || written {
-                return Err(unsupported(
-                    "mkt.write_page must store the final tile, once",
-                ));
-            }
-            written = true;
+            let program = scope
+                .program(write.get_operand_tile(ctx))
+                .ok_or_else(|| unsupported("mkt.write_page stores an unknown tile"))?;
+            set_once(&mut epilogue, program, "mkt.write_page", task_name)?;
         } else if let Some(push) = Operation::get_op::<ChPushOp>(op, ctx) {
-            if let Some(&TaskValueKind::ChannelTx(cid)) = role_vals.get(&push.get_operand_tx(ctx)) {
-                set_once(&mut ch_out_id, cid, "output mkt.ch_push", task_name)?;
+            if let Some(&TaskValueKind::ChannelTx(ch)) = role_vals.get(&push.get_operand_tx(ctx)) {
+                set_once(&mut ch_out, ch, "output mkt.ch_push", task_name)?;
             }
-        } else if !(Operation::is_op::<ChAcquireOp>(op, ctx)
+        } else if is_tile_math(ctx, op) {
+            define_tile_math(ctx, &mut scope, op).ok_or_else(|| {
+                unsupported(&format!(
+                    "`{}` is not elementwise in the output tile",
+                    Operation::get_opid(op, ctx)
+                ))
+            })?;
+        } else if !(pages.visit(ctx, op, &role_vals)
+            || Operation::is_op::<ChAcquireOp>(op, ctx)
             || Operation::is_op::<RoleEndOp>(op, ctx))
         {
             return Err(unsupported(&format!(
@@ -492,69 +610,137 @@ fn extract_consumer(
             )));
         }
     }
-    // The template converts once. A second cast would round twice.
-    if casts > 1 {
-        return Err(unsupported("more than one mkt.tile_cast"));
-    }
 
-    let mma = mma_loop.ok_or_else(|| unsupported("missing mkt.for"))?;
     Ok(ConsumerInfo {
-        k_bound: mma.bound,
-        ch_a_id: mma.ch_a_id,
-        ch_b_id: mma.ch_b_id,
-        ch_out_id: ch_out_id.ok_or_else(|| unsupported("missing output mkt.ch_push"))?,
-        accum_dtype: mma.accum_dtype,
-        apply_relu,
+        stream: stream.ok_or_else(|| unsupported("missing mkt.for"))?,
+        ch_side,
+        ch_out: ch_out.ok_or_else(|| unsupported("missing output mkt.ch_push"))?,
+        epilogue: epilogue.ok_or_else(|| unsupported("missing mkt.write_page"))?,
     })
 }
 
-/// The consumer's stream loop: `acc += pop(A) @ pop(B)`.
-struct MmaLoop {
+/// What a loop-carried tile accumulates.
+#[derive(Clone, Copy)]
+enum Carried {
+    Product(usize),
+    RowSum(usize),
+}
+
+/// The consumer's stream loop. Every carried tile is `acc += pop(A) @ pop(B_i)` or
+/// `acc += sum over a row of f(pop(A))`.
+struct StreamLoop {
     bound: BoundExpr,
-    init: Value,
-    result: Value,
-    ch_a_id: usize,
-    ch_b_id: usize,
+    /// One entry per loop result.
+    carried: Vec<Carried>,
+    ch_a: usize,
+    /// One channel per product.
+    ch_b: Vec<usize>,
+    row_sums: Vec<ScalarProgram>,
     accum_dtype: DType,
 }
 
-fn extract_mma_loop(
+fn extract_stream_loop(
     ctx: &Context,
     task_name: &str,
     for_op: ForOp,
     role_vals: &HashMap<Value, TaskValueKind>,
-) -> Result<MmaLoop, MkgenError> {
+) -> Result<StreamLoop, MkgenError> {
     let unsupported = |detail: &str| MkgenError::Unsupported {
         detail: format!("@consumer loop of `@{task_name}`: {detail}"),
     };
     let body = for_op.get_body_block(ctx);
-    if for_op.get_operation().deref(ctx).get_num_operands() != 1 {
-        return Err(unsupported("must carry exactly the accumulator tile"));
-    }
+    // Argument 0 is the step.
+    let accums: Vec<Value> = body.deref(ctx).arguments().skip(1).collect();
+    let position = |v: Value| accums.iter().position(|&a| a == v);
 
-    let mut page_to_ch: HashMap<Value, usize> = HashMap::new();
-    let mut mma: Option<MmaAsyncOp> = None;
-    // The accumulator once the MMA has finished.
-    let mut summed: Option<Value> = None;
-    let mut yielded: Option<Value> = None;
+    let mut pages = PageTracker::default();
+    let mut popped: Vec<usize> = Vec::new();
+    let mut scope = ScalarBuilder::default();
+    let mut ch_a: Option<usize> = None;
+    let mut ch_b: Vec<usize> = Vec::new();
+    let mut read_channels: Vec<usize> = Vec::new();
+    let mut row_sums: Vec<ScalarProgram> = Vec::new();
+    // The final value of each accumulator this step, with what it accumulates.
+    let mut in_flight: HashMap<Value, (usize, Carried)> = HashMap::new();
+    let mut done: HashMap<Value, (usize, Carried)> = HashMap::new();
+    let mut yielded: Vec<Value> = Vec::new();
+
     for op in body.iter(ctx) {
-        if let Some(pop) = Operation::get_op::<ChPopOp>(op, ctx) {
-            if let Some(&TaskValueKind::ChannelRx(cid)) = role_vals.get(&pop.get_operand_rx(ctx)) {
-                page_to_ch.insert(pop.get_result_page(ctx), cid);
+        if let Some(mma) = Operation::get_op::<MmaAsyncOp>(op, ctx) {
+            let channel = |page| {
+                pages
+                    .channel(page)
+                    .ok_or_else(|| unsupported("MMA operands must be popped in the same iteration"))
+            };
+            let a = channel(mma.get_operand_lhs(ctx))?;
+            let b = channel(mma.get_operand_rhs(ctx))?;
+            if *ch_a.get_or_insert(a) != a {
+                return Err(unsupported("all products must share their left operand"));
             }
-        } else if let Some(m) = Operation::get_op::<MmaAsyncOp>(op, ctx) {
-            set_once(&mut mma, m, "mkt.mma_async", task_name)?;
-        } else if Operation::is_op::<WaitOp>(op, ctx) {
-            let acc = mma.map(|m| m.get_result_out_accum(ctx));
+            let at = position(mma.get_operand_accum(ctx))
+                .ok_or_else(|| unsupported("a product must add to a carried accumulator"))?;
+            in_flight.insert(
+                mma.get_result_out_accum(ctx),
+                (at, Carried::Product(ch_b.len())),
+            );
+            ch_b.push(b);
+            // Operands 0 and 1 come back as results 0 and 1.
             let op_ref = op.deref(ctx);
-            for i in 0..op_ref.get_num_results() {
-                if Some(op_ref.get_operand(1 + i)) == acc {
-                    summed = Some(op_ref.get_result(i));
-                }
+            for i in 0..2 {
+                pages.pass_on(op_ref.get_operand(i), op_ref.get_result(i));
             }
+        } else if let Some(read) = Operation::get_op::<ReadPageOp>(op, ctx) {
+            let ch = pages
+                .channel(read.get_operand_page(ctx))
+                .ok_or_else(|| unsupported("mkt.read_page of an unknown page"))?;
+            read_channels.push(ch);
+            let tile = read.get_result_tile(ctx);
+            let dtype = TileType::of_value(ctx, tile)
+                .map_err(|_| unsupported("mkt.read_page result is not mkt.tile"))?
+                .dtype();
+            scope.define(tile, ScalarKind::Input(0), dtype);
+            pages.visit(ctx, op, role_vals);
+        } else if let Some(sum) = Operation::get_op::<TileReduceOp>(op, ctx) {
+            let Combiner::Add = sum.combiner(ctx);
+            let at = position(sum.get_operand_accum(ctx))
+                .ok_or_else(|| unsupported("a row sum must add to a carried accumulator"))?;
+            let map = scope
+                .program(sum.get_operand_input(ctx))
+                .ok_or_else(|| unsupported("a row sum must be elementwise in the left operand"))?;
+            if sum.dims(ctx) != [1] || map.result_dtype() != DType::F32 {
+                return Err(unsupported("only f32 sums along a row are supported"));
+            }
+            done.insert(
+                sum.get_result_res(ctx),
+                (at, Carried::RowSum(row_sums.len())),
+            );
+            row_sums.push(map);
+        } else if is_tile_math(ctx, op) {
+            define_tile_math(ctx, &mut scope, op).ok_or_else(|| {
+                unsupported(&format!(
+                    "`{}` is not elementwise in the left operand",
+                    Operation::get_opid(op, ctx)
+                ))
+            })?;
         } else if Operation::is_op::<YieldOp>(op, ctx) {
-            yielded = Some(op.deref(ctx).get_operand(0));
-        } else if !Operation::is_op::<ChReleaseOp>(op, ctx) {
+            yielded = op.deref(ctx).operands().collect();
+        } else if pages.visit(ctx, op, role_vals) {
+            let op_ref = op.deref(ctx);
+            if Operation::is_op::<WaitOp>(op, ctx) {
+                for i in 0..op_ref.get_num_results() {
+                    if let Some(&acc) = in_flight.get(&op_ref.get_operand(i + 1)) {
+                        done.insert(op_ref.get_result(i), acc);
+                    }
+                }
+            } else if let Some(pop) = Operation::get_op::<ChPopOp>(op, ctx)
+                && let Some(ch) = pages.channel(pop.get_result_page(ctx))
+            {
+                if popped.contains(&ch) {
+                    return Err(unsupported("a channel is popped twice per step"));
+                }
+                popped.push(ch);
+            }
+        } else {
             return Err(unsupported(&format!(
                 "unsupported op `{}`",
                 Operation::get_opid(op, ctx)
@@ -562,41 +748,50 @@ fn extract_mma_loop(
         }
     }
 
-    let mma = mma.ok_or_else(|| unsupported("missing mkt.mma_async"))?;
-    let accum = body.deref(ctx).get_argument(1);
-    if mma.get_operand_accum(ctx) != accum || summed.is_none() || yielded != summed {
-        return Err(unsupported(
-            "must add each product to the carried accumulator",
-        ));
+    let ch_a = ch_a.ok_or_else(|| unsupported("missing mkt.mma_async"))?;
+    if read_channels.iter().any(|&ch| ch != ch_a) {
+        return Err(unsupported("only the left operand can be read as a tile"));
     }
-    let channel = |page: Value| {
-        page_to_ch
-            .get(&page)
-            .copied()
-            .ok_or_else(|| unsupported("MMA operands must be popped in the same iteration"))
-    };
-    let for_ref = for_op.get_operation().deref(ctx);
-    Ok(MmaLoop {
+    // A step that is computed but not carried on would silently disappear.
+    let mut carried = Vec::with_capacity(accums.len());
+    for (i, value) in yielded.iter().enumerate() {
+        match done.get(value) {
+            Some(&(at, what)) if at == i => carried.push(what),
+            _ => return Err(unsupported("must add each step to its carried accumulator")),
+        }
+    }
+    if carried.len() != ch_b.len() + row_sums.len() {
+        return Err(unsupported("a product or row sum is not carried"));
+    }
+
+    let mut accum_dtype = None;
+    for &acc in &accums {
+        let dtype = TileType::of_value(ctx, acc)
+            .map_err(|_| unsupported("accumulator is not mkt.tile"))?
+            .dtype();
+        if *accum_dtype.get_or_insert(dtype) != dtype {
+            return Err(unsupported("accumulators have different dtypes"));
+        }
+    }
+    Ok(StreamLoop {
         bound: for_op
             .get_attr_bound(ctx)
             .ok_or_else(|| unsupported("missing bound"))?
             .bound()
             .clone(),
-        init: for_ref.get_operand(0),
-        result: for_ref.get_result(0),
-        ch_a_id: channel(mma.get_operand_lhs(ctx))?,
-        ch_b_id: channel(mma.get_operand_rhs(ctx))?,
-        accum_dtype: TileType::of_value(ctx, accum)
-            .map_err(|_| unsupported("accumulator is not mkt.tile"))?
-            .dtype(),
+        carried,
+        ch_a,
+        ch_b,
+        row_sums,
+        accum_dtype: accum_dtype.ok_or_else(|| unsupported("carries no accumulator"))?,
     })
 }
 
 struct LoaderInfo {
     task_waits: Vec<EventSyncSpec>,
     step_waits: Vec<EventSyncSpec>,
-    load_a: TransferSpec,
-    load_b: TransferSpec,
+    /// Per channel: whether it is filled on every stream step, and from where.
+    loads: HashMap<usize, (bool, TransferSpec)>,
 }
 
 fn extract_loader(
@@ -604,118 +799,97 @@ fn extract_loader(
     task_name: &str,
     role: RoleOp,
     task_vals: &HashMap<Value, TaskValueKind>,
-    ch_a_id: usize,
-    ch_b_id: usize,
 ) -> Result<LoaderInfo, MkgenError> {
     let role_vals = map_role_args(ctx, role, task_vals);
-    let entry = role.get_entry_block(ctx);
-
-    let mut task_waits = Vec::new();
-    let mut step_waits = Vec::new();
-    let mut load_a: Option<TransferSpec> = None;
-    let mut load_b: Option<TransferSpec> = None;
-
-    for op in entry.iter(ctx) {
-        if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
-            task_waits.push(extract_event_sync(
-                ctx,
-                wait.event(ctx),
-                &wait.coord_operands(ctx),
-                wait.get_attr_coord(ctx),
-                &role_vals,
-                None,
-            )?);
-        } else if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {
-            if load_a.is_some() || load_b.is_some() {
+    let mut info = LoaderInfo {
+        task_waits: Vec::new(),
+        step_waits: Vec::new(),
+        loads: HashMap::new(),
+    };
+    let mut stream: Option<ForOp> = None;
+    for op in role.get_entry_block(ctx).iter(ctx) {
+        if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {
+            set_once(&mut stream, for_op, "mkt.for in @loader", task_name)?;
+        } else if !Operation::is_op::<RoleEndOp>(op, ctx) {
+            // The template runs everything outside the loop before it.
+            if stream.is_some() {
                 return Err(MkgenError::Unsupported {
-                    detail: format!("@loader of `@{task_name}` has more than one mkt.for"),
+                    detail: format!("@loader of `@{task_name}` does work after its mkt.for"),
                 });
             }
-            let step_val = for_op.step_coord(ctx);
-            let mut page_to_ch: HashMap<Value, usize> = HashMap::new();
-            let loop_blk = for_op.get_body_block(ctx);
-            for lop in loop_blk.iter(ctx) {
-                if let Some(wait) = Operation::get_op::<EventWaitOp>(lop, ctx) {
-                    step_waits.push(extract_event_sync(
-                        ctx,
-                        wait.event(ctx),
-                        &wait.coord_operands(ctx),
-                        wait.get_attr_coord(ctx),
-                        &role_vals,
-                        Some(step_val),
-                    )?);
-                } else if let Some(acq) = Operation::get_op::<ChAcquireOp>(lop, ctx) {
-                    let tx = acq.get_operand_tx(ctx);
-                    if let Some(&TaskValueKind::ChannelTx(cid)) = role_vals.get(&tx) {
-                        page_to_ch.insert(acq.get_result_page(ctx), cid);
-                    }
-                } else if let Some(load) = Operation::get_op::<LoadAsyncOp>(lop, ctx) {
-                    let in_page = load.page(ctx);
-                    let cid = *page_to_ch
-                        .get(&in_page)
-                        .ok_or_else(|| MkgenError::Unsupported {
-                            detail: format!("load_async in `@{task_name}` uses unknown page"),
-                        })?;
-                    // The TMA descriptor hard-wires a zero fill.
-                    if load.get_attr_oob(ctx).map(|a| a.fill()) != Some(OobFill::Zero) {
-                        return Err(MkgenError::Unsupported {
-                            detail: format!("load_async in `@{task_name}` must fill with zero"),
-                        });
-                    }
-                    let spec = extract_transfer(
-                        ctx,
-                        load.gbuf(ctx),
-                        load.page(ctx),
-                        &load.coord_operands(ctx),
-                        load.get_attr_offset(ctx),
-                        &role_vals,
-                        Some(step_val),
-                    )?;
-                    let slot = if cid == ch_a_id {
-                        &mut load_a
-                    } else if cid == ch_b_id {
-                        &mut load_b
-                    } else {
-                        return Err(MkgenError::Unsupported {
-                            detail: format!("@loader of `@{task_name}` fills an unused channel"),
-                        });
-                    };
-                    set_once(slot, spec, "load_async per channel", task_name)?;
-                } else if Operation::is_op::<ChPushAsyncOp>(lop, ctx)
-                    || Operation::is_op::<YieldOp>(lop, ctx)
-                {
-                    // Expected push/yield.
-                } else {
-                    return Err(MkgenError::Unsupported {
-                        detail: format!(
-                            "unsupported op `{}` in @loader loop of `@{task_name}`",
-                            Operation::get_opid(lop, ctx)
-                        ),
-                    });
-                }
-            }
-        } else if Operation::is_op::<RoleEndOp>(op, ctx) {
-            // Terminator.
-        } else {
-            return Err(MkgenError::Unsupported {
-                detail: format!(
-                    "unsupported op `{}` in @loader of `@{task_name}`",
-                    Operation::get_opid(op, ctx)
-                ),
-            });
+            extract_loader_op(ctx, task_name, op, &role_vals, None, &mut info)?;
         }
     }
+    let stream = stream.ok_or_else(|| MkgenError::Unsupported {
+        detail: format!("@loader of `@{task_name}` missing mkt.for"),
+    })?;
+    let step = Some(stream.step_coord(ctx));
+    for op in stream.get_body_block(ctx).iter(ctx) {
+        if !Operation::is_op::<YieldOp>(op, ctx) {
+            extract_loader_op(ctx, task_name, op, &role_vals, step, &mut info)?;
+        }
+    }
+    Ok(info)
+}
 
-    Ok(LoaderInfo {
-        task_waits,
-        step_waits,
-        load_a: load_a.ok_or_else(|| MkgenError::Unsupported {
-            detail: format!("@loader of `@{task_name}` missing load_async for channel A"),
-        })?,
-        load_b: load_b.ok_or_else(|| MkgenError::Unsupported {
-            detail: format!("@loader of `@{task_name}` missing load_async for channel B"),
-        })?,
-    })
+/// Reads one op of `@loader`: `step` is the loop coordinate, or `None` outside the loop.
+fn extract_loader_op(
+    ctx: &Context,
+    task_name: &str,
+    op: Ptr<Operation>,
+    role_vals: &HashMap<Value, TaskValueKind>,
+    step: Option<Value>,
+    info: &mut LoaderInfo,
+) -> Result<(), MkgenError> {
+    let unsupported = |detail: String| MkgenError::Unsupported {
+        detail: format!("@loader of `@{task_name}`: {detail}"),
+    };
+    if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
+        let sync = extract_event_sync(
+            wait.event(ctx),
+            &wait.coord_operands(ctx),
+            wait.get_attr_coord(ctx),
+            role_vals,
+            step,
+        )?;
+        match step {
+            Some(_) => info.step_waits.push(sync),
+            None => info.task_waits.push(sync),
+        }
+    } else if let Some(load) = Operation::get_op::<LoadAsyncOp>(op, ctx) {
+        let ch = load
+            .page(ctx)
+            .defining_op()
+            .and_then(|def| Operation::get_op::<ChAcquireOp>(def, ctx))
+            .and_then(|acq| role_vals.get(&acq.get_operand_tx(ctx)));
+        let Some(&TaskValueKind::ChannelTx(ch)) = ch else {
+            return Err(unsupported("load_async uses unknown page".to_string()));
+        };
+        // The TMA descriptor hard-wires a zero fill.
+        if load.get_attr_pad(ctx).map(|a| a.fill()) != Some(PadFill::Zero) {
+            return Err(unsupported("load_async must fill with zero".to_string()));
+        }
+        let spec = extract_transfer(
+            ctx,
+            load.gbuf(ctx),
+            load.page(ctx),
+            &load.coord_operands(ctx),
+            load.get_attr_offset(ctx),
+            role_vals,
+            step,
+        )?;
+        if info.loads.insert(ch, (step.is_some(), spec)).is_some() {
+            return Err(unsupported("more than one load_async per channel".into()));
+        }
+    } else if !(Operation::is_op::<ChAcquireOp>(op, ctx)
+        || Operation::is_op::<ChPushAsyncOp>(op, ctx))
+    {
+        return Err(unsupported(format!(
+            "unsupported op `{}`",
+            Operation::get_opid(op, ctx)
+        )));
+    }
+    Ok(())
 }
 
 struct StorerInfo {
@@ -759,7 +933,6 @@ fn extract_storer(
             set_once(&mut store_out, spec, "store_async", task_name)?;
         } else if let Some(sig) = Operation::get_op::<EventSignalOp>(op, ctx) {
             signals.push(extract_event_sync(
-                ctx,
                 sig.event(ctx),
                 &sig.coord_operands(ctx),
                 sig.get_attr_coord(ctx),
@@ -806,7 +979,6 @@ fn resolve_coord(
 }
 
 fn extract_event_sync(
-    _ctx: &Context,
     event_val: Value,
     coord_opds: &[Value],
     coord_attr: Option<EventCoordAttr>,

@@ -1,4 +1,4 @@
-"""Exceptions raised by the Obelisk Python frontend (re-exported from `obelisk._obelisk`)."""
+"""Exceptions raised by the front end and the compiler behind it."""
 
 from __future__ import annotations
 

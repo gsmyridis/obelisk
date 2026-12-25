@@ -129,9 +129,9 @@ per dimension gives a closed-form $O(\text{rank})$ construction via
 ## 3. Per-Dimension Alignment Rules (`align_dim`)
 
 For a single dimension $d$ with extent $E_d$, producer access, and consumer access,
-[`align_dim`](../src/analysis/events.rs) selects the exact fused `(EventSpan, DimTriggerFactor)`:
+[`align_dim`](../src/analysis/events.rs) selects the exact fused `(EventSpan, DimTriggerCount)`:
 
-| Case | Producer | Consumer | Extent $E_d$ | `EventSpan` | `DimTriggerFactor` ($\tau_d$) | Induced fusion structure |
+| Case | Producer | Consumer | Extent $E_d$ | `EventSpan` | `DimTriggerCount` ($\tau_d$) | Induced fusion structure |
 | --- | --- | --- | --- | --- | --- | --- |
 | **1** | `Untiled` | Any | Any | `WholeDim` | `Uniform(1)` | Single producer covers whole dim; predecessor-fused across all consumers |
 | **2** | `Tiled(T_p)` | `Tiled(T_c)`, $T_p \bmod T_c == 0$ | Static or symbolic | `Tiled(T_p)` | `Uniform(1)` | 1 producer per Event (`InTasks` size 1); predecessor-fused across $m = T_p/T_c$ consumer tiles |
@@ -176,7 +176,7 @@ Trigger |InTasks|:        2              2           1      ◄── tail only 
 $$\text{interior} = \frac{G}{T_p} = 2, \qquad \text{tail} = \left\lceil \frac{N}{T_p} \right\rceil - \left\lfloor \frac{N}{G} \right\rfloor \cdot \frac{G}{T_p} = 5 - 2 \cdot 2 = 1$$
 
 Using `Uniform(2)` on `E2` would wait forever for a nonexistent 6th producer tile (**deadlock**).
-`DimTriggerFactor::WithTail { interior: 2, tail: 1 }` preserves exact progress on every coordinate.
+`DimTriggerCount::WithTail { interior: 2, tail: 1 }` preserves exact progress on every coordinate.
 
 ### Cases 4 & 5: Why Symbolic Fan-In and Misalignment Are Rejected (Criterion 5)
 
@@ -195,7 +195,7 @@ Using `Uniform(2)` on `E2` would wait forever for a nonexistent 6th producer til
 | **Within one `(P -> C)` edge** | Enumerates $O(\|T_1\| \times \|T_2\|)$ concrete pairs, then runs predecessor-set + successor-set fusion | Computes the already-fused Event family directly in $O(\text{rank})$ closed form |
 | **Symbolic batch size `B`** | Not supported (requires concrete task list) | Parametric `cdiv(B, T)` Events with static trigger proofs for all $B \ge 1$ |
 | **Sub-task overlap** | Whole-task wait (`wait = task`) | Both `wait = task` and `wait = stream_step` |
-| **Across *different* edges (multi-use fan-out / fan-in)** | Global predecessor-set & successor-set fusion merges events across multiple consumer or producer ops | **Per-edge today** (`analyze_edge` emits one `EdgeEventSpec` per gated operand) |
+| **Across *different* edges (multi-use fan-out / fan-in)** | Global predecessor-set & successor-set fusion merges events across multiple consumer or producer ops | **Per-edge today** (`analyze_producer_consumer_edge` emits one `EdgeEventSpec` per gated operand) |
 
 ![MPK vs. Obelisk — Power-of-2 Aligned Tiles](../../../../docs/assets/MPKvsObelisk_Aligned.png)
 
@@ -229,7 +229,7 @@ symbolic `B`.
 When a multi-use producer $P$ feeds two consumers $C_1$ and $C_2$ with identical `(span, trigger)`
 (e.g., `RMSNorm` feeding separate `Q_proj` and `K_proj` kernels), both edges have identical
 $\text{InTasks}(e)$. Deduplicating `EdgeEventSpec`s keyed by
-`(producer, producer_result_idx, spans, triggers)` into a single `mkt.event_family` gives MPK's
+`(producer, producer_result_idx, spans, triggers)` into a single `mkt.events` gives MPK's
 global **predecessor-set fusion** in $O(\text{edges})$ time—so $P$ executes one `event_signal`
 instead of two—without ever enumerating concrete task pairs. Likewise, two independent producers
 feeding one consumer with identical $\text{OutTasks}(e)$ can merge via **successor-set fusion** by
@@ -250,11 +250,11 @@ EventPlan
             ├── producer_access: DimAccess    // Untiled | Tiled { axis, tile_size }
             ├── consumer_access: DimAccess
             ├── span:            EventSpan    // WholeDim | Tiled(G)
-            └── trigger:         DimTriggerFactor  // Uniform(k) | WithTail { interior, tail }
+            └── trigger:         DimTriggerCount  // Uniform(k) | WithTail { interior, tail }
 ```
 
 **Zero raising (Criterion 1):** `LowerMksToMkt` lowers each `EdgeEventSpec` directly into an
-`mkt.event_family` (`mkt.bounds`, `mkt.triggers`) plus structured `mkt.event_signal` /
+`mkt.events` (`mkt.bounds`, `mkt.triggers`) plus structured `mkt.event_signal` /
 `mkt.event_wait` coordinate maps (`c_i / (G / T)` or `0` for `WholeDim`), and `mkgen` lowers those
 directly to GPU-scope `atom.add.release.gpu.u32` / `ld.acquire.gpu.u32` (and
 `dim_trigger_with_tail` for `WithTail` dims).
@@ -267,14 +267,14 @@ directly to GPU-scope `atom.add.release.gpu.u32` / `ld.acquire.gpu.u32` (and
 - Consumer `MatMul2`: `grid = [d0: 128, d1: 128], stream = [d2: 64]` → `[Tiled(128), Tiled(64)]`.
 - Dim 0 (`B`): Case 2 (`128 % 128 == 0`) → `Tiled(128)`, `Uniform(1)`.
 - Dim 1 (`4096`): Case 2 (`128 % 64 == 0`) → `Tiled(128)`, `Uniform(1)`.
-- **Result:** `mkt.event <[cdiv(B, 128), 32]>`, total trigger `1 × 1 = 1`; producer signals
+- **Result:** `mkt.events <[cdiv(B, 128), 32]>`, total trigger `1 × 1 = 1`; producer signals
   `ev_r[ti, tj]`, consumer step `k` waits on `ev_r[ti, k // 2]`.
 
 ### Walkthrough 2: Two-Layer MLP (`r: [B, 4096]`) with `wait = task`
 - Same schedules with `wait = task` → Consumer access on `r` is `[Tiled(128), Untiled]`.
 - Dim 0 (`B`): Case 2 → `Tiled(128)`, `Uniform(1)`.
 - Dim 1 (`4096`): Case 3a → `WholeDim`, `Uniform(ceil(4096 / 128) = 32)`.
-- **Result:** `mkt.event <[cdiv(B, 128), 1]>`, total trigger `1 × 32 = 32`; producer signals
+- **Result:** `mkt.events <[cdiv(B, 128), 1]>`, total trigger `1 × 32 = 32`; producer signals
   `ev_r[ti, 0]`, consumer waits once before its K-loop for `ev_r[ti, 0] >= 32`—identical to the
   result of MPK's pairwise enumeration + predecessor-set + successor-set fusion.
 

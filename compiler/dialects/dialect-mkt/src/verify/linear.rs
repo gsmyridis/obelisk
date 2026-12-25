@@ -1,16 +1,20 @@
 //! **T2:** every SMEM page and async token is used exactly once, in order, and
 //! never touched while a transfer or an MMA still owns it.
 //!
-//! A page moves through three states:
+//! A page moves through four states:
 //!
 //! ```text
 //! ch_acquire ─► Empty ──write_page──► Ready ──ch_push───────► (gone)
-//!                 └────load_async───► InFlight(tok) ──ch_push_async(tok)► (gone)
-//! ch_pop ─────► Ready ──store_async / mma_async──► InFlight(tok)
+//!                 └────load_async───► Filling(tok) ──ch_push_async(tok)► (gone)
+//! ch_pop ─────► Ready ──store_async / mma_async──► Reading{tok}
 //!                 ▲                                    │
 //!                 └──────────── wait(tok, ..) ◄────────┘
 //! Ready ──ch_release──► (gone)
 //! ```
+//!
+//! Readers do not disturb each other, so a page in `Reading` may start another
+//! `mma_async` / `store_async`, which adds its token to the set, and may be read
+//! with `read_page`. It is `Ready` again once every token has been waited for.
 //!
 //! Tiles are ordinary SSA values, but `mma_async` returns an accumulator that is
 //! still being written, so an in-flight tile may only be used by its `wait`.
@@ -34,7 +38,7 @@ use super::{MktVerifyErr, op_id_string};
 use crate::{
     ops::{
         ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ForOp, LoadAsyncOp, MmaAsyncOp,
-        StoreAsyncOp, WaitOp, WritePageOp,
+        ReadPageOp, StoreAsyncOp, WaitOp, WritePageOp,
     },
     types::{PageType, is_linear_type},
 };
@@ -54,14 +58,17 @@ impl Endpoint {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum PageState {
     Empty,
+    /// The transfer with this token is writing the page.
+    Filling(Value),
     Ready,
-    InFlight(Value),
+    /// The transfers and MMAs with these tokens are reading the page.
+    Reading(Vec<Value>),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Page {
     from: Endpoint,
     /// The `ch_acquire` / `ch_pop` result this page started as (its ring slot).
@@ -75,8 +82,9 @@ struct RoleState {
     /// Slots held per channel endpoint, oldest first. The ring hands slots out
     /// and takes them back in order, so only the oldest may leave.
     held: HashMap<Value, VecDeque<Value>>,
-    /// Accumulator tiles an MMA is still writing.
-    tiles_in_flight: HashSet<Value>,
+    /// Accumulator tiles returned by an MMA, with its token. Such a value names
+    /// the unfinished sum forever; the finished one is the result of the wait.
+    tiles_in_flight: HashMap<Value, Value>,
 }
 
 /// Pages and tokens defined in the block being walked. A nested block starts
@@ -85,7 +93,7 @@ struct RoleState {
 #[derive(Default)]
 struct BlockScope {
     pages: HashMap<Value, Page>,
-    tokens: HashMap<Value, Vec<Value>>,
+    tokens: HashSet<Value>,
 }
 
 /// Checks T2 for one `mkt.role` body.
@@ -159,17 +167,15 @@ fn visit(
     };
 
     if let Some(wait) = Operation::get_op::<WaitOp>(op, ctx) {
-        return visit_wait(ctx, wait, scope, loc, &name);
+        return visit_wait(ctx, wait, scope, role, loc, &name);
     }
 
     // Only `mkt.wait` may touch a tile that an MMA is still writing.
-    let operands: Vec<Value> = {
-        let op_ref = op.deref(ctx);
-        (0..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect()
-    };
-    if operands.iter().any(|v| role.tiles_in_flight.contains(v)) {
+    let operands: Vec<Value> = op.deref(ctx).operands().collect();
+    if operands
+        .iter()
+        .any(|v| role.tiles_in_flight.contains_key(v))
+    {
         return bad("tile is still being written by mkt.mma_async; wait on its token first");
     }
 
@@ -201,9 +207,7 @@ fn visit(
         let page_val = push.get_operand_page(ctx);
         let token = push.get_operand_token(ctx);
         let page = page_of(scope, page_val, &loc, &name)?;
-        if page.state != PageState::InFlight(token)
-            || scope.tokens.remove(&token) != Some(vec![page_val])
-        {
+        if page.state != PageState::Filling(token) || !scope.tokens.remove(&token) {
             return bad("token does not belong to the load filling this page");
         }
         give_back(role, page, to, &loc, &name)?;
@@ -219,11 +223,12 @@ fn visit(
         if page.state != PageState::Empty {
             return bad("load needs a freshly acquired page");
         }
-        start_async(
-            scope,
-            load.get_result_token(ctx),
-            &[(load.get_result_page(ctx), page)],
-        );
+        let token = load.get_result_token(ctx);
+        let state = PageState::Filling(token);
+        scope.tokens.insert(token);
+        scope
+            .pages
+            .insert(load.get_result_page(ctx), Page { state, ..page });
     } else if let Some(wp) = Operation::get_op::<WritePageOp>(op, ctx) {
         let page = page_of(scope, wp.get_operand_page(ctx), &loc, &name)?;
         if page.state != PageState::Empty {
@@ -235,32 +240,32 @@ fn visit(
             .insert(wp.get_result_out_page(ctx), Page { state, ..page });
     } else if let Some(store) = Operation::get_op::<StoreAsyncOp>(op, ctx) {
         let page = page_of(scope, store.page(ctx), &loc, &name)?;
-        if !is_readable(page) {
-            return bad("store needs a popped page that is not in flight");
+        if !is_readable(&page) {
+            return bad("store needs a popped page");
         }
-        start_async(
+        start_read(
             scope,
             store.get_result_token(ctx),
-            &[(store.get_result_page(ctx), page)],
+            store.get_result_page(ctx),
+            page,
         );
+    } else if let Some(read) = Operation::get_op::<ReadPageOp>(op, ctx) {
+        let page = page_of(scope, read.get_operand_page(ctx), &loc, &name)?;
+        if !is_readable(&page) {
+            return bad("read needs a popped page");
+        }
+        scope.pages.insert(read.get_result_out_page(ctx), page);
     } else if let Some(mma) = Operation::get_op::<MmaAsyncOp>(op, ctx) {
         let lhs = page_of(scope, mma.get_operand_lhs(ctx), &loc, &name)?;
         let rhs = page_of(scope, mma.get_operand_rhs(ctx), &loc, &name)?;
-        if !is_readable(lhs) || !is_readable(rhs) {
-            return bad("operands must be popped pages that are not in flight");
+        if !is_readable(&lhs) || !is_readable(&rhs) {
+            return bad("operands must be popped pages");
         }
         let token = mma.get_result_token(ctx);
-        start_async(
-            scope,
-            token,
-            &[
-                (mma.get_result_out_lhs(ctx), lhs),
-                (mma.get_result_out_rhs(ctx), rhs),
-            ],
-        );
-        let acc = mma.get_result_out_accum(ctx);
-        role.tiles_in_flight.insert(acc);
-        scope.tokens.entry(token).or_default().push(acc);
+        start_read(scope, token, mma.get_result_out_lhs(ctx), lhs);
+        start_read(scope, token, mma.get_result_out_rhs(ctx), rhs);
+        role.tiles_in_flight
+            .insert(mma.get_result_out_accum(ctx), token);
     } else {
         // Every other op must leave pages and tokens alone.
         if operands
@@ -276,45 +281,71 @@ fn visit(
     Ok(())
 }
 
-/// `mkt.wait` must carry exactly the values its token guards: a value left out
-/// would stay in flight forever, an extra one would be called ready too early.
+/// `mkt.wait` must carry exactly the values that become free with its token: the
+/// accumulator the MMA wrote and every page that nothing else is still using. A
+/// value left out would stay in flight forever, an extra one would be called
+/// ready too early.
 fn visit_wait(
     ctx: &Context,
     wait: WaitOp,
     scope: &mut BlockScope,
+    role: &RoleState,
     loc: Location,
     name: &str,
 ) -> Result<()> {
+    let token = wait.token(ctx);
     let (carried, results): (Vec<Value>, Vec<Value>) = {
         let op_ref = wait.get_operation().deref(ctx);
         (0..op_ref.get_num_results())
             .map(|i| (op_ref.get_operand(1 + i), op_ref.get_result(i)))
             .unzip()
     };
-    let guarded = scope.tokens.remove(&wait.token(ctx));
-    let matches = guarded.is_some_and(|g| {
-        g.len() == carried.len() && carried.iter().collect::<HashSet<_>>() == g.iter().collect()
-    });
-    if !matches {
+
+    let known = scope.tokens.remove(&token);
+    let mut freed: HashSet<Value> = HashSet::new();
+    for (&value, page) in &mut scope.pages {
+        match &mut page.state {
+            PageState::Filling(t) if *t == token => {
+                page.state = PageState::Ready;
+                freed.insert(value);
+            }
+            PageState::Reading(tokens) if tokens.contains(&token) => {
+                tokens.retain(|&t| t != token);
+                if tokens.is_empty() {
+                    page.state = PageState::Ready;
+                    freed.insert(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    freed.extend(
+        role.tiles_in_flight
+            .iter()
+            .filter(|&(_, &t)| t == token)
+            .map(|(&tile, _)| tile),
+    );
+
+    if !known || carried.len() != freed.len() || !carried.iter().all(|v| freed.contains(v)) {
         return verify_err!(
             loc,
             MktVerifyErr::InvalidPageLifecycle {
                 op_name: name.to_string(),
-                detail: "wait must carry exactly the values its token guards, in the same block",
+                detail: "wait must carry exactly the values its token frees, in the same block",
             }
         );
     }
-    for (&before, &after) in carried.iter().zip(&results) {
-        if let Some(&page) = scope.pages.get(&before) {
-            let state = PageState::Ready;
-            scope.pages.insert(after, Page { state, ..page });
+    for (before, &after) in carried.iter().zip(&results) {
+        if let Some(page) = scope.pages.remove(before) {
+            scope.pages.insert(after, page);
         }
     }
     Ok(())
 }
 
-fn is_readable(page: Page) -> bool {
-    matches!(page.from, Endpoint::Rx(_)) && page.state == PageState::Ready
+fn is_readable(page: &Page) -> bool {
+    matches!(page.from, Endpoint::Rx(_))
+        && matches!(page.state, PageState::Ready | PageState::Reading(_))
 }
 
 fn take_slot(
@@ -358,17 +389,21 @@ fn give_back(
     Ok(())
 }
 
-fn start_async(scope: &mut BlockScope, token: Value, pages: &[(Value, Page)]) {
-    for &(out, page) in pages {
-        let state = PageState::InFlight(token);
-        scope.pages.insert(out, Page { state, ..page });
-        scope.tokens.entry(token).or_default().push(out);
+/// `out` names `page` from here on, with one more reader.
+fn start_read(scope: &mut BlockScope, token: Value, out: Value, mut page: Page) {
+    match &mut page.state {
+        PageState::Reading(tokens) => tokens.push(token),
+        state => *state = PageState::Reading(vec![token]),
     }
+    scope.pages.insert(out, page);
+    scope.tokens.insert(token);
 }
 
-fn page_of(scope: &BlockScope, page: Value, loc: &Location, name: &str) -> Result<Page> {
-    match scope.pages.get(&page) {
-        Some(&p) => Ok(p),
+/// Takes the page named `page` out of the scope. The op that consumes it puts
+/// it back under the name of its result.
+fn page_of(scope: &mut BlockScope, page: Value, loc: &Location, name: &str) -> Result<Page> {
+    match scope.pages.remove(&page) {
+        Some(p) => Ok(p),
         None => verify_err!(
             loc.clone(),
             MktVerifyErr::InvalidPageLifecycle {

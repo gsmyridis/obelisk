@@ -1,17 +1,20 @@
 //! Explicit elementwise dtype conversion (`mkf.cast`).
 
-use common::{DType, TypeExt};
+use common::{DType, TypeExt, impl_no_side_effects};
 use pliron::{
     builtin::op_interfaces::{OneOpdInterface, OneResultInterface},
     context::Context,
-    derive::{op_interface_impl, pliron_op},
+    derive::pliron_op,
     op::Op,
     operation::Operation,
-    opts::dce::SideEffects,
     value::Value,
 };
 
 use crate::{interfaces::ElementwiseOpInterface, types::FieldType};
+
+// =======================================================================
+// CastOp (`mkf.cast`)
+// =======================================================================
 
 /// Explicit elementwise dtype conversion inside an `mkf.kernel`.
 ///
@@ -41,6 +44,8 @@ use crate::{interfaces::ElementwiseOpInterface, types::FieldType};
 #[derive(Debug)]
 pub struct CastOp;
 
+impl_no_side_effects!(CastOp);
+
 impl CastOp {
     /// Creates `cast(input) -> dtype`, keeping `input`'s axis set.
     ///
@@ -64,12 +69,9 @@ impl CastOp {
     }
 }
 
-#[op_interface_impl]
-impl SideEffects for CastOp {
-    fn has_side_effects(&self, _: &Context) -> bool {
-        false
-    }
-}
+// =======================================================================
+// Tests
+// =======================================================================
 
 #[cfg(test)]
 mod tests {

@@ -1,20 +1,19 @@
-//! Elementwise rectified linear unit (`mkf.relu`).
+//! Elementwise ops on one field: `relu`, `silu` and `rsqrt`.
 
+use common::{impl_no_side_effects, impl_same_type_unary_op};
 use pliron::{
     builtin::op_interfaces::{
         OneOpdInterface, OneResultInterface, SameOperandsAndResultType, SameOperandsType,
         SameResultsType,
     },
-    context::Context,
-    derive::{op_interface_impl, pliron_op},
-    op::Op,
-    operation::Operation,
-    opts::dce::SideEffects,
-    r#type::{Typed, TypedHandle},
-    value::Value,
+    derive::pliron_op,
 };
 
 use crate::{interfaces::ElementwiseOpInterface, types::FieldType};
+
+// =======================================================================
+// ReluOp (`mkf.relu`)
+// =======================================================================
 
 /// Elementwise rectified linear unit inside an `mkf.kernel`: `relu(x) = max(x, 0)`.
 ///
@@ -46,34 +45,60 @@ use crate::{interfaces::ElementwiseOpInterface, types::FieldType};
 #[derive(Debug)]
 pub struct ReluOp;
 
-impl ReluOp {
-    /// Creates `relu(value)`. The result reuses `value`'s [`FieldType`].
-    ///
-    /// The new op is not inserted into any block.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `value` is not a [`FieldType`].
-    pub fn new(ctx: &mut Context, value: Value) -> pliron::result::Result<Self> {
-        let ty: TypedHandle<FieldType> = TypedHandle::from_handle(value.get_type(ctx), ctx)?;
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![ty.into()],
-            vec![value],
-            vec![],
-            0,
-        );
-        Ok(Self { op })
-    }
-}
+impl_no_side_effects!(ReluOp);
+impl_same_type_unary_op!(ReluOp, FieldType);
 
-#[op_interface_impl]
-impl SideEffects for ReluOp {
-    fn has_side_effects(&self, _: &Context) -> bool {
-        false
-    }
-}
+// =======================================================================
+// SiluOp (`mkf.silu`)
+// =======================================================================
+
+/// `silu(x) = x / (1 + exp(-x))`.
+///
+/// ```text
+/// v1 = mkf.silu (v0) : mkf.field <{d0, d1}, bf16>
+/// ```
+#[pliron_op(
+    name = "mkf.silu",
+    format = "`(` $0 `) : ` type($0)",
+    operands = (input: FieldType),
+    results = (res: FieldType),
+    interfaces = [
+        OneOpdInterface, OneResultInterface, SameOperandsType, SameResultsType,
+        SameOperandsAndResultType, ElementwiseOpInterface,
+    ],
+    verifier = "succ"
+)]
+#[derive(Debug)]
+pub struct SiluOp;
+
+impl_no_side_effects!(SiluOp);
+impl_same_type_unary_op!(SiluOp, FieldType);
+
+// =======================================================================
+// RsqrtOp (`mkf.rsqrt`)
+// =======================================================================
+
+/// `rsqrt(x) = 1 / sqrt(x)`.
+#[pliron_op(
+    name = "mkf.rsqrt",
+    format = "`(` $0 `) : ` type($0)",
+    operands = (input: FieldType),
+    results = (res: FieldType),
+    interfaces = [
+        OneOpdInterface, OneResultInterface, SameOperandsType, SameResultsType,
+        SameOperandsAndResultType, ElementwiseOpInterface,
+    ],
+    verifier = "succ"
+)]
+#[derive(Debug)]
+pub struct RsqrtOp;
+
+impl_no_side_effects!(RsqrtOp);
+impl_same_type_unary_op!(RsqrtOp, FieldType);
+
+// =======================================================================
+// Tests
+// =======================================================================
 
 #[cfg(test)]
 mod tests {
@@ -82,10 +107,14 @@ mod tests {
     use pliron::{
         builtin::{ops::FuncOp, types::FunctionType},
         common_traits::Verify,
+        context::Context,
         identifier::Identifier,
+        op::Op,
+        operation::Operation,
         parsable::parse_from_str,
         printable::Printable,
         result::ExpectOk,
+        r#type::Typed,
     };
 
     const FIELD: &str = "mkf.field <{d0, d1}, f16>";

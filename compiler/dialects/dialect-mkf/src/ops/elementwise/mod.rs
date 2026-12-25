@@ -1,5 +1,28 @@
-pub mod relu;
-pub use relu::ReluOp;
+//! Elementwise math inside an `mkf.kernel`.
+//!
+//! Operands broadcast by axis: in `mkf.mul (a, b)` with `a: {d0, d2}` and
+//! `b: {d2}`, `b` is repeated along `d0`. No op says so explicitly, because
+//! the axis sets already do.
+
+pub mod unary;
+pub use unary::{ReluOp, RsqrtOp, SiluOp};
+
+pub mod binary;
+pub use binary::{AddOp, MulOp};
 
 pub mod cast;
 pub use cast::CastOp;
+
+use common::DType;
+use thiserror::Error;
+
+// =======================================================================
+// Errors
+// =======================================================================
+
+/// Errors from building or verifying an elementwise `mkf` op.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ElementwiseErr {
+    #[error("operands and result must have one dtype; insert mkf.cast ({lhs} vs {rhs})")]
+    DTypeMismatch { lhs: DType, rhs: DType },
+}

@@ -1,9 +1,14 @@
 //! Structural fusion passes over `mkf.kernel` ops inside `mkg.graph`.
 //!
-//! Currently implements **SF1 (Epilogue fusion)**: absorbs a purely elementwise
-//! consumer kernel (`ElementwiseOpInterface` ops only) into its single-use
-//! producer kernel so the intermediate tensor becomes a virtual tensor and never
-//! touches HBM.
+//! Each rule merges a single-use producer kernel into its consumer, so the
+//! tensor between them is never written to HBM:
+//!
+//! - **SF1 (epilogue):** an elementwise consumer moves into its producer.
+//! - **SF2 (prologue):** an elementwise producer moves into its consumer.
+//! - **SF3 (shared stream):** two kernels that reduce over the same axis of the
+//!   same input become one kernel that reads the input once.
+//!
+//! The rules look at op interfaces and access maps, never at op names.
 
 use std::collections::HashSet;
 
@@ -20,7 +25,7 @@ use pliron::{
         rewriter::{IRRewriter, Rewriter},
     },
     location::Location,
-    op::Op,
+    op::{Op, op_cast},
     operation::Operation,
     pass::{AnalysisManager, Pass, PassResult},
     result::Result,
@@ -32,7 +37,8 @@ use thiserror::Error;
 use crate::{
     access::{AccessMap, AxisRemap},
     attributes::{AccessesAttr, AxisSetAttr},
-    interfaces::ATTR_KEY_REDUCE_AXES,
+    axis::AxisSet,
+    interfaces::{ATTR_KEY_REDUCE_AXES, ReduceOpInterface},
     ops::kernel::{KernelOp, YieldOp},
     passes::remove_dead_ops,
     types::FieldType,
@@ -53,53 +59,31 @@ pub enum FuseErr {
 // Fuse graph / Pass
 // =======================================================================
 
-/// Applies SF1 epilogue fusion across `graph` to a fixed point.
+/// Whether producer and consumer (in that order) may fuse over the consumer's
+/// operand with the given index, and how their axes map onto the fused kernel.
+type Rule = fn(&Context, KernelOp, KernelOp, usize) -> Option<Fusion>;
+
+/// The fusion rules in priority order.
 ///
-/// Each fusion merges a single-use producer `mkf.kernel` with a purely
-/// elementwise consumer `mkf.kernel`, strictly decreasing the kernel count by 1.
+/// SF1 comes first so that an elementwise op between two reductions joins the
+/// one that feeds it. There it runs once per result element; in the prologue of
+/// the other it would run again for every tile that reads the element.
+const RULES: [Rule; 3] = [can_fuse_epilogue, can_fuse_prologue, can_fuse_shared_stream];
+
+/// Applies the fusion rules across `graph` until none applies.
+///
+/// A rule runs only when no earlier rule applies anywhere. Each fusion removes
+/// one kernel, so this terminates.
 pub fn fuse_graph(ctx: &mut Context, graph: GraphOp) -> Result<IRStatus> {
     let dce_status = remove_dead_ops(ctx, graph)?;
-    let entry = graph.get_entry_block(ctx);
     let mut rewriter = IRRewriter::<DummyListener>::default();
 
-    loop {
-        let mut fused_this_round = false;
-        let ops: Vec<Ptr<Operation>> = entry.iter(ctx).collect();
-        let mut dead: HashSet<Ptr<Operation>> = HashSet::new();
-
-        for cons_op in ops {
-            if dead.contains(&cons_op) {
-                continue;
-            }
-            let Some(consumer) = Operation::get_op::<KernelOp>(cons_op, ctx) else {
-                continue;
-            };
-
-            let num_opds = cons_op.deref(ctx).get_num_operands();
-            for c_opd_idx in 0..num_opds {
-                let opd = cons_op.deref(ctx).get_operand(c_opd_idx);
-                if opd.defining_op().is_some_and(|op| dead.contains(&op)) {
-                    continue;
-                }
-                let Some((prod_op, _prod_res_idx)) = find_producer_in_block(ctx, opd, entry) else {
-                    continue;
-                };
-                let Some(producer) = Operation::get_op::<KernelOp>(prod_op, ctx) else {
-                    continue;
-                };
-
-                if let Some(remap) = can_fuse_epilogue(ctx, producer, consumer, c_opd_idx) {
-                    fuse_epilogue_pair(ctx, &mut rewriter, producer, consumer, c_opd_idx, remap)?;
-                    dead.insert(prod_op);
-                    dead.insert(cons_op);
-                    fused_this_round = true;
-                    break;
-                }
-            }
-        }
-
-        if !fused_this_round {
-            break;
+    let mut rule = 0;
+    while rule < RULES.len() {
+        if apply_rule(ctx, &mut rewriter, graph, RULES[rule])? {
+            rule = 0;
+        } else {
+            rule += 1;
         }
     }
 
@@ -110,6 +94,49 @@ pub fn fuse_graph(ctx: &mut Context, graph: GraphOp) -> Result<IRStatus> {
             IRStatus::Unchanged
         },
     )
+}
+
+/// Applies `rule` once to every consumer that existed when the sweep began.
+/// Returns whether anything was fused.
+fn apply_rule(
+    ctx: &mut Context,
+    rewriter: &mut IRRewriter<DummyListener>,
+    graph: GraphOp,
+    rule: Rule,
+) -> Result<bool> {
+    let entry = graph.get_entry_block(ctx);
+    let ops: Vec<Ptr<Operation>> = entry.iter(ctx).collect();
+    let mut dead: HashSet<Ptr<Operation>> = HashSet::new();
+
+    for cons_op in ops {
+        if dead.contains(&cons_op) {
+            continue;
+        }
+        let Some(consumer) = Operation::get_op::<KernelOp>(cons_op, ctx) else {
+            continue;
+        };
+
+        let num_opds = cons_op.deref(ctx).get_num_operands();
+        for c_opd_idx in 0..num_opds {
+            let opd = cons_op.deref(ctx).get_operand(c_opd_idx);
+            let Some((prod_op, _)) = find_producer_in_block(ctx, opd, entry) else {
+                continue;
+            };
+            let Some(producer) = Operation::get_op::<KernelOp>(prod_op, ctx) else {
+                continue;
+            };
+            if !is_mergeable_edge(ctx, producer, consumer) {
+                continue;
+            }
+            if let Some(fusion) = rule(ctx, producer, consumer, c_opd_idx) {
+                fuse_pair(ctx, rewriter, producer, consumer, c_opd_idx, &fusion)?;
+                dead.insert(prod_op);
+                dead.insert(cons_op);
+                break;
+            }
+        }
+    }
+    Ok(!dead.is_empty())
 }
 
 /// Pliron [`Pass`] wrapper around [`fuse_graph`] for composing into a
@@ -139,88 +166,167 @@ impl Pass for FuseKernels {
 }
 
 // =======================================================================
-// Legality & Policy (SF1: Epilogue fusion)
+// Legality & Policy
 // =======================================================================
 
-/// Decides whether `producer` and `consumer` (connected at `consumer`'s
-/// operand `c_opd_idx`) are legally and profitably fusable under SF1 (epilogue
-/// fusion), returning the `consumer -> producer` [`AxisRemap`] if so.
+/// How the axes of two kernels map to the axes of the merged one.
+struct Fusion {
+    producer: AxisRemap,
+    consumer: AxisRemap,
+}
+
+/// Conditions common to every rule. `producer` has one result with one use,
+/// which guarantees dominance and cycle freedom when the merged kernel takes
+/// `consumer`'s place, and both kernels are complete and on one device.
 ///
-/// Legality + V1 policy:
-/// - `producer` has 1 result with 1 use (this edge into `consumer`), which
-///   guarantees dominance and cycle freedom when placing the merged kernel at
-///   `consumer`'s position;
-/// - every non-`mkf.yield` op in `consumer`'s body implements
-///   [`ElementwiseOpInterface`] (structure, not op name);
-/// - `producer` and `consumer` share one device;
-/// - `producer.out_accesses[0]` aligns bijectively with
-///   `consumer.in_accesses[c_opd_idx]`, and every axis referenced in `consumer`
-///   is covered by that remap (no extra broadcast axis that would recompute
-///   `producer`).
+/// TODO: relax the single-use condition with multi-output fusion.
+fn is_mergeable_edge(ctx: &Context, producer: KernelOp, consumer: KernelOp) -> bool {
+    let prod_ref = producer.get_operation().deref(ctx);
+    prod_ref.get_num_results() == 1
+        && prod_ref.get_result(0).num_uses(ctx) == 1
+        && producer.yield_op(ctx).is_some()
+        && consumer.yield_op(ctx).is_some()
+        && producer.unique_device(ctx).is_some()
+        && producer.unique_device(ctx) == consumer.unique_device(ctx)
+}
+
+/// SF1: `consumer` is elementwise and has no axis beyond those of the shared
+/// tensor. An extra axis would recompute `producer` along it.
+///
+/// The merged kernel uses `producer`'s axes.
 fn can_fuse_epilogue(
     ctx: &Context,
     producer: KernelOp,
     consumer: KernelOp,
     c_opd_idx: usize,
-) -> Option<AxisRemap> {
-    let prod_op = producer.get_operation();
-    let cons_op = consumer.get_operation();
-    if prod_op == cons_op {
-        return None;
-    }
-
-    // V1 policy + dominance/cycle safety: single-result, single-use producer.
-    // TODO: we can relax this in the future.
-    {
-        let prod_ref = prod_op.deref(ctx);
-        if prod_ref.get_num_results() != 1 {
-            return None;
-        }
-        let prod_res = prod_ref.get_result(0);
-        if prod_res.num_uses(ctx) != 1 {
-            return None;
-        }
-    }
-
-    // Both kernels must have a valid terminator and share one device.
-    producer.yield_op(ctx)?;
-    consumer.yield_op(ctx)?;
-    let p_dev = producer.unique_device(ctx)?;
-    let c_dev = consumer.unique_device(ctx)?;
-    if p_dev != c_dev {
-        return None;
-    }
-
-    // Consumer body must contain only flat ElementwiseOpInterface ops (+ yield).
+) -> Option<Fusion> {
     if !consumer.is_elementwise(ctx) {
         return None;
     }
+    let remap = {
+        let p_out = producer.get_attr_out_accesses(ctx)?;
+        let c_in = consumer.get_attr_in_accesses(ctx)?;
+        AxisRemap::align(p_out.accesses().first()?, c_in.accesses().get(c_opd_idx)?)?
+    };
+    covers_kernel(ctx, consumer, &remap).then(|| Fusion {
+        producer: AxisRemap::identity(),
+        consumer: remap,
+    })
+}
 
-    // Align producer.out_accesses[0] with consumer.in_accesses[c_opd_idx].
-    let p_out_attr = producer.get_attr_out_accesses(ctx)?;
-    let c_in_attr = consumer.get_attr_in_accesses(ctx)?;
-    let c_out_attr = consumer.get_attr_out_accesses(ctx)?;
-
-    let p_out = p_out_attr.accesses().first()?;
-    let c_in = c_in_attr.accesses().get(c_opd_idx)?;
-    let remap = AxisRemap::align(p_out, c_in)?;
-
-    // Reject if consumer introduces any axis outside the aligned shared tensor
-    // (prevents recomputing producer across a consumer broadcast axis).
-    for acc in c_in_attr.accesses().iter().chain(c_out_attr.accesses()) {
-        remap.apply_to(acc)?;
+/// SF2: `producer` is elementwise. Every axis it has is an axis of its result,
+/// so the shared tensor alone determines the mapping.
+///
+/// The merged kernel uses `consumer`'s axes. If `consumer` has more of them,
+/// `producer`'s ops run again along those. That costs a few flops per element
+/// and saves writing and rereading the whole tensor.
+fn can_fuse_prologue(
+    ctx: &Context,
+    producer: KernelOp,
+    consumer: KernelOp,
+    c_opd_idx: usize,
+) -> Option<Fusion> {
+    if !producer.is_elementwise(ctx) {
+        return None;
     }
+    let remap = {
+        let p_out = producer.get_attr_out_accesses(ctx)?;
+        let c_in = consumer.get_attr_in_accesses(ctx)?;
+        AxisRemap::align(c_in.accesses().get(c_opd_idx)?, p_out.accesses().first()?)?
+    };
+    covers_kernel(ctx, producer, &remap).then(|| Fusion {
+        producer: remap,
+        consumer: AxisRemap::identity(),
+    })
+}
 
-    // Also verify every body op result's FieldType axes are covered by `remap`.
-    for body_op in consumer.get_body_block(ctx).iter(ctx) {
-        for ty in body_op.deref(ctx).result_types() {
-            let ty_ref = ty.deref(ctx);
-            let field = ty_ref.downcast_ref::<FieldType>()?;
-            remap.apply_set(field.axes())?;
+/// SF3: both kernels reduce, over the same axis of the same input.
+///
+/// - Axes of `producer`'s result map through the shared edge. Its reduced axes
+///   are not in the result, so they map through an input both kernels read.
+/// - Each of those must land on an axis `consumer` reduces too. Otherwise the
+///   merged kernel would have to both stream and output it.
+/// - The shared edge must not feed a reduction in `consumer`. If it did, the
+///   second reduction could only start after the first one ends, and the merged
+///   kernel would read its input twice. This also keeps two matmuls in
+///   sequence apart.
+///
+/// The merged kernel uses `consumer`'s axes.
+fn can_fuse_shared_stream(
+    ctx: &Context,
+    producer: KernelOp,
+    consumer: KernelOp,
+    c_opd_idx: usize,
+) -> Option<Fusion> {
+    if producer.is_elementwise(ctx) || feeds_reduction(ctx, consumer, c_opd_idx) {
+        return None;
+    }
+    let c_reduced = reduced_axes(ctx, consumer);
+    let edge = {
+        let p_out = producer.get_attr_out_accesses(ctx)?;
+        let c_in = consumer.get_attr_in_accesses(ctx)?;
+        AxisRemap::align(c_in.accesses().get(c_opd_idx)?, p_out.accesses().first()?)?
+    };
+
+    let p_in = producer.get_attr_in_accesses(ctx)?;
+    let c_in = consumer.get_attr_in_accesses(ctx)?;
+    let p_opds: Vec<Value> = producer.get_operation().deref(ctx).operands().collect();
+    let c_opds: Vec<Value> = consumer.get_operation().deref(ctx).operands().collect();
+    let remap = p_opds
+        .iter()
+        .zip(p_in.accesses())
+        .flat_map(|p| c_opds.iter().zip(c_in.accesses()).map(move |c| (p, c)))
+        .filter(|((p_val, _), (c_val, _))| p_val == c_val)
+        .find_map(|((_, p_acc), (_, c_acc))| {
+            let remap = edge.unify(&AxisRemap::align(c_acc, p_acc)?)?;
+            let reduced = remap.apply_set(reduced_axes(ctx, producer))?;
+            (reduced.is_subset(c_reduced) && covers_kernel(ctx, producer, &remap)).then_some(remap)
+        })?;
+    Some(Fusion {
+        producer: remap,
+        consumer: AxisRemap::identity(),
+    })
+}
+
+/// Whether `remap` gives every axis of `kernel` a target.
+fn covers_kernel(ctx: &Context, kernel: KernelOp, remap: &AxisRemap) -> bool {
+    let (Some(ins), Some(outs)) = (
+        kernel.get_attr_in_accesses(ctx),
+        kernel.get_attr_out_accesses(ctx),
+    ) else {
+        return false;
+    };
+    ins.accesses()
+        .iter()
+        .chain(outs.accesses())
+        .all(|acc| remap.apply_to(acc).is_some())
+}
+
+/// The union of the axes that `kernel`'s reductions eliminate.
+fn reduced_axes(ctx: &Context, kernel: KernelOp) -> AxisSet {
+    kernel
+        .get_body_block(ctx)
+        .iter(ctx)
+        .filter_map(|op| {
+            op_cast::<dyn ReduceOpInterface>(&*Operation::get_op_dyn(op, ctx))?.reduced_axes(ctx)
+        })
+        .fold(AxisSet::EMPTY, AxisSet::union)
+}
+
+/// Whether some reduction in `kernel` depends on its operand `opd_idx`.
+fn feeds_reduction(ctx: &Context, kernel: KernelOp, opd_idx: usize) -> bool {
+    let body = kernel.get_body_block(ctx);
+    let mut tainted = vec![body.deref(ctx).get_argument(opd_idx)];
+    for op in body.iter(ctx) {
+        if !op.deref(ctx).operands().any(|v| tainted.contains(&v)) {
+            continue;
         }
+        if op_cast::<dyn ReduceOpInterface>(&*Operation::get_op_dyn(op, ctx)).is_some() {
+            return true;
+        }
+        tainted.extend(op.deref(ctx).results());
     }
-
-    Some(remap)
+    false
 }
 
 // =======================================================================
@@ -228,24 +334,31 @@ fn can_fuse_epilogue(
 // =======================================================================
 
 /// Merges `producer` and `consumer` along `consumer`'s operand `c_opd_idx`
-/// using `remap` (`consumer -> producer`), inserting the fused kernel at
-/// `consumer`'s position and erasing both original kernels.
-fn fuse_epilogue_pair(
+/// and translates both to the merged kernel's axes, inserting the fused kernel
+/// at `consumer`'s position and erasing both original kernels.
+fn fuse_pair(
     ctx: &mut Context,
     rewriter: &mut IRRewriter<DummyListener>,
     producer: KernelOp,
     consumer: KernelOp,
     c_opd_idx: usize,
-    remap: AxisRemap,
+    fusion: &Fusion,
 ) -> Result<KernelOp> {
     // Get producer information
     let prod_op = producer.get_operation();
     let p_operands: Vec<Value> = prod_op.deref(ctx).operands().collect();
     let p_in_accesses = producer
         .get_attr_in_accesses(ctx)
-        .expect("checked in can_fuse_epilogue")
+        .expect("checked by the fusion rule")
         .accesses()
-        .to_vec();
+        .iter()
+        .map(|acc| {
+            fusion
+                .producer
+                .apply_to(acc)
+                .expect("checked by the fusion rule")
+        })
+        .collect::<Vec<_>>();
 
     let p_body = producer.get_body_block(ctx);
     let p_body_ops: Vec<Ptr<Operation>> = p_body
@@ -255,7 +368,7 @@ fn fuse_epilogue_pair(
 
     let p_yield_val = producer
         .yield_op(ctx)
-        .expect("checked in can_fuse_epilogue")
+        .expect("checked by the fusion rule")
         .get_operation()
         .deref(ctx)
         .get_operand(0);
@@ -268,12 +381,12 @@ fn fuse_epilogue_pair(
 
     let c_in_accesses = consumer
         .get_attr_in_accesses(ctx)
-        .expect("checked in can_fuse_epilogue")
+        .expect("checked by the fusion rule")
         .accesses()
         .to_vec();
     let c_out_accesses = consumer
         .get_attr_out_accesses(ctx)
-        .expect("checked in can_fuse_epilogue")
+        .expect("checked by the fusion rule")
         .accesses()
         .to_vec();
 
@@ -284,7 +397,7 @@ fn fuse_epilogue_pair(
         .collect();
     let c_yield_vals: Vec<Value> = consumer
         .yield_op(ctx)
-        .expect("checked in can_fuse_epilogue")
+        .expect("checked by the fusion rule")
         .get_operation()
         .deref(ctx)
         .operands()
@@ -301,7 +414,10 @@ fn fuse_epilogue_pair(
             c_arg_slot.push(None);
             continue;
         }
-        let remapped_acc = remap.apply_to(&acc).expect("checked in can_fuse_epilogue");
+        let remapped_acc = fusion
+            .consumer
+            .apply_to(&acc)
+            .expect("checked by the fusion rule");
         if let Some(existing) = merged_operands
             .iter()
             .zip(&merged_in_accesses)
@@ -322,7 +438,12 @@ fn fuse_epilogue_pair(
     let merged_result_types = c_result_types;
     let merged_out_accesses: Vec<AccessMap> = c_out_accesses
         .iter()
-        .map(|acc| remap.apply_to(acc).expect("checked in can_fuse_epilogue"))
+        .map(|acc| {
+            fusion
+                .consumer
+                .apply_to(acc)
+                .expect("checked by the fusion rule")
+        })
         .collect();
 
     // Build the fused kernel
@@ -341,16 +462,22 @@ fn fuse_epilogue_pair(
 
     let merged_body = merged.get_body_block(ctx);
 
-    // - Clone producer's body ops into `merged_body` with identity axis remap
+    // - Clone producer's body ops into `merged_body`
     let mut p_mapper = IrMapping::new();
     for i in 0..p_n_operands {
         let p_arg = p_body.deref(ctx).get_argument(i);
         let m_arg = merged_body.deref(ctx).get_argument(i);
         p_mapper.map_value(p_arg, m_arg);
     }
-    let identity = AxisRemap::identity();
     for src_op in p_body_ops {
-        clone_body_op_remapped(ctx, rewriter, src_op, &identity, &mut p_mapper, merged_body);
+        clone_body_op_remapped(
+            ctx,
+            rewriter,
+            src_op,
+            &fusion.producer,
+            &mut p_mapper,
+            merged_body,
+        );
     }
     let p_yielded = p_mapper
         .lookup_value(p_yield_val)
@@ -367,7 +494,14 @@ fn fuse_epilogue_pair(
         c_mapper.map_value(c_arg, mapped);
     }
     for src_op in c_body_ops {
-        clone_body_op_remapped(ctx, rewriter, src_op, &remap, &mut c_mapper, merged_body);
+        clone_body_op_remapped(
+            ctx,
+            rewriter,
+            src_op,
+            &fusion.consumer,
+            &mut c_mapper,
+            merged_body,
+        );
     }
 
     let merged_yields: Vec<Value> = c_yield_vals
@@ -491,7 +625,8 @@ mod tests {
     use crate::{
         ops::{
             contract::ContractOp,
-            elementwise::{cast::CastOp, relu::ReluOp},
+            elementwise::{CastOp, ReluOp},
+            reduce::ReduceOp,
         },
         passes::lower::{LowerMkgToMkf, lower_graph},
     };
@@ -507,10 +642,7 @@ mod tests {
     };
     use rstest::rstest;
 
-    use crate::{
-        access::AccessEntry,
-        axis::{AxisId, AxisSet},
-    };
+    use crate::{access::AccessEntry, axis::AxisId};
 
     fn access_entry(i: u8) -> AccessEntry {
         AccessEntry::axis(i).unwrap()
@@ -1006,5 +1138,79 @@ mod tests {
             err.err.downcast_ref::<FuseErr>(),
             Some(FuseErr::NotAGraphOp { .. })
         ));
+    }
+
+    /// The SwiGLU block becomes two kernels, using all three rules. Everything
+    /// but the down projection runs in one pass over `x`.
+    ///
+    /// Two, not one: the down projection reduces the axis the other two
+    /// produce, so SF3 must decline that edge.
+    #[test]
+    fn swiglu_fuses_to_two_kernels() {
+        let ctx = &mut Context::new();
+        let (graph, _) = dialect_mkg::passes::swiglu_fixture(ctx);
+        lower_graph(ctx, graph, &Default::default()).expect_ok(ctx);
+        fuse_graph(ctx, graph).expect_ok(ctx);
+        graph.get_operation().deref(ctx).verify(ctx).expect_ok(ctx);
+
+        let entry = graph.get_entry_block(ctx);
+        let x = entry.deref(ctx).get_argument(0);
+        let kernels: Vec<KernelOp> = entry
+            .iter(ctx)
+            .filter_map(|op| Operation::get_op::<KernelOp>(op, ctx))
+            .collect();
+        let [gate, down] = kernels[..] else {
+            panic!("expected 2 kernels, got {}", kernels.len());
+        };
+        let count = |kernel: KernelOp| {
+            let ops: Vec<_> = kernel.get_body_block(ctx).iter(ctx).collect();
+            let contracts = ops
+                .iter()
+                .filter(|&&op| Operation::is_op::<ContractOp>(op, ctx));
+            let sums = ops
+                .iter()
+                .filter(|&&op| Operation::is_op::<ReduceOp>(op, ctx));
+            (contracts.count(), sums.count())
+        };
+        assert_eq!((count(gate), count(down)), ((2, 1), (1, 0)));
+
+        // `x` is read once by the first kernel, and by the residual add.
+        let reads = |kernel: KernelOp| {
+            let opds: Vec<Value> = kernel.get_operation().deref(ctx).operands().collect();
+            (opds.iter().filter(|&&v| v == x).count(), opds.len())
+        };
+        assert_eq!((reads(gate), reads(down)), ((1, 3), (1, 3)));
+
+        let d2 = AxisSet::singleton(AxisId::new(2).unwrap());
+        assert_eq!(reduced_axes(ctx, gate), d2);
+    }
+
+    /// `(x * rsqrt(sum_k x^2)) @ w` without scale hoisting. The matmul needs the
+    /// finished sum, so one kernel would have to read `x` twice.
+    #[test]
+    fn shared_stream_declines_dependent_reductions() {
+        let ctx = &mut Context::new();
+        let text = "
+            mkg.graph @g: builtin.function <(X, W) -> (Y)> { ^entry(x: X, w: W):
+                sq = mkg.mul (x, x) : X;
+                ss = mkg.reduce <add> (sq) dims [1] : (X) -> (S);
+                inv = mkg.rsqrt (ss) : S;
+                invb = mkg.broadcast (inv) dims [0] : (S) -> (X);
+                xn = mkg.mul (x, invb) : X;
+                y = mkg.matmul (xn, w) : (X, W) -> (Y);
+                mkg.output (y)
+            }"
+        .replace('X', "mkg.tensor <[B, 64], f32, gpu:0>")
+        .replace('W', "mkg.tensor <[64, 32], f32, gpu:0>")
+        .replace('Y', "mkg.tensor <[B, 32], f32, gpu:0>")
+        .replace('S', "mkg.tensor <[B], f32, gpu:0>");
+        let op = parse_from_str(Operation::top_level_parser(), ctx, &text).expect_ok(ctx);
+        let graph = Operation::get_op::<GraphOp>(op, ctx).expect("an mkg.graph");
+        lower_graph(ctx, graph, &Default::default()).expect_ok(ctx);
+        fuse_graph(ctx, graph).expect_ok(ctx);
+        graph.get_operation().deref(ctx).verify(ctx).expect_ok(ctx);
+
+        // The sum with its prologue and epilogue, and the matmul with its own.
+        assert_eq!(graph.get_entry_block(ctx).iter(ctx).count(), 3);
     }
 }

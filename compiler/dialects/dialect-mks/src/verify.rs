@@ -405,7 +405,7 @@ mod tests {
         axis::{AxisId, AxisSet},
         ops::{
             contract::ContractOp,
-            elementwise::{cast::CastOp, relu::ReluOp},
+            elementwise::{CastOp, ReluOp},
             kernel::KernelOp,
         },
     };

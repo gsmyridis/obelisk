@@ -139,7 +139,7 @@ boundaries) from **target-neutral IR and verifiers** (shared across all GPUs eve
 **mkt (tGraph) V1 abstract machine** (working names, not final):
 
 - Unit of work: a **Task** family indexed by grid tile coordinates, running on one SM.
-- Cross-SM sync: `!mkt.event` families (atomic counters in HBM/L2) with compile-time constant
+- Cross-SM sync: `mkt.events` grids (atomic counters in HBM/L2) with compile-time constant
   trigger counts for all symbolic sizes.
 - Intra-SM: isolated `mkt.role` blocks (loader / consumer / storer), each with an explicit warp
   count and register budget. Roles talk **only** through bounded FIFO ring buffers
@@ -163,6 +163,43 @@ leave it out.
   a round trip: print → parse → verify.
 - When you write tests for me, say which ones you considered and left out, and why.
 
+## Coding conventions
+
+### Rust
+
+- **Shared dialect functionality goes in `common`:** whenever logic, types, interfaces, or helpers
+  can be reused across dialects, place them in the `common` crate (`compiler/dialects/common`).
+- **Pair `mod` declarations with their re-exports:** in `lib.rs` and `mod.rs`, list each module's
+  `use` re-exports directly below its `mod` declaration, separated from the next group by a blank
+  line:
+
+  ```rust
+  pub mod some;
+  pub use some::{Some1, Some2};
+
+  pub mod none;
+  pub use none::{None1, None2};
+  ```
+
+- **Group files into named sections:** organize each file into logical sections of related types,
+  `impl` blocks, and functions, separated by a banner comment. Keep closely connected types
+  together in one section and split distinct responsibilities into separate sections:
+
+  ```rust
+  // =======================================================================
+  // <SECTION NAME>
+  // =======================================================================
+  ```
+
+- **Pliron op checks:** check an operation's kind with `Operation::is_op::<SomeOp>(op, ctx)` (not
+  `Operation::get_op::<SomeOp>(op, ctx).is_some()` / `.is_none()`).
+- **Pliron iterators:** iterate operands, results, and block arguments with
+  `op.deref(ctx).operands()`, `.results()`, and `block.deref(ctx).arguments()` (using `.skip(k)` /
+  `.zip(...)` / `.enumerate()` as needed) instead of manual `(0..get_num_*()).map(|i| get_*(i))`
+  index loops.
+- **Formatting and lints:** run `cargo clippy --all-targets` and `cargo fmt` before considering
+  Rust work done.
+
 ## Repo notes
 
 - Rust crates live under `compiler/` (`dialects/common`, `dialects/dialect-mkg`,
@@ -172,6 +209,3 @@ leave it out.
   (embedded in the crate and written next to the emitted kernel).
 - The Rust toolchain is pinned in `rust-toolchain.toml`. Mojo/MAX nightly is installed through
   pixi: use `pixi run mojo …`.
-- In Pliron Rust code, check an operation's kind with `Operation::is_op::<SomeOp>(op, ctx)` (not
-  `Operation::get_op::<SomeOp>(op, ctx).is_some()` / `.is_none()`).
-- Run `cargo clippy --all-targets` and `cargo fmt` before considering Rust work done.

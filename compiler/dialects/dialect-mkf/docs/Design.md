@@ -196,10 +196,10 @@ no nested elementwise regions. Structural passes match two interfaces rather tha
 | `mkf.contract (a, b) reduce {d2}`      | **Implemented** | Bilinear contraction $\sum_{d2} a \cdot b$; result dtype IS the **accumulation dtype**     | `(axes(a) ∪ axes(b)) \ {d2}` | `ReduceOpInterface`      |
 | `mkf.cast (a) : (...) -> (...)`        | **Implemented** | Explicit dtype conversion (`verifier = "succ"`, checked by `ElementwiseOpInterface`)       | `axes(a)`                    | `ElementwiseOpInterface` |
 | `mkf.relu (a) : mkf.field <...>`       | **Implemented** | Unary `max(a, 0)` (identical operand and result `FieldType`)                               | `axes(a)`                    | `ElementwiseOpInterface` |
-| `mkf.reduce<add\|max> (a) reduce {d2}` | _Planned_       | Unary associative/commutative reduction; named combiner supplies identity (`0.0` / `-inf`) | `axes(a) \ {d2}`             | `ReduceOpInterface`      |
-| `mkf.rsqrt (a)`                        | _Planned_       | Unary elementwise reciprocal square root                                                   | `axes(a)`                    | `ElementwiseOpInterface` |
-| `mkf.add (a, b)`, `mkf.mul (a, b)`     | _Planned_       | Binary elementwise (broadcasts by `AxisId`)                                                | `axes(a) ∪ axes(b)`          | `ElementwiseOpInterface` |
-| `mkf.const <val>`                      | _Planned_       | Kernel-wide scalar constant                                                                | `{}`                         | `ElementwiseOpInterface` |
+| `mkf.reduce <add> (a) reduce {d2}`     | **Implemented** | Unary reduction; the result dtype is the accumulation dtype (`max` is planned)             | `axes(a) \ {d2}`             | `ReduceOpInterface`      |
+| `mkf.rsqrt (a)`, `mkf.silu (a)`        | **Implemented** | Unary `1 / sqrt(a)` and `a · sigmoid(a)`                                                   | `axes(a)`                    | `ElementwiseOpInterface` |
+| `mkf.add (a, b)`, `mkf.mul (a, b)`     | **Implemented** | Binary elementwise (broadcasts by `AxisId`)                                                | `axes(a) ∪ axes(b)`          | `ElementwiseOpInterface` |
+| `mkf.const <val>`                      | **Implemented** | Kernel-wide scalar constant                                                                | `{}`                         | `ElementwiseOpInterface` |
 
 - **Why keep `mkf.contract` first-class?** Satisfies **Criterion 1 (no raising)**: contractions
   survive fusion intact all the way to `mkt` / `mkgen` WGMMA and `tcgen05` lowering, avoiding
@@ -286,12 +286,12 @@ y = mkf.kernel (x, g, w) [
         w: mkf.field <{d1, d2}, bf16>):
     xf   = mkf.cast (x) : (mkf.field <{d0, d2}, bf16>) -> (mkf.field <{d0, d2}, f32>)
     sq   = mkf.mul (xf, xf) : mkf.field <{d0, d2}, f32>
-    ss   = mkf.reduce<add> (sq) reduce {d2} : mkf.field <{d0}, f32>
+    ss   = mkf.reduce <add> (sq) reduce {d2} : mkf.field <{d0}, f32>
     xg   = mkf.mul (x, g) : mkf.field <{d0, d2}, bf16>
     acc  = mkf.contract (xg, w) reduce {d2} : mkf.field <{d0, d1}, f32>
 
-    invk = mkf.const 0.000244140625 : mkf.field <{}, f32>
-    eps  = mkf.const 1.0e-5 : mkf.field <{}, f32>
+    invk = mkf.const <0.000244140625> : mkf.field <{}, f32>
+    eps  = mkf.const <1.0e-5> : mkf.field <{}, f32>
     mean = mkf.mul (ss, invk) : mkf.field <{d0}, f32>
     var  = mkf.add (mean, eps) : mkf.field <{d0}, f32>
     r    = mkf.rsqrt (var) : mkf.field <{d0}, f32>
@@ -300,6 +300,27 @@ y = mkf.kernel (x, g, w) [
     mkf.yield (out)
 }
 ```
+
+This is the kernel with AR1 only. AR2 also folds `g` into `w`, which removes the operand `g` and the
+op `xg`, so `contract` reads `x` directly.
+
+### 3.3 SwiGLU block (two kernels)
+
+`y = x + (silu(n @ Wg) * (n @ Wu)) @ Wd` with `n = rms_norm(x)` becomes, after both rewrites:
+
+```text
+g = mkf.kernel (x, wu', wg') {           // one pass over d2 = 2048
+  ss         = reduce<add> (cast(x)^2)   //   {d0}
+  r          = rsqrt (ss / 2048 + eps)
+  up, gate   = contract (x, wu'), contract (x, wg')
+  yield silu (cast (gate * r)) * cast (up * r)
+}
+y = mkf.kernel (g, wd, x) {              // one pass over d2 = 6144
+  yield x + cast (contract (g, wd))      //   x is read as [d0, d1]: a side input
+}
+```
+
+The three reductions of the first kernel share `x` (SF3). Everything after them is epilogue (SF1).
 
 _(If exact un-commuted `RMSNorm → MatMul` is requested instead, the same IR also represents both a
 2-pass single kernel and a split `inv_rms` + prologue-fused MatMul.)_

@@ -1,12 +1,15 @@
-//! Inter-SM `mkt` operations: `mkt.graph`, `mkt.alloca`, `mkt.event_family`,
-//! `mkt.task_family`, `mkt.event_wait`, and `mkt.event_signal`.
+//! Inter-SM `mkt` operations: `mkt.graph`, `mkt.alloca`, `mkt.events`,
+//! `mkt.tasks`, `mkt.event_wait`, and `mkt.event_signal`.
 
 use common::TypeExt;
 use pliron::{
     basic_block::BasicBlock,
-    builtin::op_interfaces::{
-        IsolatedFromAboveInterface, NOpdsInterface, NResultsInterface, NoTerminatorInterface,
-        OneRegionInterface, OneResultInterface, SingleBlockRegionInterface, SymbolOpInterface,
+    builtin::{
+        attributes::IdentifierAttr,
+        op_interfaces::{
+            IsolatedFromAboveInterface, NOpdsInterface, NResultsInterface, NoTerminatorInterface,
+            OneRegionInterface, OneResultInterface, SingleBlockRegionInterface, SymbolOpInterface,
+        },
     },
     common_traits::{Named, Verify},
     context::{Context, Ptr},
@@ -32,7 +35,7 @@ use thiserror::Error;
 use crate::{
     attributes::{BoundsAttr, EventCoordAttr, EventCoordEntry, EventTriggerAttr},
     ops::{ATTR_KEY_COORD, control::YieldOp},
-    types::{CoordType, EventType, GBufferType},
+    types::{CoordType, EventsType, GBufferType},
 };
 
 // =======================================================================
@@ -40,26 +43,26 @@ use crate::{
 // =======================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum MktGraphOpErr {
+pub enum GraphOpErr {
     #[error("mkt.graph entry block argument {index} must have type mkt.gbuffer")]
     NonGBufGraphArg { index: usize },
     #[error("mkt.graph body uses `{value}` defined outside the graph")]
     GraphUsesOuterValue { value: String },
-    #[error("mkt.event_family trigger rank ({triggers}) does not match event rank ({rank})")]
+    #[error("mkt.events trigger rank ({triggers}) does not match events rank ({rank})")]
     EventTriggerRankMismatch { triggers: usize, rank: usize },
-    #[error("mkt.task_family grid rank ({grid}) + operands ({operands}) != body args ({args})")]
+    #[error("mkt.tasks grid rank ({grid}) + operands ({operands}) != body args ({args})")]
     TaskBodyArgCountMismatch {
         grid: usize,
         operands: usize,
         args: usize,
     },
-    #[error("mkt.task_family body arg {index} has unexpected type")]
+    #[error("mkt.tasks body arg {index} has unexpected type")]
     TaskBodyArgTypeMismatch { index: usize },
-    #[error("mkt.task_family body must end in mkt.yield ()")]
+    #[error("mkt.tasks body must end in mkt.yield ()")]
     TaskMissingUnitYield,
-    #[error("mkt.task_family body uses `{value}` defined outside the task family")]
+    #[error("mkt.tasks body uses `{value}` defined outside the tasks op")]
     TaskUsesOuterValue { value: String },
-    #[error("{op_name} operand 0 must have type mkt.event")]
+    #[error("{op_name} operand 0 must have type mkt.events")]
     NonEventOperand { op_name: &'static str },
     #[error("{op_name} coordinate operand {index} must have type mkt.coord")]
     NonCoordOperand { op_name: &'static str, index: usize },
@@ -111,8 +114,7 @@ pub(crate) fn verify_isolated_from_above(
                 return walk_advance();
             }
             let op_ref = op.deref(ctx);
-            for idx in 0..op_ref.get_num_operands() {
-                let val = op_ref.get_operand(idx);
+            for val in op_ref.operands() {
                 if !value_defined_inside(ctx, val, st.root) {
                     st.err = Some((st.make_err)(
                         op_ref.loc().clone(),
@@ -144,18 +146,18 @@ fn value_defined_inside(ctx: &Context, val: Value, root: Ptr<Operation>) -> bool
 }
 
 // =======================================================================
-// MktGraphOp (`mkt.graph`)
+// GraphOp (`mkt.graph`)
 // =======================================================================
 
 /// Top-level bufferized megakernel graph container (`mkt.graph`).
 ///
 /// Its single `^entry` block takes every external input and output
 /// [`GBufferType`] as block arguments (inputs first, outputs last), allocates
-/// intermediate `mkt.alloca` buffers, declares `mkt.event_family` counters,
-/// and launches parametric `mkt.task_family`s.
+/// intermediate `mkt.alloca` buffers, declares `mkt.events` counters,
+/// and launches parametric `mkt.tasks`.
 #[pliron_op(
     name = "mkt.graph",
-    format = "attr_dict ` ` region($0)",
+    format = "`@` attr($builtin_sym_name, $IdentifierAttr) ` ` region($0)",
     interfaces = [
         OneRegionInterface,
         SingleBlockRegionInterface,
@@ -167,9 +169,9 @@ fn value_defined_inside(ctx: &Context, val: Value, root: Ptr<Operation>) -> bool
     ],
 )]
 #[derive(Debug)]
-pub struct MktGraphOp;
+pub struct GraphOp;
 
-impl MktGraphOp {
+impl GraphOp {
     /// Creates an empty `mkt.graph` with the given symbol name and external
     /// [`GBufferType`] block arguments (inputs followed by outputs).
     pub fn new(
@@ -179,7 +181,7 @@ impl MktGraphOp {
     ) -> Result<Self> {
         for (index, &ty) in gbuf_arg_types.iter().enumerate() {
             if !ty.deref(ctx).is::<GBufferType>() {
-                return input_err_noloc!(MktGraphOpErr::NonGBufGraphArg { index });
+                return input_err_noloc!(GraphOpErr::NonGBufGraphArg { index });
             }
         }
         let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], vec![], vec![], 1);
@@ -196,22 +198,21 @@ impl MktGraphOp {
     }
 }
 
-impl Verify for MktGraphOp {
+impl Verify for GraphOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let entry = self.get_entry_block(ctx);
-        let arg_tys: Vec<TypeHandle> = {
-            let b = entry.deref(ctx);
-            (0..b.get_num_arguments())
-                .map(|i| b.get_argument(i).get_type(ctx))
-                .collect()
-        };
+        let arg_tys: Vec<TypeHandle> = entry
+            .deref(ctx)
+            .arguments()
+            .map(|a| a.get_type(ctx))
+            .collect();
         for (index, ty) in arg_tys.into_iter().enumerate() {
             if !ty.deref(ctx).is::<GBufferType>() {
-                return verify_err!(self.loc(ctx), MktGraphOpErr::NonGBufGraphArg { index });
+                return verify_err!(self.loc(ctx), GraphOpErr::NonGBufGraphArg { index });
             }
         }
         verify_isolated_from_above(ctx, self.get_operation(), |loc, value| {
-            verify_error!(loc, MktGraphOpErr::GraphUsesOuterValue { value })
+            verify_error!(loc, GraphOpErr::GraphUsesOuterValue { value })
         })
     }
 }
@@ -246,30 +247,30 @@ impl AllocaOp {
 }
 
 // =======================================================================
-// EventFamilyOp (`mkt.event_family`)
+// EventsOp (`mkt.events`)
 // =======================================================================
 
-/// Declares a parametric cross-SM Event family (`mkt.event`) with compile-time
+/// Declares a parametric cross-SM Event grid (`mkt.events`) with compile-time
 /// constant per-dimension trigger counts (`mkt.triggers`).
 #[pliron_op(
-    name = "mkt.event_family",
-    format = "attr($triggers, $EventTriggerAttr) ` : ` type($0)",
+    name = "mkt.events",
+    format = "`<trigger = ` attr($triggers, $EventTriggerAttr) `> : ` type($0)",
     attributes = (triggers: EventTriggerAttr),
-    results = (event: EventType),
+    results = (events: EventsType),
     interfaces = [NOpdsInterface<0>, OneResultInterface],
 )]
 #[derive(Debug)]
-pub struct EventFamilyOp;
+pub struct EventsOp;
 
-impl EventFamilyOp {
+impl EventsOp {
     pub fn new(
         ctx: &mut Context,
-        event_ty: TypedHandle<EventType>,
+        events_ty: TypedHandle<EventsType>,
         triggers: EventTriggerAttr,
     ) -> Result<Self> {
-        let rank = event_ty.deref(ctx).rank();
+        let rank = events_ty.deref(ctx).rank();
         if triggers.triggers().len() != rank {
-            return input_err_noloc!(MktGraphOpErr::EventTriggerRankMismatch {
+            return input_err_noloc!(GraphOpErr::EventTriggerRankMismatch {
                 triggers: triggers.triggers().len(),
                 rank,
             });
@@ -277,7 +278,7 @@ impl EventFamilyOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![event_ty.into()],
+            vec![events_ty.into()],
             vec![],
             vec![],
             0,
@@ -288,21 +289,21 @@ impl EventFamilyOp {
     }
 }
 
-impl Verify for EventFamilyOp {
+impl Verify for EventsOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
-        let ev_ty = EventType::of_value(ctx, self.get_result_event(ctx))?;
+        let ev_ty = EventsType::of_value(ctx, self.get_result_events(ctx))?;
         let rank = ev_ty.rank();
         let Some(triggers) = self.get_attr_triggers(ctx) else {
             return verify_err!(
                 self.loc(ctx),
-                MktGraphOpErr::EventTriggerRankMismatch { triggers: 0, rank }
+                GraphOpErr::EventTriggerRankMismatch { triggers: 0, rank }
             );
         };
         triggers.verify(ctx)?;
         if triggers.triggers().len() != rank {
             return verify_err!(
                 self.loc(ctx),
-                MktGraphOpErr::EventTriggerRankMismatch {
+                GraphOpErr::EventTriggerRankMismatch {
                     triggers: triggers.triggers().len(),
                     rank,
                 }
@@ -313,17 +314,17 @@ impl Verify for EventFamilyOp {
 }
 
 // =======================================================================
-// TaskFamilyOp (`mkt.task_family`)
+// TasksOp (`mkt.tasks`)
 // =======================================================================
 
-/// Parametric family of Tasks indexed by `grid` bounds (`mkt.bounds`).
+/// Parametric grid of Tasks indexed by `grid` bounds (`mkt.bounds`).
 ///
 /// The single `^body` block receives `grid.len()` [`CoordType`] arguments
-/// followed by one block argument per captured operand (`mkt.gbuffer` / `mkt.event`),
+/// followed by one block argument per captured operand (`mkt.gbuffer` / `mkt.events`),
 /// and ends in `mkt.yield ()`.
 #[pliron_op(
-    name = "mkt.task_family",
-    format = "`(` operands(CharSpace(`,`)) `) ` attr_dict ` ` region($0)",
+    name = "mkt.tasks",
+    format = "`@` attr($builtin_sym_name, $IdentifierAttr) ` (` operands(CharSpace(`,`)) `) <grid = ` attr($grid, $BoundsAttr) `> ` region($0)",
     attributes = (grid: BoundsAttr),
     interfaces = [
         OneRegionInterface,
@@ -334,10 +335,10 @@ impl Verify for EventFamilyOp {
     ],
 )]
 #[derive(Debug)]
-pub struct TaskFamilyOp;
+pub struct TasksOp;
 
-impl TaskFamilyOp {
-    /// Creates an `mkt.task_family` with an empty `^body` block whose arguments
+impl TasksOp {
+    /// Creates an `mkt.tasks` with an empty `^body` block whose arguments
     /// are `[grid.len() × mkt.coord, ...operand_types]`.
     pub fn new(
         ctx: &mut Context,
@@ -381,35 +382,35 @@ impl TaskFamilyOp {
     }
 }
 
-impl Verify for TaskFamilyOp {
+impl Verify for TasksOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let loc = self.loc(ctx);
         let grid_len = {
             let Some(grid) = self.get_attr_grid(ctx) else {
-                return verify_err!(loc, "mkt.task_family is missing `grid` attribute");
+                return verify_err!(loc, "mkt.tasks is missing `grid` attribute");
             };
             grid.verify(ctx)?;
             grid.bounds().len()
         };
 
-        let op_ref = self.get_operation().deref(ctx);
-        let num_opds = op_ref.get_num_operands();
-        let opd_tys: Vec<TypeHandle> = (0..num_opds)
-            .map(|i| op_ref.get_operand(i).get_type(ctx))
+        let opd_tys: Vec<TypeHandle> = self
+            .get_operation()
+            .deref(ctx)
+            .operands()
+            .map(|v| v.get_type(ctx))
             .collect();
-        drop(op_ref);
+        let num_opds = opd_tys.len();
 
         let body = self.get_body_block(ctx);
-        let arg_tys: Vec<TypeHandle> = {
-            let b = body.deref(ctx);
-            (0..b.get_num_arguments())
-                .map(|i| b.get_argument(i).get_type(ctx))
-                .collect()
-        };
+        let arg_tys: Vec<TypeHandle> = body
+            .deref(ctx)
+            .arguments()
+            .map(|a| a.get_type(ctx))
+            .collect();
         if arg_tys.len() != grid_len + num_opds {
             return verify_err!(
                 loc,
-                MktGraphOpErr::TaskBodyArgCountMismatch {
+                GraphOpErr::TaskBodyArgCountMismatch {
                     grid: grid_len,
                     operands: num_opds,
                     args: arg_tys.len(),
@@ -419,14 +420,14 @@ impl Verify for TaskFamilyOp {
         let coord_ty: TypeHandle = CoordType::get(ctx).into();
         for (index, &ty) in arg_tys.iter().take(grid_len).enumerate() {
             if ty != coord_ty {
-                return verify_err!(loc, MktGraphOpErr::TaskBodyArgTypeMismatch { index });
+                return verify_err!(loc, GraphOpErr::TaskBodyArgTypeMismatch { index });
             }
         }
         for (i, (&got, &expected)) in arg_tys.iter().skip(grid_len).zip(&opd_tys).enumerate() {
             if got != expected {
                 return verify_err!(
                     loc,
-                    MktGraphOpErr::TaskBodyArgTypeMismatch {
+                    GraphOpErr::TaskBodyArgTypeMismatch {
                         index: grid_len + i
                     }
                 );
@@ -434,14 +435,14 @@ impl Verify for TaskFamilyOp {
         }
 
         let Some(tail) = body.deref(ctx).get_tail() else {
-            return verify_err!(loc, MktGraphOpErr::TaskMissingUnitYield);
+            return verify_err!(loc, GraphOpErr::TaskMissingUnitYield);
         };
         if !Operation::is_op::<YieldOp>(tail, ctx) || tail.deref(ctx).get_num_operands() != 0 {
-            return verify_err!(loc, MktGraphOpErr::TaskMissingUnitYield);
+            return verify_err!(loc, GraphOpErr::TaskMissingUnitYield);
         }
 
         verify_isolated_from_above(ctx, self.get_operation(), |loc, value| {
-            verify_error!(loc, MktGraphOpErr::TaskUsesOuterValue { value })
+            verify_error!(loc, GraphOpErr::TaskUsesOuterValue { value })
         })
     }
 }
@@ -459,11 +460,11 @@ fn verify_event_sync_op(
     let op_ref = op.deref(ctx);
     let loc = op_ref.loc().clone();
     if op_ref.get_num_operands() == 0 {
-        return verify_err!(loc, MktGraphOpErr::NonEventOperand { op_name });
+        return verify_err!(loc, GraphOpErr::NonEventOperand { op_name });
     }
     let ev_val = op_ref.get_operand(0);
-    let Ok(ev_ty) = EventType::of_value(ctx, ev_val) else {
-        return verify_err!(loc, MktGraphOpErr::NonEventOperand { op_name });
+    let Ok(ev_ty) = EventsType::of_value(ctx, ev_val) else {
+        return verify_err!(loc, GraphOpErr::NonEventOperand { op_name });
     };
     let event_rank = ev_ty.rank();
     drop(ev_ty);
@@ -472,7 +473,7 @@ fn verify_event_sync_op(
     let coord_ty: TypeHandle = CoordType::get(ctx).into();
     for i in 0..num_coords {
         if op_ref.get_operand(1 + i).get_type(ctx) != coord_ty {
-            return verify_err!(loc, MktGraphOpErr::NonCoordOperand { op_name, index: i });
+            return verify_err!(loc, GraphOpErr::NonCoordOperand { op_name, index: i });
         }
     }
     drop(op_ref);
@@ -480,7 +481,7 @@ fn verify_event_sync_op(
     let Some(coord) = coord else {
         return verify_err!(
             loc,
-            MktGraphOpErr::EventCoordRankMismatch {
+            GraphOpErr::EventCoordRankMismatch {
                 op_name,
                 map_rank: 0,
                 event_rank,
@@ -491,7 +492,7 @@ fn verify_event_sync_op(
     if coord.entries().len() != event_rank {
         return verify_err!(
             loc,
-            MktGraphOpErr::EventCoordRankMismatch {
+            GraphOpErr::EventCoordRankMismatch {
                 op_name,
                 map_rank: coord.entries().len(),
                 event_rank,
@@ -504,7 +505,7 @@ fn verify_event_sync_op(
         {
             return verify_err!(
                 loc,
-                MktGraphOpErr::EventCoordIndexOutOfBounds {
+                GraphOpErr::EventCoordIndexOutOfBounds {
                     op_name,
                     arg_idx,
                     num_coords,
@@ -518,7 +519,7 @@ fn verify_event_sync_op(
 /// Waits until cross-SM Event `ev[coord]` reaches its trigger count.
 #[pliron_op(
     name = "mkt.event_wait",
-    format = "`(` operands(CharSpace(`,`)) `) ` attr($coord, $EventCoordAttr)",
+    format = "`(` operands(CharSpace(`,`)) `) <coord = ` attr($coord, $EventCoordAttr) `>`",
     interfaces = [NResultsInterface<0>],
 )]
 #[derive(Debug)]
@@ -568,10 +569,7 @@ impl EventWaitOp {
     }
 
     pub fn coord_operands(&self, ctx: &Context) -> Vec<Value> {
-        let op_ref = self.get_operation().deref(ctx);
-        (1..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect()
+        self.get_operation().deref(ctx).operands().skip(1).collect()
     }
 }
 
@@ -585,7 +583,7 @@ impl Verify for EventWaitOp {
 /// Atomically increments cross-SM Event `ev[coord]` after writes complete.
 #[pliron_op(
     name = "mkt.event_signal",
-    format = "`(` operands(CharSpace(`,`)) `) ` attr($coord, $EventCoordAttr)",
+    format = "`(` operands(CharSpace(`,`)) `) <coord = ` attr($coord, $EventCoordAttr) `>`",
     interfaces = [NResultsInterface<0>],
 )]
 #[derive(Debug)]
@@ -635,10 +633,7 @@ impl EventSignalOp {
     }
 
     pub fn coord_operands(&self, ctx: &Context) -> Vec<Value> {
-        let op_ref = self.get_operation().deref(ctx);
-        (1..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect()
+        self.get_operation().deref(ctx).operands().skip(1).collect()
     }
 }
 

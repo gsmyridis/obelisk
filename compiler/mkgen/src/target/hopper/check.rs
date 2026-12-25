@@ -4,8 +4,8 @@ use common::{DType, Device, Dim};
 
 use super::config::{
     HOPPER_MAX_REGS_PER_CTA, HOPPER_MAX_SMEM_BYTES, HOPPER_MAX_THREADS_PER_CTA, HOPPER_WARP_SIZE,
-    HOPPER_WARPS_PER_WG, SETMAXNREG_RANGE, SETMAXNREG_STEP, SWIZZLE_SPAN, TMA_MAX_BOX,
-    TMA_PITCH_ALIGN,
+    HOPPER_WARPS_PER_WG, MBARRIER_BYTES, SETMAXNREG_RANGE, SETMAXNREG_STEP, SWIZZLE_SPAN,
+    TMA_MAX_BOX, TMA_PITCH_ALIGN,
 };
 use crate::{
     MkgenError,
@@ -100,6 +100,19 @@ fn check_task(t: &TaskSpec) -> Result<(), MkgenError> {
         });
     }
 
+    if let Some(s) = t
+        .side
+        .iter()
+        .find(|s| !matches!(s.channel.dtype, DType::F16 | DType::BF16 | DType::F32))
+    {
+        return Err(MkgenError::Unsupported {
+            detail: format!(
+                "task `@{task_name}` side input dtype `{}` unsupported",
+                s.channel.dtype
+            ),
+        });
+    }
+
     if consumer_warps == 0 || !consumer_warps.is_multiple_of(HOPPER_WARPS_PER_WG) {
         return Err(MkgenError::Unsupported {
             detail: format!(
@@ -172,8 +185,22 @@ fn check_task(t: &TaskSpec) -> Result<(), MkgenError> {
         });
     }
 
-    // Check Hopper dynamic SMEM budget (227 KB).
-    let needed_bytes = t.smem_bytes;
+    // Every consumer thread holds its share of each product, one f32 per register. More than
+    // the budget would spill to local memory inside the stream loop.
+    let accum_regs = t.b.len() as i64 * (bm / min_m) * (64 * bn / 128);
+    if accum_regs >= i64::from(t.consumer_regs) {
+        return Err(MkgenError::Unsupported {
+            detail: format!(
+                "task `@{task_name}` accumulates {} product(s) in {accum_regs} registers per thread, over its budget of {}",
+                t.b.len(),
+                t.consumer_regs
+            ),
+        });
+    }
+
+    // Pages, two mbarriers per page, and the padding in front of the 128-byte aligned pool.
+    let mbars = 2 * t.channels().map(|c| c.depth as usize).sum::<usize>();
+    let needed_bytes = t.page_bytes() + mbars * MBARRIER_BYTES + SWIZZLE_SPAN;
     if needed_bytes > HOPPER_MAX_SMEM_BYTES {
         return Err(MkgenError::SmemBudgetExceeded {
             task: task_name.to_string(),
@@ -220,7 +247,7 @@ fn unify_cta_spec(tasks: &[TaskSpec]) -> Result<CtaSpec, MkgenError> {
         .max()
         .unwrap_or(40);
     let consumer_regs = tasks.iter().map(|t| t.consumer_regs).max().unwrap_or(232);
-    let smem_bytes = tasks.iter().map(|t| t.smem_bytes).max().unwrap_or(0);
+    let smem_bytes = tasks.iter().map(TaskSpec::page_bytes).max().unwrap_or(0);
 
     let threads_per_cta = (service_wgs + consumer_wgs) * HOPPER_WARPS_PER_WG * HOPPER_WARP_SIZE;
     let total_regs_per_cta = service_wgs * HOPPER_WARPS_PER_WG * HOPPER_WARP_SIZE * service_regs

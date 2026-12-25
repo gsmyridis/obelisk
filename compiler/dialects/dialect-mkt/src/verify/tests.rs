@@ -25,7 +25,7 @@ fn verify_text(text: &str) -> Result<()> {
             .unwrap_or_else(|e| panic!("mutated fixture does not parse: {e:?}\n{text}"))
             .0
     };
-    let graph = Operation::get_op::<MktGraphOp>(op, ctx).expect("fixture is an mkt.graph");
+    let graph = Operation::get_op::<GraphOp>(op, ctx).expect("fixture is an mkt.graph");
     verify_mkt_graph(ctx, graph)
 }
 
@@ -42,10 +42,77 @@ fn mutate(edits: &[(&str, &str)]) -> String {
 const LOAD_B: &str = "b0 = mkt.ch_acquire (lb)";
 const NEXT_LOOP: &str = "mkt.yield ()
             };
-            mkt.for () <8> : () -> ()
+            mkt.for () <bound = 8> : () -> ()
             {
               ^load_loop_b(kb: mkt.coord ):
                 b0 = mkt.ch_acquire (lb)";
+
+/// The consumer loop of a task whose A page feeds two MMAs and is read directly
+/// while both run. `wait1` and `wait2` are the waits for the first and second MMA.
+fn shared_page(wait1: &str, wait2: &str) -> String {
+    const PA: &str = "mkt.page <[128, 64], f16>";
+    const PB: &str = "mkt.page <[64, 128], f16>";
+    const T: &str = "mkt.tile <[128, 128], f32>";
+    let start = TWO_LAYER.find("                ma, mb, macc").unwrap();
+    let end = TWO_LAYER.find("                mkt.yield (wacc)").unwrap();
+    let mma = format!("({PA}, {PB}, {T}, mkt.token )");
+    let expand = |s: &str| s.replace("PA", PA).replace("PB", PB).replace('T', T);
+    let body = format!(
+        "pc = mkt.ch_pop (cc) : {PB};
+         ma, mb, macc, t1 = mkt.mma_async (pa, pb, acc) : {mma};
+         ma2, mc, macc2, t2 = mkt.mma_async (ma, pc, acc) : {mma};
+         ma3, xa = mkt.read_page (ma2) : ({PA}, mkt.tile <[128, 64], f16>);
+         {};
+         {};
+         mkt.ch_release (ca, wa);
+         mkt.ch_release (cb, wb);
+         mkt.ch_release (cc, wc);
+",
+        expand(wait1),
+        expand(wait2),
+    );
+    let rx = "cb: mkt.rx <4, [64, 128], f16>";
+    let ch = "b_tx, b_rx = mkt.channel : (mkt.tx <4, [64, 128], f16>, mkt.rx <4, [64, 128], f16>);";
+    let push = "mkt.ch_push_async (lb, b1, b_tok);";
+    format!("{}{body}{}", &TWO_LAYER[..start], &TWO_LAYER[end..])
+        .replacen(ch, &format!("{ch}\n{}", ch.replace("b_", "c_")), 1)
+        .replacen("i, j, a_tx, b_tx)", "i, j, a_tx, b_tx, c_tx)", 1)
+        .replacen("lb: mkt.tx <4, [64, 128], f16>", "lb: mkt.tx <4, [64, 128], f16>, lc: mkt.tx <4, [64, 128], f16>", 1)
+        .replacen("(a_rx, b_rx, o_tx)", "(a_rx, b_rx, c_rx, o_tx)", 1)
+        .replacen(rx, &format!("{rx}, {}", rx.replace("cb", "cc")), 1)
+        .replacen(push, &format!(
+            "{push}
+             c0 = mkt.ch_acquire (lc) : {PB};
+             c1, c_tok = mkt.load_async (lw, c0, k, lj) <offset = [c0 * 64, c1 * 128], pad = zero> : ({PB}, mkt.token );
+             mkt.ch_push_async (lc, c1, c_tok);"
+        ), 1)
+}
+
+const WAIT1: &str = "wb, wacc = mkt.wait (t1, mb, macc) : (mkt.token , PB, T) -> (PB, T)";
+const WAIT2: &str =
+    "wa, wc, wacc2 = mkt.wait (t2, ma3, mc, macc2) : (mkt.token , PA, PB, T) -> (PA, PB, T)";
+
+#[test]
+fn accepts_page_with_several_readers() {
+    verify_text(&shared_page(WAIT1, WAIT2)).unwrap();
+}
+
+/// The first MMA is done, but the second one still reads the page.
+#[test]
+fn rejects_freeing_a_page_with_a_reader_left() {
+    let text = shared_page(
+        "wa, wb, wacc = mkt.wait (t1, ma3, mb, macc) : (mkt.token , PA, PB, T) -> (PA, PB, T)",
+        "wc, wacc2 = mkt.wait (t2, mc, macc2) : (mkt.token , PB, T) -> (PB, T)",
+    );
+    let err = verify_text(&text).unwrap_err();
+    assert!(
+        matches!(
+            err.err.downcast_ref::<MktVerifyErr>(),
+            Some(MktVerifyErr::InvalidPageLifecycle { .. })
+        ),
+        "{err}"
+    );
+}
 
 #[rstest]
 #[case::as_written(&[])]
@@ -53,11 +120,11 @@ const NEXT_LOOP: &str = "mkt.yield ()
 #[case::paired_event_with_tail(&[
     ("512]", "640]"),
     ("[512,", "[640,"),
-    ("<8>", "<10>"),
-    ("mkt.bounds <[cdiv(B, 128), 4]>", "mkt.bounds <[cdiv(B, 128), 5]>"),
-    ("mkt.event <[cdiv(B, 128), 4]>", "mkt.event <[cdiv(B, 128), 3]>"),
+    ("<bound = 8>", "<bound = 10>"),
+    ("<grid = [cdiv(B, 128), 4]>", "<grid = [cdiv(B, 128), 5]>"),
+    ("mkt.events <[cdiv(B, 128), 4]>", "mkt.events <[cdiv(B, 128), 3]>"),
     ("uniform(1), uniform(1)", "uniform(1), with_tail(2, 1)"),
-    ("(sev, si, sj) <[c0 / 1, c1 / 1]>", "(sev, si, sj) <[c0 / 1, c1 / 2]>"),
+    ("(sev, si, sj) <coord = [c0 / 1, c1 / 1]>", "(sev, si, sj) <coord = [c0 / 1, c1 / 2]>"),
     ("c1 / 2]>;\n            a =", "c1 / 4]>;\n            a ="),
 ])]
 fn accepts(#[case] edits: &[(&str, &str)]) {
@@ -106,7 +173,7 @@ fn accepts(#[case] edits: &[(&str, &str)]) {
 )]
 #[case::page_acquired_once_but_used_every_iteration(
     &[("a0 = mkt.ch_acquire (la) : mkt.page <[128, 64], f16>;", ""),
-      ("mkt.for () <8>", "a0 = mkt.ch_acquire (la) : mkt.page <[128, 64], f16>;\n            mkt.for () <8>")],
+      ("mkt.for () <bound = 8>", "a0 = mkt.ch_acquire (la) : mkt.page <[128, 64], f16>;\n            mkt.for () <bound = 8>")],
     |e: &MktVerifyErr| matches!(e, MktVerifyErr::InvalidPageLifecycle { .. })
 )]
 #[case::pages_pushed_out_of_ring_order(
@@ -121,7 +188,7 @@ fn accepts(#[case] edits: &[(&str, &str)]) {
 )]
 #[case::loader_pushes_two_a_pages_per_step(
     &[(LOAD_B, "c0_ = mkt.ch_acquire (la) : mkt.page <[128, 64], f16>;
-                c1_, c_tok = mkt.load_async (lx, c0_, li, k) <[c0 * 128, c1 * 64]> <zero> : (mkt.page <[128, 64], f16>, mkt.token );
+                c1_, c_tok = mkt.load_async (lx, c0_, li, k) <offset = [c0 * 128, c1 * 64], pad = zero> : (mkt.page <[128, 64], f16>, mkt.token );
                 mkt.ch_push_async (la, c1_, c_tok);
                 b0 = mkt.ch_acquire (lb)")],
     |e: &MktVerifyErr| matches!(e, MktVerifyErr::ChannelDeadlock { .. })
@@ -148,41 +215,41 @@ fn accepts(#[case] edits: &[(&str, &str)]) {
     |e: &MktVerifyErr| matches!(e, MktVerifyErr::EventTriggerMismatch { .. })
 )]
 #[case::event_declares_instances_nobody_signals(
-    &[("mkt.event <[cdiv(B, 128), 4]>", "mkt.event <[cdiv(B, 128), 8]>")],
+    &[("mkt.events <[cdiv(B, 128), 4]>", "mkt.events <[cdiv(B, 128), 8]>")],
     |e: &MktVerifyErr| matches!(e, MktVerifyErr::EventBoundsMismatch)
 )]
 #[case::wait_polls_past_last_instance(
-    &[("(ev_, i, k) <[c0 / 1, c1 / 2]>", "(ev_, i, k) <[c0 / 1, c1 / 1]>")],
+    &[("(ev_, i, k) <coord = [c0 / 1, c1 / 2]>", "(ev_, i, k) <coord = [c0 / 1, c1 / 1]>")],
     |e: &MktVerifyErr| matches!(e, MktVerifyErr::WaitOutOfBounds)
 )]
 // ---- T4: ordering ----
 #[case::signal_before_store_lands(
-    &[("mkt.event_signal (sev, si, sj) <[c0 / 1, c1 / 1]>;", ""),
-      ("s2 = mkt.wait", "mkt.event_signal (sev, si, sj) <[c0 / 1, c1 / 1]>;\n            s2 = mkt.wait")],
+    &[("mkt.event_signal (sev, si, sj) <coord = [c0 / 1, c1 / 1]>;", ""),
+      ("s2 = mkt.wait", "mkt.event_signal (sev, si, sj) <coord = [c0 / 1, c1 / 1]>;\n            s2 = mkt.wait")],
     |e: &MktVerifyErr| matches!(e, MktVerifyErr::SignalBeforeStoreComplete)
 )]
 #[case::signal_from_a_role_that_did_not_store(
-    &[("mkt.event_signal (sev, si, sj) <[c0 / 1, c1 / 1]>;", ""),
+    &[("mkt.event_signal (sev, si, sj) <coord = [c0 / 1, c1 / 1]>;", ""),
       ("(x_, w1_, i, j, a_tx, b_tx)", "(x_, w1_, i, j, a_tx, b_tx, ev_)"),
-      ("lb: mkt.tx <4, [64, 128], f16>)", "lb: mkt.tx <4, [64, 128], f16>, lev: mkt.event <[cdiv(B, 128), 4]>)"),
-      ("mkt.for () <8>", "mkt.event_signal (lev, li, lj) <[c0 / 1, c1 / 1]>;\n            mkt.for () <8>")],
+      ("lb: mkt.tx <4, [64, 128], f16>)", "lb: mkt.tx <4, [64, 128], f16>, lev: mkt.events <[cdiv(B, 128), 4]>)"),
+      ("mkt.for () <bound = 8>", "mkt.event_signal (lev, li, lj) <coord = [c0 / 1, c1 / 1]>;\n            mkt.for () <bound = 8>")],
     |e: &MktVerifyErr| matches!(e, MktVerifyErr::LoadNotCovered)
 )]
 #[case::load_without_wait(
-    &[("mkt.event_wait (ev_, i, k) <[c0 / 1, c1 / 2]>;", "")],
+    &[("mkt.event_wait (ev_, i, k) <coord = [c0 / 1, c1 / 2]>;", "")],
     |e: &MktVerifyErr| matches!(e, MktVerifyErr::LoadNotCovered)
 )]
 #[case::wait_after_load(
-    &[("mkt.event_wait (ev_, i, k) <[c0 / 1, c1 / 2]>;", ""),
-      ("next = mkt.mma", "mkt.event_wait (ev_, i, k) <[c0 / 1, c1 / 2]>;\n            next = mkt.mma")],
+    &[("mkt.event_wait (ev_, i, k) <coord = [c0 / 1, c1 / 2]>;", ""),
+      ("next = mkt.mma", "mkt.event_wait (ev_, i, k) <coord = [c0 / 1, c1 / 2]>;\n            next = mkt.mma")],
     |e: &MktVerifyErr| matches!(e, MktVerifyErr::LoadNotCovered)
 )]
 #[case::wait_for_an_earlier_tile_than_the_load(
-    &[("(ev_, i, k) <[c0 / 1, c1 / 2]>", "(ev_, i, k) <[c0 / 1, c1 / 8]>")],
+    &[("(ev_, i, k) <coord = [c0 / 1, c1 / 2]>", "(ev_, i, k) <coord = [c0 / 1, c1 / 8]>")],
     |e: &MktVerifyErr| matches!(e, MktVerifyErr::LoadNotCovered)
 )]
 #[case::wait_uses_another_coordinate(
-    &[("(ev_, i, k) <[c0 / 1, c1 / 2]>", "(ev_, i, j) <[c0 / 1, c1 / 1]>")],
+    &[("(ev_, i, k) <coord = [c0 / 1, c1 / 2]>", "(ev_, i, j) <coord = [c0 / 1, c1 / 1]>")],
     |e: &MktVerifyErr| matches!(e, MktVerifyErr::LoadNotCovered)
 )]
 #[case::load_from_buffer_nobody_writes(
@@ -203,8 +270,8 @@ fn rejects(#[case] edits: &[(&str, &str)], #[case] expected: fn(&MktVerifyErr) -
 /// blocks all SMs even though the Event graph has no cycle.
 #[test]
 fn rejects_waiter_family_before_its_producer() {
-    let first = TWO_LAYER.find("    mkt.task_family (x").unwrap();
-    let second = TWO_LAYER.find("    mkt.task_family (h").unwrap();
+    let first = TWO_LAYER.find("    mkt.tasks @first").unwrap();
+    let second = TWO_LAYER.find("    mkt.tasks @second").unwrap();
     let end = TWO_LAYER.rfind("\n}").unwrap();
     let swapped = format!(
         "{}{};\n{}{}",

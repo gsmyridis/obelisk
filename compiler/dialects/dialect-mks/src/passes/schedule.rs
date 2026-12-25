@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use common::{Dim, ir::find_producer_in_block};
+use common::{TypeExt, ir::find_producer_in_block};
 use dialect_mkf::{
     access::AccessEntry,
     axis::{AxisId, AxisSet},
@@ -27,7 +27,6 @@ use pliron::{
     operation::Operation,
     pass::{AnalysisManager, Pass, PassResult},
     result::Result,
-    r#type::Typed,
     verify_err,
 };
 use thiserror::Error;
@@ -374,37 +373,31 @@ fn should_use_stream_step_wait(
     consumer: KernelOp,
     cons_sched: &ScheduleAttr,
     cons_opd_idx: usize,
-    crossing_val: pliron::value::Value,
+    gated_tensor: pliron::value::Value,
 ) -> Result<bool> {
     let loc = consumer.loc(ctx);
-    let shape: Vec<Dim> = {
-        let ty = crossing_val.get_type(ctx);
-        let ty_ref = ty.deref(ctx);
-        let Some(tensor) = ty_ref.downcast_ref::<TensorType>() else {
-            return verify_err!(loc, ScheduleErr::MalformedKernel);
-        };
-        tensor.shape().to_vec()
-    };
+    let shape = TensorType::of_value(ctx, gated_tensor)
+        .map_err(|_| pliron::verify_error!(loc.clone(), ScheduleErr::MalformedKernel))?
+        .shape()
+        .to_vec();
 
-    let p_entries = {
-        let Some(p_outs) = producer.get_attr_out_accesses(ctx) else {
-            return verify_err!(producer.loc(ctx), ScheduleErr::MalformedKernel);
-        };
-        let Some(map) = p_outs.accesses().get(prod_res_idx) else {
-            return verify_err!(producer.loc(ctx), ScheduleErr::MalformedKernel);
-        };
-        map.entries().to_vec()
-    };
+    let p_entries = producer
+        .get_attr_out_accesses(ctx)
+        .and_then(|outs| {
+            outs.accesses()
+                .get(prod_res_idx)
+                .map(|m| m.entries().to_vec())
+        })
+        .ok_or_else(|| pliron::verify_error!(producer.loc(ctx), ScheduleErr::MalformedKernel))?;
 
-    let c_entries = {
-        let Some(c_ins) = consumer.get_attr_in_accesses(ctx) else {
-            return verify_err!(loc, ScheduleErr::MalformedKernel);
-        };
-        let Some(map) = c_ins.accesses().get(cons_opd_idx) else {
-            return verify_err!(loc, ScheduleErr::MalformedKernel);
-        };
-        map.entries().to_vec()
-    };
+    let c_entries = consumer
+        .get_attr_in_accesses(ctx)
+        .and_then(|ins| {
+            ins.accesses()
+                .get(cons_opd_idx)
+                .map(|m| m.entries().to_vec())
+        })
+        .ok_or_else(|| pliron::verify_error!(loc.clone(), ScheduleErr::MalformedKernel))?;
 
     if p_entries.len() != shape.len() || c_entries.len() != shape.len() {
         return verify_err!(loc, ScheduleErr::MalformedKernel);
@@ -453,7 +446,7 @@ mod tests {
         access::{AccessEntry, AccessMap},
         attributes::AccessesAttr,
         axis::AxisId,
-        ops::{elementwise::relu::ReluOp, kernel::KernelOp},
+        ops::{elementwise::ReluOp, kernel::KernelOp},
         passes::{LowerMkgToMkf, LowerOptions, lower_graph},
     };
     use dialect_mkg::ops::{GraphOp, MatmulOp as MkgMatmulOp, OutputOp, ReluOp as MkgReluOp};
@@ -471,7 +464,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        analysis::events::{DimTriggerFactor, EventSpan},
+        analysis::events::{DimTriggerCount, EventSpan},
         attributes::{AxisTile, KernelScheduleExt, ScheduleAttr, WaitGranularity},
         verify::verify_scheduled_graph,
     };
@@ -557,9 +550,9 @@ mod tests {
         assert_eq!(edge.uniform_trigger_count(), Some(1));
         assert_eq!(edge.dims.len(), 2);
         assert_eq!(edge.dims[0].span, EventSpan::Tiled(128));
-        assert_eq!(edge.dims[0].trigger, DimTriggerFactor::Uniform(1));
+        assert_eq!(edge.dims[0].trigger, DimTriggerCount::Uniform(1));
         assert_eq!(edge.dims[1].span, EventSpan::Tiled(128));
-        assert_eq!(edge.dims[1].trigger, DimTriggerFactor::Uniform(1));
+        assert_eq!(edge.dims[1].trigger, DimTriggerCount::Uniform(1));
 
         // Idempotency: re-running with the same config reports Unchanged.
         let second = ScheduleKernels::default()
@@ -580,7 +573,7 @@ mod tests {
         assert_eq!(task_edge.wait_granularity, WaitGranularity::Task);
         assert_eq!(task_edge.uniform_trigger_count(), Some(32));
         assert_eq!(task_edge.dims[1].span, EventSpan::WholeDim);
-        assert_eq!(task_edge.dims[1].trigger, DimTriggerFactor::Uniform(32));
+        assert_eq!(task_edge.dims[1].trigger, DimTriggerCount::Uniform(32));
     }
 
     /// Catches placing a non-common output axis in `grid` on a multi-output

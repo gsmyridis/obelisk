@@ -363,6 +363,9 @@ name = "mkgen"
 version = "0.1.0"
 dependencies = [
  "common",
+ "dialect-mkf",
+ "dialect-mkg",
+ "dialect-mks",
  "dialect-mkt",
  "pliron",
  "rstest",

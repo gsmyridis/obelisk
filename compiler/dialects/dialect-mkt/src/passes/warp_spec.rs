@@ -1,7 +1,7 @@
 //! Stage B intra-SM warp specialization pass (`WarpSpecialize` /
 //! `warp_specialize_graph`).
 //!
-//! Refines each unspecialized Stage-A [`TaskFamilyOp`] inside an [`MktGraphOp`]
+//! Refines each unspecialized Stage-A [`TasksOp`] inside a [`GraphOp`]
 //! into bounded FIFO [`ChannelOp`]s and isolated `@loader`, `@consumer`, and
 //! `@storer` [`RoleOp`]s with linear SMEM pages and explicit async tokens
 //! (Design Criteria 3, 4, 5, and 8).
@@ -13,9 +13,17 @@ use std::collections::HashMap;
 
 use common::TypeExt;
 use pliron::{
+    basic_block::BasicBlock,
     context::{Context, Ptr},
-    ident, input_err_noloc,
-    irbuild::IRStatus,
+    ident,
+    identifier::Identifier,
+    input_err_noloc, input_error_noloc,
+    irbuild::{
+        IRStatus,
+        cloning::{IrMapping, clone_operation},
+        listener::DummyListener,
+        rewriter::IRRewriter,
+    },
     linked_list::ContainsLinkedList,
     op::Op,
     operation::Operation,
@@ -26,12 +34,12 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    attributes::{OobFill, RoleConfigAttr, RoleKind},
+    attributes::{BoundExpr, PadFill, RoleConfigAttr, RoleKind},
     ops::{
         ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp, EventSignalOp,
-        EventWaitOp, ForOp, LoadAsyncOp, LoadTileOp, MktGraphOp, MmaAsyncOp, MmaOp, RoleEndOp,
-        RoleOp, StoreAsyncOp, StoreTileOp, TaskFamilyOp, TileCastOp, TileReluOp, TileZeroOp,
-        WaitOp, WritePageOp, YieldOp,
+        EventWaitOp, ForOp, GraphOp, LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, ReadPageOp,
+        RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp, TasksOp, TileReduceOp, TileZeroOp, WaitOp,
+        WritePageOp, YieldOp, is_tile_math,
     },
     types::{PageType, TileType},
     verify::{is_task_warp_specialized, verify_mkt_graph},
@@ -44,9 +52,11 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WarpSpecErr {
     #[error("WarpSpecialize expects an mkt.graph op, got `{op_name}`")]
-    NotAnMktGraphOp { op_name: String },
+    NotAGraphOp { op_name: String },
     #[error("warp specialization config `{field}` must be > 0, got {value}")]
     NonPositiveConfig { field: &'static str, value: u32 },
+    #[error("task needs {needed} bytes of SMEM even at input depth 1, budget is {budget}")]
+    SmemBudgetExceeded { needed: u64, budget: u64 },
     #[error("unsupported Stage-A task structure for warp specialization: {detail}")]
     UnsupportedTaskShape { detail: &'static str },
 }
@@ -70,7 +80,8 @@ impl RoleBudget {
 /// parameters rather than constants baked into the pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarpSpecConfig {
-    /// FIFO page capacity for each `@loader → @consumer` input channel.
+    /// FIFO page capacity for each `@loader → @consumer` channel that is fed once
+    /// per stream step. Inputs loaded once per Task get one page.
     pub input_channel_depth: u32,
     /// FIFO page capacity for each `@consumer → @storer` output channel.
     pub output_channel_depth: u32,
@@ -80,6 +91,9 @@ pub struct WarpSpecConfig {
     pub consumer: RoleBudget,
     /// Warp count and register budget for `@storer`.
     pub storer: RoleBudget,
+    /// Bytes of SMEM the pages of one Task may use. A Task that needs more gets
+    /// the deepest input channels that fit. `None` means no limit.
+    pub smem_budget: Option<u64>,
 }
 
 impl Default for WarpSpecConfig {
@@ -92,6 +106,7 @@ impl Default for WarpSpecConfig {
             loader: RoleBudget::new(1, 40),
             consumer: RoleBudget::new(8, 232),
             storer: RoleBudget::new(1, 40),
+            smem_budget: None,
         }
     }
 }
@@ -121,22 +136,22 @@ impl WarpSpecConfig {
 // Entry Point & Pliron Pass Wrapper
 // =======================================================================
 
-/// Refines every unspecialized Stage-A [`TaskFamilyOp`] in `graph` into Stage B
+/// Refines every unspecialized Stage-A [`TasksOp`] in `graph` into Stage B
 /// (`mkt.channel` + isolated `@loader`, `@consumer`, `@storer` roles) and
 /// verifies the resulting graph against `T1–T5`.
 pub fn warp_specialize_graph(
     ctx: &mut Context,
-    graph: MktGraphOp,
+    graph: GraphOp,
     config: &WarpSpecConfig,
 ) -> Result<IRStatus> {
     config.validate()?;
     verify_mkt_graph(ctx, graph)?;
 
     let entry = graph.get_entry_block(ctx);
-    let tasks: Vec<TaskFamilyOp> = entry
+    let tasks: Vec<TasksOp> = entry
         .deref(ctx)
         .iter(ctx)
-        .filter_map(|op| Operation::get_op::<TaskFamilyOp>(op, ctx))
+        .filter_map(|op| Operation::get_op::<TasksOp>(op, ctx))
         .collect();
 
     let mut changed = false;
@@ -179,9 +194,9 @@ impl Pass for WarpSpecialize {
         ctx: &mut Context,
         _analyses: &mut AnalysisManager,
     ) -> Result<PassResult> {
-        let Some(graph) = Operation::get_op::<MktGraphOp>(op, ctx) else {
+        let Some(graph) = Operation::get_op::<GraphOp>(op, ctx) else {
             let op_name = Operation::get_opid(op, ctx).to_string();
-            return input_err_noloc!(WarpSpecErr::NotAnMktGraphOp { op_name });
+            return input_err_noloc!(WarpSpecErr::NotAGraphOp { op_name });
         };
         let mut result = PassResult::default();
         result.ir_changed = warp_specialize_graph(ctx, graph, &self.config)?;
@@ -193,519 +208,655 @@ impl Pass for WarpSpecialize {
 // Per-Task Stage-A → Stage-B Rewrite
 // =======================================================================
 
+/// The outer values a role receives as operands, without duplicates.
+#[derive(Default)]
 struct CapturedArgs {
     operands: Vec<Value>,
-    index: HashMap<Value, usize>,
 }
 
 impl CapturedArgs {
     fn new() -> Self {
-        Self {
-            operands: Vec::new(),
-            index: HashMap::new(),
+        Self::default()
+    }
+
+    fn add(&mut self, v: Value) {
+        if !self.operands.contains(&v) {
+            self.operands.push(v);
         }
     }
 
-    fn add(&mut self, v: Value) -> usize {
-        if let Some(&idx) = self.index.get(&v) {
-            return idx;
+    fn add_all(&mut self, values: impl IntoIterator<Item = Value>) {
+        for v in values {
+            self.add(v);
         }
-        let idx = self.operands.len();
-        self.index.insert(v, idx);
-        self.operands.push(v);
-        idx
     }
 }
 
-fn specialize_task(ctx: &mut Context, task: TaskFamilyOp, config: &WarpSpecConfig) -> Result<()> {
-    let tbody = task.get_body_block(ctx);
-    let top_ops: Vec<Ptr<Operation>> = tbody.deref(ctx).iter(ctx).collect();
+/// A Stage-A Task body, split into what each role takes over.
+///
+/// ```text
+/// event_wait*                              -> loader
+/// load_tile* (once per Task)               -> loader, consumer pops them last
+/// tile math*, tile_zero*                   -> consumer
+/// for { event_wait*, load_tile*            -> loader
+///       (mma | tile_reduce | math)* }      -> consumer
+/// tile math*                               -> consumer
+/// store_tile*, event_signal*               -> storer
+/// ```
+struct StageATask {
+    waits: Vec<EventWaitOp>,
+    loads: Vec<LoadTileOp>,
+    zeros: Vec<TileZeroOp>,
+    /// Tile math outside the loop, in program order.
+    math: Vec<Ptr<Operation>>,
+    stream: StreamLoop,
+    stores: Vec<StoreTileOp>,
+    signals: Vec<EventSignalOp>,
+    end: Ptr<Operation>,
+}
 
-    // Parse Stage-A structure:
-    //   [task_waits..., tile_zero, for_op { step_waits..., loads..., mma, yield }, epilogue..., stores..., signals..., yield()]
-    let mut task_waits: Vec<EventWaitOp> = Vec::new();
-    let mut zero_op: Option<TileZeroOp> = None;
-    let mut for_op: Option<ForOp> = None;
-    let mut epilogue_ops: Vec<Ptr<Operation>> = Vec::new();
-    let mut stores: Vec<StoreTileOp> = Vec::new();
-    let mut signals: Vec<EventSignalOp> = Vec::new();
-    let mut yield_op: Option<Ptr<Operation>> = None;
+struct StreamLoop {
+    op: ForOp,
+    waits: Vec<EventWaitOp>,
+    loads: Vec<LoadTileOp>,
+    mmas: Vec<MmaOp>,
+    /// Everything else, including `tile_reduce`, in program order.
+    math: Vec<Ptr<Operation>>,
+}
 
-    for &op in &top_ops {
-        if Operation::is_op::<YieldOp>(op, ctx) {
-            yield_op = Some(op);
-        } else if let Some(w) = Operation::get_op::<EventWaitOp>(op, ctx) {
-            task_waits.push(w);
-        } else if let Some(z) = Operation::get_op::<TileZeroOp>(op, ctx) {
-            if zero_op.is_some() {
-                return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
-                    detail: "multiple tile_zero accumulators are not supported",
-                });
-            }
-            zero_op = Some(z);
-        } else if let Some(f) = Operation::get_op::<ForOp>(op, ctx) {
-            if for_op.is_some() {
-                return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
-                    detail: "multiple stream loops in one task are not supported",
-                });
-            }
-            for_op = Some(f);
-        } else if Operation::is_op::<TileCastOp>(op, ctx) || Operation::is_op::<TileReluOp>(op, ctx)
-        {
-            epilogue_ops.push(op);
-        } else if let Some(s) = Operation::get_op::<StoreTileOp>(op, ctx) {
-            stores.push(s);
-        } else if let Some(sig) = Operation::get_op::<EventSignalOp>(op, ctx) {
-            signals.push(sig);
-        } else {
-            return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
-                detail: "unexpected Stage-A op at task top level",
-            });
-        }
-    }
+fn unsupported<T>(detail: &'static str) -> Result<T> {
+    input_err_noloc!(WarpSpecErr::UnsupportedTaskShape { detail })
+}
 
-    let Some(zero) = zero_op else {
-        return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
-            detail: "Stage-A task missing tile_zero accumulator",
-        });
-    };
-    let Some(loop_op) = for_op else {
-        return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
-            detail: "Stage-A task missing mkt.for stream loop",
-        });
-    };
-    let Some(tail_yield) = yield_op else {
-        return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
-            detail: "Stage-A task missing mkt.yield ()",
-        });
-    };
-
-    // Inspect `ForOp` body.
-    let loop_bound = loop_op
-        .get_attr_bound(ctx)
-        .expect("verified ForOp has bound")
-        .bound()
-        .clone();
-    let old_step = loop_op.step_coord(ctx);
-    let fb = loop_op.get_body_block(ctx);
-
-    let mut step_waits: Vec<EventWaitOp> = Vec::new();
-    let mut loads: Vec<LoadTileOp> = Vec::new();
-    let mut mma_op: Option<MmaOp> = None;
-
-    for op in fb.deref(ctx).iter(ctx) {
-        if Operation::is_op::<YieldOp>(op, ctx) {
-            continue;
-        }
-        if let Some(w) = Operation::get_op::<EventWaitOp>(op, ctx) {
-            step_waits.push(w);
-        } else if let Some(ld) = Operation::get_op::<LoadTileOp>(op, ctx) {
-            loads.push(ld);
-        } else if let Some(mma) = Operation::get_op::<MmaOp>(op, ctx) {
-            if mma_op.is_some() {
-                return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
-                    detail: "multiple mkt.mma ops inside one stream loop",
-                });
-            }
-            mma_op = Some(mma);
-        } else {
-            return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
-                detail: "unexpected op inside Stage-A mkt.for",
-            });
-        }
-    }
-
-    let Some(mma) = mma_op else {
-        return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
-            detail: "Stage-A mkt.for missing mkt.mma",
-        });
-    };
-    let mma_lhs_val = mma.get_operand_lhs(ctx);
-    let mma_rhs_val = mma.get_operand_rhs(ctx);
-    let lhs_load_idx = loads
-        .iter()
-        .position(|ld| ld.get_result_tile(ctx) == mma_lhs_val)
-        .ok_or_else(|| {
-            pliron::input_error_noloc!(WarpSpecErr::UnsupportedTaskShape {
-                detail: "mkt.mma lhs must come directly from mkt.load_tile",
-            })
-        })?;
-    let rhs_load_idx = loads
-        .iter()
-        .position(|ld| ld.get_result_tile(ctx) == mma_rhs_val)
-        .ok_or_else(|| {
-            pliron::input_error_noloc!(WarpSpecErr::UnsupportedTaskShape {
-                detail: "mkt.mma rhs must come directly from mkt.load_tile",
-            })
-        })?;
-
-    // The consumer rebuilds `acc = zero; for { acc += lhs * rhs }`. Anything else the
-    // Stage-A loop could say must be refused here, or it would be silently lost.
-    let accumulates = {
-        let for_ref = loop_op.get_operation().deref(ctx);
-        let tail = fb.deref(ctx).get_tail().expect("verified ForOp has yield");
-        for_ref.get_num_operands() == 1
-            && for_ref.get_operand(0) == zero.get_result_res(ctx)
-            && mma.get_operand_accum(ctx) == fb.deref(ctx).get_argument(1)
-            && tail.deref(ctx).get_operand(0) == mma.get_result_res(ctx)
-    };
-    if !accumulates {
-        return input_err_noloc!(WarpSpecErr::UnsupportedTaskShape {
-            detail: "stream loop must accumulate one mkt.mma from tile_zero and yield it",
-        });
-    }
-    let old_for_res = loop_op.get_operation().deref(ctx).get_result(0);
-
-    // -------------------------------------------------------------------
-    // 1. Emit Stage-B `mkt.channel`s (inserted before `tail_yield`).
-    // -------------------------------------------------------------------
-    let mut in_channels: Vec<(Value, Value)> = Vec::with_capacity(loads.len());
-    for &ld in &loads {
-        let (shape, dtype) = {
-            let t = TileType::of_value(ctx, ld.get_result_tile(ctx))?;
-            (t.shape().to_vec(), t.dtype())
-        };
-        let page_ty = PageType::get(ctx, shape, dtype);
-        let ch = ChannelOp::new(ctx, config.input_channel_depth, page_ty)?;
-        ch.get_operation().insert_before(ctx, tail_yield);
-        in_channels.push((ch.get_result_tx(ctx), ch.get_result_rx(ctx)));
-    }
-
-    let mut out_channels: Vec<(Value, Value)> = Vec::with_capacity(stores.len());
-    for &st in &stores {
-        let (shape, dtype) = {
-            let t = TileType::of_value(ctx, st.tile(ctx))?;
-            (t.shape().to_vec(), t.dtype())
-        };
-        let page_ty = PageType::get(ctx, shape, dtype);
-        let ch = ChannelOp::new(ctx, config.output_channel_depth, page_ty)?;
-        ch.get_operation().insert_before(ctx, tail_yield);
-        out_channels.push((ch.get_result_tx(ctx), ch.get_result_rx(ctx)));
-    }
-
-    // -------------------------------------------------------------------
-    // 2. Emit `@loader` RoleOp.
-    // -------------------------------------------------------------------
-    let mut loader_caps = CapturedArgs::new();
-    for &w in &task_waits {
-        loader_caps.add(w.event(ctx));
-        for c in w.coord_operands(ctx) {
-            loader_caps.add(c);
-        }
-    }
-    for &w in &step_waits {
-        loader_caps.add(w.event(ctx));
-        for c in w.coord_operands(ctx) {
-            if c != old_step {
-                loader_caps.add(c);
-            }
-        }
-    }
-    for &ld in &loads {
-        loader_caps.add(ld.gbuf(ctx));
-        for c in ld.coord_operands(ctx) {
-            if c != old_step {
-                loader_caps.add(c);
-            }
-        }
-    }
-    let loader_tx_indices: Vec<usize> = in_channels
-        .iter()
-        .map(|&(tx, _)| loader_caps.add(tx))
-        .collect();
-
-    let loader_role = RoleOp::new(
-        ctx,
-        ident!("loader"),
-        RoleConfigAttr::new(RoleKind::Loader, config.loader.warps, config.loader.regs),
-        loader_caps.operands.clone(),
-    )?;
-    loader_role.get_operation().insert_before(ctx, tail_yield);
-    {
-        let lb = loader_role.get_entry_block(ctx);
-        let map_loader = |ctx: &Context, v: Value, step_opt: Option<Value>| -> Value {
-            if v == old_step {
-                return step_opt.expect("step coord inside loop");
-            }
-            lb.deref(ctx).get_argument(loader_caps.index[&v])
-        };
-
-        for &w in &task_waits {
-            let ev = map_loader(ctx, w.event(ctx), None);
-            let coords: Vec<Value> = w
-                .coord_operands(ctx)
-                .into_iter()
-                .map(|c| map_loader(ctx, c, None))
-                .collect();
-            let coord_attr = w.get_attr_coord(ctx).expect("verified EventWaitOp");
-            EventWaitOp::new(ctx, ev, coords, coord_attr)?
-                .get_operation()
-                .insert_at_back(lb, ctx);
-        }
-
-        let l_for = ForOp::new(ctx, loop_bound.clone(), vec![])?;
-        l_for.get_operation().insert_at_back(lb, ctx);
-        let lfb = l_for.get_body_block(ctx);
-        let l_step = l_for.step_coord(ctx);
-
-        for &w in &step_waits {
-            let ev = map_loader(ctx, w.event(ctx), Some(l_step));
-            let coords: Vec<Value> = w
-                .coord_operands(ctx)
-                .into_iter()
-                .map(|c| map_loader(ctx, c, Some(l_step)))
-                .collect();
-            let coord_attr = w.get_attr_coord(ctx).expect("verified EventWaitOp");
-            EventWaitOp::new(ctx, ev, coords, coord_attr)?
-                .get_operation()
-                .insert_at_back(lfb, ctx);
-        }
-
-        for (i, &ld) in loads.iter().enumerate() {
-            let tx_arg = lb.deref(ctx).get_argument(loader_tx_indices[i]);
-            let gbuf_arg = map_loader(ctx, ld.gbuf(ctx), Some(l_step));
-            let coords: Vec<Value> = ld
-                .coord_operands(ctx)
-                .into_iter()
-                .map(|c| map_loader(ctx, c, Some(l_step)))
-                .collect();
-            let offset = ld.get_attr_offset(ctx).expect("verified LoadTileOp");
-            let oob = ld
-                .get_attr_oob(ctx)
-                .map(|a| a.fill())
-                .unwrap_or(OobFill::Zero);
-
-            let acq = ChAcquireOp::new(ctx, tx_arg)?;
-            acq.get_operation().insert_at_back(lfb, ctx);
-            let acq_p = acq.get_result_page(ctx);
-            let ld_async = LoadAsyncOp::new(ctx, gbuf_arg, acq_p, coords, offset, oob)?;
-            ld_async.get_operation().insert_at_back(lfb, ctx);
-            let ld_p = ld_async.get_result_page(ctx);
-            let ld_t = ld_async.get_result_token(ctx);
-            ChPushAsyncOp::new(ctx, tx_arg, ld_p, ld_t)?
-                .get_operation()
-                .insert_at_back(lfb, ctx);
-        }
-
-        YieldOp::new(ctx, vec![])
-            .get_operation()
-            .insert_at_back(lfb, ctx);
-        RoleEndOp::new(ctx).get_operation().insert_at_back(lb, ctx);
-    }
-
-    // -------------------------------------------------------------------
-    // 3. Emit `@consumer` RoleOp.
-    // -------------------------------------------------------------------
-    let mut cons_operands: Vec<Value> = Vec::with_capacity(in_channels.len() + out_channels.len());
-    for &(_, rx) in &in_channels {
-        cons_operands.push(rx);
-    }
-    let cons_tx_offset = cons_operands.len();
-    for &(tx_out, _) in &out_channels {
-        cons_operands.push(tx_out);
-    }
-
-    let consumer_role = RoleOp::new(
-        ctx,
-        ident!("consumer"),
-        RoleConfigAttr::new(
-            RoleKind::Consumer,
-            config.consumer.warps,
-            config.consumer.regs,
-        ),
-        cons_operands,
-    )?;
-    consumer_role.get_operation().insert_before(ctx, tail_yield);
-    {
-        let cb = consumer_role.get_entry_block(ctx);
-        let acc_tile_ty = {
-            let t = TileType::of_value(ctx, zero.get_result_res(ctx))?;
-            TileType::get(ctx, t.shape().to_vec(), t.dtype())
-        };
-        let c_zero = TileZeroOp::new(ctx, acc_tile_ty);
-        c_zero.get_operation().insert_at_back(cb, ctx);
-        let c_acc_init = c_zero.get_result_res(ctx);
-
-        let c_for = ForOp::new(ctx, loop_bound, vec![c_acc_init])?;
-        c_for.get_operation().insert_at_back(cb, ctx);
-        let cfb = c_for.get_body_block(ctx);
-        let c_acc_iter = cfb.deref(ctx).get_argument(1);
-
-        let mut popped_pages: Vec<(Value, Value)> = Vec::with_capacity(in_channels.len());
-        for i in 0..in_channels.len() {
-            let rx_arg = cb.deref(ctx).get_argument(i);
-            let pop = ChPopOp::new(ctx, rx_arg)?;
-            pop.get_operation().insert_at_back(cfb, ctx);
-            popped_pages.push((rx_arg, pop.get_result_page(ctx)));
-        }
-
-        let lhs_page = popped_pages[lhs_load_idx].1;
-        let rhs_page = popped_pages[rhs_load_idx].1;
-        let mma_async = MmaAsyncOp::new(ctx, lhs_page, rhs_page, c_acc_iter)?;
-        mma_async.get_operation().insert_at_back(cfb, ctx);
-        let m_lhs = mma_async.get_result_out_lhs(ctx);
-        let m_rhs = mma_async.get_result_out_rhs(ctx);
-        let m_acc = mma_async.get_result_out_accum(ctx);
-        let m_tok = mma_async.get_result_token(ctx);
-
-        let wait = WaitOp::new(ctx, m_tok, vec![m_lhs, m_rhs, m_acc])?;
-        wait.get_operation().insert_at_back(cfb, ctx);
-        let w_lhs = wait.get_operation().deref(ctx).get_result(0);
-        let w_rhs = wait.get_operation().deref(ctx).get_result(1);
-        let w_acc = wait.get_operation().deref(ctx).get_result(2);
-
-        // Release every popped page (handling lhs/rhs from wait, plus any extra inputs).
-        for (i, &(rx_arg, p_orig)) in popped_pages.iter().enumerate() {
-            let p_done = if i == lhs_load_idx {
-                w_lhs
-            } else if i == rhs_load_idx {
-                w_rhs
+impl StageATask {
+    fn parse(ctx: &Context, task: TasksOp) -> Result<Self> {
+        let mut waits = Vec::new();
+        let mut loads = Vec::new();
+        let mut zeros = Vec::new();
+        let mut math = Vec::new();
+        let mut stream = None;
+        let mut stores = Vec::new();
+        let mut signals = Vec::new();
+        let mut end = None;
+        for op in task.get_body_block(ctx).iter(ctx) {
+            if let Some(o) = Operation::get_op::<EventWaitOp>(op, ctx) {
+                waits.push(o);
+            } else if let Some(o) = Operation::get_op::<LoadTileOp>(op, ctx) {
+                loads.push(o);
+            } else if let Some(o) = Operation::get_op::<TileZeroOp>(op, ctx) {
+                zeros.push(o);
+            } else if is_tile_math(ctx, op) {
+                math.push(op);
+            } else if let Some(o) = Operation::get_op::<ForOp>(op, ctx) {
+                if stream.replace(StreamLoop::parse(ctx, o)?).is_some() {
+                    return unsupported("multiple stream loops in one task are not supported");
+                }
+            } else if let Some(o) = Operation::get_op::<StoreTileOp>(op, ctx) {
+                stores.push(o);
+            } else if let Some(o) = Operation::get_op::<EventSignalOp>(op, ctx) {
+                signals.push(o);
+            } else if Operation::is_op::<YieldOp>(op, ctx) {
+                end = Some(op);
             } else {
-                p_orig
-            };
-            ChReleaseOp::new(ctx, rx_arg, p_done)?
-                .get_operation()
-                .insert_at_back(cfb, ctx);
-        }
-
-        YieldOp::new(ctx, vec![w_acc])
-            .get_operation()
-            .insert_at_back(cfb, ctx);
-
-        // Replay epilogue ops inside `@consumer`.
-        let mut cons_val_map: HashMap<Value, Value> = HashMap::new();
-        cons_val_map.insert(old_for_res, c_for.get_operation().deref(ctx).get_result(0));
-        let rebuilt = |map: &HashMap<Value, Value>, v: Value| {
-            map.get(&v).copied().ok_or_else(|| {
-                pliron::input_error_noloc!(WarpSpecErr::UnsupportedTaskShape {
-                    detail: "epilogue and stores may only use the accumulated tile",
-                })
-            })
-        };
-        for &ep_op in &epilogue_ops {
-            if let Some(cast) = Operation::get_op::<TileCastOp>(ep_op, ctx) {
-                let src = rebuilt(&cons_val_map, cast.get_operand_input(ctx))?;
-                let dst_dtype = TileType::of_value(ctx, cast.get_result_res(ctx))?.dtype();
-                let new_cast = TileCastOp::new(ctx, src, dst_dtype)?;
-                new_cast.get_operation().insert_at_back(cb, ctx);
-                cons_val_map.insert(cast.get_result_res(ctx), new_cast.get_result_res(ctx));
-            } else if let Some(relu) = Operation::get_op::<TileReluOp>(ep_op, ctx) {
-                let src = rebuilt(&cons_val_map, relu.get_operand_input(ctx))?;
-                let new_relu = TileReluOp::new(ctx, src)?;
-                new_relu.get_operation().insert_at_back(cb, ctx);
-                cons_val_map.insert(relu.get_result_res(ctx), new_relu.get_result_res(ctx));
+                return unsupported("unexpected Stage-A op at task top level");
             }
         }
-
-        // Write each output tile into an output channel page and push to `@storer`.
-        for (j, &st) in stores.iter().enumerate() {
-            let tx_out_arg = cb.deref(ctx).get_argument(cons_tx_offset + j);
-            let tile_val = rebuilt(&cons_val_map, st.tile(ctx))?;
-            let acq = ChAcquireOp::new(ctx, tx_out_arg)?;
-            acq.get_operation().insert_at_back(cb, ctx);
-            let acq_p = acq.get_result_page(ctx);
-            let wp = WritePageOp::new(ctx, tile_val, acq_p)?;
-            wp.get_operation().insert_at_back(cb, ctx);
-            let wp_p = wp.get_result_out_page(ctx);
-            ChPushOp::new(ctx, tx_out_arg, wp_p)?
-                .get_operation()
-                .insert_at_back(cb, ctx);
-        }
-
-        RoleEndOp::new(ctx).get_operation().insert_at_back(cb, ctx);
-    }
-
-    // -------------------------------------------------------------------
-    // 4. Emit `@storer` RoleOp.
-    // -------------------------------------------------------------------
-    let mut storer_caps = CapturedArgs::new();
-    for &st in &stores {
-        storer_caps.add(st.gbuf(ctx));
-        for c in st.coord_operands(ctx) {
-            storer_caps.add(c);
-        }
-    }
-    for &sig in &signals {
-        storer_caps.add(sig.event(ctx));
-        for c in sig.coord_operands(ctx) {
-            storer_caps.add(c);
-        }
-    }
-    let storer_rx_indices: Vec<usize> = out_channels
-        .iter()
-        .map(|&(_, rx_out)| storer_caps.add(rx_out))
-        .collect();
-
-    let storer_role = RoleOp::new(
-        ctx,
-        ident!("storer"),
-        RoleConfigAttr::new(RoleKind::Storer, config.storer.warps, config.storer.regs),
-        storer_caps.operands.clone(),
-    )?;
-    storer_role.get_operation().insert_before(ctx, tail_yield);
-    {
-        let sb = storer_role.get_entry_block(ctx);
-        let map_storer = |ctx: &Context, v: Value| -> Value {
-            sb.deref(ctx).get_argument(storer_caps.index[&v])
+        let Some(stream) = stream else {
+            return unsupported("Stage-A task missing mkt.for stream loop");
         };
+        Ok(Self {
+            waits,
+            loads,
+            zeros,
+            math,
+            stream,
+            stores,
+            signals,
+            end: end.expect("verified TasksOp has a terminator"),
+        })
+    }
+}
 
-        for (j, &st) in stores.iter().enumerate() {
-            let rx_arg = sb.deref(ctx).get_argument(storer_rx_indices[j]);
-            let gbuf_arg = map_storer(ctx, st.gbuf(ctx));
-            let coords: Vec<Value> = st
-                .coord_operands(ctx)
-                .into_iter()
-                .map(|c| map_storer(ctx, c))
-                .collect();
-            let offset = st.get_attr_offset(ctx).expect("verified StoreTileOp");
-
-            let pop = ChPopOp::new(ctx, rx_arg)?;
-            pop.get_operation().insert_at_back(sb, ctx);
-            let pop_p = pop.get_result_page(ctx);
-            let st_async = StoreAsyncOp::new(ctx, pop_p, gbuf_arg, coords, offset)?;
-            st_async.get_operation().insert_at_back(sb, ctx);
-            let st_t = st_async.get_result_token(ctx);
-            let st_p = st_async.get_result_page(ctx);
-            let wt = WaitOp::new(ctx, st_t, vec![st_p])?;
-            wt.get_operation().insert_at_back(sb, ctx);
-            let wt_p = wt.get_operation().deref(ctx).get_result(0);
-            ChReleaseOp::new(ctx, rx_arg, wt_p)?
-                .get_operation()
-                .insert_at_back(sb, ctx);
+impl StreamLoop {
+    fn parse(ctx: &Context, op: ForOp) -> Result<Self> {
+        let body = op.get_body_block(ctx);
+        let mut this = Self {
+            op,
+            waits: Vec::new(),
+            loads: Vec::new(),
+            mmas: Vec::new(),
+            math: Vec::new(),
+        };
+        for inner in body.iter(ctx) {
+            if let Some(o) = Operation::get_op::<EventWaitOp>(inner, ctx) {
+                this.waits.push(o);
+            } else if let Some(o) = Operation::get_op::<LoadTileOp>(inner, ctx) {
+                this.loads.push(o);
+            } else if let Some(o) = Operation::get_op::<MmaOp>(inner, ctx) {
+                this.mmas.push(o);
+            } else if is_tile_math(ctx, inner) {
+                this.math.push(inner);
+            } else if !Operation::is_op::<YieldOp>(inner, ctx) {
+                return unsupported("unexpected op inside Stage-A mkt.for");
+            }
         }
-
-        for &sig in &signals {
-            let ev_arg = map_storer(ctx, sig.event(ctx));
-            let coords: Vec<Value> = sig
-                .coord_operands(ctx)
-                .into_iter()
-                .map(|c| map_storer(ctx, c))
-                .collect();
-            let coord_attr = sig.get_attr_coord(ctx).expect("verified EventSignalOp");
-            EventSignalOp::new(ctx, ev_arg, coords, coord_attr)?
-                .get_operation()
-                .insert_at_back(sb, ctx);
+        if this.mmas.is_empty() {
+            return unsupported("Stage-A mkt.for missing mkt.mma");
         }
-
-        RoleEndOp::new(ctx).get_operation().insert_at_back(sb, ctx);
+        this.check_accumulators(ctx)?;
+        Ok(this)
     }
 
-    // -------------------------------------------------------------------
-    // 5. Erase the replaced Stage-A ops (reverse order so uses are gone first).
-    // -------------------------------------------------------------------
+    /// Every loop-carried tile must be a running sum: read only by one reduction,
+    /// whose result is what the loop passes on. Then the reductions of one step
+    /// are independent and may overlap.
+    fn check_accumulators(&self, ctx: &Context) -> Result<()> {
+        let body = self.op.get_body_block(ctx);
+        let next: Vec<Value> = {
+            let tail = body
+                .deref(ctx)
+                .get_tail()
+                .expect("verified ForOp has yield");
+            tail.deref(ctx).operands().collect()
+        };
+        let mut sums: HashMap<Value, Value> = self
+            .mmas
+            .iter()
+            .map(|m| (m.get_operand_accum(ctx), m.get_result_res(ctx)))
+            .collect();
+        for &op in &self.math {
+            if let Some(o) = Operation::get_op::<TileReduceOp>(op, ctx) {
+                sums.insert(o.get_operand_accum(ctx), o.get_result_res(ctx));
+            }
+        }
+        for (acc, next) in body.deref(ctx).arguments().skip(1).zip(next) {
+            if sums.get(&acc) != Some(&next) || acc.num_uses(ctx) != 1 {
+                return unsupported(
+                    "every value carried by the stream loop must be the running sum of one reduction",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn load_index(&self, ctx: &Context, tile: Value) -> Option<usize> {
+        self.loads
+            .iter()
+            .position(|ld| ld.get_result_tile(ctx) == tile)
+    }
+}
+
+/// Creates one channel of `depth` pages per tile.
+fn emit_channels(
+    ctx: &mut Context,
+    tiles: &[Value],
+    depth: u32,
+    mark: Ptr<Operation>,
+) -> Result<Vec<ChannelOp>> {
+    tiles
+        .iter()
+        .map(|&tile| {
+            let page_ty = {
+                let t = TileType::of_value(ctx, tile)?;
+                PageType::get(ctx, t.shape().to_vec(), t.dtype())
+            };
+            let ch = ChannelOp::new(ctx, depth, page_ty)?;
+            ch.get_operation().insert_before(ctx, mark);
+            Ok(ch)
+        })
+        .collect()
+}
+
+fn tile_bytes(ctx: &Context, tiles: &[Value]) -> Result<u64> {
+    tiles.iter().try_fold(0, |sum, &tile| {
+        let t = TileType::of_value(ctx, tile)?;
+        let elements: i64 = t.shape().iter().product();
+        Ok(sum + elements as u64 * t.dtype().size_bytes() as u64)
+    })
+}
+
+/// The deepest input channels, up to the configured depth, that fit the budget.
+fn choose_input_depth(
+    config: &WarpSpecConfig,
+    per_step: u64,
+    once: u64,
+    output: u64,
+) -> Result<u32> {
+    let fixed = once + output * u64::from(config.output_channel_depth);
+    let Some(budget) = config.smem_budget else {
+        return Ok(config.input_channel_depth);
+    };
+    (1..=config.input_channel_depth)
+        .rev()
+        .find(|&d| fixed + per_step * u64::from(d) <= budget)
+        .ok_or_else(|| {
+            input_error_noloc!(WarpSpecErr::SmemBudgetExceeded {
+                needed: fixed + per_step,
+                budget,
+            })
+        })
+}
+
+fn specialize_task(ctx: &mut Context, task: TasksOp, config: &WarpSpecConfig) -> Result<()> {
+    let parsed = StageATask::parse(ctx, task)?;
+    let top_ops: Vec<Ptr<Operation>> = task.get_body_block(ctx).iter(ctx).collect();
+
+    let result = |ctx: &Context, ld: &LoadTileOp| ld.get_result_tile(ctx);
+    let step_tiles: Vec<Value> = parsed.stream.loads.iter().map(|l| result(ctx, l)).collect();
+    let once_tiles: Vec<Value> = parsed.loads.iter().map(|l| result(ctx, l)).collect();
+    let out_tiles: Vec<Value> = parsed.stores.iter().map(|s| s.tile(ctx)).collect();
+    let depth = choose_input_depth(
+        config,
+        tile_bytes(ctx, &step_tiles)?,
+        tile_bytes(ctx, &once_tiles)?,
+        tile_bytes(ctx, &out_tiles)?,
+    )?;
+    let channels = Channels {
+        step: emit_channels(ctx, &step_tiles, depth, parsed.end)?,
+        once: emit_channels(ctx, &once_tiles, 1, parsed.end)?,
+        out: emit_channels(ctx, &out_tiles, config.output_channel_depth, parsed.end)?,
+    };
+
+    emit_loader(ctx, &parsed, &channels, config.loader)?;
+    emit_consumer(ctx, &parsed, &channels, config.consumer)?;
+    emit_storer(ctx, &parsed, &channels, config.storer)?;
+
+    // Erase the replaced Stage-A ops (reverse order so uses are gone first).
     for &op in top_ops.iter().rev() {
-        if op != tail_yield {
+        if op != parsed.end {
             Operation::erase(op, ctx);
         }
     }
+    Ok(())
+}
 
+struct Channels {
+    /// Fed once per stream step.
+    step: Vec<ChannelOp>,
+    /// Fed once per Task.
+    once: Vec<ChannelOp>,
+    out: Vec<ChannelOp>,
+}
+
+/// Creates a role that receives `operands` and returns a map from each of them to
+/// its block argument.
+fn emit_role(
+    ctx: &mut Context,
+    name: Identifier,
+    kind: RoleKind,
+    budget: RoleBudget,
+    operands: CapturedArgs,
+    mark: Ptr<Operation>,
+) -> Result<(Ptr<BasicBlock>, IrMapping)> {
+    let cfg = RoleConfigAttr::new(kind, budget.warps, budget.regs);
+    let role = RoleOp::new(ctx, name, cfg, operands.operands.clone())?;
+    role.get_operation().insert_before(ctx, mark);
+    let entry = role.get_entry_block(ctx);
+    let mut map = IrMapping::new();
+    for (i, &outer) in operands.operands.iter().enumerate() {
+        map.map_value(outer, entry.deref(ctx).get_argument(i));
+    }
+    Ok((entry, map))
+}
+
+fn mapped(map: &IrMapping, v: Value) -> Result<Value> {
+    match map.lookup_value(v) {
+        Some(v) => Ok(v),
+        None => unsupported("a role reads a value that no channel carries to it"),
+    }
+}
+
+/// Clones `op` to the end of `block` with its operands renamed through `map`.
+fn replay(
+    ctx: &mut Context,
+    op: Ptr<Operation>,
+    map: &mut IrMapping,
+    block: Ptr<BasicBlock>,
+) -> Result<()> {
+    let operands: Vec<Value> = op.deref(ctx).operands().collect();
+    for v in operands {
+        mapped(map, v)?;
+    }
+    let mut rewriter = IRRewriter::<DummyListener>::default();
+    clone_operation(op, ctx, &mut rewriter, map).insert_at_back(block, ctx);
+    Ok(())
+}
+
+fn emit_loader(
+    ctx: &mut Context,
+    task: &StageATask,
+    channels: &Channels,
+    budget: RoleBudget,
+) -> Result<()> {
+    let old_step = task.stream.op.step_coord(ctx);
+    let mut caps = CapturedArgs::new();
+    for w in task.waits.iter().chain(&task.stream.waits) {
+        caps.add(w.event(ctx));
+        caps.add_all(w.coord_operands(ctx).into_iter().filter(|&c| c != old_step));
+    }
+    for ld in task.loads.iter().chain(&task.stream.loads) {
+        caps.add(ld.gbuf(ctx));
+        caps.add_all(
+            ld.coord_operands(ctx)
+                .into_iter()
+                .filter(|&c| c != old_step),
+        );
+    }
+    let txs = |ctx: &Context, chs: &[ChannelOp]| -> Vec<Value> {
+        chs.iter().map(|ch| ch.get_result_tx(ctx)).collect()
+    };
+    let (step_txs, once_txs) = (txs(ctx, &channels.step), txs(ctx, &channels.once));
+    caps.add_all(step_txs.iter().chain(&once_txs).copied());
+
+    let name = ident!("loader");
+    let (entry, mut map) = emit_role(ctx, name, RoleKind::Loader, budget, caps, task.end)?;
+    for w in &task.waits {
+        replay(ctx, w.get_operation(), &mut map, entry)?;
+    }
+    // Start the once-per-Task transfers first: the consumer needs those pages
+    // last, so they have the whole loop to arrive.
+    for (ld, &tx) in task.loads.iter().zip(&once_txs) {
+        emit_load(ctx, ld, tx, &map, entry)?;
+    }
+
+    let bound = loop_bound(ctx, task.stream.op);
+    let l_for = ForOp::new(ctx, bound, vec![])?;
+    l_for.get_operation().insert_at_back(entry, ctx);
+    let body = l_for.get_body_block(ctx);
+    map.map_value(old_step, l_for.step_coord(ctx));
+    for w in &task.stream.waits {
+        replay(ctx, w.get_operation(), &mut map, body)?;
+    }
+    for (ld, &tx) in task.stream.loads.iter().zip(&step_txs) {
+        emit_load(ctx, ld, tx, &map, body)?;
+    }
+    YieldOp::new(ctx, vec![])
+        .get_operation()
+        .insert_at_back(body, ctx);
+    RoleEndOp::new(ctx)
+        .get_operation()
+        .insert_at_back(entry, ctx);
+    Ok(())
+}
+
+/// `ch_acquire`, `load_async`, `ch_push_async`: hands the page over in flight.
+fn emit_load(
+    ctx: &mut Context,
+    ld: &LoadTileOp,
+    tx: Value,
+    map: &IrMapping,
+    block: Ptr<BasicBlock>,
+) -> Result<()> {
+    let tx = mapped(map, tx)?;
+    let gbuf = mapped(map, ld.gbuf(ctx))?;
+    let coords = ld
+        .coord_operands(ctx)
+        .into_iter()
+        .map(|c| mapped(map, c))
+        .collect::<Result<Vec<_>>>()?;
+    let offset = ld.get_attr_offset(ctx).expect("verified LoadTileOp");
+    let pad = ld
+        .get_attr_pad(ctx)
+        .map(|a| a.fill())
+        .unwrap_or(PadFill::Zero);
+
+    let acq = ChAcquireOp::new(ctx, tx)?;
+    acq.get_operation().insert_at_back(block, ctx);
+    let load = LoadAsyncOp::new(ctx, gbuf, acq.get_result_page(ctx), coords, offset, pad)?;
+    load.get_operation().insert_at_back(block, ctx);
+    let (page, token) = (load.get_result_page(ctx), load.get_result_token(ctx));
+    ChPushAsyncOp::new(ctx, tx, page, token)?
+        .get_operation()
+        .insert_at_back(block, ctx);
+    Ok(())
+}
+
+fn loop_bound(ctx: &Context, op: ForOp) -> BoundExpr {
+    op.get_attr_bound(ctx)
+        .expect("verified ForOp has bound")
+        .bound()
+        .clone()
+}
+
+/// Reads `page` as a tile, naming the page anew.
+fn emit_read(ctx: &mut Context, page: &mut Value, block: Ptr<BasicBlock>) -> Result<Value> {
+    let read = ReadPageOp::new(ctx, *page)?;
+    read.get_operation().insert_at_back(block, ctx);
+    *page = read.get_result_out_page(ctx);
+    Ok(read.get_result_tile(ctx))
+}
+
+fn emit_consumer(
+    ctx: &mut Context,
+    task: &StageATask,
+    channels: &Channels,
+    budget: RoleBudget,
+) -> Result<()> {
+    let mut caps = CapturedArgs::new();
+    let step_rxs: Vec<Value> = rx_ends(ctx, &channels.step);
+    let once_rxs: Vec<Value> = rx_ends(ctx, &channels.once);
+    let out_txs: Vec<Value> = channels
+        .out
+        .iter()
+        .map(|ch| ch.get_result_tx(ctx))
+        .collect();
+    caps.add_all(step_rxs.iter().chain(&once_rxs).chain(&out_txs).copied());
+
+    let name = ident!("consumer");
+    let (entry, mut map) = emit_role(ctx, name, RoleKind::Consumer, budget, caps, task.end)?;
+    for zero in &task.zeros {
+        replay(ctx, zero.get_operation(), &mut map, entry)?;
+    }
+    emit_consumer_loop(ctx, task, &step_rxs, &mut map, entry)?;
+
+    // Epilogue. A once-per-Task page stays held until the outputs are written, so
+    // a target can read it from SMEM instead of copying it to registers.
+    let mut once_pages = Vec::with_capacity(once_rxs.len());
+    for (ld, &rx) in task.loads.iter().zip(&once_rxs) {
+        let rx = mapped(&map, rx)?;
+        let pop = ChPopOp::new(ctx, rx)?;
+        pop.get_operation().insert_at_back(entry, ctx);
+        let mut page = pop.get_result_page(ctx);
+        let tile = emit_read(ctx, &mut page, entry)?;
+        map.map_value(ld.get_result_tile(ctx), tile);
+        once_pages.push((rx, page));
+    }
+    for &op in &task.math {
+        replay(ctx, op, &mut map, entry)?;
+    }
+    for (store, &tx) in task.stores.iter().zip(&out_txs) {
+        let tx = mapped(&map, tx)?;
+        let tile = mapped(&map, store.tile(ctx))?;
+        let acq = ChAcquireOp::new(ctx, tx)?;
+        acq.get_operation().insert_at_back(entry, ctx);
+        let write = WritePageOp::new(ctx, tile, acq.get_result_page(ctx))?;
+        write.get_operation().insert_at_back(entry, ctx);
+        ChPushOp::new(ctx, tx, write.get_result_out_page(ctx))?
+            .get_operation()
+            .insert_at_back(entry, ctx);
+    }
+    for (rx, page) in once_pages {
+        ChReleaseOp::new(ctx, rx, page)?
+            .get_operation()
+            .insert_at_back(entry, ctx);
+    }
+    RoleEndOp::new(ctx)
+        .get_operation()
+        .insert_at_back(entry, ctx);
+    Ok(())
+}
+
+/// Emits one iteration as: pop every page, start every MMA, do the other tile
+/// math while they run, then wait and release.
+fn emit_consumer_loop(
+    ctx: &mut Context,
+    task: &StageATask,
+    step_rxs: &[Value],
+    map: &mut IrMapping,
+    entry: Ptr<BasicBlock>,
+) -> Result<()> {
+    let stream = &task.stream;
+    let inits = {
+        let operands: Vec<Value> = stream.op.get_operation().deref(ctx).operands().collect();
+        operands
+            .into_iter()
+            .map(|v| mapped(map, v))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let bound = loop_bound(ctx, stream.op);
+    let c_for = ForOp::new(ctx, bound, inits)?;
+    c_for.get_operation().insert_at_back(entry, ctx);
+    let body = c_for.get_body_block(ctx);
+    let old_args: Vec<Value> = stream
+        .op
+        .get_body_block(ctx)
+        .deref(ctx)
+        .arguments()
+        .collect();
+    for (i, &old) in old_args.iter().enumerate() {
+        map.map_value(old, body.deref(ctx).get_argument(i));
+    }
+
+    let mut pages = Vec::with_capacity(step_rxs.len());
+    for &rx in step_rxs {
+        let pop = ChPopOp::new(ctx, mapped(map, rx)?)?;
+        pop.get_operation().insert_at_back(body, ctx);
+        pages.push(pop.get_result_page(ctx));
+    }
+
+    // Start the MMAs. A page that feeds several of them passes through each.
+    let mut last_reader = vec![None; pages.len()];
+    let mut in_flight = Vec::with_capacity(stream.mmas.len());
+    for (m, mma) in stream.mmas.iter().enumerate() {
+        let (Some(l), Some(r)) = (
+            stream.load_index(ctx, mma.get_operand_lhs(ctx)),
+            stream.load_index(ctx, mma.get_operand_rhs(ctx)),
+        ) else {
+            return unsupported("mkt.mma operands must come directly from mkt.load_tile");
+        };
+        if l == r {
+            return unsupported("mkt.mma cannot read one page as both operands");
+        }
+        let acc = mapped(map, mma.get_operand_accum(ctx))?;
+        let start = MmaAsyncOp::new(ctx, pages[l], pages[r], acc)?;
+        start.get_operation().insert_at_back(body, ctx);
+        pages[l] = start.get_result_out_lhs(ctx);
+        pages[r] = start.get_result_out_rhs(ctx);
+        (last_reader[l], last_reader[r]) = (Some(m), Some(m));
+        in_flight.push((start.get_result_token(ctx), start.get_result_out_accum(ctx)));
+    }
+
+    for (ld, page) in stream.loads.iter().zip(&mut pages) {
+        let tile = ld.get_result_tile(ctx);
+        let read_by_math = tile
+            .uses(ctx)
+            .iter()
+            .any(|u| stream.math.contains(&u.user_op()));
+        if read_by_math {
+            let new = emit_read(ctx, page, body)?;
+            map.map_value(tile, new);
+        }
+    }
+    for &op in &stream.math {
+        replay(ctx, op, map, body)?;
+    }
+
+    // An MMA's wait frees its accumulator and the pages no later MMA reads.
+    for (m, (token, acc)) in in_flight.into_iter().enumerate() {
+        let done: Vec<usize> = (0..pages.len())
+            .filter(|&i| last_reader[i] == Some(m))
+            .collect();
+        let carried = done.iter().map(|&i| pages[i]).chain([acc]).collect();
+        let wait = WaitOp::new(ctx, token, carried)?;
+        wait.get_operation().insert_at_back(body, ctx);
+        let results: Vec<Value> = wait.get_operation().deref(ctx).results().collect();
+        for (&i, &ready) in done.iter().zip(&results) {
+            pages[i] = ready;
+        }
+        map.map_value(
+            stream.mmas[m].get_result_res(ctx),
+            *results.last().expect("the accumulator"),
+        );
+    }
+    for (&rx, page) in step_rxs.iter().zip(pages) {
+        ChReleaseOp::new(ctx, mapped(map, rx)?, page)?
+            .get_operation()
+            .insert_at_back(body, ctx);
+    }
+
+    let tail = stream
+        .op
+        .get_body_block(ctx)
+        .deref(ctx)
+        .get_tail()
+        .expect("verified ForOp has yield");
+    replay(ctx, tail, map, body)?;
+    for i in 0..old_args.len() - 1 {
+        let old = stream.op.get_operation().deref(ctx).get_result(i);
+        map.map_value(old, c_for.get_operation().deref(ctx).get_result(i));
+    }
+    Ok(())
+}
+
+fn rx_ends(ctx: &Context, channels: &[ChannelOp]) -> Vec<Value> {
+    channels.iter().map(|ch| ch.get_result_rx(ctx)).collect()
+}
+
+fn emit_storer(
+    ctx: &mut Context,
+    task: &StageATask,
+    channels: &Channels,
+    budget: RoleBudget,
+) -> Result<()> {
+    let mut caps = CapturedArgs::new();
+    for st in &task.stores {
+        caps.add(st.gbuf(ctx));
+        caps.add_all(st.coord_operands(ctx));
+    }
+    for sig in &task.signals {
+        caps.add(sig.event(ctx));
+        caps.add_all(sig.coord_operands(ctx));
+    }
+    let rxs = rx_ends(ctx, &channels.out);
+    caps.add_all(rxs.iter().copied());
+
+    let name = ident!("storer");
+    let (entry, mut map) = emit_role(ctx, name, RoleKind::Storer, budget, caps, task.end)?;
+    for (st, &rx) in task.stores.iter().zip(&rxs) {
+        let rx = mapped(&map, rx)?;
+        let gbuf = mapped(&map, st.gbuf(ctx))?;
+        let coords = st
+            .coord_operands(ctx)
+            .into_iter()
+            .map(|c| mapped(&map, c))
+            .collect::<Result<Vec<_>>>()?;
+        let offset = st.get_attr_offset(ctx).expect("verified StoreTileOp");
+
+        let pop = ChPopOp::new(ctx, rx)?;
+        pop.get_operation().insert_at_back(entry, ctx);
+        let store = StoreAsyncOp::new(ctx, pop.get_result_page(ctx), gbuf, coords, offset)?;
+        store.get_operation().insert_at_back(entry, ctx);
+        let (token, page) = (store.get_result_token(ctx), store.get_result_page(ctx));
+        let wait = WaitOp::new(ctx, token, vec![page])?;
+        wait.get_operation().insert_at_back(entry, ctx);
+        let page = wait.get_operation().deref(ctx).get_result(0);
+        ChReleaseOp::new(ctx, rx, page)?
+            .get_operation()
+            .insert_at_back(entry, ctx);
+    }
+    for sig in &task.signals {
+        replay(ctx, sig.get_operation(), &mut map, entry)?;
+    }
+    RoleEndOp::new(ctx)
+        .get_operation()
+        .insert_at_back(entry, ctx);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::{MktGraphOp, TaskFamilyOp};
+    use crate::types::ChannelTxType;
     use pliron::{
         parsable::parse_from_str,
         pass::{AnalysisManager, Pass},
@@ -715,9 +866,9 @@ mod tests {
 
     const TWO_LAYER: &str = include_str!("../verify/testdata/two_layer.mkt");
 
-    fn parse_mkt_graph(ctx: &mut Context, text: &str) -> MktGraphOp {
+    fn parse_mkt_graph(ctx: &mut Context, text: &str) -> GraphOp {
         let op = parse_from_str(Operation::top_level_parser(), ctx, text).expect_ok(ctx);
-        Operation::get_op::<MktGraphOp>(op, ctx).expect("mkt.graph")
+        Operation::get_op::<GraphOp>(op, ctx).expect("mkt.graph")
     }
 
     /// Verifies `WarpSpecialize` transforms an unspecialized Stage-A task
@@ -741,11 +892,11 @@ mod tests {
         let reparsed = parse_mkt_graph(ctx, &printed);
         verify_mkt_graph(ctx, reparsed).expect_ok(ctx);
 
-        let tasks: Vec<TaskFamilyOp> = reparsed
+        let tasks: Vec<TasksOp> = reparsed
             .get_entry_block(ctx)
             .deref(ctx)
             .iter(ctx)
-            .filter_map(|op| Operation::get_op::<TaskFamilyOp>(op, ctx))
+            .filter_map(|op| Operation::get_op::<TasksOp>(op, ctx))
             .collect();
         assert_eq!(tasks.len(), 2);
         assert!(tasks.iter().all(|&t| is_task_warp_specialized(ctx, t)));
@@ -782,5 +933,51 @@ mod tests {
             err.err.downcast_ref::<WarpSpecErr>(),
             Some(WarpSpecErr::UnsupportedTaskShape { .. })
         ));
+    }
+
+    /// Lowers the SwiGLU block to Stage B under Hopper's 227 KB of SMEM.
+    fn swiglu_stage_b(ctx: &mut Context) -> GraphOp {
+        let (graph, _) = dialect_mkg::passes::swiglu_fixture(ctx);
+        dialect_mkf::passes::lower_graph(ctx, graph, &Default::default()).expect_ok(ctx);
+        dialect_mkf::passes::fuse_graph(ctx, graph).expect_ok(ctx);
+        dialect_mks::passes::schedule_graph(ctx, graph, &Default::default()).expect_ok(ctx);
+        let graph = crate::lower_mks_to_mkt(ctx, graph).expect_ok(ctx);
+        let config = WarpSpecConfig {
+            smem_budget: Some(227 * 1024),
+            ..WarpSpecConfig::default()
+        };
+        warp_specialize_graph(ctx, graph, &config).expect_ok(ctx);
+        graph
+    }
+
+    /// The whole path for a Task with two MMAs on one page, a sum over that same
+    /// page and an input that is loaded once: the result passes T1-T5, also after
+    /// a round trip through text, and each Task's channels fit the budget.
+    #[test]
+    fn swiglu_specializes_within_the_smem_budget() {
+        let ctx = &mut Context::new();
+        let graph = swiglu_stage_b(ctx);
+        let printed = graph.get_operation().disp(ctx).to_string();
+        let graph = parse_mkt_graph(ctx, &printed);
+        verify_mkt_graph(ctx, graph).expect_ok(ctx);
+
+        let depths: Vec<Vec<u32>> = graph
+            .get_entry_block(ctx)
+            .iter(ctx)
+            .filter_map(|op| Operation::get_op::<TasksOp>(op, ctx))
+            .map(|task| {
+                task.get_body_block(ctx)
+                    .iter(ctx)
+                    .filter_map(|op| Operation::get_op::<ChannelOp>(op, ctx))
+                    .map(|ch| {
+                        ChannelTxType::of_value(ctx, ch.get_result_tx(ctx))
+                            .unwrap()
+                            .depth()
+                    })
+                    .collect()
+            })
+            .collect();
+        // Three 16 KB pages per step only fit three deep next to 64 KB of output.
+        assert_eq!(depths, [vec![3, 3, 3, 2], vec![4, 4, 1, 2]]);
     }
 }

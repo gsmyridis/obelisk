@@ -39,12 +39,12 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    attributes::DimTrigger,
+    attributes::DimTriggerCount,
     ops::{
         AllocaOp, ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp,
-        EventFamilyOp, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, LoadTileOp, MktGraphOp,
-        MmaAsyncOp, MmaOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp, TaskFamilyOp, TileCastOp,
-        TileReluOp, TileZeroOp, WaitOp, WritePageOp, YieldOp,
+        EventSignalOp, EventWaitOp, EventsOp, ForOp, GraphOp, LoadAsyncOp, LoadTileOp, MmaAsyncOp,
+        MmaOp, ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp, TasksOp, TileZeroOp,
+        WaitOp, WritePageOp, YieldOp, is_tile_math,
     },
     types::ChannelTxType,
 };
@@ -59,9 +59,9 @@ pub enum MktVerifyErr {
     // -- T1 --
     #[error("T1: unexpected op `{op_name}` directly inside mkt.graph")]
     UnexpectedGraphOp { op_name: String },
-    #[error("T1: mkt.task_family mixes Stage-A ops with Stage-B channels/roles")]
+    #[error("T1: mkt.tasks mixes Stage-A ops with Stage-B channels/roles")]
     MixedTaskSpecialization,
-    #[error("T1: unexpected op `{op_name}` inside Stage-A mkt.task_family")]
+    #[error("T1: unexpected op `{op_name}` inside Stage-A mkt.tasks")]
     UnexpectedStageAOp { op_name: String },
     #[error("T1: unexpected op `{op_name}` inside Stage-B mkt.role")]
     UnexpectedStageBOp { op_name: String },
@@ -104,22 +104,20 @@ pub enum MktVerifyErr {
     RepeatedHbmWrite { op_name: String },
 
     // -- T4: Events --
-    #[error("T4: mkt.event_family has no mkt.event_signal producer")]
+    #[error("T4: mkt.events has no mkt.event_signal producer")]
     EventWithoutSignaler,
-    #[error("T4: mkt.event_family has more than one mkt.event_signal")]
+    #[error("T4: mkt.events has more than one mkt.event_signal")]
     MultipleSignalers,
-    #[error("T4: mkt.event_family bounds do not match the instances its producer signals")]
+    #[error("T4: mkt.events bounds do not match the instances its producer signals")]
     EventBoundsMismatch,
     #[error("T4: mkt.event_signal cannot divide symbolic grid bound by non-unit divisor {divisor}")]
     SymbolicNonUnitTrigger { divisor: u64 },
     #[error("T4: unreferenced symbolic grid dimension cannot collapse into a static Event trigger")]
     SymbolicUnreferencedGridDim,
-    #[error(
-        "T4: mkt.event_family triggers {declared:?} do not match static producer count {computed:?}"
-    )]
+    #[error("T4: mkt.events triggers {declared:?} do not match static producer count {computed:?}")]
     EventTriggerMismatch {
-        declared: Vec<DimTrigger>,
-        computed: Vec<DimTrigger>,
+        declared: Vec<DimTriggerCount>,
+        computed: Vec<DimTriggerCount>,
     },
     #[error("T4: mkt.event_wait must come after the Task family that signals its Event")]
     WaitBeforeProducer,
@@ -147,29 +145,29 @@ fn op_id_string(ctx: &Context, op: Ptr<Operation>) -> String {
 
 /// Returns `true` if `task` is in Stage B (warp-specialized, containing at
 /// least one `mkt.channel` or `mkt.role`), `false` if in Stage A.
-pub fn is_task_warp_specialized(ctx: &Context, task: TaskFamilyOp) -> bool {
+pub fn is_task_warp_specialized(ctx: &Context, task: TasksOp) -> bool {
     let body = task.get_body_block(ctx);
     body.deref(ctx)
         .iter(ctx)
         .any(|op| Operation::is_op::<ChannelOp>(op, ctx) || Operation::is_op::<RoleOp>(op, ctx))
 }
 
-/// Verifies an [`MktGraphOp`] (both Stage A and Stage B) against op-local
+/// Verifies a [`GraphOp`] (both Stage A and Stage B) against op-local
 /// invariants and the safety and progress rules `T1–T5`.
-pub fn verify_mkt_graph(ctx: &Context, graph: MktGraphOp) -> Result<()> {
+pub fn verify_mkt_graph(ctx: &Context, graph: GraphOp) -> Result<()> {
     // Op/type/attribute verifiers (T5, isolation) and def-before-use.
     verify_operation(graph.get_operation(), ctx)?;
 
-    let mut events: Vec<EventFamilyOp> = Vec::new();
+    let mut events: Vec<EventsOp> = Vec::new();
     let mut allocas: HashSet<Value> = HashSet::new();
     let mut tasks: Vec<TaskAccesses> = Vec::new();
 
     for op in graph.get_entry_block(ctx).deref(ctx).iter(ctx) {
         if let Some(alloc) = Operation::get_op::<AllocaOp>(op, ctx) {
             allocas.insert(alloc.get_result_buf(ctx));
-        } else if let Some(ev) = Operation::get_op::<EventFamilyOp>(op, ctx) {
+        } else if let Some(ev) = Operation::get_op::<EventsOp>(op, ctx) {
             events.push(ev);
-        } else if let Some(task) = Operation::get_op::<TaskFamilyOp>(op, ctx) {
+        } else if let Some(task) = Operation::get_op::<TasksOp>(op, ctx) {
             tasks.push(verify_task(ctx, task)?);
         } else {
             let op_name = op_id_string(ctx, op);
@@ -187,11 +185,11 @@ pub fn verify_mkt_graph(ctx: &Context, graph: MktGraphOp) -> Result<()> {
 // Per-Task verification (T1–T3) and HBM access collection
 // =======================================================================
 
-fn verify_task(ctx: &Context, task: TaskFamilyOp) -> Result<TaskAccesses> {
+fn verify_task(ctx: &Context, task: TasksOp) -> Result<TaskAccesses> {
     let body = task.get_body_block(ctx);
     let grid = task
         .get_attr_grid(ctx)
-        .expect("verified TaskFamilyOp has grid")
+        .expect("verified TasksOp has grid")
         .bounds()
         .to_vec();
 
@@ -204,10 +202,8 @@ fn verify_task(ctx: &Context, task: TaskFamilyOp) -> Result<TaskAccesses> {
                 .coords
                 .insert(b.get_argument(dim), Coord::Grid { dim, bound });
         }
-        for i in 0..task_op.get_num_operands() {
-            scope
-                .graph_vals
-                .insert(b.get_argument(grid.len() + i), task_op.get_operand(i));
+        for (inner_val, outer_val) in b.arguments().skip(grid.len()).zip(task_op.operands()) {
+            scope.graph_vals.insert(inner_val, outer_val);
         }
     }
 
@@ -232,8 +228,7 @@ impl Scope {
         let role_op = role.get_operation().deref(ctx);
         let entry = role.get_entry_block(ctx).deref(ctx);
         let mut inner = Scope::default();
-        for i in 0..role_op.get_num_operands() {
-            let (outer_val, inner_val) = (role_op.get_operand(i), entry.get_argument(i));
+        for (outer_val, inner_val) in role_op.operands().zip(entry.arguments()) {
             if let Some(&g) = self.graph_vals.get(&outer_val) {
                 inner.graph_vals.insert(inner_val, g);
             }
@@ -254,7 +249,7 @@ struct RoleView {
 }
 
 /// Checks T1–T3 for a warp-specialized Task and returns its roles.
-fn verify_stage_b_task(ctx: &Context, task: TaskFamilyOp) -> Result<Vec<RoleOp>> {
+fn verify_stage_b_task(ctx: &Context, task: TasksOp) -> Result<Vec<RoleOp>> {
     let mut channels: Vec<ChannelOp> = Vec::new();
     let mut roles: Vec<RoleOp> = Vec::new();
     for op in task.get_body_block(ctx).deref(ctx).iter(ctx) {
@@ -315,9 +310,11 @@ fn endpoint_owner(
         .flat_map(|(idx, role)| {
             let role_op = role.get_operation().deref(ctx);
             let entry = role.get_entry_block(ctx).deref(ctx);
-            (0..role_op.get_num_operands())
-                .filter(|&i| role_op.get_operand(i) == endpoint)
-                .map(|i| (idx, entry.get_argument(i)))
+            role_op
+                .operands()
+                .zip(entry.arguments())
+                .filter(|&(opd, _)| opd == endpoint)
+                .map(|(_, arg)| (idx, arg))
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -356,8 +353,7 @@ fn check_op_kinds(
 fn is_shared_op(ctx: &Context, op: Ptr<Operation>) -> bool {
     Operation::is_op::<YieldOp>(op, ctx)
         || Operation::is_op::<TileZeroOp>(op, ctx)
-        || Operation::is_op::<TileCastOp>(op, ctx)
-        || Operation::is_op::<TileReluOp>(op, ctx)
+        || is_tile_math(ctx, op)
         || Operation::is_op::<EventWaitOp>(op, ctx)
         || Operation::is_op::<EventSignalOp>(op, ctx)
 }
@@ -381,6 +377,7 @@ fn is_stage_b_op(ctx: &Context, op: Ptr<Operation>) -> bool {
         || Operation::is_op::<StoreAsyncOp>(op, ctx)
         || Operation::is_op::<MmaAsyncOp>(op, ctx)
         || Operation::is_op::<WritePageOp>(op, ctx)
+        || Operation::is_op::<ReadPageOp>(op, ctx)
         || Operation::is_op::<WaitOp>(op, ctx)
 }
 

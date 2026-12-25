@@ -7,7 +7,16 @@ Shared terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md). Downstream s
 lives in [`dialect-mkf/docs/FusionRules.md`](../../dialect-mkf/docs/FusionRules.md), and Task phase
 derivation lives in [`dialect-mks/docs/PhaseDerivation.md`](../../dialect-mks/docs/PhaseDerivation.md).
 
-Status: design spec.
+Status: implemented in [`passes/`](../src/passes/mod.rs) for the cases listed under each rule.
+
+| Rule | Rewrite | Pass | Default |
+| ---- | ------- | ---- | ------- |
+| AR1 | `(x * s) @ W` → `(x @ W) * s` for a scale `s` with one value per row | `hoist_scales` | on; `f16` needs `allow_f16_scale_hoist` |
+| AR2 | `(x * g) @ W` → `x @ (g * W)` for parameters `g` and `W` | `fold_weight_scales` | on |
+
+`rewrite_graph` runs AR1 before AR2, because hoisting `inv_rms` is what puts `x * gamma` directly in
+front of the matmul. `split_init` (section 4) then moves `g * W` out of the graph that runs on every
+call.
 
 ---
 
@@ -58,7 +67,11 @@ With both `K`-reductions independent, `mkf` `SF2` + `SF3` fuse them into a singl
 
 ### Pattern & preconditions
 
-Applies to any linear consumer $L$ contracting/reducing dimension $K$:
+**Implemented:** the left operand of `mkg.matmul`, where the scale is `mkg.broadcast` repeated along
+the last dimension. The scale may pass float casts and other multiplications on its way to the
+matmul. The other forms below are not implemented.
+
+In general the rule applies to any linear consumer $L$ contracting/reducing dimension $K$:
 
 - **LHS of `mkg.matmul`:** `matmul(mul(a, s), b)` → `mul(matmul(a, b), s')`
 - **RHS of `mkg.matmul`:** `matmul(a, mul(b, s))` → `mul(matmul(a, b), s')`
@@ -83,9 +96,18 @@ dimension corresponding to $K$ dropped or matched to the output shape of $L$).
      dividing by RMS, so hoisting requires an explicit opt-in flag (`allow_f16_scale_hoist`).
 3. **No harmful extra materialization:** `mul(a, s)` has a single user (or all of its users are
    eligible linear ops), so hoisting actually eliminates `mul(a, s)` rather than keeping it alive.
-4. **Explicitly enabled:** controlled by a pass flag in the `mkg` rewrite pipeline (Criterion 2).
+4. **Profitable:** the other factor is not itself the result of a matmul. A scale on a matmul's result
+   already runs once per output element, after the sum. Hoisting it past the next matmul as well would
+   gain nothing, and `inv_rms` would have to cross into that kernel through HBM. In a SwiGLU block this
+   is what stops the scale at the gate and up projections instead of carrying it past the down
+   projection.
+5. **Explicitly enabled:** controlled by a pass flag in the `mkg` rewrite pipeline (Criterion 2).
 
 ### Concrete `mkg` IR example: `RMSNorm → MatMul`
+
+The listing is abbreviated: `mkg.reduce` drops the reduced dimension, so in real IR `ss` and
+`inv_rms` have shape `[B]` and an explicit `mkg.broadcast (inv_rms) dims [0]` gives them the shape of
+`x`. [`testdata/swiglu.mkg`](../testdata/swiglu.mkg) is a complete graph that parses.
 
 **Before AR1** (uncommuted; lowers to 2 passes over `K`):
 
@@ -93,7 +115,7 @@ dimension corresponding to $K$ dropped or matched to the output shape of $L$).
 // x: [B, 4096] bf16, gamma: [4096] bf16, w: [4096, 4096] bf16
 xf      = mkg.cast (x)                         : [B, 4096] f32
 sq      = mkg.mul (xf, xf)                     : [B, 4096] f32
-ss      = mkg.reduce<add> (sq) dim = 1         : [B, 1] f32
+ss      = mkg.reduce <add> (sq) dim = 1        : [B, 1] f32
 inv_rms = mkg.rsqrt (ss * (1/4096) + 1e-5)     : [B, 1] f32       // size 1 along K!
 
 x_norm  = mkg.mul (xf, inv_rms)                : [B, 4096] f32
@@ -108,7 +130,7 @@ y       = mkg.cast (acc)                       : [B, 4096] bf16
 ```text
 xf      = mkg.cast (x)                         : [B, 4096] f32
 sq      = mkg.mul (xf, xf)                     : [B, 4096] f32
-ss      = mkg.reduce<add> (sq) dim = 1         : [B, 1] f32
+ss      = mkg.reduce <add> (sq) dim = 1        : [B, 1] f32
 inv_rms = mkg.rsqrt (ss * (1/4096) + 1e-5)     : [B, 1] f32
 
 xg      = mkg.mul (x, gamma)                   : [B, 4096] bf16   // independent of inv_rms!
@@ -142,9 +164,6 @@ contraction/reduction) rather than op names, the exact same rule covers multiple
   `exp(...)`), `s` also commutes past `relu` (`relu(s * x) = s * relu(x)`) and `reduce<max>`.
 - **Affine shifts (`LayerNorm → MatMul`):** linearity over subtraction gives
   $\sum_k r_m (X_{m,k} - \mu_m) \gamma_k W_{k,n} = r_m (\sum_k X_{m,k} \gamma_k W_{k,n} - \mu_m \sum_k \gamma_k W_{k,n})$.
-- **Offline inference weight folding:** when `W` and `gamma` are constant inference weights, folding
-  `W'[k, n] = gamma[k] * W[k, n]` removes `x * gamma` from the `MatMul` mainloop entirely, keeping
-  `X` in pure SMEM-to-MMA (`SS`) mode.
 
 ### Where AR1 must **not** apply
 
@@ -155,7 +174,44 @@ contraction/reduction) rather than op names, the exact same rule covers multiple
 
 ---
 
-## 4. Prior Art
+## 4. Rule AR2: Fold a Gain into the Weight
+
+$$\sum_k (x_{m,k} \, g_k) \, W_{k,n} \;=\; \sum_k x_{m,k} \, (g_k \, W_{k,n})$$
+
+AR1 cannot move `gamma`: it varies along `K`. But `gamma` and `W` are both parameters, so `gamma * W`
+can be computed once. The matmul then reads `x` from shared memory exactly as it was loaded. Without
+the rewrite, every stream step would multiply the page by `gamma` and write it back before the tensor
+cores could start.
+
+**Preconditions:** `g` is a rank-1 parameter broadcast along `K`, `W` is a parameter, and `x * g`
+feeds the left operand. The rounding moves from `x * g` to `g * W`.
+
+### The init graph (`split_init`)
+
+`split_init` moves every op that depends only on parameters into a second graph, `@<name>_init`. Its
+results become inputs of the main graph, and parameters the main graph no longer reads are dropped:
+
+```text
+@mlp      (x, g, W) { W' = mul (W, broadcast g); y = matmul (x, W') }
+// becomes
+@mlp_init (g, W)    { W' = mul (W, broadcast g); output W' }
+@mlp      (x, W')   { y = matmul (x, W') }
+```
+
+This only moves computation, so it is exact. `mkgen` emits the init graph as a host function that runs
+once after the weights load. It has a host form for elementwise ops only; an init graph with, say, a
+product of two parameters is rejected at emission.
+
+### With a rewrite turned off
+
+The graph still lowers, fuses and schedules, so the kernels can be compared at those stages. For
+`RMSNorm → MatMul`, warp specialization then rejects it: without AR1 the norm is a kernel without a
+matmul, and without AR2 the matmul reads a computed operand instead of a loaded page. `mkt` supports
+neither yet.
+
+---
+
+## 5. Prior Art
 
 - **TASO / Mirage (superoptimization & equality saturation):** discover scale hoisting and
   reduction commutation algebraically over tensor expressions; Obelisk keeps the same algebraic

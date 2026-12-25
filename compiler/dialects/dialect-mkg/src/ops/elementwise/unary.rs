@@ -1,18 +1,19 @@
+//! Elementwise ops on one tensor: `relu`, `silu` and `rsqrt`.
+
+use common::{impl_no_side_effects, impl_same_type_unary_op};
 use pliron::{
     builtin::op_interfaces::{
         OneOpdInterface, OneResultInterface, SameOperandsAndResultType, SameOperandsType,
         SameResultsType,
     },
-    context::Context,
-    derive::{op_interface_impl, pliron_op},
-    op::Op,
-    operation::Operation,
-    opts::dce::SideEffects,
-    r#type::{Typed, TypedHandle},
-    value::Value,
+    derive::pliron_op,
 };
 
 use crate::{interfaces::SingleDeviceInterface, types::TensorType};
+
+// =======================================================================
+// ReluOp (`mkg.relu`)
+// =======================================================================
 
 /// Rectified linear unit, applied to each element: `relu(x) = max(x, 0)`.
 ///
@@ -42,40 +43,72 @@ use crate::{interfaces::SingleDeviceInterface, types::TensorType};
 #[derive(Debug)]
 pub struct ReluOp;
 
-impl ReluOp {
-    /// Creates `relu(value)`. The result takes the operand's type.
-    ///
-    /// The new op is not inserted into any block.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `value` is not a tensor.
-    pub fn new(ctx: &mut Context, value: Value) -> pliron::result::Result<Self> {
-        let ty: TypedHandle<TensorType> = TypedHandle::from_handle(value.get_type(ctx), ctx)?;
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![ty.into()],
-            vec![value],
-            vec![],
-            0,
-        );
-        Ok(Self { op })
-    }
-}
+impl_no_side_effects!(ReluOp);
+impl_same_type_unary_op!(ReluOp, TensorType);
 
-#[op_interface_impl]
-impl SideEffects for ReluOp {
-    fn has_side_effects(&self, _: &Context) -> bool {
-        false
-    }
-}
+// =======================================================================
+// SiluOp (`mkg.silu`)
+// =======================================================================
+
+/// Sigmoid linear unit `silu(x) = x * sigmoid(x) = x / (1 + exp(-x))`.
+///
+/// Not homogeneous: `silu(c * x) != c * silu(x)`, so no scale may be moved
+/// past it.
+///
+/// ```text
+/// v1 = mkg.silu (v0) : mkg.tensor <[B, 6144], bf16, gpu:0>
+/// ```
+#[pliron_op(
+    name = "mkg.silu",
+    format = "`(` $0 `) : ` type($0)",
+    operands = (input: TensorType),
+    results = (res: TensorType),
+    interfaces = [
+        OneOpdInterface, OneResultInterface, SingleDeviceInterface,
+        SameOperandsType, SameResultsType, SameOperandsAndResultType,
+    ],
+    verifier = "succ"
+)]
+#[derive(Debug)]
+pub struct SiluOp;
+
+impl_no_side_effects!(SiluOp);
+impl_same_type_unary_op!(SiluOp, TensorType);
+
+// =======================================================================
+// RsqrtOp (`mkg.rsqrt`)
+// =======================================================================
+
+/// Reciprocal square root `1 / sqrt(x)`.
+#[pliron_op(
+    name = "mkg.rsqrt",
+    format = "`(` $0 `) : ` type($0)",
+    operands = (input: TensorType),
+    results = (res: TensorType),
+    interfaces = [
+        OneOpdInterface, OneResultInterface, SingleDeviceInterface,
+        SameOperandsType, SameResultsType, SameOperandsAndResultType,
+    ],
+    verifier = "succ"
+)]
+#[derive(Debug)]
+pub struct RsqrtOp;
+
+impl_no_side_effects!(RsqrtOp);
+impl_same_type_unary_op!(RsqrtOp, TensorType);
+
+// =======================================================================
+// Tests
+// =======================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use common::test::{parse_type, parse_values};
-    use pliron::{common_traits::Verify, result::ExpectOk};
+    use pliron::{
+        common_traits::Verify, context::Context, op::Op, operation::Operation, result::ExpectOk,
+        r#type::Typed,
+    };
 
     const TENSOR: &str = "mkg.tensor <[B, 4096], f16, gpu:0>";
 

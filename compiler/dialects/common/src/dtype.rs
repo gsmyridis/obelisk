@@ -75,6 +75,14 @@ impl DType {
         Self::ALL.into_iter().find(|d| d.keyword() == word)
     }
 
+    /// Whether this is a floating-point type.
+    pub const fn is_float(self) -> bool {
+        matches!(
+            self,
+            DType::F16 | DType::BF16 | DType::F32 | DType::F64 | DType::F8E4M3FN | DType::F8E5M2
+        )
+    }
+
     /// Storage width of one element in bytes.
     pub const fn size_bytes(self) -> usize {
         match self {

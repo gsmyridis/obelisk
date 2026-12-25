@@ -1,7 +1,10 @@
 use common::{DType, Dim};
-use dialect_mkt::{BoundExpr, DimTrigger};
+use dialect_mkt::{BoundExpr, DimTriggerCount};
 
-use crate::plan::{BufSpec, CoordSource, EventSpec, EventSyncSpec};
+use crate::{
+    MkgenError,
+    plan::{BufSpec, CoordSource, EventSpec, EventSyncSpec, ScalarKind, ScalarProgram},
+};
 
 pub fn dtype(dtype: DType) -> &'static str {
     match dtype {
@@ -91,10 +94,10 @@ pub fn event_trigger(ev: &EventSpec, sync: &EventSyncSpec) -> String {
     let mut uniform_prod: Option<u64> = Some(1);
     for t in &ev.triggers {
         match *t {
-            DimTrigger::Uniform(n) => {
+            DimTriggerCount::Uniform(n) => {
                 uniform_prod = uniform_prod.and_then(|p| p.checked_mul(n));
             }
-            DimTrigger::WithTail { .. } => {
+            DimTriggerCount::WithTail { .. } => {
                 uniform_prod = None;
                 break;
             }
@@ -107,9 +110,9 @@ pub fn event_trigger(ev: &EventSpec, sync: &EventSyncSpec) -> String {
     let mut factors = Vec::with_capacity(ev.triggers.len());
     for (dim, (&trig, entry)) in ev.triggers.iter().zip(&sync.coord_map).enumerate() {
         match trig {
-            DimTrigger::Uniform(1) => {}
-            DimTrigger::Uniform(n) => factors.push(format!("UInt32({n})")),
-            DimTrigger::WithTail { interior, tail } => {
+            DimTriggerCount::Uniform(1) => {}
+            DimTriggerCount::Uniform(n) => factors.push(format!("UInt32({n})")),
+            DimTriggerCount::WithTail { interior, tail } => {
                 let coord_expr = match *entry {
                     Some((src, 1)) => coord_src(src).to_string(),
                     Some((src, div)) => format!("({} // {div})", coord_src(src)),
@@ -127,6 +130,15 @@ pub fn event_trigger(ev: &EventSpec, sync: &EventSyncSpec) -> String {
     } else {
         factors.join(" * ")
     }
+}
+
+/// Number of elements in `buf`.
+pub fn num_elems(buf: &BufSpec) -> String {
+    if buf.shape.is_empty() {
+        return "1".to_string();
+    }
+    let dims: Vec<String> = buf.shape.iter().map(dim).collect();
+    dims.join(" * ")
 }
 
 /// Row-major layout of `buf`: fully static when its shape is, otherwise built from runtime coords.
@@ -147,4 +159,59 @@ pub fn buf_layout(buf: &BufSpec) -> String {
             .join(", ");
         format!("row_major(Coord({coords}))")
     }
+}
+
+/// Emits `program` as a Mojo function of `params`, each a vector of `W` values.
+///
+/// It computes in f32 and rounds every result to the dtype the IR gives it. One rounding to
+/// `f16` or `bf16` after an f32 add or multiply equals doing the op in that dtype, because f32
+/// has more than twice their precision.
+///
+/// The body only calls `round_to`, `relu`, `silu` and `rsqrt`, which each target's runtime
+/// provides, so it runs in kernels and on the host alike.
+pub fn scalar_fn(
+    name: &str,
+    params: &[String],
+    program: &ScalarProgram,
+) -> Result<String, MkgenError> {
+    let vec_ty = "SIMD[DType.float32, W]";
+    let args = params
+        .iter()
+        .map(|p| format!("{p}: {vec_ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = format!("@always_inline\ndef {name}[W: Int]({args}) -> {vec_ty}:\n");
+    for (id, expr) in program.exprs.iter().enumerate() {
+        if !matches!(expr.dtype, DType::F16 | DType::BF16 | DType::F32) {
+            return Err(MkgenError::Unsupported {
+                detail: format!("elementwise math in `{}`", expr.dtype),
+            });
+        }
+        let value = match expr.kind {
+            // Already a value of its dtype.
+            ScalarKind::Input(i) => {
+                out.push_str(&format!("    var v{id} = {}\n", params[i]));
+                continue;
+            }
+            ScalarKind::Const(c) if !c.is_finite() => {
+                return Err(MkgenError::Unsupported {
+                    detail: format!("the constant {c}"),
+                });
+            }
+            ScalarKind::Const(c) => format!("{vec_ty}({c:e})"),
+            ScalarKind::Cast(x) => format!("v{x}"),
+            ScalarKind::Relu(x) => format!("relu(v{x})"),
+            ScalarKind::Silu(x) => format!("silu(v{x})"),
+            ScalarKind::Rsqrt(x) => format!("rsqrt(v{x})"),
+            ScalarKind::Add(x, y) => format!("v{x} + v{y}"),
+            ScalarKind::Mul(x, y) => format!("v{x} * v{y}"),
+        };
+        let line = match expr.dtype {
+            DType::F32 => format!("    var v{id} = {value}\n"),
+            narrow => format!("    var v{id} = round_to[{}]({value})\n", dtype(narrow)),
+        };
+        out.push_str(&line);
+    }
+    out.push_str(&format!("    return v{}\n", program.result));
+    Ok(out)
 }

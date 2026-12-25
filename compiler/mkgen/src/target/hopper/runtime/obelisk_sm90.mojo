@@ -3,18 +3,19 @@
 Target-locked Mojo building blocks consumed by `mkgen`-emitted megakernels:
   - Cross-SM Event synchronization (`atom.add.release.gpu` / `ld.acquire.gpu`)
   - Grouped-M L2-aware 2D grid rasterization (`swizzle_grid_2d`)
-  - Exact Hopper `m64nNk16` WGMMA register-fragment epilogue (`write_wgmma_accum_to_smem`)
+  - Hopper `m64nNk16` WGMMA register-fragment mapping (`wgmma_fragment_coord`)
+  - Row sums of the left operand, computed while the WGMMAs run (`half_row_offset`)
+  - Scalar functions shared by kernels and host code (`relu`, `silu`, `round_to`)
   - Static PTX audit helper (`audit_ptx`) for emit-only `sm_90a` verification
-  - Host-side launch checks and a CPU reference matmul for the emitted harness
+  - Host-side launch checks and CPU reference helpers for the emitted harness
 """
 
-from std.math import isfinite, max as math_max, sqrt
+from std.math import exp, isfinite, max as math_max, sqrt
 from std.random import random_float64
 from std.sys._assembly import inlined_assembly
 from max.gpu.host import DeviceBuffer
-from max.gpu.memory import AddressSpace
+from max.gpu.primitives import warp
 from max.gpu.sync import cp_async_bulk_wait_group
-from layout import TileTensor, TensorLayout
 
 
 # =======================================================================
@@ -109,65 +110,93 @@ def swizzle_grid_2d[
 
 
 # =======================================================================
-# Hopper WGMMA (m64nNk16 f32) Register-Fragment -> SMEM Epilogue
+# Scalar Functions (kernels and host)
 # =======================================================================
 
 
 @always_inline
-def write_wgmma_accum_to_smem[
-    BM: Int,
-    BN: Int,
-    NUM_CONSUMER_WGS: Int,
-    out_dtype: DType,
-    apply_relu: Bool,
-    RegLayout: TensorLayout,
-    OutLayout: TensorLayout,
-    RegOrigin: MutOrigin,
-    OutOrigin: MutOrigin,
-](
-    c_reg: TileTensor[DType.float32, RegLayout, RegOrigin, address_space=AddressSpace.local],
-    smem_c: TileTensor[out_dtype, OutLayout, OutOrigin, address_space=AddressSpace.shared],
-    wg_idx: Int,
-    tid_in_wg: Int,
-):
-    """Casts `m64n{BN}k16` f32 WGMMA accumulator registers (with optional ReLU)
-    into row-major `[BM, BN]` SMEM using the PTX ISA fragment mapping.
+def round_to[dtype: DType, W: Int](v: SIMD[DType.float32, W]) -> SIMD[DType.float32, W]:
+    """Rounds `v` to the nearest values of `dtype`, keeping them in f32."""
+    return v.cast[dtype]().cast[DType.float32]()
+
+
+@always_inline
+def relu[W: Int](v: SIMD[DType.float32, W]) -> SIMD[DType.float32, W]:
+    return math_max(v, SIMD[DType.float32, W](0.0))
+
+
+@always_inline
+def silu[W: Int](v: SIMD[DType.float32, W]) -> SIMD[DType.float32, W]:
+    """`v * sigmoid(v)`. A large negative `v` divides by infinity and gives zero."""
+    return v / (SIMD[DType.float32, W](1.0) + exp(-v))
+
+
+# =======================================================================
+# Hopper WGMMA (m64nNk16 f32) Register Fragments
+# =======================================================================
+
+
+@always_inline
+def wgmma_fragment_coord[
+    frag: Int
+](m_iter: Int, num_wgs: Int, wg_idx: Int, tid_in_wg: Int) -> Tuple[Int, Int]:
+    """Row and column, within the `[BM, BN]` tile, of accumulator register `frag`.
+
+    The PTX ISA gives lane `4 g + p` of a warp the columns `8 c + 2 p + {0, 1}` of rows `g`
+    and `g + 8`; `frag` counts those four values first, then the column chunks `c`.
     """
-    comptime assert c_reg.flat_rank == 2, "expected 2D c_reg fragment"
-    comptime assert smem_c.flat_rank == 2, "expected 2D SMEM output page"
-    comptime NUM_N_CHUNKS = BN // 8
-    comptime NUM_M_ITERS = BM // (NUM_CONSUMER_WGS * 64)
-
-    var warp_in_wg = tid_in_wg >> 5
+    comptime col = (frag // 4) * 8 + (frag & 1)
+    comptime row_in_warp = ((frag >> 1) & 1) * 8
     var lane = tid_in_wg & 31
-    var group_id = lane >> 2
-    var tid_in_group = lane & 3
+    var row_base = (m_iter * num_wgs + wg_idx) * 64 + (tid_in_wg >> 5) * 16
+    return (row_base + (lane >> 2) + row_in_warp, col + (lane & 3) * 2)
 
-    comptime for m_iter in range(NUM_M_ITERS):
-        var row_base = (m_iter * NUM_CONSUMER_WGS + wg_idx) * 64 + warp_in_wg * 16
-        var r0 = row_base + group_id
-        var r1 = r0 + 8
 
-        comptime for n_chunk in range(NUM_N_CHUNKS):
-            var c0 = n_chunk * 8 + tid_in_group * 2
-            var c1 = c0 + 1
-            comptime base = n_chunk * 4
+# =======================================================================
+# Row Sums of the Left Operand
+#
+# While the WGMMAs run, the same threads sum `f(A[m, :])`. Each warp covers the 16 rows whose
+# products it holds, two lanes per row, so the result only ever has to move within the warp.
+# =======================================================================
 
-            var v0 = rebind[Scalar[DType.float32]](c_reg[m_iter, base + 0])
-            var v1 = rebind[Scalar[DType.float32]](c_reg[m_iter, base + 1])
-            var v2 = rebind[Scalar[DType.float32]](c_reg[m_iter, base + 2])
-            var v3 = rebind[Scalar[DType.float32]](c_reg[m_iter, base + 3])
 
-            comptime if apply_relu:
-                v0 = math_max(v0, Float32(0.0))
-                v1 = math_max(v1, Float32(0.0))
-                v2 = math_max(v2, Float32(0.0))
-                v3 = math_max(v3, Float32(0.0))
+@always_inline
+def row_sum_row(m_iter: Int, num_wgs: Int, wg_idx: Int, tid_in_wg: Int) -> Int:
+    """The row of the tile that this thread sums half of."""
+    return (m_iter * num_wgs + wg_idx) * 64 + (tid_in_wg >> 1)
 
-            smem_c[r0, c0] = rebind[smem_c.ElementType](v0.cast[out_dtype]())
-            smem_c[r0, c1] = rebind[smem_c.ElementType](v1.cast[out_dtype]())
-            smem_c[r1, c0] = rebind[smem_c.ElementType](v2.cast[out_dtype]())
-            smem_c[r1, c1] = rebind[smem_c.ElementType](v3.cast[out_dtype]())
+
+@always_inline
+def half_row_offset[
+    BM: Int, panel_elems: Int, vec: Int
+](row: Int, tid_in_wg: Int) -> Int:
+    """Element offset of the `vec`-th 16-byte vector of this thread's half of `row`.
+
+    A K-major page is a stack of 128-byte wide panels of `BM` rows. `SWIZZLE_128B` only
+    permutes 16-byte chunks within a panel row, which leaves the sum over the row unchanged,
+    so the page is read as if it were not swizzled.
+    """
+    comptime panel = vec // 4
+    comptime in_half = (vec % 4) * (panel_elems // 8)
+    return (panel * BM + row) * panel_elems + (tid_in_wg & 1) * (panel_elems // 2) + in_half
+
+
+@always_inline
+def row_sum_lane(row_in_warp: Int) -> Int:
+    """A lane that holds the sum of the warp's row `row_in_warp` once both halves are added."""
+    return 2 * row_in_warp
+
+
+@always_inline
+def share_row_sum(half: Float32, tid_in_wg: Int) -> SIMD[DType.float32, 2]:
+    """Adds the two halves of each row and returns the sums of the two rows this thread
+    holds products for (see `wgmma_fragment_coord`)."""
+    var full = half + warp.shuffle_xor(half, UInt32(1))
+    var row = (tid_in_wg & 31) >> 2
+    return SIMD[DType.float32, 2](
+        warp.shuffle_idx(full, UInt32(row_sum_lane(row))),
+        warp.shuffle_idx(full, UInt32(row_sum_lane(row + 8))),
+    )
 
 
 # =======================================================================
@@ -273,6 +302,35 @@ def check_buffer(
         raise Error(String(name) + ": TMA needs a row pitch that is a multiple of 16 bytes")
 
 
+def check_length(name: StaticString, num_elems: Int, expected: Int) raises:
+    if num_elems != expected:
+        raise Error(
+            String(name) + ": buffer holds " + String(num_elems)
+            + " elements but its shape needs " + String(expected)
+        )
+
+
+# =======================================================================
+# Host Copies of Buffers
+# =======================================================================
+
+
+def read_as_f32[dtype: DType](buf: DeviceBuffer[dtype]) raises -> List[Float32]:
+    """Copies `buf` to a host list of `Float32`."""
+    var out = List[Float32](length=len(buf), fill=0.0)
+    with buf.map_to_host() as host:
+        for i in range(len(buf)):
+            out[i] = host[i].cast[DType.float32]()
+    return out^
+
+
+def write_from_f32[dtype: DType](values: List[Float32], buf: DeviceBuffer[dtype]) raises:
+    """Copies a host list into `buf`, rounding to its dtype."""
+    with buf.map_to_host() as host:
+        for i in range(len(buf)):
+            host[i] = values[i].cast[dtype]()
+
+
 # =======================================================================
 # CPU Reference & Comparison (independent of every GPU tile path)
 # =======================================================================
@@ -288,15 +346,6 @@ def fill_random[dtype: DType](buf: DeviceBuffer[dtype]) raises:
             host[i] = random_float64(-0.25, 0.25).cast[dtype]()
 
 
-def read_as_f32[dtype: DType](buf: DeviceBuffer[dtype]) raises -> List[Float32]:
-    """Copies `buf` to a host list of `Float32`."""
-    var out = List[Float32](length=len(buf), fill=0.0)
-    with buf.map_to_host() as host:
-        for i in range(len(buf)):
-            out[i] = host[i].cast[DType.float32]()
-    return out^
-
-
 def sample_rows(num_rows: Int, max_samples: Int) -> List[Int]:
     """Evenly spaced row indices that always include the first and last row."""
     var rows = List[Int]()
@@ -309,29 +358,15 @@ def sample_rows(num_rows: Int, max_samples: Int) -> List[Int]:
     return rows^
 
 
-def reference_matmul_rows[
-    out_dtype: DType, apply_relu: Bool
-](
-    a: List[Float32], b: List[Float32], k: Int, n: Int, rows: List[Int], num_rows: Int
+def reference_matmul_row(
+    a: List[Float32], b: List[Float32], k: Int, n: Int, row: Int
 ) -> List[Float32]:
-    """Computes the listed rows of `relu?(a @ b)` with a plain triple loop.
-
-    Accumulates in f32 and rounds through `out_dtype`, as the kernel does. Rows
-    that are not listed stay zero.
-    """
-    var out = List[Float32](length=num_rows * n, fill=0.0)
-    for r in rows:
-        for kk in range(k):
-            var av = a[r * k + kk]
-            var b_base = kk * n
-            var o_base = r * n
-            for j in range(n):
-                out[o_base + j] += av * b[b_base + j]
+    """Row `row` of `a @ b`, summed in f32 with a plain loop."""
+    var out = List[Float32](length=n, fill=0.0)
+    for kk in range(k):
+        var av = a[row * k + kk]
         for j in range(n):
-            var v = out[r * n + j]
-            comptime if apply_relu:
-                v = math_max(v, Float32(0.0))
-            out[r * n + j] = v.cast[out_dtype]().cast[DType.float32]()
+            out[j] += av * b[kk * n + j]
     return out^
 
 

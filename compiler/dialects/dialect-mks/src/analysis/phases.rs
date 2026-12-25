@@ -564,6 +564,7 @@ fn collect_input_pass_counts(body: &PhaseBody, counts: &mut [usize]) {
 
 #[cfg(test)]
 mod tests {
+    use common::impl_no_side_effects;
     use common::{
         DType,
         test::{parse_type, parse_values},
@@ -575,7 +576,7 @@ mod tests {
         interfaces::ElementwiseOpInterface,
         ops::{
             contract::ContractOp,
-            elementwise::{cast::CastOp, relu::ReluOp},
+            elementwise::{CastOp, ReluOp},
             kernel::KernelOp,
         },
         types::FieldType,
@@ -584,10 +585,9 @@ mod tests {
         builtin::op_interfaces::{NOpdsInterface, OneResultInterface},
         common_traits::Verify,
         context::Context,
-        derive::{op_interface_impl, pliron_op},
+        derive::pliron_op,
         op::Op,
         operation::Operation,
-        opts::dce::SideEffects,
         result::{ExpectOk, Result},
         value::Value,
     };
@@ -606,6 +606,8 @@ mod tests {
     )]
     #[derive(Debug)]
     struct TestConstOp;
+
+    impl_no_side_effects!(TestConstOp);
 
     impl TestConstOp {
         fn new(ctx: &mut Context, dtype: DType) -> Self {
@@ -628,13 +630,6 @@ mod tests {
         }
     }
 
-    #[op_interface_impl]
-    impl SideEffects for TestConstOp {
-        fn has_side_effects(&self, _: &Context) -> bool {
-            false
-        }
-    }
-
     #[pliron_op(
         name = "test_phases.mul",
         format = "`(` $0 `, ` $1 `) : ` type($0)",
@@ -644,6 +639,8 @@ mod tests {
     )]
     #[derive(Debug)]
     struct TestMulOp;
+
+    impl_no_side_effects!(TestMulOp);
 
     impl TestMulOp {
         fn new(ctx: &mut Context, lhs: Value, rhs: Value) -> Self {
@@ -668,13 +665,6 @@ mod tests {
     impl Verify for TestMulOp {
         fn verify(&self, _ctx: &Context) -> Result<()> {
             Ok(())
-        }
-    }
-
-    #[op_interface_impl]
-    impl SideEffects for TestMulOp {
-        fn has_side_effects(&self, _: &Context) -> bool {
-            false
         }
     }
 

@@ -1,204 +1,182 @@
-"""Focused integration tests for the Obelisk Python frontend (`obelisk/` + `compiler/capi`)."""
+"""Tests of the Python front end against the real compiler.
+
+pixi run python -m unittest obelisk.tests.test_frontend
+"""
 
 from __future__ import annotations
 
+import ast
+import importlib
+import inspect
+import pkgutil
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
 import obelisk
-from obelisk import (
-    CompileError,
-    DType,
-    Device,
-    EmittedMojo,
-    Graph,
-    GraphBuildError,
-    Parameter,
-    Stage,
-    TensorType,
-    VerificationError,
-    nn,
-    ops,
-    parse_ir,
-)
+from obelisk.compiler import EmittedMojo, Rewrites, Stage, parse_ir
+from obelisk.dtype import DType
+from obelisk.errors import CompileError, GraphBuildError, VerificationError
+from obelisk.graph import DeviceRef, Graph, TensorType, ops
+from obelisk.nn import Linear, Module, ModuleList, ReLU, Sequential, SwiGLUBlock
+from obelisk.tensor import Tensor, default_dtype
+
+GPU = DeviceRef.GPU()
 
 
-class FrontendTests(unittest.TestCase):
-    def test_max_style_graph_roundtrip_and_compile_stages(self) -> None:
-        """Exercises MAX-style Graph building, Rust type readback, IR round-trip,
-        and non-destructive compilation across every stage through mkt Stage B."""
-        x_ty = TensorType(DType.F16, ["B", 4096], Device.gpu(0))
-        w_ty = TensorType(DType.F16, [4096, 4096], Device.gpu(0))
+def relu_mlp() -> tuple[Module[[Tensor], Tensor], TensorType]:
+    """Returns the two-layer MLP that Hopper codegen is tuned for, and its input type."""
+    with default_dtype(DType.float16):
+        mlp = Sequential(Linear(4096, 4096), ReLU(), Linear(4096, 4096))
+    return mlp, TensorType(DType.float16, ["B", 4096], mlp.device)
 
-        with Graph("mlp", input_types={"x": x_ty, "w1": w_ty, "w2": w_ty}) as g:
-            x, w1, w2 = g.inputs
+
+class GraphTests(unittest.TestCase):
+    def test_round_trips_and_compiles_to_every_stage(self) -> None:
+        """Catches a stage number that does not match the compiler's, IR that does not
+        parse back, and compilation that changes the source graph."""
+        x_type = TensorType(DType.float16, ["B", 4096], GPU)
+        w_type = TensorType(DType.float16, [4096, 4096], GPU)
+        with Graph("mlp", {"x": x_type, "w1": w_type, "w2": w_type}) as graph:
+            x, w1, w2 = graph.inputs
             h = x @ w1
-            self.assertEqual(h.shape, ("B", 4096))
-            self.assertEqual(h.dtype, DType.F16)
-            self.assertEqual(h.device, Device.gpu(0))
+            self.assertEqual(h.type, x_type)
+            graph.output(ops.relu(h) @ w2)
 
-            a = h.relu()
-            y = a @ w2
-            g.output(y)
+        source_ir = graph.to_ir()
+        parse_ir(source_ir).verify()
 
-        # Round-trip: print -> parse -> verify in Rust.
-        mkg_ir = g.to_ir()
-        reparsed = parse_ir(mkg_ir)
-        reparsed.verify()
+        for stage in Stage:
+            graph.compile(stage).verify()
+        self.assertEqual(graph.to_ir(), source_ir)
+        self.assertIn("mkf.kernel", graph.compile("fused").to_ir())
+        self.assertIn("mkt.role", graph.compile("mkt").to_ir())
 
-        # Non-destructive compilation across stages.
-        mkf = g.compile(Stage.MKF)
-        fused = g.compile("fused")
-        mks = g.compile("mks")
-        mkt_a = g.compile("mkt_stage_a")
-        mkt_b = g.compile("mkt")
+    def test_rejects_values_of_no_graph_or_another_graph(self) -> None:
+        """Handles are plain integers, so using one in the wrong graph would silently
+        pick an unrelated value."""
+        x_type = TensorType(DType.float16, [4, 4], GPU)
+        with Graph("first", [x_type]) as first:
+            first.output(first.inputs[0])
 
-        for artifact in (mkf, fused, mks, mkt_a, mkt_b):
-            artifact.verify()
-            self.assertTrue(artifact.to_ir())
+        with self.assertRaisesRegex(GraphBuildError, "no graph is active"):
+            ops.relu(first.inputs[0])
+        with Graph("second", [x_type]) as second:
+            with self.assertRaisesRegex(GraphBuildError, "belongs to graph `first`"):
+                ops.relu(first.inputs[0])
+            second.output(second.inputs[0])
 
-        # Original mkg graph must remain intact after lowering clones.
-        self.assertEqual(g.to_ir(), mkg_ir)
-        self.assertIn("mkf.kernel", fused.to_ir())
-        self.assertIn("mkt.role", mkt_b.to_ir())
-
-    def test_module_trace_binds_parameters_dedups_tied_weights_and_exports_trace(self) -> None:
-        """Exercises PyTorch-style nn.Module tracing, parameter binding/dedup,
-        provenance scoping, and full pipeline DOT/PLIR trace output."""
-
-        class MLP(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.fc1 = nn.Linear(4096, 4096, dtype=DType.F16)
-                self.act = nn.ReLU()
-                self.fc2 = nn.Linear(4096, 4096, dtype=DType.F16)
-
-            def forward(self, x):
-                return self.fc2(self.act(self.fc1(x)))
-
-        mlp = MLP()
-        # Outside a trace, parameters remain inspectable Parameter specs.
-        self.assertIsInstance(mlp.fc1.weight, Parameter)
-        self.assertEqual(mlp.fc1.weight.shape, (4096, 4096))
-
-        x_ty = TensorType(DType.F16, ["B", 4096], Device.gpu(0))
-        graph = obelisk.trace(mlp, {"x": x_ty}, name="mlp")
-
-        self.assertEqual(len(graph.user_inputs), 1)
-        self.assertEqual(len(graph.inputs), 3)
-        self.assertEqual(graph.input_names, ("x", "fc1_weight", "fc2_weight"))
-
-        # Must lower all the way to warp-specialized mkt.
-        mkt = graph.compile("mkt")
-        mkt.verify()
-        self.assertIn("mkt.role", mkt.to_ir())
-
-        # Tied weights (same Parameter referenced twice) should bind to one graph input.
-        class TiedMLP(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.w = Parameter((4096, 4096), dtype=DType.F16)
-                self.w_alias = self.w
-
-            def forward(self, x):
-                return ops.relu(x @ self.w) @ self.w_alias
-
-        tied = obelisk.trace(TiedMLP(), {"x": x_ty}, name="tied_mlp")
-        self.assertEqual(len(tied.inputs), 2)
-
-        # Full trace export writes all 6 pipeline stage snapshots.
-        with tempfile.TemporaryDirectory() as tmp:
-            out_dir = graph.trace(Path(tmp) / "trace")
-            for stage in (
-                "0-mkg",
-                "1-lowered",
-                "2-fused",
-                "3-scheduled",
-                "4-mkt-stage-a",
-                "5-mkt-stage-b",
-            ):
-                self.assertTrue((out_dir / f"{stage}.plir").is_file(), f"missing {stage}.plir")
-                self.assertTrue((out_dir / f"{stage}.dot").is_file(), f"missing {stage}.dot")
-
-    def test_explicit_matmul_result_dtype_and_batch_broadcast(self) -> None:
-        """Verifies explicit result_dtype forwarding and Rust shape readback for
-        mixed symbolic + static batch broadcasting."""
-        a_ty = TensorType(DType.BF16, ["B", 1, 4, "K"], Device.gpu(0))
-        b_ty = TensorType(DType.BF16, [2, "K", 8], Device.gpu(0))
-
-        with Graph("batched_mm", input_types={"a": a_ty, "b": b_ty}) as g:
-            a, b = g.inputs
-            y = ops.matmul(a, b, dtype=DType.F32)
-            self.assertEqual(y.shape, ("B", 2, 4, 8))
-            self.assertEqual(y.dtype, DType.F32)
-            g.output(y)
-
-        parse_ir(g.to_ir()).verify()
-
-    def test_rejects_outside_graph_and_cross_graph_operands(self) -> None:
-        """Guards against calling ops without an active Graph or mixing handles across Graphs."""
-        t = TensorType(DType.F16, [4, 4], Device.gpu(0))
-        g1 = Graph("g1", forward=lambda x: x.relu(), input_types=[t])
-
-        with self.assertRaises(GraphBuildError):
-            ops.relu(g1.inputs[0])
-
-        with self.assertRaises(GraphBuildError):
-            with Graph("g2", input_types=[t]) as g2:
-                _ = ops.relu(g1.inputs[0])
-                g2.output(g2.inputs[0])
-
-    def test_missing_output_raises_and_resets_active_graph(self) -> None:
-        """Exiting `with Graph(...)` without `output()` must fail verification
-        and still clean up CURRENT_GRAPH."""
-        t = TensorType(DType.F16, [4, 4], Device.gpu(0))
+    def test_missing_output_raises_and_deactivates_the_graph(self) -> None:
+        """Catches an incomplete graph that is accepted, or that stays active after the
+        error and collects the operations of the next one."""
         with self.assertRaises(VerificationError):
-            with Graph("incomplete", input_types=[t]):
+            with Graph("incomplete", [TensorType(DType.float16, [4, 4], GPU)]):
                 pass
-
-        # CURRENT_GRAPH must be cleanly reset after failure.
         with self.assertRaises(GraphBuildError):
-            obelisk.current_graph()
+            _ = Graph.current
 
-    def test_propagates_rust_shape_device_and_unbound_param_errors(self) -> None:
-        """Surfaces dialect-mkg shape/device rejections and unbound Module parameter errors."""
-        a_ty = TensorType(DType.F16, [4, 8], Device.gpu(0))
-        b_bad_shape = TensorType(DType.F16, [16, 4], Device.gpu(0))
-        b_bad_dev = TensorType(DType.F16, [8, 4], Device.gpu(1))
+    def test_reports_type_errors_where_the_op_is_built(self) -> None:
+        """Catches compiler errors that are swallowed or lose their message."""
+        a_type = TensorType(DType.float16, [4, 8], GPU)
+        narrow = TensorType(DType.float16, [16, 4], GPU)
+        elsewhere = TensorType(DType.float16, [8, 4], DeviceRef.GPU(1))
+        with Graph("bad", [a_type, narrow, elsewhere]) as graph:
+            a, b, c = graph.inputs
+            with self.assertRaisesRegex(
+                GraphBuildError, "contracted dimensions differ"
+            ):
+                _ = a @ b
+            with self.assertRaisesRegex(GraphBuildError, "same device"):
+                _ = a @ c
+            graph.output(a)
 
-        with self.assertRaises(GraphBuildError) as shape_err:
-            Graph("bad_shape", forward=lambda a, b: a @ b, input_types=[a_ty, b_bad_shape])
-        self.assertIn("contracted dimensions differ", str(shape_err.exception))
+    def test_arithmetic_broadcasts_from_the_right(self) -> None:
+        """A `[D]` operand must follow the last dimension on either side, and a `[B]` one
+        must be rejected rather than stretched along the wrong dimension."""
+        x_type = TensorType(DType.float32, ["B", 8], GPU)
+        types = [
+            x_type,
+            TensorType(DType.float32, [8], GPU),
+            TensorType(DType.float32, ["B"], GPU),
+        ]
+        with Graph("arith", types) as graph:
+            x, col, row = graph.inputs
+            self.assertEqual((x * col).type, x_type)
+            self.assertEqual((col + x).type, x_type)
+            with self.assertRaises(GraphBuildError):
+                _ = x * row
+            graph.output(2.0 * x + 1.0)
 
-        with self.assertRaises(GraphBuildError) as dev_err:
-            Graph("bad_dev", forward=lambda a, b: a @ b, input_types=[a_ty, b_bad_dev])
-        self.assertIn("same device", str(dev_err.exception))
 
-        layer = nn.Linear(8, 4, dtype=DType.F16)
-        with self.assertRaises(GraphBuildError) as unbound_err:
-            with Graph("manual", input_types=[a_ty]) as g:
-                g.output(layer(g.inputs[0]))
-        self.assertIn("not bound", str(unbound_err.exception))
+class ModuleTests(unittest.TestCase):
+    def test_every_parameter_becomes_one_argument_of_the_graph(self) -> None:
+        """Catches a weight that is dropped because its name is taken, one that is bound
+        twice because two modules share it, and children of a list that are missed."""
 
-    def test_emit_hopper_mojo_and_stage_rejection(self) -> None:
-        """Verifies Python -> mkg -> mkf -> mks -> mkt Stage B -> Hopper Mojo
-        emission, file export, and rejection of non-Stage-B graphs."""
-
-        class MLP(nn.Module):
+        class Model(Module[[Tensor, Tensor], Tensor]):
             def __init__(self) -> None:
-                super().__init__()
-                self.fc1 = nn.Linear(4096, 4096, dtype=DType.F16)
-                self.act = nn.ReLU()
-                self.fc2 = nn.Linear(4096, 4096, dtype=DType.F16)
+                self.x = Linear(8, 8)
+                # Becomes `x_weight`, as does the weight of `self.x`.
+                self.x_weight = Tensor.declare([8])
+                self.layers = ModuleList([Linear(8, 8), Linear(8, 8)])
+                self.layers[1].weight = self.x.weight
 
-            def forward(self, x):
-                return self.fc2(self.act(self.fc1(x)))
+            def forward(self, x: Tensor, bias: Tensor) -> Tensor:
+                x = self.x(x) * self.x_weight + bias
+                for layer in self.layers:
+                    x = layer(x)
+                return x
 
-        x_ty = TensorType(DType.F16, ["B", 4096], Device.gpu(0))
-        graph = obelisk.trace(MLP(), {"x": x_ty}, name="mlp")
+        model = Model()
+        self.assertEqual(
+            [name for name, _ in model.parameters],
+            ["x_weight", "x.weight", "layers.0.weight"],
+        )
+        types = [
+            TensorType(model.dtype, shape, model.device) for shape in (["B", 8], [8])
+        ]
+        graph = model.trace(*types)
+        self.assertEqual(
+            list(graph.parameters), ["x_weight", "x_weight_2", "layers_0_weight"]
+        )
+        self.assertEqual(
+            graph.compile("mkg").input_names, ("x", "bias", *graph.parameters)
+        )
+        with self.assertRaises(TypeError):
+            model.trace(types[0])
 
-        emitted = graph.emit_mojo(num_sms=132, group_m=8)
+    def test_unbound_parameters_are_rejected(self) -> None:
+        """A layer in a plain list is not a child, so its weight never reaches the graph.
+        The error must say so."""
+
+        class Model(Module[[Tensor], Tensor]):
+            def __init__(self) -> None:
+                self.layers = [Linear(8, 8)]
+
+            def forward(self, x: Tensor) -> Tensor:
+                return self.layers[0](x)
+
+        model = Model()
+        with self.assertRaisesRegex(GraphBuildError, "ModuleList"):
+            model.trace(TensorType(model.dtype, ["B", 8], model.device))
+
+    def test_operations_are_named_after_the_module_that_adds_them(self) -> None:
+        """Catches lost or stale scopes, which make the IR of a large model unreadable."""
+        mlp, x_type = relu_mlp()
+        ir = mlp.trace(x_type).to_ir()
+        for name in ("0.matmul", "1.relu", "2.matmul"):
+            self.assertIn(f'"{name}"', ir)
+
+
+class CompilerTests(unittest.TestCase):
+    def test_emits_hopper_mojo_only_from_the_last_stage(self) -> None:
+        """Catches result fields that are read in the wrong order, a missing runtime
+        module, and IR of an earlier stage reaching codegen."""
+        mlp, x_type = relu_mlp()
+        graph = mlp.trace(x_type, name="mlp")
+
+        emitted = graph.emit_mojo()
         self.assertIsInstance(emitted, EmittedMojo)
         self.assertEqual(emitted.graph_name, "mlp")
         self.assertEqual(emitted.smem_bytes, 192 * 1024)
@@ -210,17 +188,92 @@ class FrontendTests(unittest.TestCase):
         self.assertIn("def run_mlp_baseline(", emitted.source)
 
         with tempfile.TemporaryDirectory() as tmp:
-            mojo_path = emitted.write(Path(tmp) / "mlp.mojo")
-            self.assertTrue(mojo_path.is_file())
-            self.assertEqual(mojo_path.read_text(encoding="utf-8"), emitted.source)
+            path = emitted.write(Path(tmp) / "mlp.mojo")
+            self.assertEqual(path.read_text(encoding="utf-8"), emitted.source)
             # The kernel only compiles with its runtime module beside it.
             self.assertTrue((Path(tmp) / "obelisk_sm90.mojo").is_file())
 
-        # Stage-A (unspecialized) and mks graphs must be rejected by emit_mojo.
-        with self.assertRaises(CompileError):
-            graph.compile(Stage.MKT_STAGE_A).emit_mojo()
-        with self.assertRaises(CompileError):
-            graph.compile(Stage.MKS).emit_mojo()
+        for stage in (Stage.MKS, Stage.MKT_STAGE_A):
+            with self.assertRaises(CompileError):
+                graph.compile(stage).emit_mojo()
+
+    def test_derives_weights_and_honours_rewrite_switches(self) -> None:
+        """Catches parameters not reaching the compiler as such, switches wired to the
+        wrong rewrite, and launcher buffers reported in the wrong order."""
+        block = SwiGLUBlock(2048, 6144)
+        x_type = TensorType(block.dtype, ["B", 2048], block.device)
+        graph = block.trace(x_type, name="mlp")
+
+        emitted = graph.emit_mojo()
+        self.assertEqual(
+            emitted.input_names,
+            ("x", "mlp_down_proj_weight", "mlp_init.out_0", "mlp_init.out_1"),
+        )
+        self.assertEqual(
+            emitted.init_input_names,
+            ("norm_weight", "mlp_gate_proj_weight", "mlp_up_proj_weight"),
+        )
+
+        # Without AR1, `inv_rms` sits between the gain and the matmuls, so nothing is
+        # derived and the norm stays a kernel of its own. Without AR2, only the gain
+        # stays behind.
+        def compile_fused(rewrites: Rewrites) -> tuple[int, bool]:
+            fused = graph.compile("fused", rewrites=rewrites)
+            return fused.to_ir().count("mkf.kernel"), fused.init is not None
+
+        self.assertEqual(compile_fused(Rewrites()), (2, True))
+        self.assertEqual(compile_fused(Rewrites(fold_weight_scales=False)), (2, False))
+        kernels, _ = compile_fused(Rewrites(hoist_scales=False))
+        self.assertGreater(kernels, 2)
+
+    def test_dumps_every_stage(self) -> None:
+        """Catches a stage that is missing from the dump."""
+        mlp, x_type = relu_mlp()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = mlp.trace(x_type).dump_stages(Path(tmp) / "stages")
+            dumped = {path.stem for path in out.glob("*.plir")}
+            self.assertEqual(dumped, {path.stem for path in out.glob("*.dot")})
+        self.assertLessEqual(
+            {
+                "0-mkg",
+                "1-lowered",
+                "2-fused",
+                "3-scheduled",
+                "4-mkt-stage-a",
+                "5-mkt-stage-b",
+            },
+            dumped,
+        )
+
+
+class DocumentationTests(unittest.TestCase):
+    def test_examples_run(self) -> None:
+        """Catches examples in docstrings that no longer work."""
+        marker = ".. code-block:: python\n"
+        examples = 0
+        for info in pkgutil.walk_packages(obelisk.__path__, "obelisk."):
+            path = inspect.getsourcefile(importlib.import_module(info.name))
+            assert path is not None
+            for node in ast.walk(ast.parse(Path(path).read_text(encoding="utf-8"))):
+                # Every string literal, because some docstrings are assigned.
+                if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                    continue
+                for block in inspect.cleandoc(node.value).split(marker)[1:]:
+                    code = "\n".join(_indented_lines(block))
+                    with self.subTest(module=info.name, code=code):
+                        exec(compile(textwrap.dedent(code), info.name, "exec"), {})
+                    examples += 1
+        self.assertGreater(examples, 0)
+
+
+def _indented_lines(block: str) -> list[str]:
+    """Returns the lines of ``block`` up to the first one that is not indented."""
+    lines: list[str] = []
+    for line in block.splitlines():
+        if line and not line.startswith(" "):
+            break
+        lines.append(line)
+    return lines
 
 
 if __name__ == "__main__":

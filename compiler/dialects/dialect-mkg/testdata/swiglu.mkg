@@ -1,0 +1,37 @@
+mkg.graph @swiglu: builtin.function <(
+  mkg.tensor <[B,2048], bf16, gpu:0>,
+  mkg.tensor <[2048], bf16, gpu:0>,
+  mkg.tensor <[2048,6144], bf16, gpu:0>,
+  mkg.tensor <[2048,6144], bf16, gpu:0>,
+  mkg.tensor <[6144,2048], bf16, gpu:0>
+) -> (mkg.tensor <[B,2048], bf16, gpu:0>)> {
+  ^entry(
+    x: mkg.tensor <[B,2048], bf16, gpu:0>,
+    gamma: mkg.tensor <[2048], bf16, gpu:0>,
+    w_gate: mkg.tensor <[2048,6144], bf16, gpu:0>,
+    w_up: mkg.tensor <[2048,6144], bf16, gpu:0>,
+    w_down: mkg.tensor <[6144,2048], bf16, gpu:0>
+  ):
+    xf = mkg.cast (x) : (mkg.tensor <[B,2048], bf16, gpu:0>) -> (mkg.tensor <[B,2048], f32, gpu:0>);
+    sq = mkg.mul (xf, xf) : mkg.tensor <[B,2048], f32, gpu:0>;
+    ss = mkg.reduce <add> (sq) dims [1] : (mkg.tensor <[B,2048], f32, gpu:0>) -> (mkg.tensor <[B], f32, gpu:0>);
+    rk = mkg.const <0.00048828125> : mkg.tensor <[], f32, gpu:0>;
+    rkb = mkg.broadcast (rk) dims [] : (mkg.tensor <[], f32, gpu:0>) -> (mkg.tensor <[B], f32, gpu:0>);
+    ms = mkg.mul (ss, rkb) : mkg.tensor <[B], f32, gpu:0>;
+    eps = mkg.const <0.000001> : mkg.tensor <[], f32, gpu:0>;
+    epsb = mkg.broadcast (eps) dims [] : (mkg.tensor <[], f32, gpu:0>) -> (mkg.tensor <[B], f32, gpu:0>);
+    v = mkg.add (ms, epsb) : mkg.tensor <[B], f32, gpu:0>;
+    inv = mkg.rsqrt (v) : mkg.tensor <[B], f32, gpu:0>;
+    invb = mkg.broadcast (inv) dims [0] : (mkg.tensor <[B], f32, gpu:0>) -> (mkg.tensor <[B,2048], f32, gpu:0>);
+    xn = mkg.mul (xf, invb) : mkg.tensor <[B,2048], f32, gpu:0>;
+    xb = mkg.cast (xn) : (mkg.tensor <[B,2048], f32, gpu:0>) -> (mkg.tensor <[B,2048], bf16, gpu:0>);
+    gb = mkg.broadcast (gamma) dims [1] : (mkg.tensor <[2048], bf16, gpu:0>) -> (mkg.tensor <[B,2048], bf16, gpu:0>);
+    xg = mkg.mul (xb, gb) : mkg.tensor <[B,2048], bf16, gpu:0>;
+    h1 = mkg.matmul (xg, w_gate) : (mkg.tensor <[B,2048], bf16, gpu:0>, mkg.tensor <[2048,6144], bf16, gpu:0>) -> (mkg.tensor <[B,6144], bf16, gpu:0>);
+    s = mkg.silu (h1) : mkg.tensor <[B,6144], bf16, gpu:0>;
+    h2 = mkg.matmul (xg, w_up) : (mkg.tensor <[B,2048], bf16, gpu:0>, mkg.tensor <[2048,6144], bf16, gpu:0>) -> (mkg.tensor <[B,6144], bf16, gpu:0>);
+    g = mkg.mul (s, h2) : mkg.tensor <[B,6144], bf16, gpu:0>;
+    d = mkg.matmul (g, w_down) : (mkg.tensor <[B,6144], bf16, gpu:0>, mkg.tensor <[6144,2048], bf16, gpu:0>) -> (mkg.tensor <[B,2048], bf16, gpu:0>);
+    y = mkg.add (x, d) : mkg.tensor <[B,2048], bf16, gpu:0>;
+    mkg.output (y)
+}

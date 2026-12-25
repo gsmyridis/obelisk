@@ -24,6 +24,10 @@ use crate::{
     types::{CoordType, is_linear_type},
 };
 
+// =======================================================================
+// Errors
+// =======================================================================
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ControlOpErr {
     #[error("mkt.for is missing `bound` attribute")]
@@ -40,6 +44,10 @@ pub enum ControlOpErr {
     ForMissingOrMismatchedYield,
 }
 
+// =======================================================================
+// ForOp (`mkt.for`)
+// =======================================================================
+
 /// Structured sequential stream loop (`0..bound`) with loop-carried
 /// value-semantic `iter_args` (e.g. accumulator `mkt.tile`).
 ///
@@ -47,7 +55,7 @@ pub enum ControlOpErr {
 /// iterations via `iter_args` (enforced by T2).
 #[pliron_op(
     name = "mkt.for",
-    format = "`(` operands(CharSpace(`,`)) `) ` attr($bound, $BoundAttr) ` : ` typesig ` ` region($0)",
+    format = "`(` operands(CharSpace(`,`)) `) <bound = ` attr($bound, $BoundAttr) `> : ` typesig ` ` region($0)",
     attributes = (bound: BoundAttr),
     interfaces = [OneRegionInterface, SingleBlockRegionInterface],
 )]
@@ -108,12 +116,8 @@ impl Verify for ForOp {
         drop(bound);
 
         let op_ref = self.get_operation().deref(ctx);
-        let opd_tys: Vec<TypeHandle> = (0..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i).get_type(ctx))
-            .collect();
-        let res_tys: Vec<TypeHandle> = (0..op_ref.get_num_results())
-            .map(|i| op_ref.get_result(i).get_type(ctx))
-            .collect();
+        let opd_tys: Vec<TypeHandle> = op_ref.operands().map(|v| v.get_type(ctx)).collect();
+        let res_tys: Vec<TypeHandle> = op_ref.results().map(|v| v.get_type(ctx)).collect();
         drop(op_ref);
 
         if opd_tys.len() != res_tys.len() {
@@ -135,12 +139,11 @@ impl Verify for ForOp {
         }
 
         let body = self.get_body_block(ctx);
-        let arg_tys: Vec<TypeHandle> = {
-            let b = body.deref(ctx);
-            (0..b.get_num_arguments())
-                .map(|i| b.get_argument(i).get_type(ctx))
-                .collect()
-        };
+        let arg_tys: Vec<TypeHandle> = body
+            .deref(ctx)
+            .arguments()
+            .map(|a| a.get_type(ctx))
+            .collect();
         let coord_ty: TypeHandle = CoordType::get(ctx).into();
         if arg_tys.len() != 1 + opd_tys.len()
             || arg_tys[0] != coord_ty
@@ -155,12 +158,11 @@ impl Verify for ForOp {
         if !Operation::is_op::<YieldOp>(tail, ctx) {
             return verify_err!(loc, ControlOpErr::ForMissingOrMismatchedYield);
         }
-        let yield_tys: Vec<TypeHandle> = {
-            let t = tail.deref(ctx);
-            (0..t.get_num_operands())
-                .map(|i| t.get_operand(i).get_type(ctx))
-                .collect()
-        };
+        let yield_tys: Vec<TypeHandle> = tail
+            .deref(ctx)
+            .operands()
+            .map(|v| v.get_type(ctx))
+            .collect();
         if yield_tys != res_tys {
             return verify_err!(loc, ControlOpErr::ForMissingOrMismatchedYield);
         }
@@ -168,7 +170,11 @@ impl Verify for ForOp {
     }
 }
 
-/// Region terminator for `mkt.for` and `mkt.task_family`.
+// =======================================================================
+// YieldOp (`mkt.yield`)
+// =======================================================================
+
+/// Region terminator for `mkt.for` and `mkt.tasks`.
 #[pliron_op(
     name = "mkt.yield",
     format = "`(` operands(CharSpace(`,`)) `)`",

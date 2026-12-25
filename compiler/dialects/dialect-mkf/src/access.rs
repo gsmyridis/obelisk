@@ -128,6 +128,19 @@ impl AccessMap {
         }
         set
     }
+
+    /// Returns the non-pinned [`AxisId`]s in tensor-dimension order (unlike
+    /// [`axis_set`](Self::axis_set), which is unordered; e.g. `[0, d2, d0]`
+    /// becomes `[d2, d0]`).
+    pub fn axis_ids(&self) -> Vec<AxisId> {
+        self.entries
+            .iter()
+            .filter_map(|e| match e {
+                AccessEntry::Axis(ax) => Some(*ax),
+                AccessEntry::PinnedZero => None,
+            })
+            .collect()
+    }
 }
 
 fn find_duplicate_entry(entries: &[AccessEntry]) -> Option<AxisId> {
@@ -238,6 +251,22 @@ impl AxisRemap {
             }
         }
         Some(Self(table))
+    }
+
+    /// Joins two partial remaps. Returns `None` if they send one axis to two
+    /// targets or two axes to one target.
+    pub fn unify(&self, other: &Self) -> Option<Self> {
+        let mut table = self.0;
+        for (slot, target) in table.iter_mut().zip(other.0) {
+            match (*slot, target) {
+                (Some(a), Some(b)) if a != b => return None,
+                (None, Some(b)) => *slot = Some(b),
+                _ => {}
+            }
+        }
+        let mut used = AxisSet::new();
+        let injective = table.iter().flatten().all(|&target| used.insert(target));
+        injective.then_some(Self(table))
     }
 
     /// Translates a single [`AxisId`], returning `None` if unmapped.

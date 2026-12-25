@@ -1,15 +1,14 @@
 //! Bilinear tensor contraction (`mkf.contract`).
 
-use common::{DType, TypeExt};
+use common::{DType, TypeExt, impl_no_side_effects};
 use pliron::{
     builtin::op_interfaces::{NOpdsInterface, OneResultInterface},
     common_traits::Verify,
     context::Context,
-    derive::{op_interface_impl, pliron_op},
+    derive::pliron_op,
     input_err_noloc,
     op::Op,
     operation::Operation,
-    opts::dce::SideEffects,
     value::Value,
     verify_err, verify_error,
 };
@@ -19,6 +18,27 @@ use crate::attributes::AxisSetAttr;
 use crate::axis::{AxisId, AxisSet};
 use crate::interfaces::ReduceOpInterface;
 use crate::types::FieldType;
+
+// =======================================================================
+// Errors
+// =======================================================================
+
+/// Errors returned when constructing or verifying an [`ContractOp`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ContractErr {
+    #[error("mkf.contract operands must have matching dtypes: ({lhs}, {rhs})")]
+    DTypeMismatch { lhs: DType, rhs: DType },
+    #[error("mkf.contract is missing `reduce_axes` attribute")]
+    MissingReduceAxes,
+    #[error("mkf.contract must reduce at least one axis")]
+    EmptyReduceAxes,
+    #[error("reduced axis {axis} must appear in both operands of mkf.contract")]
+    UnsharedReduceAxis { axis: AxisId },
+}
+
+// =======================================================================
+// ContractOp (`mkf.contract`)
+// =======================================================================
 
 /// First-class bilinear contraction inside an `mkf.kernel`:
 /// `res[...] = sum_{reduce_axes} lhs[...] * rhs[...]`.
@@ -53,18 +73,7 @@ use crate::types::FieldType;
 #[derive(Debug)]
 pub struct ContractOp;
 
-/// Errors returned when constructing or verifying an [`ContractOp`].
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum ContractErr {
-    #[error("mkf.contract operands must have matching dtypes: ({lhs}, {rhs})")]
-    DTypeMismatch { lhs: DType, rhs: DType },
-    #[error("mkf.contract is missing `reduce_axes` attribute")]
-    MissingReduceAxes,
-    #[error("mkf.contract must reduce at least one axis")]
-    EmptyReduceAxes,
-    #[error("reduced axis {axis} must appear in both operands of mkf.contract")]
-    UnsharedReduceAxis { axis: AxisId },
-}
+impl_no_side_effects!(ContractOp);
 
 impl ContractOp {
     /// Creates `contract(lhs, rhs) reduce reduce_axes` accumulating in `accum_dtype`.
@@ -154,12 +163,9 @@ impl Verify for ContractOp {
     }
 }
 
-#[op_interface_impl]
-impl SideEffects for ContractOp {
-    fn has_side_effects(&self, _: &Context) -> bool {
-        false
-    }
-}
+// =======================================================================
+// Tests
+// =======================================================================
 
 #[cfg(test)]
 mod tests {

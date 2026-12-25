@@ -170,7 +170,7 @@ y = mkf.kernel (x, g, w) [
     // Single pass over d2: both reductions share one load of x
     xf  = mkf.cast (x) : (mkf.field <{d0, d2}, bf16>) -> (mkf.field <{d0, d2}, f32>)
     sq  = mkf.mul (xf, xf) : mkf.field <{d0, d2}, f32>
-    ss  = mkf.reduce<add> (sq) reduce {d2} : mkf.field <{d0}, f32>
+    ss  = mkf.reduce <add> (sq) reduce {d2} : mkf.field <{d0}, f32>
     xg  = mkf.mul (x, g) : mkf.field <{d0, d2}, bf16>
     acc = mkf.contract (xg, w) reduce {d2} : mkf.field <{d0, d1}, f32>
 
@@ -288,7 +288,7 @@ Bufferization therefore runs in **two stages**:
    `slice`, `concat`), and build the exact **RAW event graph**. _(For a single intermediate like
    `r`, Stage 1 alone is optimal.)_
 2. **Inside `mkt` (Event-Graph-Aware Arena Planning, planned):** compute interference on the
-   Task/event partial order, inject explicit **WAR release `!mkt.event`s** (fired by readers of the
+   Task/event partial order, inject explicit **WAR release `mkt.events`** (fired by readers of the
    old occupant, waited on by the next writer's Storer role), compute symbolic arena offsets on the
    host at launch, and verify acyclicity of **(RAW $\cup$ WAR $\cup$ per-SM Task order)**.
 

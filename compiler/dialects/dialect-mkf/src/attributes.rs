@@ -1,5 +1,6 @@
 //! MKF dialect attributes.
 
+use common::Combiner;
 use pliron::derive::pliron_attr;
 
 use crate::{access::AccessMap, axis::AxisSet};
@@ -60,6 +61,27 @@ impl AxisSetAttr {
     /// Returns the contained [`AxisSet`].
     pub const fn axes(&self) -> AxisSet {
         self.axes
+    }
+}
+
+// =======================================================================
+// CombinerAttr
+// =======================================================================
+
+/// How a reduction op combines elements, e.g. `mkf.combiner add`.
+#[pliron_attr(name = "mkf.combiner", format = "$combiner", verifier = "succ")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CombinerAttr {
+    combiner: Combiner,
+}
+
+impl CombinerAttr {
+    pub const fn new(combiner: Combiner) -> Self {
+        Self { combiner }
+    }
+
+    pub const fn combiner(self) -> Combiner {
+        self.combiner
     }
 }
 

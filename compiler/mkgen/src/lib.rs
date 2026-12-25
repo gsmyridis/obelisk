@@ -14,20 +14,23 @@
 //! its Mojo runtime. Targets use the shared modules, never the reverse, and never each other.
 
 pub mod extract;
+pub mod host;
 pub mod mojo;
 pub mod plan;
 pub mod runtime;
+mod scalar;
 pub mod target;
 
 use std::{fs, io, path::Path};
 
 use thiserror::Error;
 
+pub use host::HostInit;
 pub use plan::MegakernelPlan;
 pub use runtime::RuntimeModule;
 pub use target::hopper::{
-    HOPPER_MAX_REGS_PER_CTA, HOPPER_MAX_SMEM_BYTES, HOPPER_MAX_THREADS_PER_CTA, HopperConfig,
-    emit_hopper_mojo,
+    HOPPER_MAX_REGS_PER_CTA, HOPPER_MAX_SMEM_BYTES, HOPPER_MAX_THREADS_PER_CTA,
+    HOPPER_PAGE_POOL_BYTES, HopperConfig, emit_hopper_mojo,
 };
 
 /// Generated Mojo source plus statically computed hardware

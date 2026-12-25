@@ -2,11 +2,11 @@
 //! `mkt.load_tile`, `mkt.store_tile`, `mkt.tile_zero`, `mkt.mma`,
 //! `mkt.tile_cast`, and `mkt.tile_relu`.
 
-use common::{DType, TypeExt};
+use common::{DType, TypeExt, impl_same_type_unary_op};
 use pliron::{
     builtin::op_interfaces::{NOpdsInterface, NResultsInterface, OneResultInterface},
     common_traits::Verify,
-    context::{Context, Ptr},
+    context::Context,
     derive::pliron_op,
     op::Op,
     operation::Operation,
@@ -18,8 +18,8 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    attributes::{OobFill, OobFillAttr, TileOffsetAttr, TileOffsetEntry},
-    ops::{ATTR_KEY_OFFSET, ATTR_KEY_OOB},
+    attributes::{PadFill, PadFillAttr, TileOffsetAttr, TileOffsetEntry},
+    ops::{ATTR_KEY_OFFSET, ATTR_KEY_PAD},
     types::{CoordType, GBufferType, TileType},
 };
 
@@ -76,6 +76,10 @@ pub enum TileOpErr {
     #[error("mkt.tile_relu result type must equal input type")]
     ReluTypeMismatch,
 }
+
+// =======================================================================
+// HBM slice check (shared with the async transfers)
+// =======================================================================
 
 /// Shared verifier for structured HBM tile slice offset attributes (`load_tile`,
 /// `store_tile`, `load_async`, `store_async`).
@@ -176,7 +180,7 @@ pub(crate) fn verify_gbuf_slice(
 /// during `WarpSpecialize`.
 #[pliron_op(
     name = "mkt.load_tile",
-    format = "`(` operands(CharSpace(`,`)) `) ` attr($offset, $TileOffsetAttr) ` ` attr($oob, $OobFillAttr) ` : ` type($0)",
+    format = "`(` operands(CharSpace(`,`)) `) <offset = ` attr($offset, $TileOffsetAttr) `, pad = ` attr($pad, $PadFillAttr) `> : ` type($0)",
     results = (tile: TileType),
     interfaces = [OneResultInterface],
 )]
@@ -189,7 +193,7 @@ impl LoadTileOp {
         gbuf: Value,
         coords: Vec<Value>,
         offset: TileOffsetAttr,
-        oob: OobFill,
+        pad: PadFill,
         tile_ty: TypedHandle<TileType>,
     ) -> Result<Self> {
         let mut operands = Vec::with_capacity(1 + coords.len());
@@ -205,7 +209,7 @@ impl LoadTileOp {
         );
         let load = Self { op };
         load.set_attr_offset(ctx, offset);
-        load.set_attr_oob(ctx, OobFillAttr::new(oob));
+        load.set_attr_pad(ctx, PadFillAttr::new(pad));
         load.verify(ctx)?;
         Ok(load)
     }
@@ -225,19 +229,19 @@ impl LoadTileOp {
             .set(ATTR_KEY_OFFSET.clone(), offset);
     }
 
-    pub fn get_attr_oob(&self, ctx: &Context) -> Option<OobFillAttr> {
+    pub fn get_attr_pad(&self, ctx: &Context) -> Option<PadFillAttr> {
         self.get_operation()
             .deref(ctx)
             .attributes
-            .get::<OobFillAttr>(&ATTR_KEY_OOB)
+            .get::<PadFillAttr>(&ATTR_KEY_PAD)
             .cloned()
     }
 
-    pub fn set_attr_oob(&self, ctx: &mut Context, oob: OobFillAttr) {
+    pub fn set_attr_pad(&self, ctx: &mut Context, pad: PadFillAttr) {
         self.get_operation()
             .deref_mut(ctx)
             .attributes
-            .set(ATTR_KEY_OOB.clone(), oob);
+            .set(ATTR_KEY_PAD.clone(), pad);
     }
 
     pub fn gbuf(&self, ctx: &Context) -> Value {
@@ -245,10 +249,7 @@ impl LoadTileOp {
     }
 
     pub fn coord_operands(&self, ctx: &Context) -> Vec<Value> {
-        let op_ref = self.get_operation().deref(ctx);
-        (1..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect()
+        self.get_operation().deref(ctx).operands().skip(1).collect()
     }
 }
 
@@ -265,9 +266,7 @@ impl Verify for LoadTileOp {
             );
         }
         let gbuf = op_ref.get_operand(0);
-        let coords: Vec<Value> = (1..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect();
+        let coords: Vec<Value> = op_ref.operands().skip(1).collect();
         drop(op_ref);
 
         let (tile_shape, tile_dtype) = {
@@ -294,7 +293,7 @@ impl Verify for LoadTileOp {
 /// `store_async` + `wait` + `ch_release` in `@storer` during `WarpSpecialize`.
 #[pliron_op(
     name = "mkt.store_tile",
-    format = "`(` operands(CharSpace(`,`)) `) ` attr($offset, $TileOffsetAttr)",
+    format = "`(` operands(CharSpace(`,`)) `) <offset = ` attr($offset, $TileOffsetAttr) `>`",
     interfaces = [NResultsInterface<0>],
 )]
 #[derive(Debug)]
@@ -350,10 +349,7 @@ impl StoreTileOp {
     }
 
     pub fn coord_operands(&self, ctx: &Context) -> Vec<Value> {
-        let op_ref = self.get_operation().deref(ctx);
-        (2..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect()
+        self.get_operation().deref(ctx).operands().skip(2).collect()
     }
 }
 
@@ -371,9 +367,7 @@ impl Verify for StoreTileOp {
         }
         let tile = op_ref.get_operand(0);
         let gbuf = op_ref.get_operand(1);
-        let coords: Vec<Value> = (2..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect();
+        let coords: Vec<Value> = op_ref.operands().skip(2).collect();
         drop(op_ref);
 
         let Ok(t) = TileType::of_value(ctx, tile) else {
@@ -402,7 +396,7 @@ impl Verify for StoreTileOp {
 }
 
 // =======================================================================
-// On-Chip Tile Math Ops (`tile_zero`, `mma`, `tile_cast`, `tile_relu`)
+// TileZeroOp (`mkt.tile_zero`)
 // =======================================================================
 
 /// Zero-initialized accumulator tile (`mkt.tile_zero`).
@@ -429,6 +423,10 @@ impl TileZeroOp {
         Self { op }
     }
 }
+
+// =======================================================================
+// MmaOp (`mkt.mma`)
+// =======================================================================
 
 /// Shared 2D MMA shape/dtype validator for `mkt.mma` and `mkt.mma_async`.
 pub(crate) fn verify_mma_shapes_and_dtypes(
@@ -519,6 +517,10 @@ impl Verify for MmaOp {
     }
 }
 
+// =======================================================================
+// TileCastOp (`mkt.tile_cast`) & TileReluOp (`mkt.tile_relu`)
+// =======================================================================
+
 /// Elementwise dtype conversion on an on-chip tile (`mkt.tile_cast`).
 #[pliron_op(
     name = "mkt.tile_cast",
@@ -580,22 +582,7 @@ impl Verify for TileCastOp {
 #[derive(Debug)]
 pub struct TileReluOp;
 
-impl TileReluOp {
-    pub fn new(ctx: &mut Context, input: Value) -> Result<Self> {
-        let ty = input.get_type(ctx);
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![ty],
-            vec![input],
-            vec![],
-            0,
-        );
-        let relu = Self { op };
-        relu.verify(ctx)?;
-        Ok(relu)
-    }
-}
+impl_same_type_unary_op!(TileReluOp, TileType);
 
 impl Verify for TileReluOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
@@ -606,14 +593,4 @@ impl Verify for TileReluOp {
         }
         Ok(())
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_tile_op(ctx: &Context, op: Ptr<Operation>) -> bool {
-    Operation::is_op::<LoadTileOp>(op, ctx)
-        || Operation::is_op::<StoreTileOp>(op, ctx)
-        || Operation::is_op::<TileZeroOp>(op, ctx)
-        || Operation::is_op::<MmaOp>(op, ctx)
-        || Operation::is_op::<TileCastOp>(op, ctx)
-        || Operation::is_op::<TileReluOp>(op, ctx)
 }

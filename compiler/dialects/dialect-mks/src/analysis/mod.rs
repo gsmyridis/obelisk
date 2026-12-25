@@ -2,7 +2,7 @@
 
 pub mod events;
 pub use events::{
-    DimAccess, DimEventSpec, DimTriggerFactor, EdgeEventSpec, EventAnalysisErr, EventPlan,
+    DimAccessPattern, DimEventSpec, DimTriggerCount, EdgeEventSpec, EventAnalysisErr, EventPlan,
     EventSpan, analyze_graph_events,
 };
 

@@ -3,7 +3,7 @@
 //! Holds no hardware limits: each target checks a [`MegakernelPlan`] against its own.
 
 use common::{DType, Device, Dim};
-use dialect_mkt::{BoundExpr, DimTrigger};
+use dialect_mkt::{BoundExpr, DimTriggerCount};
 
 /// Everything a target needs to emit one verified Stage-B `mkt.graph`.
 #[derive(Debug, Clone)]
@@ -15,9 +15,9 @@ pub struct MegakernelPlan {
     pub external_bufs: Vec<BufSpec>,
     /// Internal `mkt.alloca` intermediate buffers allocated by the host launcher.
     pub alloc_bufs: Vec<BufSpec>,
-    /// Cross-SM `mkt.event_family` declarations.
+    /// Cross-SM `mkt.events` declarations.
     pub events: Vec<EventSpec>,
-    /// Ordered `mkt.task_family` entries (topological producer -> consumer order).
+    /// Ordered `mkt.tasks` entries (topological producer -> consumer order).
     pub tasks: Vec<TaskSpec>,
 }
 
@@ -36,7 +36,7 @@ pub struct EventSpec {
     pub id: usize,
     pub name: String,
     pub bounds: Vec<BoundExpr>,
-    pub triggers: Vec<DimTrigger>,
+    pub triggers: Vec<DimTriggerCount>,
 }
 
 /// Which buffer (`external` or `alloc`) a Task operand references.
@@ -94,6 +94,61 @@ pub struct TransferSpec {
     pub dtype: DType,
 }
 
+/// A `loader -> consumer` channel and the tile load that fills its pages.
+#[derive(Debug, Clone)]
+pub struct InputSpec {
+    pub channel: ChannelSpec,
+    pub load: TransferSpec,
+}
+
+/// Index of an expression within its [`ScalarProgram`].
+pub type ExprId = usize;
+
+/// One elementwise op, applied to a single element.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScalarKind {
+    /// Parameter `i` of the program.
+    Input(usize),
+    Const(f64),
+    /// Rounds to the expression's own dtype.
+    Cast(ExprId),
+    Relu(ExprId),
+    Silu(ExprId),
+    Rsqrt(ExprId),
+    Add(ExprId, ExprId),
+    Mul(ExprId, ExprId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScalarExpr {
+    pub kind: ScalarKind,
+    /// The result is rounded to this dtype, so a chain of `bf16` ops rounds after each one.
+    pub dtype: DType,
+}
+
+/// Elementwise tile math as a function of one element: `result = f(input_0, input_1, ...)`.
+///
+/// Broadcasts disappear here: a value per row is an input that does not change along the row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScalarProgram {
+    /// Topologically ordered: an expression only refers to earlier ones.
+    pub exprs: Vec<ScalarExpr>,
+    pub result: ExprId,
+}
+
+impl ScalarProgram {
+    pub fn result_dtype(&self) -> DType {
+        self.exprs[self.result].dtype
+    }
+}
+
+/// One Task family. Its consumer computes, for a tile `[BM, BN]` streamed over `k`:
+///
+/// ```text
+/// product_i[m, n] = sum_k  A_k @ B_i_k
+/// row_sum_j[m]    = sum_k,c  row_sums_j(A_k[m, c])
+/// out[m, n]       = epilogue(product_*[m, n], row_sum_*[m], side_*[m, n])
+/// ```
 #[derive(Debug, Clone)]
 pub struct TaskSpec {
     pub index: usize,
@@ -109,19 +164,22 @@ pub struct TaskSpec {
     pub in_dtype: DType,
     pub accum_dtype: DType,
     pub out_dtype: DType,
-    /// Channels: A (`loader->consumer`), B (`loader->consumer`), Out (`consumer->storer`).
-    pub ch_a: ChannelSpec,
-    pub ch_b: ChannelSpec,
+    /// Left operand `[BM, BK]` of every product, loaded once per stream step.
+    pub a: InputSpec,
+    /// Right operands `[BK, BN]`, one per product, loaded once per stream step.
+    pub b: Vec<InputSpec>,
+    /// Tiles `[BM, BN]` the epilogue reads, loaded once before the stream starts.
+    pub side: Vec<InputSpec>,
+    /// `consumer -> storer` channel.
     pub ch_out: ChannelSpec,
+    /// Maps applied to each element of A before summing it along its row.
+    pub row_sums: Vec<ScalarProgram>,
+    /// Inputs: the products, then the row sums, then the side tiles.
+    pub epilogue: ScalarProgram,
     /// Task-level event waits before the K-loop (`wait = task`).
     pub task_waits: Vec<EventSyncSpec>,
     /// Per-step event waits inside `@loader`'s K-loop (`wait = stream_step`).
     pub step_waits: Vec<EventSyncSpec>,
-    /// Tile loads in `@loader`'s K-loop.
-    pub load_a: TransferSpec,
-    pub load_b: TransferSpec,
-    /// Epilogue ops in `@consumer` (`tile_cast` + optional `tile_relu`).
-    pub apply_relu: bool,
     /// Tile store in `@storer`.
     pub store_out: TransferSpec,
     /// Cross-SM event signals in `@storer` after store wait.
@@ -133,6 +191,20 @@ pub struct TaskSpec {
     pub consumer_regs: u32,
     pub storer_warps: u32,
     pub storer_regs: u32,
-    /// Dynamic SMEM bytes needed by this Task family's 3 channels.
-    pub smem_bytes: usize,
+}
+
+impl TaskSpec {
+    /// Every `loader -> consumer` channel, in SMEM pool order.
+    pub fn inputs(&self) -> impl Iterator<Item = &InputSpec> {
+        std::iter::once(&self.a).chain(&self.b).chain(&self.side)
+    }
+
+    pub fn channels(&self) -> impl Iterator<Item = &ChannelSpec> {
+        self.inputs().map(|i| &i.channel).chain([&self.ch_out])
+    }
+
+    /// Bytes of SMEM pages this Task family needs.
+    pub fn page_bytes(&self) -> usize {
+        self.channels().map(ChannelSpec::total_bytes).sum()
+    }
 }

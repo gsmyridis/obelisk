@@ -7,9 +7,12 @@
 use common::TypeExt;
 use pliron::{
     basic_block::BasicBlock,
-    builtin::op_interfaces::{
-        IsTerminatorInterface, IsolatedFromAboveInterface, NOpdsInterface, NResultsInterface,
-        OneRegionInterface, OneResultInterface, SingleBlockRegionInterface, SymbolOpInterface,
+    builtin::{
+        attributes::IdentifierAttr,
+        op_interfaces::{
+            IsTerminatorInterface, IsolatedFromAboveInterface, NOpdsInterface, NResultsInterface,
+            OneRegionInterface, OneResultInterface, SingleBlockRegionInterface, SymbolOpInterface,
+        },
     },
     common_traits::Verify,
     context::{Context, Ptr},
@@ -27,9 +30,9 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    attributes::{OobFill, OobFillAttr, RoleConfigAttr, TileOffsetAttr},
+    attributes::{PadFill, PadFillAttr, RoleConfigAttr, TileOffsetAttr},
     ops::{
-        ATTR_KEY_OFFSET, ATTR_KEY_OOB,
+        ATTR_KEY_OFFSET, ATTR_KEY_PAD,
         graph::verify_isolated_from_above,
         tile::{verify_gbuf_slice, verify_mma_shapes_and_dtypes},
     },
@@ -62,6 +65,8 @@ pub enum RoleOpErr {
     PagePassThroughMismatch { op_name: &'static str },
     #[error("mkt.write_page tile shape/dtype must match page shape/dtype")]
     WritePageMismatch,
+    #[error("mkt.read_page tile shape/dtype must match page shape/dtype")]
+    ReadPageMismatch,
     #[error("mkt.mma_async result types must match (lhs, rhs, accum, mkt.token)")]
     MmaAsyncResultMismatch,
     #[error("mkt.wait operand 0 must have type mkt.token")]
@@ -128,7 +133,7 @@ impl Verify for ChannelOp {
 /// with an explicit warp count and register budget (Criteria 4 & 8).
 #[pliron_op(
     name = "mkt.role",
-    format = "`(` operands(CharSpace(`,`)) `) ` attr_dict ` ` region($0)",
+    format = "`@` attr($builtin_sym_name, $IdentifierAttr) ` (` operands(CharSpace(`,`)) `) ` attr($cfg, $RoleConfigAttr) ` ` region($0)",
     attributes = (cfg: RoleConfigAttr),
     interfaces = [
         OneRegionInterface,
@@ -194,11 +199,12 @@ impl Verify for RoleOp {
         cfg.verify(ctx)?;
         drop(cfg);
 
-        let op_ref = self.get_operation().deref(ctx);
-        let opd_tys: Vec<TypeHandle> = (0..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i).get_type(ctx))
+        let opd_tys: Vec<TypeHandle> = self
+            .get_operation()
+            .deref(ctx)
+            .operands()
+            .map(|v| v.get_type(ctx))
             .collect();
-        drop(op_ref);
 
         for (index, &ty) in opd_tys.iter().enumerate() {
             if crate::types::is_linear_type(ctx, ty) {
@@ -207,12 +213,11 @@ impl Verify for RoleOp {
         }
 
         let entry = self.get_entry_block(ctx);
-        let arg_tys: Vec<TypeHandle> = {
-            let b = entry.deref(ctx);
-            (0..b.get_num_arguments())
-                .map(|i| b.get_argument(i).get_type(ctx))
-                .collect()
-        };
+        let arg_tys: Vec<TypeHandle> = entry
+            .deref(ctx)
+            .arguments()
+            .map(|a| a.get_type(ctx))
+            .collect();
         if arg_tys != opd_tys {
             return verify_err!(loc, RoleOpErr::RoleBodyArgsMismatch);
         }
@@ -473,7 +478,7 @@ impl Verify for ChReleaseOp {
 }
 
 // =======================================================================
-// Async Transfers, Async MMA, Page Write, & Wait
+// Async Transfers (`mkt.load_async`, `mkt.store_async`)
 // =======================================================================
 
 /// Asynchronous HBM→SMEM page load (`mkt.load_async`).
@@ -481,7 +486,7 @@ impl Verify for ChReleaseOp {
 /// Consumes `page` and returns `(in_flight_page, token)`.
 #[pliron_op(
     name = "mkt.load_async",
-    format = "`(` operands(CharSpace(`,`)) `) ` attr($offset, $TileOffsetAttr) ` ` attr($oob, $OobFillAttr) ` : (` type($0) `, ` type($1) `)`",
+    format = "`(` operands(CharSpace(`,`)) `) <offset = ` attr($offset, $TileOffsetAttr) `, pad = ` attr($pad, $PadFillAttr) `> : (` type($0) `, ` type($1) `)`",
     results = (page: PageType, token: TokenType),
     interfaces = [NResultsInterface<2>],
 )]
@@ -495,7 +500,7 @@ impl LoadAsyncOp {
         page: Value,
         coords: Vec<Value>,
         offset: TileOffsetAttr,
-        oob: OobFill,
+        pad: PadFill,
     ) -> Result<Self> {
         let page_ty = page.get_type(ctx);
         let tok_ty: TypeHandle = TokenType::get(ctx).into();
@@ -513,7 +518,7 @@ impl LoadAsyncOp {
         );
         let load = Self { op };
         load.set_attr_offset(ctx, offset);
-        load.set_attr_oob(ctx, OobFillAttr::new(oob));
+        load.set_attr_pad(ctx, PadFillAttr::new(pad));
         load.verify(ctx)?;
         Ok(load)
     }
@@ -533,19 +538,19 @@ impl LoadAsyncOp {
             .set(ATTR_KEY_OFFSET.clone(), offset);
     }
 
-    pub fn get_attr_oob(&self, ctx: &Context) -> Option<OobFillAttr> {
+    pub fn get_attr_pad(&self, ctx: &Context) -> Option<PadFillAttr> {
         self.get_operation()
             .deref(ctx)
             .attributes
-            .get::<OobFillAttr>(&ATTR_KEY_OOB)
+            .get::<PadFillAttr>(&ATTR_KEY_PAD)
             .cloned()
     }
 
-    pub fn set_attr_oob(&self, ctx: &mut Context, oob: OobFillAttr) {
+    pub fn set_attr_pad(&self, ctx: &mut Context, pad: PadFillAttr) {
         self.get_operation()
             .deref_mut(ctx)
             .attributes
-            .set(ATTR_KEY_OOB.clone(), oob);
+            .set(ATTR_KEY_PAD.clone(), pad);
     }
 
     pub fn gbuf(&self, ctx: &Context) -> Value {
@@ -557,10 +562,7 @@ impl LoadAsyncOp {
     }
 
     pub fn coord_operands(&self, ctx: &Context) -> Vec<Value> {
-        let op_ref = self.get_operation().deref(ctx);
-        (2..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect()
+        self.get_operation().deref(ctx).operands().skip(2).collect()
     }
 }
 
@@ -578,9 +580,7 @@ impl Verify for LoadAsyncOp {
         }
         let gbuf = op_ref.get_operand(0);
         let in_page = op_ref.get_operand(1);
-        let coords: Vec<Value> = (2..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect();
+        let coords: Vec<Value> = op_ref.operands().skip(2).collect();
         drop(op_ref);
 
         let Ok(p) = PageType::of_value(ctx, in_page) else {
@@ -622,7 +622,7 @@ impl Verify for LoadAsyncOp {
 /// Consumes `page` and returns `(in_flight_page, token)`.
 #[pliron_op(
     name = "mkt.store_async",
-    format = "`(` operands(CharSpace(`,`)) `) ` attr($offset, $TileOffsetAttr) ` : (` type($0) `, ` type($1) `)`",
+    format = "`(` operands(CharSpace(`,`)) `) <offset = ` attr($offset, $TileOffsetAttr) `> : (` type($0) `, ` type($1) `)`",
     results = (page: PageType, token: TokenType),
     interfaces = [NResultsInterface<2>],
 )]
@@ -681,10 +681,7 @@ impl StoreAsyncOp {
     }
 
     pub fn coord_operands(&self, ctx: &Context) -> Vec<Value> {
-        let op_ref = self.get_operation().deref(ctx);
-        (2..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect()
+        self.get_operation().deref(ctx).operands().skip(2).collect()
     }
 }
 
@@ -702,9 +699,7 @@ impl Verify for StoreAsyncOp {
         }
         let in_page = op_ref.get_operand(0);
         let gbuf = op_ref.get_operand(1);
-        let coords: Vec<Value> = (2..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i))
-            .collect();
+        let coords: Vec<Value> = op_ref.operands().skip(2).collect();
         drop(op_ref);
 
         let Ok(p) = PageType::of_value(ctx, in_page) else {
@@ -740,6 +735,10 @@ impl Verify for StoreAsyncOp {
         )
     }
 }
+
+// =======================================================================
+// MmaAsyncOp (`mkt.mma_async`)
+// =======================================================================
 
 /// Asynchronous SMEM-operand matrix multiply-accumulate (`mkt.mma_async`).
 ///
@@ -804,6 +803,68 @@ impl Verify for MmaAsyncOp {
     }
 }
 
+// =======================================================================
+// ReadPageOp (`mkt.read_page`) & WritePageOp (`mkt.write_page`)
+// =======================================================================
+
+/// Reads a page as a tile value (`mkt.read_page`), for math other than the MMA.
+///
+/// Returns the page unchanged and the tile it holds. Other readers do not
+/// matter: a page an MMA is still reading may be read here too. The
+/// tile is a value, so it stays valid after the page is released; a target that
+/// reads the page lazily must keep it until the last use.
+///
+/// ```text
+/// pa1, xa = mkt.read_page (pa) : (mkt.page <[128, 64], bf16>, mkt.tile <[128, 64], bf16>)
+/// ```
+#[pliron_op(
+    name = "mkt.read_page",
+    format = "`(` $0 `) : (` type($0) `, ` type($1) `)`",
+    operands = (page: PageType),
+    results = (out_page: PageType, tile: TileType),
+    interfaces = [NOpdsInterface<1>, NResultsInterface<2>],
+)]
+#[derive(Debug)]
+pub struct ReadPageOp;
+
+impl ReadPageOp {
+    pub fn new(ctx: &mut Context, page: Value) -> Result<Self> {
+        let tile_ty = {
+            let p = PageType::of_value(ctx, page)?;
+            TileType::get(ctx, p.shape().to_vec(), p.dtype())
+        };
+        let page_ty = page.get_type(ctx);
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![page_ty, tile_ty.into()],
+            vec![page],
+            vec![],
+            0,
+        );
+        Ok(Self { op })
+    }
+}
+
+impl Verify for ReadPageOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let op_name = "mkt.read_page";
+        let page = self.get_operand_page(ctx);
+        if self.get_result_out_page(ctx).get_type(ctx) != page.get_type(ctx) {
+            return verify_err!(
+                self.loc(ctx),
+                RoleOpErr::PagePassThroughMismatch { op_name }
+            );
+        }
+        let p = PageType::of_value(ctx, page)?;
+        let t = TileType::of_value(ctx, self.get_result_tile(ctx))?;
+        if p.shape() != t.shape() || p.dtype() != t.dtype() {
+            return verify_err!(self.loc(ctx), RoleOpErr::ReadPageMismatch);
+        }
+        Ok(())
+    }
+}
+
 /// Stages an on-chip tile into an owned linear SMEM page (`mkt.write_page`).
 #[pliron_op(
     name = "mkt.write_page",
@@ -860,6 +921,10 @@ impl Verify for WritePageOp {
     }
 }
 
+// =======================================================================
+// WaitOp (`mkt.wait`)
+// =======================================================================
+
 /// Consumes an async [`TokenType`] and returns all carried values ready for use
 /// or release (`mkt.wait`).
 #[pliron_op(
@@ -904,12 +969,9 @@ impl Verify for WaitOp {
         if op_ref.get_operand(0).get_type(ctx) != tok_ty {
             return verify_err!(loc, RoleOpErr::WaitMissingToken);
         }
-        let carried_tys: Vec<TypeHandle> = (1..op_ref.get_num_operands())
-            .map(|i| op_ref.get_operand(i).get_type(ctx))
-            .collect();
-        let res_tys: Vec<TypeHandle> = (0..op_ref.get_num_results())
-            .map(|i| op_ref.get_result(i).get_type(ctx))
-            .collect();
+        let carried_tys: Vec<TypeHandle> =
+            op_ref.operands().skip(1).map(|v| v.get_type(ctx)).collect();
+        let res_tys: Vec<TypeHandle> = op_ref.results().map(|v| v.get_type(ctx)).collect();
         drop(op_ref);
 
         for (index, &ty) in carried_tys.iter().enumerate() {

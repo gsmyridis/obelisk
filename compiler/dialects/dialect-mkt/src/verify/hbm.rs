@@ -28,12 +28,12 @@ use pliron::{
 
 use super::{MktVerifyErr, op_id_string};
 use crate::{
-    attributes::{BoundExpr, DimTrigger, EventCoordEntry, TileOffsetAttr, TileOffsetEntry},
+    attributes::{BoundExpr, DimTriggerCount, EventCoordEntry, TileOffsetAttr, TileOffsetEntry},
     ops::{
-        EventFamilyOp, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, LoadTileOp, StoreAsyncOp,
+        EventSignalOp, EventWaitOp, EventsOp, ForOp, LoadAsyncOp, LoadTileOp, StoreAsyncOp,
         StoreTileOp, WaitOp,
     },
-    types::{EventType, GBufferType},
+    types::{EventsType, GBufferType},
 };
 use common::TypeExt;
 
@@ -300,7 +300,7 @@ impl Scope {
 /// Checks T4 over all Task families, given in program order.
 pub(super) fn verify_hbm(
     ctx: &Context,
-    events: &[EventFamilyOp],
+    events: &[EventsOp],
     allocas: &HashSet<Value>,
     tasks: &[TaskAccesses],
 ) -> Result<()> {
@@ -323,7 +323,7 @@ pub(super) fn verify_hbm(
         }
     }
     for ev in events {
-        let Some(&(producer, sig)) = signals.get(&ev.get_result_event(ctx)) else {
+        let Some(&(producer, sig)) = signals.get(&ev.get_result_events(ctx)) else {
             return verify_err!(ev.loc(ctx), MktVerifyErr::EventWithoutSignaler);
         };
         verify_event_fires(ctx, *ev, sig, &tasks[producer].grid)?;
@@ -396,16 +396,11 @@ fn verify_store_partitions_buffer(
 
 /// Every instance the Event type declares must be triggered, exactly as often as
 /// its counter expects.
-fn verify_event_fires(
-    ctx: &Context,
-    ev: EventFamilyOp,
-    sig: &Signal,
-    grid: &[BoundExpr],
-) -> Result<()> {
+fn verify_event_fires(ctx: &Context, ev: EventsOp, sig: &Signal, grid: &[BoundExpr]) -> Result<()> {
     let loc = sig.at.loc.clone();
     let mut used = vec![false; grid.len()];
     let mut bounds = Vec::with_capacity(sig.at.dims.len());
-    let mut computed: Vec<Option<DimTrigger>> = Vec::with_capacity(sig.at.dims.len());
+    let mut computed: Vec<Option<DimTriggerCount>> = Vec::with_capacity(sig.at.dims.len());
     for access in &sig.at.dims {
         match access {
             None => {
@@ -424,7 +419,7 @@ fn verify_event_fires(
             }
         }
     }
-    if EventType::of_value(ctx, sig.at.event)?.bounds() != bounds {
+    if EventsType::of_value(ctx, sig.at.event)?.bounds() != bounds {
         return verify_err!(loc, MktVerifyErr::EventBoundsMismatch);
     }
 
@@ -442,7 +437,7 @@ fn verify_event_fires(
 
     let declared = ev
         .get_attr_triggers(ctx)
-        .expect("verified EventFamilyOp has triggers")
+        .expect("verified EventsOp has triggers")
         .triggers()
         .to_vec();
     // `None` dimensions share `collapsed`; how they factor it does not matter.
@@ -451,17 +446,17 @@ fn verify_event_fires(
     for (d, c) in declared.iter().zip(&computed) {
         match (d, c) {
             (_, Some(c)) => matches &= d == c,
-            (DimTrigger::Uniform(n), None) => {
+            (DimTriggerCount::Uniform(n), None) => {
                 declared_collapsed = declared_collapsed.and_then(|p| p.checked_mul(*n));
             }
-            (DimTrigger::WithTail { .. }, None) => matches = false,
+            (DimTriggerCount::WithTail { .. }, None) => matches = false,
         }
     }
     if !matches || declared_collapsed != Some(collapsed) {
         let mut rest = collapsed;
         let computed = computed
             .into_iter()
-            .map(|t| t.unwrap_or_else(|| DimTrigger::Uniform(std::mem::replace(&mut rest, 1))))
+            .map(|t| t.unwrap_or_else(|| DimTriggerCount::Uniform(std::mem::replace(&mut rest, 1))))
             .collect();
         return verify_err!(
             ev.loc(ctx),
@@ -471,17 +466,17 @@ fn verify_event_fires(
     Ok(())
 }
 
-fn dim_trigger(bound: &BoundExpr, divisor: u64, loc: Location) -> Result<DimTrigger> {
+fn dim_trigger(bound: &BoundExpr, divisor: u64, loc: Location) -> Result<DimTriggerCount> {
     if divisor == 1 {
-        return Ok(DimTrigger::Uniform(1));
+        return Ok(DimTriggerCount::Uniform(1));
     }
     match bound {
         BoundExpr::Static(n) => {
             let n = *n as u64;
             Ok(match n % divisor {
-                0 => DimTrigger::Uniform(divisor),
-                _ if n < divisor => DimTrigger::Uniform(n),
-                tail => DimTrigger::WithTail {
+                0 => DimTriggerCount::Uniform(divisor),
+                _ if n < divisor => DimTriggerCount::Uniform(n),
+                tail => DimTriggerCount::WithTail {
                     interior: divisor,
                     tail,
                 },
@@ -495,7 +490,7 @@ fn dim_trigger(bound: &BoundExpr, divisor: u64, loc: Location) -> Result<DimTrig
 
 /// A wait past the last instance would poll a counter nobody increments.
 fn verify_wait_in_bounds(ctx: &Context, wait: &EventAccess) -> Result<()> {
-    let bounds = EventType::of_value(ctx, wait.event)?.bounds().to_vec();
+    let bounds = EventsType::of_value(ctx, wait.event)?.bounds().to_vec();
     let in_bounds = wait.dims.iter().zip(&bounds).all(|(access, bound)| {
         let Some((coord, q)) = access else {
             return true;
@@ -527,7 +522,7 @@ fn wait_covers_load(
     wait: &EventAccess,
     load: &TileAccess,
 ) -> bool {
-    let ev_ty = EventType::of_value(ctx, wait.event).expect("verified event value");
+    let ev_ty = EventsType::of_value(ctx, wait.event).expect("verified event value");
     store.dims.iter().zip(&load.dims).all(|(stored, loaded)| {
         let Some((Coord::Grid { dim, .. }, store_tile)) = stored else {
             return true;

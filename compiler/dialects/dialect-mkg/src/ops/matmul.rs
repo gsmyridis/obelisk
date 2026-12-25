@@ -2,19 +2,38 @@ use pliron::{
     builtin::op_interfaces::{NOpdsInterface, OneResultInterface},
     common_traits::Verify,
     context::Context,
-    derive::{op_interface_impl, pliron_op},
+    derive::pliron_op,
     input_err_noloc, input_error_noloc,
     op::Op,
     operation::Operation,
-    opts::dce::SideEffects,
     value::Value,
     verify_err, verify_error,
 };
 use thiserror::Error;
 
-use common::{DType, Dim, TypeExt, fmt_shape};
+use common::{DType, Dim, TypeExt, fmt_shape, impl_no_side_effects};
 
 use crate::{interfaces::SingleDeviceInterface, types::TensorType};
+
+// =======================================================================
+// Errors
+// =======================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ShapeError {
+    #[error("matmul operands must have rank >= 1")]
+    ScalarInput,
+    #[error("matmul contracted dimensions differ: lhs has {lhs}, rhs has {rhs}")]
+    InnerDimMismatch { lhs: Dim, rhs: Dim },
+    #[error(
+        "matmul batch dimensions at axis {axis} cannot broadcast: lhs has {lhs}, rhs has {rhs}"
+    )]
+    BatchDimMismatch { axis: usize, lhs: Dim, rhs: Dim },
+}
+
+// =======================================================================
+// MatmulOp (`mkg.matmul`)
+// =======================================================================
 
 /// Matrix product of two tensors, with batch broadcasting.
 ///
@@ -56,6 +75,8 @@ use crate::{interfaces::SingleDeviceInterface, types::TensorType};
 )]
 #[derive(Debug)]
 pub struct MatmulOp;
+
+impl_no_side_effects!(MatmulOp);
 
 impl MatmulOp {
     /// Creates `lhs @ rhs`, inferring the result shape from the operands.
@@ -142,6 +163,27 @@ impl MatmulOp {
     }
 }
 
+fn expand_shapes(lhs: &[Dim], rhs: &[Dim]) -> (Vec<Dim>, Vec<Dim>) {
+    let len = lhs.len().max(rhs.len()).max(2);
+    // `vector_axis_offset` is the offset from the right,
+    // where a rank-1 shape's only dimension goes.
+    //
+    // # Example
+    //
+    // expand_shape([D], 1) -> [.., 1, D]
+    // expand_shape([D], 2) -> [.., D, 1]
+    let expand_shape = |shape: &[Dim], vector_axis_offset: usize| -> Vec<Dim> {
+        let mut padded = vec![Dim::ONE; len];
+        if shape.len() == 1 {
+            padded[len - vector_axis_offset] = shape[0].clone();
+        } else {
+            padded[len - shape.len()..].clone_from_slice(shape)
+        }
+        padded
+    };
+    (expand_shape(lhs, 1), expand_shape(rhs, 2))
+}
+
 impl Verify for MatmulOp {
     fn verify(&self, ctx: &Context) -> pliron::result::Result<()> {
         let loc = self.loc(ctx);
@@ -163,45 +205,9 @@ impl Verify for MatmulOp {
     }
 }
 
-#[op_interface_impl]
-impl SideEffects for MatmulOp {
-    fn has_side_effects(&self, _: &Context) -> bool {
-        false
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum ShapeError {
-    #[error("matmul operands must have rank >= 1")]
-    ScalarInput,
-    #[error("matmul contracted dimensions differ: lhs has {lhs}, rhs has {rhs}")]
-    InnerDimMismatch { lhs: Dim, rhs: Dim },
-    #[error(
-        "matmul batch dimensions at axis {axis} cannot broadcast: lhs has {lhs}, rhs has {rhs}"
-    )]
-    BatchDimMismatch { axis: usize, lhs: Dim, rhs: Dim },
-}
-
-fn expand_shapes(lhs: &[Dim], rhs: &[Dim]) -> (Vec<Dim>, Vec<Dim>) {
-    let len = lhs.len().max(rhs.len()).max(2);
-    // `vector_axis_offset` is the offset from the right,
-    // where a rank-1 shape's only dimension goes.
-    //
-    // # Example
-    //
-    // expand_shape([D], 1) -> [.., 1, D]
-    // expand_shape([D], 2) -> [.., D, 1]
-    let expand_shape = |shape: &[Dim], vector_axis_offset: usize| -> Vec<Dim> {
-        let mut padded = vec![Dim::ONE; len];
-        if shape.len() == 1 {
-            padded[len - vector_axis_offset] = shape[0].clone();
-        } else {
-            padded[len - shape.len()..].clone_from_slice(shape)
-        }
-        padded
-    };
-    (expand_shape(lhs, 1), expand_shape(rhs, 2))
-}
+// =======================================================================
+// Tests
+// =======================================================================
 
 #[cfg(test)]
 mod tests {

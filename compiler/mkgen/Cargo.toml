@@ -5,9 +5,12 @@ edition.workspace = true
 
 [dependencies]
 common = { path = "../dialects/common" }
+dialect-mkf = { path = "../dialects/dialect-mkf" }
+dialect-mkg = { path = "../dialects/dialect-mkg" }
 dialect-mkt = { path = "../dialects/dialect-mkt" }
 pliron.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+dialect-mks = { path = "../dialects/dialect-mks" }
 rstest.workspace = true

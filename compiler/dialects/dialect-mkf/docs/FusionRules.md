@@ -6,7 +6,8 @@ states which fusions `mkf` performs and under what conditions. Terms are defined
 [`Design.md`](Design.md); downstream scheduling lives in
 [`dialect-mks/docs/Design.md`](../../dialect-mks/docs/Design.md).
 
-Status: `mkf` IR, `mkg → mkf` lowering (`LowerMkgToMkf`), and `SF1` epilogue fusion (`FuseKernels`) are implemented.
+Status: `mkg → mkf` lowering (`LowerMkgToMkf`), folding of producer-side broadcasts, and `SF1–SF3`
+(`FuseKernels`) are implemented. Each rule says what its first version leaves out.
 
 ## Where fusion runs
 
@@ -75,6 +76,12 @@ solely `mkf.yield`) using the same `inline_producer` rewrite:
 Separating `FoldViews` from `FuseKernels` keeps always-win canonicalization distinct from
 cost-driven compute fusion (`SF1–SF3`), matching MLIR Linalg / IREE practice.
 
+**Implemented:** `mkg.broadcast` as a producer view. It is folded while `mkg` is lowered, so no view
+kernel ever exists: a kernel that reads a broadcast gets the operand's own access map (`[d2]` for a
+gain, `[d0]` for a scale per row), and an `mkg.const` becomes an `mkf.const` in the body. A broadcast
+that is itself a graph output is rejected. `FoldViews` as a separate pass will be needed once
+`transpose` and `reshape` exist.
+
 ## Structural Fusion Rules (`SF1–SF3`)
 
 ### SF1. Epilogue fusion
@@ -100,8 +107,6 @@ which also guarantees dominance and cycle freedom when placing the fused kernel 
   and rematerialization/duplication for cheap elementwise producers (e.g., `mkf.cast`).
 - **Multi-result producers:** index the fused edge by `(prod_res_idx, c_opd_idx)` rather than
   assuming result `0`, preserving any other live results of `P` on the merged kernel.
-- **Producer priority ordering:** fuse elementwise producers before non-elementwise producers (and
-  add `SF2`/`SF3`) so multi-input elementwise consumers don't depend on operand order.
 
 **Result.** `C`'s ops move after `P`'s reduction. The shared value becomes a virtual tensor; the
 moved ops sit in the epilogue (their fields no longer carry `d2` and depend on the `d2` reduction).
@@ -163,6 +168,9 @@ vector.
 reduction (prologue/mainloop fusion), fuse when recomputation across `C`'s free axes is cheaper
 than an HBM round-trip (e.g. cheap casts, squaring, or scaling by a 1D vector like `gamma[d2]`).
 
+**Implemented:** single-use, single-result elementwise producers. Every elementwise op there is so far
+is cheap to recompute, so there is no cost test yet.
+
 ### SF3. Shared-stream fusion
 
 Example: `RMSNorm → MatMul` (after `mkg`'s Rule `AR1` invariant-scale hoisting in
@@ -194,6 +202,11 @@ each load `x` from HBM separately.
     `N`-tile burns L2 bandwidth with idle Tensor Cores; leaving them as two `stream_step`-pipelined
     kernels is faster (unless the consumer's new free axis is streamed so Pass 0 hoists once).
 
+**Implemented:** the 1-pass case, and only when one kernel feeds the other *and* they share an input.
+`RMSNorm → gate`, for example: the norm's `inv_rms` is used in the gate's epilogue, and both read `x`.
+Two kernels that only share an input, with no edge between them, are not merged yet. Dependent
+reductions are always declined.
+
 **Result.** One kernel performing both reductions over a shared reduced axis `d2`, loading `x`
 once (for 1-pass merges).
 
@@ -224,11 +237,8 @@ once (for 1-pass merges).
 
 ## Order of application
 
-`FoldViews` runs first to a fixed point (unconditionally folding 0-op views), followed by
-`FuseKernels`. With `SF1` alone, a forward fixed-point pass over `mkg.graph` absorbs both
-elementwise chains and epilogues in one pass. Once `SF2` (prologue) and `SF3` (shared-stream)
-exist, rules run to a fixed point in priority order: **elementwise chains & `SF1` (epilogue) →
-`SF2` (prologue) → `SF3` (shared-stream)**, so an elementwise op between two reductions attaches to
+Views are folded first, followed by `FuseKernels`, which runs the rules to a fixed point in priority
+order: **elementwise chains & `SF1` (epilogue) → `SF2` (prologue) → `SF3` (shared-stream)**, so an elementwise op between two reductions attaches to
 the producer's epilogue (0× recomputation) rather than the consumer's prologue.
 
 ## How phases are represented

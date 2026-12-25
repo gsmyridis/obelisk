@@ -844,7 +844,7 @@ mod tests {
         attributes::AccessesAttr,
         ops::{
             contract::ContractOp,
-            elementwise::{cast::CastOp, relu::ReluOp},
+            elementwise::{CastOp, ReluOp},
         },
     };
     use dialect_mkg::ops::GraphOp;

@@ -1,10 +1,10 @@
 //! PyO3 native extension module (`obelisk._obelisk`) bridging the Python
 //! frontend directly to the Rust Pliron compiler (`mkg -> mkf -> mks -> mkt`).
 
-use std::{fs, path::PathBuf};
+use std::{collections::HashMap, fs, path::PathBuf};
 
 use common::{
-    DType, Device, Dim, TypeExt,
+    Combiner, DType, Device, Dim, TypeExt,
     viz::{BindingHook, DumpDot},
 };
 use dialect_mkf::{
@@ -12,21 +12,24 @@ use dialect_mkf::{
     viz::kernel_bindings,
 };
 use dialect_mkg::{
-    ops::{GraphOp, MatmulOp, ReluOp},
+    ops::{
+        AddOp, BroadcastOp, CastOp, ConstOp, GraphOp, MatmulOp, MulOp, ReduceOp, ReluOp, RsqrtOp,
+        SiluOp,
+    },
+    passes::{InitSplit, InputSource, RewriteOptions, rewrite_graph, split_init},
     types::TensorType,
 };
 use dialect_mks::{
     ScheduleConfig, ScheduleKernels, passes::schedule_graph, verify_scheduled_graph,
 };
 use dialect_mkt::{
-    ops::MktGraphOp,
     passes::{WarpSpecConfig, WarpSpecialize, lower_mks_to_mkt, warp_specialize_graph},
     verify_mkt_graph,
 };
-use mkgen::{HopperConfig, emit_hopper_mojo};
+use mkgen::{HOPPER_PAGE_POOL_BYTES, HopperConfig, HostInit, emit_hopper_mojo};
 use pliron::{
     builtin::given_names::set_block_arg_name,
-    common_traits::Verify,
+    common_traits::{Named, Verify},
     context::{Context, Ptr},
     identifier::Identifier,
     irbuild::{
@@ -40,7 +43,7 @@ use pliron::{
     parsable::parse_from_str,
     pass::{AnalysisManager, PMConfig, Pass, Passes},
     printable::Printable,
-    r#type::{TypeHandle, Typed},
+    r#type::TypeHandle,
     value::Value,
 };
 use pyo3::{create_exception, exceptions::PyException, prelude::*};
@@ -59,11 +62,12 @@ create_exception!(_obelisk, CompileError, ObeliskError);
 // =========================================================================
 
 const STAGE_MKG: u32 = 0;
-const STAGE_MKF: u32 = 1;
-const STAGE_MKF_FUSED: u32 = 2;
-const STAGE_MKS: u32 = 3;
-const STAGE_MKT_STAGE_A: u32 = 4;
-const STAGE_MKT_STAGE_B: u32 = 5;
+const STAGE_MKG_REWRITTEN: u32 = 1;
+const STAGE_MKF: u32 = 2;
+const STAGE_MKF_FUSED: u32 = 3;
+const STAGE_MKS: u32 = 4;
+const STAGE_MKT_STAGE_A: u32 = 5;
+const STAGE_MKT_STAGE_B: u32 = 6;
 
 /// Marshaled dimension tuple across Python <-> Rust: `(is_symbolic, static_value, symbol_name)`.
 type PyDimTuple = (bool, i64, Option<String>);
@@ -82,10 +86,17 @@ type PyEmittedMojoTuple = (
     &'static str,
 );
 
+/// Marshaled result of a compilation: `(graph, init_graph, main_inputs)`. Entry `i` of
+/// `main_inputs` says where input `i` of the graph comes from: `(true, r)` for result `r` of
+/// the init graph, `(false, j)` for input `j` of the source graph.
+type PyCompiledTuple = (u32, Option<u32>, Vec<(bool, usize)>);
+/// Marshaled [`RewriteOptions`]: `(hoist_scales, fold_weight_scales, allow_f16_scale_hoist)`.
+type PyRewriteOptions = (bool, bool, bool);
+
 #[derive(Clone, Copy)]
 enum GraphSlot {
     Mkg(GraphOp),
-    Mkt(MktGraphOp),
+    Mkt(dialect_mkt::GraphOp),
 }
 
 impl GraphSlot {
@@ -104,6 +115,11 @@ impl GraphSlot {
 fn parse_dtype(keyword: &str) -> PyResult<DType> {
     DType::from_keyword(keyword)
         .ok_or_else(|| VerificationError::new_err(format!("unknown dtype `{keyword}`")))
+}
+
+fn parse_combiner(keyword: &str) -> PyResult<Combiner> {
+    Combiner::from_keyword(keyword)
+        .ok_or_else(|| VerificationError::new_err(format!("unknown combiner `{keyword}`")))
 }
 
 fn parse_device(kind: &str, id: u32) -> PyResult<Device> {
@@ -166,9 +182,98 @@ pub struct NativeContext {
     types: Vec<TypeHandle>,
     values: Vec<Value>,
     graphs: Vec<GraphSlot>,
+    /// Init graphs of the compiled graphs that have one, by graph handle.
+    inits: HashMap<u32, CompiledInit>,
+}
+
+struct CompiledInit {
+    graph: GraphOp,
+    main_inputs: Vec<InputSource>,
+}
+
+/// Page budget and role layout for the one target there is.
+fn hopper_warp_spec() -> WarpSpecConfig {
+    WarpSpecConfig {
+        smem_budget: Some(HOPPER_PAGE_POOL_BYTES as u64),
+        ..WarpSpecConfig::default()
+    }
 }
 
 impl NativeContext {
+    fn compile_err(&self, err: pliron::result::Error) -> PyErr {
+        CompileError::new_err(format_pliron_err(&self.ctx, err))
+    }
+
+    fn verify_compiled(&self, slot: GraphSlot) -> PyResult<()> {
+        verify_slot(&self.ctx, slot).map_err(CompileError::new_err)
+    }
+
+    /// Runs the algebraic rewrites and moves parameter-only ops into an init graph.
+    fn rewrite(
+        &mut self,
+        graph: GraphOp,
+        params: &[bool],
+        rewrites: PyRewriteOptions,
+    ) -> PyResult<Option<InitSplit>> {
+        let (hoist_scales, fold_weight_scales, allow_f16_scale_hoist) = rewrites;
+        let opts = RewriteOptions {
+            hoist_scales,
+            fold_weight_scales,
+            allow_f16_scale_hoist,
+        };
+        rewrite_graph(&mut self.ctx, graph, params, &opts).map_err(|e| self.compile_err(e))?;
+        let split = split_init(&mut self.ctx, graph, params).map_err(|e| self.compile_err(e))?;
+        self.verify_compiled(GraphSlot::Mkg(graph))?;
+        if let Some(split) = &split {
+            self.verify_compiled(GraphSlot::Mkg(split.init))?;
+        }
+        Ok(split)
+    }
+
+    /// Records a compiled graph with its init graph, if it has one.
+    fn push_compiled(
+        &mut self,
+        slot: GraphSlot,
+        num_inputs: usize,
+        split: Option<InitSplit>,
+    ) -> PyCompiledTuple {
+        let handle = self.push_graph(slot);
+        let Some(split) = split else {
+            return (handle, None, (0..num_inputs).map(|i| (false, i)).collect());
+        };
+        let sources = split
+            .main_inputs
+            .iter()
+            .map(|source| match *source {
+                InputSource::Init(i) => (true, i),
+                InputSource::Original(i) => (false, i),
+            })
+            .collect();
+        let init = self.push_graph(GraphSlot::Mkg(split.init));
+        self.inits.insert(
+            handle,
+            CompiledInit {
+                graph: split.init,
+                main_inputs: split.main_inputs,
+            },
+        );
+        (handle, Some(init), sources)
+    }
+
+    /// Appends the op that `build` creates to `graph_handle` and returns its result.
+    fn append<F>(&mut self, graph_handle: u32, loc_name: Option<&str>, build: F) -> PyResult<u32>
+    where
+        F: FnOnce(&mut Context) -> pliron::result::Result<Ptr<Operation>>,
+    {
+        let graph = self.get_mkg_graph(graph_handle)?;
+        let op = build(&mut self.ctx)
+            .map_err(|e| GraphBuildError::new_err(format_pliron_err(&self.ctx, e)))?;
+        set_named_location(&self.ctx, op, loc_name);
+        op.insert_at_back(graph.get_entry_block(&self.ctx), &self.ctx);
+        let res = op.deref(&self.ctx).get_result(0);
+        Ok(self.push_value(res))
+    }
+
     fn push_type(&mut self, ty: TypeHandle) -> u32 {
         self.types.push(ty);
         self.types.len() as u32
@@ -236,6 +341,7 @@ impl NativeContext {
             types: Vec::new(),
             values: Vec::new(),
             graphs: Vec::new(),
+            inits: HashMap::new(),
         }
     }
 
@@ -270,11 +376,8 @@ impl NativeContext {
     /// Reads the Rust-inferred `mkg.tensor` type of `value_handle` in a single call.
     fn read_value_type(&self, value_handle: u32) -> PyResult<PyTensorTypeTuple> {
         let val = self.get_value(value_handle)?;
-        let ty = val.get_type(&self.ctx);
-        let ty_ref = ty.deref(&self.ctx);
-        let tensor = ty_ref
-            .downcast_ref::<TensorType>()
-            .ok_or_else(|| GraphBuildError::new_err("value type is not an mkg.tensor"))?;
+        let tensor = TensorType::of_value(&self.ctx, val)
+            .map_err(|_| GraphBuildError::new_err("value type is not an mkg.tensor"))?;
 
         let dims = tensor
             .shape()
@@ -350,6 +453,21 @@ impl NativeContext {
         Ok(self.push_value(val))
     }
 
+    /// Names of the entry arguments of `graph_handle`; unnamed ones are called `input_<i>`.
+    fn graph_input_names(&self, graph_handle: u32) -> PyResult<Vec<String>> {
+        let entry = self.get_mkg_graph(graph_handle)?.get_entry_block(&self.ctx);
+        let names = entry
+            .deref(&self.ctx)
+            .arguments()
+            .enumerate()
+            .map(|(i, arg)| {
+                arg.given_name(&self.ctx)
+                    .map_or_else(|| format!("input_{i}"), |n| n.to_string())
+            })
+            .collect();
+        Ok(names)
+    }
+
     /// Appends `mkg.matmul(lhs, rhs)` to `graph_handle`.
     #[pyo3(signature = (graph_handle, lhs_handle, rhs_handle, result_dtype=None, loc_name=None))]
     fn add_matmul(
@@ -360,7 +478,6 @@ impl NativeContext {
         result_dtype: Option<&str>,
         loc_name: Option<&str>,
     ) -> PyResult<u32> {
-        let graph = self.get_mkg_graph(graph_handle)?;
         let lhs = self.get_value(lhs_handle)?;
         let rhs = self.get_value(rhs_handle)?;
         let res_dtype = match result_dtype {
@@ -370,35 +487,124 @@ impl NativeContext {
                 .dtype(),
         };
 
-        let op = MatmulOp::new(&mut self.ctx, lhs, rhs, res_dtype)
-            .map_err(|e| GraphBuildError::new_err(format_pliron_err(&self.ctx, e)))?;
-        let op_ptr = op.get_operation();
-        set_named_location(&self.ctx, op_ptr, loc_name);
-        let entry = graph.get_entry_block(&self.ctx);
-        op_ptr.insert_at_back(entry, &self.ctx);
-        let res = op.get_result_res(&self.ctx);
-        Ok(self.push_value(res))
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(MatmulOp::new(ctx, lhs, rhs, res_dtype)?.get_operation())
+        })
     }
 
-    /// Appends `mkg.relu(input)` to `graph_handle`.
-    #[pyo3(signature = (graph_handle, input_handle, loc_name=None))]
-    fn add_relu(
+    /// Appends the elementwise op `mkg.<kind>(input)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, kind, input_handle, loc_name=None))]
+    fn add_unary(
         &mut self,
         graph_handle: u32,
+        kind: &str,
         input_handle: u32,
         loc_name: Option<&str>,
     ) -> PyResult<u32> {
-        let graph = self.get_mkg_graph(graph_handle)?;
-        let input = self.get_value(input_handle)?;
+        let x = self.get_value(input_handle)?;
+        let build = match kind {
+            "relu" => |ctx: &mut Context, x| ReluOp::new(ctx, x).map(|o| o.get_operation()),
+            "silu" => |ctx: &mut Context, x| SiluOp::new(ctx, x).map(|o| o.get_operation()),
+            "rsqrt" => |ctx: &mut Context, x| RsqrtOp::new(ctx, x).map(|o| o.get_operation()),
+            _ => return Err(GraphBuildError::new_err(format!("unknown op `{kind}`"))),
+        };
+        self.append(graph_handle, loc_name, |ctx| build(ctx, x))
+    }
 
-        let op = ReluOp::new(&mut self.ctx, input)
-            .map_err(|e| GraphBuildError::new_err(format_pliron_err(&self.ctx, e)))?;
-        let op_ptr = op.get_operation();
-        set_named_location(&self.ctx, op_ptr, loc_name);
-        let entry = graph.get_entry_block(&self.ctx);
-        op_ptr.insert_at_back(entry, &self.ctx);
-        let res = op.get_result_res(&self.ctx);
-        Ok(self.push_value(res))
+    /// Appends the elementwise op `mkg.<kind>(lhs, rhs)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, kind, lhs_handle, rhs_handle, loc_name=None))]
+    fn add_binary(
+        &mut self,
+        graph_handle: u32,
+        kind: &str,
+        lhs_handle: u32,
+        rhs_handle: u32,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let (l, r) = (self.get_value(lhs_handle)?, self.get_value(rhs_handle)?);
+        let build = match kind {
+            "add" => |ctx: &mut Context, l, r| AddOp::new(ctx, l, r).map(|o| o.get_operation()),
+            "mul" => |ctx: &mut Context, l, r| MulOp::new(ctx, l, r).map(|o| o.get_operation()),
+            _ => return Err(GraphBuildError::new_err(format!("unknown op `{kind}`"))),
+        };
+        self.append(graph_handle, loc_name, |ctx| build(ctx, l, r))
+    }
+
+    /// Appends `mkg.cast(input)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, dtype, loc_name=None))]
+    fn add_cast(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
+        dtype: &str,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let x = self.get_value(input_handle)?;
+        let dtype = parse_dtype(dtype)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(CastOp::new(ctx, x, dtype)?.get_operation())
+        })
+    }
+
+    /// Appends a rank-0 `mkg.const` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, value, dtype, device_kind, device_id, loc_name=None))]
+    fn add_const(
+        &mut self,
+        graph_handle: u32,
+        value: f64,
+        dtype: &str,
+        device_kind: &str,
+        device_id: u32,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let dtype = parse_dtype(dtype)?;
+        let device = parse_device(device_kind, device_id)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            let op = ConstOp::new(ctx, value, dtype, device).get_operation();
+            verify_operation(op, ctx)?;
+            Ok(op)
+        })
+    }
+
+    /// Appends `mkg.broadcast(input) dims` to `graph_handle`. The result has the shape of the
+    /// tensor type `type_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, type_handle, dims, loc_name=None))]
+    fn add_broadcast(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
+        type_handle: u32,
+        dims: Vec<usize>,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let x = self.get_value(input_handle)?;
+        let ty = self.get_type(type_handle)?;
+        let shape = ty
+            .deref(&self.ctx)
+            .downcast_ref::<TensorType>()
+            .ok_or_else(|| GraphBuildError::new_err("broadcast target is not an mkg.tensor"))?
+            .shape()
+            .to_vec();
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(BroadcastOp::new(ctx, x, shape, dims)?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.reduce<combiner>(input) dims` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, combiner, input_handle, dims, loc_name=None))]
+    fn add_reduce(
+        &mut self,
+        graph_handle: u32,
+        combiner: &str,
+        input_handle: u32,
+        dims: Vec<usize>,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let combiner = parse_combiner(combiner)?;
+        let x = self.get_value(input_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(ReduceOp::new(ctx, combiner, x, dims)?.get_operation())
+        })
     }
 
     /// Terminates `graph_handle` with `mkg.output(outputs...)`.
@@ -432,7 +638,7 @@ impl NativeContext {
             .map_err(|e| VerificationError::new_err(format_pliron_err(&self.ctx, e)))?;
         let slot = if let Some(g) = Operation::get_op::<GraphOp>(op, &self.ctx) {
             GraphSlot::Mkg(g)
-        } else if let Some(g) = Operation::get_op::<MktGraphOp>(op, &self.ctx) {
+        } else if let Some(g) = Operation::get_op::<dialect_mkt::GraphOp>(op, &self.ctx) {
             GraphSlot::Mkt(g)
         } else {
             return Err(VerificationError::new_err(format!(
@@ -445,67 +651,93 @@ impl NativeContext {
     }
 
     /// Non-destructively clones `graph_handle` and lowers it to `target_stage`.
-    fn compile_graph(&mut self, graph_handle: u32, target_stage: u32) -> PyResult<u32> {
-        let src = self.get_mkg_graph(graph_handle)?;
-        verify_slot(&self.ctx, GraphSlot::Mkg(src)).map_err(CompileError::new_err)?;
-
-        let cloned = clone_mkg_graph(&mut self.ctx, src)?;
-        verify_slot(&self.ctx, GraphSlot::Mkg(cloned)).map_err(CompileError::new_err)?;
-        if target_stage == STAGE_MKG {
-            return Ok(self.push_graph(GraphSlot::Mkg(cloned)));
-        }
+    ///
+    /// `params[i]` says whether graph input `i` is a parameter, fixed before the graph first
+    /// runs. Whatever depends only on parameters moves into the init graph.
+    fn compile_graph(
+        &mut self,
+        graph_handle: u32,
+        target_stage: u32,
+        params: Vec<bool>,
+        rewrites: PyRewriteOptions,
+    ) -> PyResult<PyCompiledTuple> {
         if target_stage > STAGE_MKT_STAGE_B {
             return Err(CompileError::new_err(format!(
                 "unknown compilation stage `{target_stage}`"
             )));
         }
+        let src = self.get_mkg_graph(graph_handle)?;
+        self.verify_compiled(GraphSlot::Mkg(src))?;
+        let num_inputs = params.len();
 
-        // Stage 1: mkg -> mkf
-        lower_graph(&mut self.ctx, cloned, &LowerOptions::default())
-            .map_err(|e| CompileError::new_err(format_pliron_err(&self.ctx, e)))?;
-        verify_slot(&self.ctx, GraphSlot::Mkg(cloned)).map_err(CompileError::new_err)?;
+        let main = clone_mkg_graph(&mut self.ctx, src)?;
+        self.verify_compiled(GraphSlot::Mkg(main))?;
+        if target_stage == STAGE_MKG {
+            return Ok(self.push_compiled(GraphSlot::Mkg(main), num_inputs, None));
+        }
+
+        // Stage 1: algebraic rewrites and init split
+        let split = self.rewrite(main, &params, rewrites)?;
+        if target_stage == STAGE_MKG_REWRITTEN {
+            return Ok(self.push_compiled(GraphSlot::Mkg(main), num_inputs, split));
+        }
+
+        // Stage 2: mkg -> mkf. The init graph takes the same road up to fused kernels.
+        let graphs: Vec<GraphOp> = std::iter::once(main)
+            .chain(split.as_ref().map(|s| s.init))
+            .collect();
+        for &graph in &graphs {
+            lower_graph(&mut self.ctx, graph, &LowerOptions::default())
+                .map_err(|e| self.compile_err(e))?;
+            self.verify_compiled(GraphSlot::Mkg(graph))?;
+        }
         if target_stage == STAGE_MKF {
-            return Ok(self.push_graph(GraphSlot::Mkg(cloned)));
+            return Ok(self.push_compiled(GraphSlot::Mkg(main), num_inputs, split));
         }
 
-        // Stage 2: fuse mkf kernels
-        fuse_graph(&mut self.ctx, cloned)
-            .map_err(|e| CompileError::new_err(format_pliron_err(&self.ctx, e)))?;
-        verify_slot(&self.ctx, GraphSlot::Mkg(cloned)).map_err(CompileError::new_err)?;
+        // Stage 3: fuse mkf kernels
+        for &graph in &graphs {
+            fuse_graph(&mut self.ctx, graph).map_err(|e| self.compile_err(e))?;
+            self.verify_compiled(GraphSlot::Mkg(graph))?;
+        }
         if target_stage == STAGE_MKF_FUSED {
-            return Ok(self.push_graph(GraphSlot::Mkg(cloned)));
+            return Ok(self.push_compiled(GraphSlot::Mkg(main), num_inputs, split));
         }
 
-        // Stage 3: attach #mks.schedule
-        schedule_graph(&mut self.ctx, cloned, &ScheduleConfig::default())
-            .map_err(|e| CompileError::new_err(format_pliron_err(&self.ctx, e)))?;
-        verify_slot(&self.ctx, GraphSlot::Mkg(cloned)).map_err(CompileError::new_err)?;
-        verify_scheduled_graph(&self.ctx, cloned)
-            .map_err(|e| CompileError::new_err(format_pliron_err(&self.ctx, e)))?;
+        // Stage 4: attach #mks.schedule
+        schedule_graph(&mut self.ctx, main, &ScheduleConfig::default())
+            .map_err(|e| self.compile_err(e))?;
+        self.verify_compiled(GraphSlot::Mkg(main))?;
+        verify_scheduled_graph(&self.ctx, main).map_err(|e| self.compile_err(e))?;
         if target_stage == STAGE_MKS {
-            return Ok(self.push_graph(GraphSlot::Mkg(cloned)));
+            return Ok(self.push_compiled(GraphSlot::Mkg(main), num_inputs, split));
         }
 
-        // Stage 4: mks -> mkt (Stage A: inter-SM tGraph)
-        let mkt = lower_mks_to_mkt(&mut self.ctx, cloned)
-            .map_err(|e| CompileError::new_err(format_pliron_err(&self.ctx, e)))?;
-        verify_slot(&self.ctx, GraphSlot::Mkt(mkt)).map_err(CompileError::new_err)?;
+        // Stage 5: mks -> mkt (Stage A: inter-SM tGraph)
+        let mkt = lower_mks_to_mkt(&mut self.ctx, main).map_err(|e| self.compile_err(e))?;
+        self.verify_compiled(GraphSlot::Mkt(mkt))?;
         if target_stage == STAGE_MKT_STAGE_A {
-            return Ok(self.push_graph(GraphSlot::Mkt(mkt)));
+            return Ok(self.push_compiled(GraphSlot::Mkt(mkt), num_inputs, split));
         }
 
-        // Stage 5: mkt Stage B (intra-SM warp specialization)
-        warp_specialize_graph(&mut self.ctx, mkt, &WarpSpecConfig::default())
-            .map_err(|e| CompileError::new_err(format_pliron_err(&self.ctx, e)))?;
-        verify_slot(&self.ctx, GraphSlot::Mkt(mkt)).map_err(CompileError::new_err)?;
-        Ok(self.push_graph(GraphSlot::Mkt(mkt)))
+        // Stage 6: mkt Stage B (intra-SM warp specialization)
+        warp_specialize_graph(&mut self.ctx, mkt, &hopper_warp_spec())
+            .map_err(|e| self.compile_err(e))?;
+        self.verify_compiled(GraphSlot::Mkt(mkt))?;
+        Ok(self.push_compiled(GraphSlot::Mkt(mkt), num_inputs, split))
     }
 
     /// Runs the full `mkg -> mkt Stage B` pipeline on a clone of `graph_handle`,
     /// writing `<stage>.dot` and `<stage>.plir` snapshots to `out_dir`.
-    fn trace_dir(&mut self, graph_handle: u32, out_dir: &str) -> PyResult<()> {
+    fn trace_dir(
+        &mut self,
+        graph_handle: u32,
+        out_dir: &str,
+        params: Vec<bool>,
+        rewrites: PyRewriteOptions,
+    ) -> PyResult<()> {
         let src = self.get_mkg_graph(graph_handle)?;
-        verify_slot(&self.ctx, GraphSlot::Mkg(src)).map_err(CompileError::new_err)?;
+        self.verify_compiled(GraphSlot::Mkg(src))?;
 
         let dir = PathBuf::from(out_dir);
         fs::create_dir_all(&dir).map_err(|e| {
@@ -525,8 +757,18 @@ impl NativeContext {
             ..Default::default()
         });
 
+        snap("0-mkg")
+            .run(cloned.get_operation(), &mut self.ctx, &mut analyses)
+            .map_err(|e| self.compile_err(e))?;
+        let split = self.rewrite(cloned, &params, rewrites)?;
+        if let Some(split) = &split {
+            snap("0-mkg-init")
+                .run(split.init.get_operation(), &mut self.ctx, &mut analyses)
+                .map_err(|e| self.compile_err(e))?;
+        }
+
         let mut front = Passes::default();
-        front.add_pass(snap("0-mkg"));
+        front.add_pass(snap("0-mkg-rewritten"));
         front.add_pass(LowerMkgToMkf::default());
         front.add_pass(snap("1-lowered"));
         front.add_pass(FuseKernels);
@@ -535,20 +777,20 @@ impl NativeContext {
         front.add_pass(snap("3-scheduled"));
         front
             .run(cloned.get_operation(), &mut self.ctx, &mut analyses)
-            .map_err(|e| CompileError::new_err(format_pliron_err(&self.ctx, e)))?;
+            .map_err(|e| self.compile_err(e))?;
 
         let mkt = lower_mks_to_mkt(&mut self.ctx, cloned)
-            .map_err(|e| CompileError::new_err(format_pliron_err(&self.ctx, e)))?
+            .map_err(|e| self.compile_err(e))?
             .get_operation();
         snap("4-mkt-stage-a")
             .run(mkt, &mut self.ctx, &mut analyses)
-            .map_err(|e| CompileError::new_err(format_pliron_err(&self.ctx, e)))?;
+            .map_err(|e| self.compile_err(e))?;
 
         let mut back = Passes::default();
-        back.add_pass(WarpSpecialize::default());
+        back.add_pass(WarpSpecialize::new(hopper_warp_spec()));
         back.add_pass(snap("5-mkt-stage-b"));
         back.run(mkt, &mut self.ctx, &mut analyses)
-            .map_err(|e| CompileError::new_err(format_pliron_err(&self.ctx, e)))?;
+            .map_err(|e| self.compile_err(e))?;
 
         Ok(())
     }
@@ -586,7 +828,11 @@ impl NativeContext {
             emit_harness,
             harness_sym_size,
         };
-        let emitted = emit_hopper_mojo(&self.ctx, mkt, &cfg)
+        let init = self.inits.get(&graph_handle).map(|init| HostInit {
+            graph: init.graph,
+            main_inputs: &init.main_inputs,
+        });
+        let emitted = emit_hopper_mojo(&self.ctx, mkt, init, &cfg)
             .map_err(|e| CompileError::new_err(e.to_string()))?;
         Ok((
             emitted.source,

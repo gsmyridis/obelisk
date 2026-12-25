@@ -50,6 +50,39 @@ use crate::types::TensorType;
 
 use graph_op_attr_names::ATTR_KEY_MKG_GRAPH_TYPE;
 
+// =======================================================================
+// Errors
+// =======================================================================
+
+/// Errors from the `mkg.graph` and `mkg.output` verifiers and builders.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum GraphVerifyErr {
+    #[error("mkg.graph signature must be a builtin.function type")]
+    SignatureNotFunction,
+    #[error("mkg.graph input {index} is not an mkg.tensor")]
+    NonTensorInput { index: usize },
+    #[error("mkg.graph result {index} is not an mkg.tensor")]
+    NonTensorResult { index: usize },
+    #[error("mkg.graph entry block arguments do not match the signature's inputs")]
+    EntryArgsMismatch,
+    #[error("mkg.graph body must end in mkg.output")]
+    MissingOutput,
+    #[error("mkg.graph already has an mkg.output")]
+    OutputAlreadySet,
+    #[error("mkg.output operand types do not match the graph's result types")]
+    OutputTypesMismatch,
+    #[error("dimension symbol `{symbol}` is not bound by any mkg.graph input")]
+    UnboundSymbol { symbol: Identifier },
+    #[error("mkg.graph body uses `{value}`, which is defined outside the graph")]
+    UsesOuterValue { value: String },
+    #[error("mkg.output must be directly inside an mkg.graph")]
+    OutputOutsideGraph,
+}
+
+// =======================================================================
+// GraphOp (`mkg.graph`)
+// =======================================================================
+
 /// A whole tensor program: the unit that is compiled.
 ///
 /// The signature is a `builtin.function` type. The single body block takes
@@ -186,6 +219,19 @@ impl GraphOp {
         self.expect_signature(ctx).deref(ctx).res_types()
     }
 
+    /// Makes the signature's inputs match the entry block's arguments, after a
+    /// pass added or removed arguments.
+    pub(crate) fn sync_input_types(&self, ctx: &mut Context) {
+        let inputs = self
+            .get_entry_block(ctx)
+            .deref(ctx)
+            .arguments()
+            .map(|arg| arg.get_type(ctx))
+            .collect();
+        let results = self.result_types(ctx);
+        self.set_signature(ctx, inputs, results);
+    }
+
     fn expect_signature(&self, ctx: &Context) -> TypedHandle<FunctionType> {
         self.signature(ctx)
             .expect("mkg.graph must have a function-type signature")
@@ -203,30 +249,23 @@ impl GraphOp {
     }
 }
 
-/// Errors from the `mkg.graph` and `mkg.output` verifiers and builders.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum GraphVerifyErr {
-    #[error("mkg.graph signature must be a builtin.function type")]
-    SignatureNotFunction,
-    #[error("mkg.graph input {index} is not an mkg.tensor")]
-    NonTensorInput { index: usize },
-    #[error("mkg.graph result {index} is not an mkg.tensor")]
-    NonTensorResult { index: usize },
-    #[error("mkg.graph entry block arguments do not match the signature's inputs")]
-    EntryArgsMismatch,
-    #[error("mkg.graph body must end in mkg.output")]
-    MissingOutput,
-    #[error("mkg.graph already has an mkg.output")]
-    OutputAlreadySet,
-    #[error("mkg.output operand types do not match the graph's result types")]
-    OutputTypesMismatch,
-    #[error("dimension symbol `{symbol}` is not bound by any mkg.graph input")]
-    UnboundSymbol { symbol: Identifier },
-    #[error("mkg.graph body uses `{value}`, which is defined outside the graph")]
-    UsesOuterValue { value: String },
-    #[error("mkg.output must be directly inside an mkg.graph")]
-    OutputOutsideGraph,
+impl Typed for GraphOp {
+    /// The signature type.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the signature attribute is missing.
+    fn get_type(&self, ctx: &Context) -> TypeHandle {
+        let attr = self
+            .get_attr_mkg_graph_type(ctx)
+            .expect("mkg.graph must have a signature attribute");
+        TypedAttrInterface::get_type(&*attr, ctx)
+    }
 }
+
+// =======================================================================
+// GraphOp Verification
+// =======================================================================
 
 impl Verify for GraphOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
@@ -368,19 +407,9 @@ fn first_non_tensor(ctx: &Context, types: &[TypeHandle]) -> Option<usize> {
         .position(|ty| !ty.deref(ctx).is::<TensorType>())
 }
 
-impl Typed for GraphOp {
-    /// The signature type.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the signature attribute is missing.
-    fn get_type(&self, ctx: &Context) -> TypeHandle {
-        let attr = self
-            .get_attr_mkg_graph_type(ctx)
-            .expect("mkg.graph must have a signature attribute");
-        TypedAttrInterface::get_type(&*attr, ctx)
-    }
-}
+// =======================================================================
+// GraphOp Printing & Parsing
+// =======================================================================
 
 // The printed form follows `builtin.func`:
 // `mkg.graph @name: <signature> [attributes] { <body> }`. The symbol name and
@@ -451,6 +480,10 @@ impl Parsable for GraphOp {
     }
 }
 
+// =======================================================================
+// OutputOp (`mkg.output`)
+// =======================================================================
+
 /// Ends an [`GraphOp`] body and names the values the graph returns.
 ///
 /// ```text
@@ -476,6 +509,10 @@ impl Verify for OutputOp {
         Ok(())
     }
 }
+
+// =======================================================================
+// Tests
+// =======================================================================
 
 #[cfg(test)]
 mod tests {
