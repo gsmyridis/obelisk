@@ -102,6 +102,27 @@ mks.schedule <
   in `stream`, hosts the original epilogue, waits on `trigger_count = S`). Deterministic FP order,
   zero atomic adds, zero special cases in `mkt`.
 
+### Structured ops
+
+A lookup by a runtime index, decode attention with its KV-cache update, and argmax have no
+projected-permutation access maps, so no `mkf.kernel` can express them. They pass through `mkf` as
+they are and become one Task family each. `StructuredOpInterface` (in `mkg`) tells `mks` what it needs:
+
+| Method             | Says                                                                                          |
+| ------------------ | --------------------------------------------------------------------------------------------- |
+| `grid_axes`        | For each result dimension: independent `Rows`, a `Fixed` number of elements per Task, or `Whole` |
+| `operand_reads`    | For each operand dimension: the Task's own tile along a grid axis, or `Whole`                 |
+| `updated_operands` | Operands whose buffer the op also writes                                                      |
+
+- **Schedule:** the grid follows from `grid_axes`; `stream` is empty and `wait` is always `task`.
+  `ScheduleConfig::tile_row` sets the rows per Task, 1 by default, so that a batch spreads over as many
+  SMs as it can. A symbolic batch uses `tile_m`, because the next kernel waits for `tile_m` rows at
+  once, and with smaller Tasks the trigger count would depend on the symbol (§5).
+- **Events:** the accesses go through the same alignment table as those of kernels.
+- **In-place updates:** attention appends to its KV caches. Values stay immutable for everyone else,
+  because an updated operand must be a graph input with exactly one use. `mkg` checks this, and `mkt`
+  checks the buffers again (T4).
+
 ---
 
 ## 3. Concrete Scheduled IR Examples

@@ -13,6 +13,7 @@ use std::fmt;
 use common::{Dim, TypeExt, ceil_div, ir::find_producer_in_block, lcm};
 use dialect_mkf::{access::AccessEntry, axis::AxisId, ops::kernel::KernelOp};
 use dialect_mkg::{
+    interfaces::{DimRead, StructuredOpInterface},
     ops::{GraphOp, OutputOp},
     types::TensorType,
 };
@@ -23,7 +24,7 @@ use pliron::{
     impl_printable_for_display, input_error,
     irfmt::parsers::{int_parser, location, spaced},
     location::Location,
-    op::Op,
+    op::{op_cast, op_impls},
     operation::Operation,
     parsable::{IntoParseResult, Parsable, ParseResult, StateStream},
     result::Result,
@@ -32,7 +33,7 @@ use pliron::{
 };
 use thiserror::Error;
 
-use crate::attributes::{AxisPlacement, KernelScheduleExt, ScheduleAttr, WaitGranularity};
+use crate::attributes::{AxisPlacement, AxisTile, ScheduleAttr, WaitGranularity, op_schedule};
 
 // =======================================================================
 // Errors
@@ -273,11 +274,11 @@ pub fn analyze_graph_events(ctx: &Context, graph: GraphOp) -> Result<EventPlan> 
             continue;
         }
 
-        let Some(consumer) = Operation::get_op::<KernelOp>(op, ctx) else {
+        if !is_schedulable_op(ctx, op) {
             return err_unlowered_op(op);
-        };
-        let Some(cons_sched) = consumer.schedule(ctx).map(|s| s.clone()) else {
-            return verify_err!(consumer.loc(ctx), EventAnalysisErr::MissingSchedule);
+        }
+        let Some(cons_sched) = op_schedule(ctx, op) else {
+            return verify_err!(op.deref(ctx).loc(), EventAnalysisErr::MissingSchedule);
         };
 
         for cons_opd_idx in 0..op.deref(ctx).get_num_operands() {
@@ -287,19 +288,19 @@ pub fn analyze_graph_events(ctx: &Context, graph: GraphOp) -> Result<EventPlan> 
                 continue;
             };
 
-            let Some(producer) = Operation::get_op::<KernelOp>(prod_op, ctx) else {
-                return err_unlowered_op(op);
-            };
-            let Some(prod_sched) = producer.schedule(ctx).map(|s| s.clone()) else {
-                return verify_err!(producer.loc(ctx), EventAnalysisErr::MissingSchedule);
+            if !is_schedulable_op(ctx, prod_op) {
+                return err_unlowered_op(prod_op);
+            }
+            let Some(prod_sched) = op_schedule(ctx, prod_op) else {
+                return verify_err!(prod_op.deref(ctx).loc(), EventAnalysisErr::MissingSchedule);
             };
 
             let edge = analyze_producer_consumer_edge(
                 ctx,
-                producer,
+                prod_op,
                 &prod_sched,
                 prod_res_idx,
-                consumer,
+                op,
                 &cons_sched,
                 cons_opd_idx,
                 val,
@@ -309,6 +310,71 @@ pub fn analyze_graph_events(ctx: &Context, graph: GraphOp) -> Result<EventPlan> 
     }
 
     Ok(EventPlan { edges })
+}
+
+/// Whether `op` becomes a Task family: an `mkf.kernel` or a structured op.
+pub fn is_schedulable_op(ctx: &Context, op: Ptr<Operation>) -> bool {
+    Operation::is_op::<KernelOp>(op, ctx)
+        || op_impls::<dyn StructuredOpInterface>(&*Operation::get_op_dyn(op, ctx))
+}
+
+/// How the Tasks of `producer` tile each dimension of its result `result_idx`.
+pub(crate) fn op_producer_dim_accesses(
+    ctx: &Context,
+    producer: Ptr<Operation>,
+    schedule: &ScheduleAttr,
+    result_idx: usize,
+) -> Option<Vec<DimAccessPattern>> {
+    if let Some(kernel) = Operation::get_op::<KernelOp>(producer, ctx) {
+        let accesses = kernel.get_attr_out_accesses(ctx)?;
+        return accesses
+            .accesses()
+            .get(result_idx)?
+            .entries()
+            .iter()
+            .map(|&e| producer_dim_access(e, schedule))
+            .collect();
+    }
+    let op = Operation::get_op_dyn(producer, ctx);
+    op_cast::<dyn StructuredOpInterface>(&*op)?;
+    // A structured op has one grid axis per result dimension, in order.
+    Some(schedule.grid().iter().map(grid_tile).collect())
+}
+
+/// Which part of each dimension of operand `operand_idx` one Task of `consumer` reads.
+pub(crate) fn op_consumer_dim_accesses(
+    ctx: &Context,
+    consumer: Ptr<Operation>,
+    schedule: &ScheduleAttr,
+    operand_idx: usize,
+    wait: WaitGranularity,
+) -> Option<Vec<DimAccessPattern>> {
+    if let Some(kernel) = Operation::get_op::<KernelOp>(consumer, ctx) {
+        let accesses = kernel.get_attr_in_accesses(ctx)?;
+        return accesses
+            .accesses()
+            .get(operand_idx)?
+            .entries()
+            .iter()
+            .map(|&e| consumer_dim_access(e, schedule, wait))
+            .collect();
+    }
+    let op = Operation::get_op_dyn(consumer, ctx);
+    op_cast::<dyn StructuredOpInterface>(&*op)?
+        .operand_reads(ctx, operand_idx)
+        .into_iter()
+        .map(|read| match read {
+            DimRead::Whole => Some(DimAccessPattern::Untiled),
+            DimRead::Axis(axis) => schedule.grid().get(axis).map(grid_tile),
+        })
+        .collect()
+}
+
+fn grid_tile(at: &AxisTile) -> DimAccessPattern {
+    DimAccessPattern::Tiled {
+        axis: at.axis,
+        tile_size: at.tile_size,
+    }
 }
 
 // =======================================================================
@@ -325,55 +391,45 @@ pub fn analyze_graph_events(ctx: &Context, graph: GraphOp) -> Result<EventPlan> 
 #[allow(clippy::too_many_arguments)]
 fn analyze_producer_consumer_edge(
     ctx: &Context,
-    producer: KernelOp,
+    producer: Ptr<Operation>,
     producer_schedule: &ScheduleAttr,
     producer_result_idx: usize,
-    consumer: KernelOp,
+    consumer: Ptr<Operation>,
     consumer_schedule: &ScheduleAttr,
     consumer_operand_idx: usize,
     gated_tensor: Value,
 ) -> Result<EdgeEventSpec> {
-    let loc = consumer.loc(ctx);
+    let loc = consumer.deref(ctx).loc().clone();
     let shape = TensorType::of_value(ctx, gated_tensor)
         .map_err(|_| verify_error!(loc.clone(), EventAnalysisErr::MalformedKernel))?
         .shape()
         .to_vec();
 
-    let p_out_entries = producer
-        .get_attr_out_accesses(ctx)
-        .and_then(|outs| {
-            outs.accesses()
-                .get(producer_result_idx)
-                .map(|m| m.entries().to_vec())
-        })
-        .ok_or_else(|| verify_error!(producer.loc(ctx), EventAnalysisErr::MalformedKernel))?;
+    let p_accesses =
+        op_producer_dim_accesses(ctx, producer, producer_schedule, producer_result_idx)
+            .ok_or_else(|| {
+                verify_error!(producer.deref(ctx).loc(), EventAnalysisErr::MalformedKernel)
+            })?;
 
-    let c_in_entries = consumer
-        .get_attr_in_accesses(ctx)
-        .and_then(|ins| {
-            ins.accesses()
-                .get(consumer_operand_idx)
-                .map(|m| m.entries().to_vec())
-        })
-        .ok_or_else(|| verify_error!(loc.clone(), EventAnalysisErr::MalformedKernel))?;
+    let wait_granularity = consumer_schedule.wait_granularity(consumer_operand_idx);
+    let c_accesses = op_consumer_dim_accesses(
+        ctx,
+        consumer,
+        consumer_schedule,
+        consumer_operand_idx,
+        wait_granularity,
+    )
+    .ok_or_else(|| verify_error!(loc.clone(), EventAnalysisErr::MalformedKernel))?;
 
-    if p_out_entries.len() != shape.len() || c_in_entries.len() != shape.len() {
+    if p_accesses.len() != shape.len() || c_accesses.len() != shape.len() {
         return verify_err!(loc, EventAnalysisErr::MalformedKernel);
     }
 
-    let wait_granularity = consumer_schedule.wait_granularity(consumer_operand_idx);
-    let mut dims = Vec::with_capacity(shape.len());
+    let mut dim_event_specs = Vec::with_capacity(shape.len());
 
     for (dim_idx, extent) in shape.into_iter().enumerate() {
-        let producer_access = producer_dim_access(p_out_entries[dim_idx], producer_schedule)
-            .ok_or_else(|| {
-                pliron::verify_error!(producer.loc(ctx), EventAnalysisErr::MalformedKernel)
-            })?;
-        let consumer_access =
-            consumer_dim_access(c_in_entries[dim_idx], consumer_schedule, wait_granularity)
-                .ok_or_else(|| {
-                    pliron::verify_error!(loc.clone(), EventAnalysisErr::MalformedKernel)
-                })?;
+        let producer_access = p_accesses[dim_idx];
+        let consumer_access = c_accesses[dim_idx];
 
         let (span, trigger) = match align_dim(
             consumer_operand_idx,
@@ -386,7 +442,7 @@ fn analyze_producer_consumer_edge(
             Err(err) => return verify_err!(loc, err),
         };
 
-        dims.push(DimEventSpec {
+        dim_event_specs.push(DimEventSpec {
             extent,
             producer_access,
             consumer_access,
@@ -396,12 +452,12 @@ fn analyze_producer_consumer_edge(
     }
 
     Ok(EdgeEventSpec {
-        producer: producer.get_operation(),
+        producer,
         producer_result_idx,
-        consumer: consumer.get_operation(),
+        consumer,
         consumer_operand_idx,
         wait_granularity,
-        dims,
+        dims: dim_event_specs,
     })
 }
 

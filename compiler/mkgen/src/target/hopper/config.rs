@@ -32,13 +32,17 @@ pub struct HopperConfig {
     pub num_sms: u32,
     /// L2 tile swizzle group height (`GROUP_M`) for 2D grid rasterization.
     pub group_m: u32,
+    /// Vectors that each thread of a decode-attention or argmax Task loads before it uses the
+    /// first one. More hide more memory latency and take more registers.
+    pub loads_in_flight: u32,
+    /// Maximum Split-K factor for under-utilized static-grid GEMMs (`1` disables Split-K).
+    pub max_split_k: u32,
+    /// Maximum Split-KV factor for under-utilized static-grid decode attention (`1` disables Split-KV).
+    pub max_split_kv: u32,
     /// Also emit the unfused per-Task-family 2-kernel Mojo baseline for benchmarking (Criterion 8).
     pub emit_baseline: bool,
-    /// Also emit a self-contained `main()` that cross-compiles `sm_90a` PTX (and audits registers /
-    /// spills / PTX instructions on any host) and runs GPU verification + benchmark when on H100.
-    pub emit_harness: bool,
-    /// Default symbolic dimension size (e.g. `B = 1024`) used by the emitted harness.
-    pub harness_sym_size: i64,
+    /// Also emit a CPU reference and a PTX audit, for tests.
+    pub emit_checks: bool,
 }
 
 impl Default for HopperConfig {
@@ -46,9 +50,11 @@ impl Default for HopperConfig {
         Self {
             num_sms: 132,
             group_m: 8,
+            loads_in_flight: 8,
+            max_split_k: 8,
+            max_split_kv: 16,
             emit_baseline: true,
-            emit_harness: true,
-            harness_sym_size: 1024,
+            emit_checks: false,
         }
     }
 }
@@ -67,9 +73,21 @@ impl HopperConfig {
                 detail: "must be > 0",
             });
         }
-        if self.harness_sym_size <= 0 {
+        if self.loads_in_flight == 0 {
             return Err(MkgenError::InvalidConfig {
-                field: "harness_sym_size",
+                field: "loads_in_flight",
+                detail: "must be > 0",
+            });
+        }
+        if self.max_split_k == 0 {
+            return Err(MkgenError::InvalidConfig {
+                field: "max_split_k",
+                detail: "must be > 0",
+            });
+        }
+        if self.max_split_kv == 0 {
+            return Err(MkgenError::InvalidConfig {
+                field: "max_split_kv",
                 detail: "must be > 0",
             });
         }

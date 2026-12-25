@@ -4,17 +4,18 @@
 use std::{collections::HashMap, fs, path::PathBuf};
 
 use common::{
-    Combiner, DType, Device, Dim, TypeExt,
+    AttnConfig, Combiner, DType, Device, Dim, TypeExt,
     viz::{BindingHook, DumpDot},
 };
 use dialect_mkf::{
+    ops::kernel::KernelOp,
     passes::{FuseKernels, LowerMkgToMkf, LowerOptions, fuse_graph, lower_graph},
     viz::kernel_bindings,
 };
 use dialect_mkg::{
     ops::{
-        AddOp, BroadcastOp, CastOp, ConstOp, GraphOp, MatmulOp, MulOp, ReduceOp, ReluOp, RsqrtOp,
-        SiluOp,
+        AddOp, ArgmaxOp, AttentionOp, BroadcastOp, CastOp, ConstOp, GatherOp, GraphOp, MatmulOp,
+        MulOp, ReduceOp, ReluOp, RsqrtOp, SiluOp, TransposeOp,
     },
     passes::{InitSplit, InputSource, RewriteOptions, rewrite_graph, split_init},
     types::TensorType,
@@ -23,10 +24,10 @@ use dialect_mks::{
     ScheduleConfig, ScheduleKernels, passes::schedule_graph, verify_scheduled_graph,
 };
 use dialect_mkt::{
-    passes::{WarpSpecConfig, WarpSpecialize, lower_mks_to_mkt, warp_specialize_graph},
+    passes::{RoleBudget, WarpSpecConfig, WarpSpecialize, lower_mks_to_mkt, warp_specialize_graph},
     verify_mkt_graph,
 };
-use mkgen::{HOPPER_PAGE_POOL_BYTES, HopperConfig, HostInit, emit_hopper_mojo};
+use mkgen::{Access, BufferSpec, HOPPER_PAGE_POOL_BYTES, HopperConfig, HostInit, emit_hopper_mojo};
 use pliron::{
     builtin::given_names::set_block_arg_name,
     common_traits::{Named, Verify},
@@ -73,17 +74,20 @@ const STAGE_MKT_STAGE_B: u32 = 6;
 type PyDimTuple = (bool, i64, Option<String>);
 /// Marshaled tensor type tuple: `(dims, dtype_keyword, device_kind, device_id)`.
 type PyTensorTypeTuple = (Vec<PyDimTuple>, String, String, u32);
-/// Marshaled Hopper Mojo artifact tuple: `(source, graph_name, smem_bytes, threads_per_cta, regs_per_cta, num_tasks, num_events, runtime_file_name, runtime_source)`.
+/// Marshaled [`mkgen::BufferSpec`]: `(dims, dtype_keyword, access)`.
+type PyBufferTuple = (Vec<PyDimTuple>, &'static str, &'static str);
+/// Marshaled Hopper Mojo artifact tuple: `(source, graph_name, buffers, init_buffers, sym_dims, smem_bytes, threads_per_cta, regs_per_cta, num_tasks, num_events)`.
 type PyEmittedMojoTuple = (
     String,
     String,
+    Vec<PyBufferTuple>,
+    Vec<PyBufferTuple>,
+    Vec<String>,
     usize,
     u32,
     u32,
     usize,
     usize,
-    String,
-    &'static str,
 );
 
 /// Marshaled result of a compilation: `(graph, init_graph, main_inputs)`. Entry `i` of
@@ -111,6 +115,23 @@ impl GraphSlot {
 // =========================================================================
 // Internal helpers
 // =========================================================================
+
+fn dim_tuple(dim: &Dim) -> PyDimTuple {
+    match dim {
+        Dim::Static(n) => (false, *n, None),
+        Dim::Symbolic(sym) => (true, 0, Some(sym.to_string())),
+    }
+}
+
+fn buffer_tuple(buf: &BufferSpec) -> PyBufferTuple {
+    let access = match buf.access {
+        Access::Read => "read",
+        Access::Write => "write",
+        Access::ReadWrite => "read_write",
+    };
+    let dims = buf.shape.iter().map(dim_tuple).collect();
+    (dims, buf.dtype.keyword(), access)
+}
 
 fn parse_dtype(keyword: &str) -> PyResult<DType> {
     DType::from_keyword(keyword)
@@ -191,11 +212,67 @@ struct CompiledInit {
     main_inputs: Vec<InputSource>,
 }
 
-/// Page budget and role layout for the one target there is.
-fn hopper_warp_spec() -> WarpSpecConfig {
-    WarpSpecConfig {
-        smem_budget: Some(HOPPER_PAGE_POOL_BYTES as u64),
-        ..WarpSpecConfig::default()
+/// True when every fused `mkf.kernel` in `graph` has a static row extent `<= 64`
+/// (small-batch decode).
+fn is_small_m_decode(ctx: &Context, graph: GraphOp) -> bool {
+    let mut saw_kernel = false;
+    for op in graph.get_entry_block(ctx).iter(ctx) {
+        if !Operation::is_op::<KernelOp>(op, ctx) {
+            continue;
+        }
+        saw_kernel = true;
+        let res = op.deref(ctx).get_result(0);
+        let Ok(ty) = TensorType::of_value(ctx, res) else {
+            return false;
+        };
+        let shape = ty.shape();
+        let row_dim = if shape.len() >= 2 {
+            &shape[shape.len() - 2]
+        } else {
+            &shape[0]
+        };
+        if !matches!(row_dim, Dim::Static(m) if *m <= 64) {
+            return false;
+        }
+    }
+    saw_kernel
+}
+
+/// Target-informed Hopper schedule and warp-specialization policy (`TileSelection.md` §1).
+///
+/// Small-batch decode (`M <= 64`) uses `64 × 64 × 128` tiles with 1 consumer warpgroup (4 warps),
+/// 168 regs on the service warpgroup (so all 8 warps run attention/argmax without spilling),
+/// 4-stage SMEM pipelines (16 KB weight loads), and `task`-level waits (since Split-K / Split-KV
+/// already saturate the GPU without per-step K-loop fences). Larger or symbolic batches keep
+/// `128 × 128 × 64` with 2 consumer warpgroups.
+fn hopper_configs(ctx: &Context, graph: GraphOp) -> (ScheduleConfig, WarpSpecConfig) {
+    if is_small_m_decode(ctx, graph) {
+        (
+            ScheduleConfig {
+                tile_m: 64,
+                tile_n: 64,
+                tile_k: 128,
+                enable_stream_step_wait: false,
+                ..ScheduleConfig::default()
+            },
+            WarpSpecConfig {
+                input_channel_depth: 4,
+                output_channel_depth: 1,
+                loader: RoleBudget::new(1, 168),
+                consumer: RoleBudget::new(4, 232),
+                storer: RoleBudget::new(1, 168),
+                smem_budget: Some(HOPPER_PAGE_POOL_BYTES as u64),
+            },
+        )
+    } else {
+        (
+            ScheduleConfig::default(),
+            WarpSpecConfig {
+                output_channel_depth: 1,
+                smem_budget: Some(HOPPER_PAGE_POOL_BYTES as u64),
+                ..WarpSpecConfig::default()
+            },
+        )
     }
 }
 
@@ -379,14 +456,7 @@ impl NativeContext {
         let tensor = TensorType::of_value(&self.ctx, val)
             .map_err(|_| GraphBuildError::new_err("value type is not an mkg.tensor"))?;
 
-        let dims = tensor
-            .shape()
-            .iter()
-            .map(|d| match d {
-                Dim::Static(n) => (false, *n, None),
-                Dim::Symbolic(sym) => (true, 0, Some(sym.to_string())),
-            })
-            .collect();
+        let dims = tensor.shape().iter().map(dim_tuple).collect();
         let dtype_kw = tensor.dtype().keyword().to_string();
         let (dev_kind, dev_id) = match tensor.device() {
             Device::Cpu(id) => ("cpu".to_string(), id),
@@ -607,6 +677,112 @@ impl NativeContext {
         })
     }
 
+    /// Appends `mkg.transpose(input) perm` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, perm, loc_name=None))]
+    fn add_transpose(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
+        perm: Vec<usize>,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let x = self.get_value(input_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(TransposeOp::new(ctx, x, perm)?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.gather(table, indices)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, table_handle, indices_handle, loc_name=None))]
+    fn add_gather(
+        &mut self,
+        graph_handle: u32,
+        table_handle: u32,
+        indices_handle: u32,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let table = self.get_value(table_handle)?;
+        let indices = self.get_value(indices_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(GatherOp::new(ctx, table, indices)?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.attention(...)` to `graph_handle`.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        graph_handle,
+        qkv_handle,
+        k_cache_handle,
+        v_cache_handle,
+        cos_handle,
+        sin_handle,
+        pos_handle,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        scale,
+        rms_norm_eps,
+        q_norm_handle=None,
+        k_norm_handle=None,
+        loc_name=None
+    ))]
+    fn add_attention(
+        &mut self,
+        graph_handle: u32,
+        qkv_handle: u32,
+        k_cache_handle: u32,
+        v_cache_handle: u32,
+        cos_handle: u32,
+        sin_handle: u32,
+        pos_handle: u32,
+        num_heads: i64,
+        num_kv_heads: i64,
+        head_dim: i64,
+        scale: f64,
+        rms_norm_eps: f64,
+        q_norm_handle: Option<u32>,
+        k_norm_handle: Option<u32>,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let qkv = self.get_value(qkv_handle)?;
+        let k_cache = self.get_value(k_cache_handle)?;
+        let v_cache = self.get_value(v_cache_handle)?;
+        let cos = self.get_value(cos_handle)?;
+        let sin = self.get_value(sin_handle)?;
+        let pos = self.get_value(pos_handle)?;
+        let qk_norm = match (q_norm_handle, k_norm_handle) {
+            (Some(q), Some(k)) => Some((self.get_value(q)?, self.get_value(k)?)),
+            (None, None) => None,
+            _ => {
+                return Err(GraphBuildError::new_err(
+                    "attention requires both q_norm and k_norm, or neither",
+                ));
+            }
+        };
+        let config = AttnConfig::new(num_heads, num_kv_heads, head_dim, scale, rms_norm_eps);
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(
+                AttentionOp::new(ctx, qkv, k_cache, v_cache, cos, sin, pos, qk_norm, config)?
+                    .get_operation(),
+            )
+        })
+    }
+
+    /// Appends `mkg.argmax(input)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, loc_name=None))]
+    fn add_argmax(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let x = self.get_value(input_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(ArgmaxOp::new(ctx, x)?.get_operation())
+        })
+    }
+
     /// Terminates `graph_handle` with `mkg.output(outputs...)`.
     fn set_output(&mut self, graph_handle: u32, outputs: Vec<u32>) -> PyResult<()> {
         let graph = self.get_mkg_graph(graph_handle)?;
@@ -705,8 +881,8 @@ impl NativeContext {
         }
 
         // Stage 4: attach #mks.schedule
-        schedule_graph(&mut self.ctx, main, &ScheduleConfig::default())
-            .map_err(|e| self.compile_err(e))?;
+        let (sched_cfg, warp_cfg) = hopper_configs(&self.ctx, main);
+        schedule_graph(&mut self.ctx, main, &sched_cfg).map_err(|e| self.compile_err(e))?;
         self.verify_compiled(GraphSlot::Mkg(main))?;
         verify_scheduled_graph(&self.ctx, main).map_err(|e| self.compile_err(e))?;
         if target_stage == STAGE_MKS {
@@ -721,8 +897,7 @@ impl NativeContext {
         }
 
         // Stage 6: mkt Stage B (intra-SM warp specialization)
-        warp_specialize_graph(&mut self.ctx, mkt, &hopper_warp_spec())
-            .map_err(|e| self.compile_err(e))?;
+        warp_specialize_graph(&mut self.ctx, mkt, &warp_cfg).map_err(|e| self.compile_err(e))?;
         self.verify_compiled(GraphSlot::Mkt(mkt))?;
         Ok(self.push_compiled(GraphSlot::Mkt(mkt), num_inputs, split))
     }
@@ -773,9 +948,15 @@ impl NativeContext {
         front.add_pass(snap("1-lowered"));
         front.add_pass(FuseKernels);
         front.add_pass(snap("2-fused"));
-        front.add_pass(ScheduleKernels::default());
-        front.add_pass(snap("3-scheduled"));
         front
+            .run(cloned.get_operation(), &mut self.ctx, &mut analyses)
+            .map_err(|e| self.compile_err(e))?;
+
+        let (sched_cfg, warp_cfg) = hopper_configs(&self.ctx, cloned);
+        let mut sched = Passes::default();
+        sched.add_pass(ScheduleKernels::new(sched_cfg));
+        sched.add_pass(snap("3-scheduled"));
+        sched
             .run(cloned.get_operation(), &mut self.ctx, &mut analyses)
             .map_err(|e| self.compile_err(e))?;
 
@@ -787,7 +968,7 @@ impl NativeContext {
             .map_err(|e| self.compile_err(e))?;
 
         let mut back = Passes::default();
-        back.add_pass(WarpSpecialize::new(hopper_warp_spec()));
+        back.add_pass(WarpSpecialize::new(warp_cfg));
         back.add_pass(snap("5-mkt-stage-b"));
         back.run(mkt, &mut self.ctx, &mut analyses)
             .map_err(|e| self.compile_err(e))?;
@@ -801,8 +982,7 @@ impl NativeContext {
         num_sms=132,
         group_m=8,
         emit_baseline=true,
-        emit_harness=true,
-        harness_sym_size=1024
+        emit_checks=false
     ))]
     fn emit_hopper_mojo(
         &self,
@@ -810,8 +990,7 @@ impl NativeContext {
         num_sms: u32,
         group_m: u32,
         emit_baseline: bool,
-        emit_harness: bool,
-        harness_sym_size: i64,
+        emit_checks: bool,
     ) -> PyResult<PyEmittedMojoTuple> {
         let mkt = match self.get_graph(graph_handle)? {
             GraphSlot::Mkt(g) => g,
@@ -825,8 +1004,8 @@ impl NativeContext {
             num_sms,
             group_m,
             emit_baseline,
-            emit_harness,
-            harness_sym_size,
+            emit_checks,
+            ..HopperConfig::default()
         };
         let init = self.inits.get(&graph_handle).map(|init| HostInit {
             graph: init.graph,
@@ -837,13 +1016,14 @@ impl NativeContext {
         Ok((
             emitted.source,
             emitted.graph_name,
+            emitted.buffers.iter().map(buffer_tuple).collect(),
+            emitted.init_buffers.iter().map(buffer_tuple).collect(),
+            emitted.sym_dims,
             emitted.smem_bytes,
             emitted.threads_per_cta,
             emitted.register_budget_per_cta,
             emitted.num_task_families,
             emitted.num_event_families,
-            emitted.runtime.file_name(),
-            emitted.runtime.source,
         ))
     }
 }

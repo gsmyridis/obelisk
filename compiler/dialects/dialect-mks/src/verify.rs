@@ -7,17 +7,21 @@
 //! compile-time constant cross-SM Event trigger counts) in `O(ops + rank)` time
 //! without an SMT solver (Design Criterion 5).
 
-use common::{Dim, ir::find_producer_in_block};
+use common::{Dim, TypeExt, ir::find_producer_in_block};
 use dialect_mkf::{
     access::AccessEntry,
     axis::{AxisId, AxisSet},
     interfaces::ReduceOpInterface,
     ops::kernel::{KernelOp, YieldOp},
 };
-use dialect_mkg::ops::{GraphOp, OutputOp};
+use dialect_mkg::{
+    interfaces::{GridAxis, StructuredOpInterface},
+    ops::{GraphOp, OutputOp},
+    types::TensorType,
+};
 use pliron::{
     common_traits::Verify,
-    context::Context,
+    context::{Context, Ptr},
     op::{Op, op_cast},
     operation::Operation,
     result::Result,
@@ -27,10 +31,13 @@ use thiserror::Error;
 
 use crate::{
     analysis::{
-        events::{EventPlan, analyze_graph_events},
+        events::{
+            DimAccessPattern, EventPlan, analyze_graph_events, is_schedulable_op,
+            op_producer_dim_accesses,
+        },
         phases::{PhaseBody, derive_phases},
     },
-    attributes::{AxisPlacement, KernelScheduleExt, ReusePolicy, WaitGranularity},
+    attributes::{AxisPlacement, KernelScheduleExt, ReusePolicy, WaitGranularity, op_schedule},
 };
 
 // =======================================================================
@@ -316,20 +323,23 @@ fn collect_retained_stream_axes(
 pub fn verify_scheduled_graph(ctx: &Context, graph: GraphOp) -> Result<EventPlan> {
     let entry = graph.get_entry_block(ctx);
 
-    // 1. Verify every op in `graph` is a scheduled `mkf.kernel` (or `mkg.output`)
-    //    passing all per-kernel schedule requirements.
+    // 1. Every op in `graph` is a scheduled `mkf.kernel`, a scheduled structured op or
+    //    `mkg.output`.
     for op in entry.iter(ctx) {
         if Operation::is_op::<OutputOp>(op, ctx) {
             continue;
         }
-        let Some(kernel) = Operation::get_op::<KernelOp>(op, ctx) else {
+        if let Some(kernel) = Operation::get_op::<KernelOp>(op, ctx) {
+            verify_kernel_schedule(ctx, kernel)?;
+        } else if is_schedulable_op(ctx, op) {
+            verify_structured_op_schedule(ctx, op)?;
+        } else {
             let op_name = Operation::get_opid(op, ctx).to_string();
             return verify_err!(
                 op.deref(ctx).loc(),
                 ScheduleVerifyErr::UnloweredOpInGraph { op_name }
             );
-        };
-        verify_kernel_schedule(ctx, kernel)?;
+        }
     }
 
     // 2. Cross-kernel `wait = { in p: stream_step }` legality: `in p` must be
@@ -351,16 +361,9 @@ pub fn verify_scheduled_graph(ctx: &Context, graph: GraphOp) -> Result<EventPlan
                     ScheduleVerifyErr::StreamStepWaitOnUngatedOperand { operand_index }
                 );
             };
-            let producer = Operation::get_op::<KernelOp>(prod_op, ctx)
-                .expect("non-kernel ops already rejected above");
-            let prod_sched = producer.schedule(ctx).expect("verified above").clone();
-
-            let p_entries = producer
-                .get_attr_out_accesses(ctx)
-                .expect("verified kernel")
-                .accesses()[prod_res_idx]
-                .entries()
-                .to_vec();
+            let prod_sched = op_schedule(ctx, prod_op).expect("verified above");
+            let p_accesses = op_producer_dim_accesses(ctx, prod_op, &prod_sched, prod_res_idx)
+                .expect("verified producer");
             let c_entries = consumer
                 .get_attr_in_accesses(ctx)
                 .expect("verified kernel")
@@ -368,11 +371,11 @@ pub fn verify_scheduled_graph(ctx: &Context, graph: GraphOp) -> Result<EventPlan
                 .entries()
                 .to_vec();
 
-            let has_matching_axis = p_entries.iter().zip(&c_entries).any(|(&p, &c)| {
-                let (AccessEntry::Axis(pa), AccessEntry::Axis(ca)) = (p, c) else {
+            let has_matching_axis = p_accesses.iter().zip(&c_entries).any(|(p, &c)| {
+                let AccessEntry::Axis(ca) = c else {
                     return false;
                 };
-                matches!(prod_sched.placement(pa), Some(AxisPlacement::Grid { .. }))
+                matches!(p, DimAccessPattern::Tiled { .. })
                     && matches!(cons_sched.placement(ca), Some(AxisPlacement::Stream { .. }))
             });
 
@@ -387,6 +390,37 @@ pub fn verify_scheduled_graph(ctx: &Context, graph: GraphOp) -> Result<EventPlan
 
     // 3. Static footprint alignment & compile-time constant Event trigger counts.
     analyze_graph_events(ctx, graph)
+}
+
+/// The grid must have one axis per result dimension, tiled the way the op allows.
+fn verify_structured_op_schedule(ctx: &Context, op: Ptr<Operation>) -> Result<()> {
+    let loc = op.deref(ctx).loc().clone();
+    let Some(schedule) = op_schedule(ctx, op) else {
+        return verify_err!(loc, ScheduleVerifyErr::MissingSchedule);
+    };
+    schedule.verify(ctx)?;
+    let op_dyn = Operation::get_op_dyn(op, ctx);
+    let axes = op_cast::<dyn StructuredOpInterface>(&*op_dyn)
+        .expect("caller checked the interface")
+        .grid_axes(ctx);
+    let result = op.deref(ctx).get_result(0);
+    let shape = TensorType::of_value(ctx, result)?.shape().to_vec();
+    let legal = schedule.stream().is_empty()
+        && schedule.grid().len() == axes.len()
+        && axes.len() == shape.len()
+        && axes
+            .iter()
+            .zip(&shape)
+            .zip(schedule.grid())
+            .all(|((axis, extent), at)| match (axis, extent) {
+                (GridAxis::Rows, _) => true,
+                (GridAxis::Fixed(n), _) | (GridAxis::Whole, Dim::Static(n)) => at.tile_size == *n,
+                (GridAxis::Whole, Dim::Symbolic(_)) => false,
+            });
+    if !legal {
+        return verify_err!(loc, ScheduleVerifyErr::MalformedKernel);
+    }
+    Ok(())
 }
 
 // =======================================================================

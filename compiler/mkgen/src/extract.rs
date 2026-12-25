@@ -9,13 +9,13 @@ use std::collections::{BTreeSet, HashMap};
 
 use common::{Combiner, DType, Dim, TypeExt};
 use dialect_mkt::{
-    AllocaOp, BoundExpr, ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp,
-    ChannelTxType, EventCoordAttr, EventCoordEntry, EventSignalOp, EventWaitOp, EventsOp,
-    EventsType, ForOp, GBufferType, GraphOp, LoadAsyncOp, MmaAsyncOp, PadFill, ReadPageOp,
-    RoleEndOp, RoleKind, RoleOp, StoreAsyncOp, TasksOp, TileAddOp, TileBroadcastOp, TileCastOp,
-    TileConstOp, TileMulOp, TileOffsetAttr, TileOffsetEntry, TileReduceOp, TileReluOp, TileRsqrtOp,
-    TileSiluOp, TileType, TileZeroOp, WaitOp, WritePageOp, YieldOp, is_task_warp_specialized,
-    is_tile_math, verify_mkt_graph,
+    AllocaOp, ArgmaxRowsOp, BoundExpr, ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp,
+    ChannelOp, ChannelTxType, DecodeAttnOp, EventCoordAttr, EventCoordEntry, EventSignalOp,
+    EventWaitOp, EventsOp, EventsType, ForOp, GBufferType, GatherRowsOp, GraphOp, LoadAsyncOp,
+    MmaAsyncOp, PadFill, ReadPageOp, RoleEndOp, RoleKind, RoleOp, StoreAsyncOp, TasksOp, TileAddOp,
+    TileBroadcastOp, TileCastOp, TileConstOp, TileMulOp, TileOffsetAttr, TileOffsetEntry,
+    TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileType, TileZeroOp, WaitOp, WritePageOp,
+    YieldOp, is_task_structured, is_task_warp_specialized, is_tile_math, verify_mkt_graph,
 };
 use pliron::{
     builtin::op_interfaces::SymbolOpInterface,
@@ -29,8 +29,9 @@ use pliron::{
 use crate::{
     MkgenError,
     plan::{
-        BufRef, BufSpec, ChannelSpec, CoordSource, EventSpec, EventSyncSpec, InputSpec,
-        MegakernelPlan, ScalarKind, ScalarProgram, TaskSpec, TransferSpec,
+        ArgmaxTaskSpec, AttentionTaskSpec, BufRef, BufSpec, ChannelSpec, CoordSource, EventSpec,
+        EventSyncSpec, GatherTaskSpec, GemmTaskSpec, InputSpec, MegakernelPlan, ScalarKind,
+        ScalarProgram, TaskKind, TaskSpec, TransferSpec,
     },
     scalar::ScalarBuilder,
 };
@@ -65,9 +66,12 @@ pub fn extract_plan(ctx: &Context, graph: GraphOp) -> Result<MegakernelPlan, Mkg
         let shape = gbuf.shape().to_vec();
         let (dtype, device) = (gbuf.dtype(), gbuf.device());
         drop(gbuf);
-        if shape.len() != 2 {
+        if shape.is_empty() || shape.len() > 3 {
             return Err(MkgenError::Unsupported {
-                detail: format!("only 2D mkt.gbuffer is supported, got rank {}", shape.len()),
+                detail: format!(
+                    "only 1D-3D mkt.gbuffer is supported, got rank {}",
+                    shape.len()
+                ),
             });
         }
         collect_dim_syms(&shape, &mut sym_set);
@@ -94,9 +98,9 @@ pub fn extract_plan(ctx: &Context, graph: GraphOp) -> Result<MegakernelPlan, Mkg
             let shape = gbuf.shape().to_vec();
             let (dtype, device) = (gbuf.dtype(), gbuf.device());
             drop(gbuf);
-            if shape.len() != 2 {
+            if shape.is_empty() || shape.len() > 3 {
                 return Err(MkgenError::Unsupported {
-                    detail: format!("only 2D alloca is supported, got rank {}", shape.len()),
+                    detail: format!("only 1D-3D alloca is supported, got rank {}", shape.len()),
                 });
             }
             collect_dim_syms(&shape, &mut sym_set);
@@ -206,6 +210,9 @@ fn extract_task(
     sym_set: &mut BTreeSet<String>,
 ) -> Result<TaskSpec, MkgenError> {
     let task_name = task.get_symbol_name(ctx).to_string();
+    if is_task_structured(ctx, task) {
+        return extract_structured_task(ctx, index, task, buf_map, event_map, sym_set);
+    }
     if !is_task_warp_specialized(ctx, task) {
         return Err(MkgenError::NotWarpSpecialized { task: task_name });
     }
@@ -383,30 +390,176 @@ fn extract_task(
     Ok(TaskSpec {
         index,
         name: task_name,
-        grid,
-        k_bound: cons.stream.bound,
-        bm,
-        bn,
-        bk,
-        in_dtype,
-        accum_dtype: cons.stream.accum_dtype,
-        out_dtype: ch_out.dtype,
-        a,
-        b,
-        side,
-        ch_out,
-        row_sums: cons.stream.row_sums,
-        epilogue: cons.epilogue,
         task_waits: load.task_waits,
-        step_waits: load.step_waits,
-        store_out: store.store_out,
         signals: store.signals,
-        loader_warps: loader_cfg.warps(),
-        loader_regs: loader_cfg.regs(),
-        consumer_warps: consumer_cfg.warps(),
-        consumer_regs: consumer_cfg.regs(),
-        storer_warps: storer_cfg.warps(),
-        storer_regs: storer_cfg.regs(),
+        kind: TaskKind::Gemm(Box::new(GemmTaskSpec {
+            grid,
+            k_bound: cons.stream.bound,
+            bm,
+            bn,
+            bk,
+            in_dtype,
+            accum_dtype: cons.stream.accum_dtype,
+            out_dtype: ch_out.dtype,
+            a,
+            b,
+            side,
+            ch_out,
+            row_sums: cons.stream.row_sums,
+            epilogue: cons.epilogue,
+            step_waits: load.step_waits,
+            store_out: store.store_out,
+            loader_warps: loader_cfg.warps(),
+            loader_regs: loader_cfg.regs(),
+            consumer_warps: consumer_cfg.warps(),
+            consumer_regs: consumer_cfg.regs(),
+            storer_warps: storer_cfg.warps(),
+            storer_regs: storer_cfg.regs(),
+        })),
+    })
+}
+
+fn extract_structured_task(
+    ctx: &Context,
+    index: usize,
+    task: TasksOp,
+    buf_map: &HashMap<Value, BufRef>,
+    event_map: &HashMap<Value, usize>,
+    sym_set: &mut BTreeSet<String>,
+) -> Result<TaskSpec, MkgenError> {
+    let task_name = task.get_symbol_name(ctx).to_string();
+    let grid_bounds = task
+        .get_attr_grid(ctx)
+        .ok_or_else(|| MkgenError::Unsupported {
+            detail: format!("task `@{task_name}` missing grid attribute"),
+        })?
+        .bounds()
+        .to_vec();
+    for b in &grid_bounds {
+        collect_bound_sym(b, sym_set);
+    }
+
+    let body = task.get_body_block(ctx);
+    let mut task_vals: HashMap<Value, TaskValueKind> = HashMap::new();
+    for g in 0..grid_bounds.len() {
+        let arg = body.deref(ctx).get_argument(g);
+        task_vals.insert(arg, TaskValueKind::GridCoord(g));
+    }
+    let num_opds = task.get_operation().deref(ctx).get_num_operands();
+    for i in 0..num_opds {
+        let outer_val = task.get_operation().deref(ctx).get_operand(i);
+        let body_arg = body.deref(ctx).get_argument(grid_bounds.len() + i);
+        if let Some(&bref) = buf_map.get(&outer_val) {
+            task_vals.insert(body_arg, TaskValueKind::Buf(bref));
+        } else if let Some(&eid) = event_map.get(&outer_val) {
+            task_vals.insert(body_arg, TaskValueKind::Event(eid));
+        } else {
+            return Err(MkgenError::Unsupported {
+                detail: format!("task `@{task_name}` captures unknown operand {i}"),
+            });
+        }
+    }
+
+    let buf_of = |v: Value| -> Result<BufRef, MkgenError> {
+        match task_vals.get(&v) {
+            Some(&TaskValueKind::Buf(b)) => Ok(b),
+            _ => Err(MkgenError::Unsupported {
+                detail: format!("task `@{task_name}` references unknown buffer"),
+            }),
+        }
+    };
+
+    let mut task_waits = Vec::new();
+    let mut signals = Vec::new();
+    let mut kind: Option<TaskKind> = None;
+
+    for op in body.iter(ctx) {
+        if let Some(w) = Operation::get_op::<EventWaitOp>(op, ctx) {
+            task_waits.push(extract_event_sync(
+                w.event(ctx),
+                &w.coord_operands(ctx),
+                w.get_attr_coord(ctx),
+                &task_vals,
+                None,
+            )?);
+        } else if let Some(s) = Operation::get_op::<EventSignalOp>(op, ctx) {
+            signals.push(extract_event_sync(
+                s.event(ctx),
+                &s.coord_operands(ctx),
+                s.get_attr_coord(ctx),
+                &task_vals,
+                None,
+            )?);
+        } else if let Some(g) = Operation::get_op::<GatherRowsOp>(op, ctx) {
+            set_once(
+                &mut kind,
+                TaskKind::Gather(GatherTaskSpec {
+                    grid_m: grid_bounds[0].clone(),
+                    tile_m: g.tile_m(ctx),
+                    table: buf_of(g.get_operand_table(ctx))?,
+                    indices: buf_of(g.get_operand_indices(ctx))?,
+                    out: buf_of(g.get_operand_out(ctx))?,
+                }),
+                "structured op",
+                &task_name,
+            )?;
+        } else if let Some(a) = Operation::get_op::<DecodeAttnOp>(op, ctx) {
+            let qk_norm = match (a.q_norm(ctx), a.k_norm(ctx)) {
+                (Some(q), Some(k)) => Some((buf_of(q)?, buf_of(k)?)),
+                _ => None,
+            };
+            set_once(
+                &mut kind,
+                TaskKind::Attention(AttentionTaskSpec {
+                    grid_m: grid_bounds[0].clone(),
+                    tile_m: a.tile_m(ctx),
+                    config: a.config(ctx),
+                    qkv: buf_of(a.qkv(ctx))?,
+                    k_cache: buf_of(a.k_cache(ctx))?,
+                    v_cache: buf_of(a.v_cache(ctx))?,
+                    cos: buf_of(a.cos(ctx))?,
+                    sin: buf_of(a.sin(ctx))?,
+                    pos: buf_of(a.pos(ctx))?,
+                    out: buf_of(a.out(ctx))?,
+                    qk_norm,
+                }),
+                "structured op",
+                &task_name,
+            )?;
+        } else if let Some(am) = Operation::get_op::<ArgmaxRowsOp>(op, ctx) {
+            set_once(
+                &mut kind,
+                TaskKind::Argmax(ArgmaxTaskSpec {
+                    grid_m: grid_bounds[0].clone(),
+                    tile_m: am.tile_m(ctx),
+                    logits: buf_of(am.get_operand_logits(ctx))?,
+                    out: buf_of(am.get_operand_out(ctx))?,
+                }),
+                "structured op",
+                &task_name,
+            )?;
+        } else if Operation::is_op::<YieldOp>(op, ctx) {
+            // Expected unit yield terminator.
+        } else {
+            return Err(MkgenError::Unsupported {
+                detail: format!(
+                    "unexpected op `{}` in structured task `@{task_name}`",
+                    Operation::get_opid(op, ctx)
+                ),
+            });
+        }
+    }
+
+    let kind = kind.ok_or_else(|| MkgenError::Unsupported {
+        detail: format!("structured task `@{task_name}` has no structured body op"),
+    })?;
+
+    Ok(TaskSpec {
+        index,
+        name: task_name,
+        task_waits,
+        signals,
+        kind,
     })
 }
 

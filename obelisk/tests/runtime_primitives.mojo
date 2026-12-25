@@ -1,17 +1,22 @@
-"""Unit tests for Obelisk's Hopper (`sm_90a`) Mojo runtime primitives."""
+"""Unit tests of the parts of `obelisk_rt` that run on any host.
+
+`test_engine.py` runs this file.
+"""
 
 from std.testing import assert_equal, assert_raises, assert_true, TestSuite
-from obelisk_sm90 import (
-    assert_rows_close,
-    count_substring,
+from obelisk_rt.hopper import (
     dim_trigger_with_tail,
     half_row_offset,
-    reference_matmul_row,
     row_sum_lane,
     row_sum_row,
-    sample_rows,
     swizzle_grid_2d,
     wgmma_fragment_coord,
+)
+from obelisk_rt.testing import (
+    assert_rows_close,
+    count_substring,
+    reference_matmul_row,
+    sample_rows,
 )
 
 

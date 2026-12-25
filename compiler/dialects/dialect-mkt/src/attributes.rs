@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use common::Combiner;
+use common::{AttnConfig, Combiner};
 pub use dialect_mks::DimTriggerCount;
 use pliron::{
     combine::{self, Parser, attempt, choice, token},
@@ -624,6 +624,61 @@ impl Verify for RoleConfigAttr {
             return verify_err_noloc!(MktAttrVerifyErr::ZeroRegs { kind: self.kind });
         }
         Ok(())
+    }
+}
+
+// =======================================================================
+// TileSizeAttr & AttnConfigAttr
+// =======================================================================
+
+/// A positive static tile size attached to structured `mkt` ops, e.g. `mkt.tile_size 128`.
+#[pliron_attr(name = "mkt.tile_size", format = "$size")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TileSizeAttr {
+    size: i64,
+}
+
+impl TileSizeAttr {
+    pub const fn new(size: i64) -> Self {
+        Self { size }
+    }
+
+    pub const fn size(self) -> i64 {
+        self.size
+    }
+}
+
+impl Verify for TileSizeAttr {
+    fn verify(&self, _ctx: &Context) -> pliron::result::Result<()> {
+        if self.size <= 0 {
+            return verify_err_noloc!("mkt.tile_size must be > 0, got {}", self.size);
+        }
+        Ok(())
+    }
+}
+
+/// Static grouped-query attention parameters carried by `mkt.decode_attn`.
+#[pliron_attr(name = "mkt.attn_config", format = "$config")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AttnConfigAttr {
+    config: AttnConfig,
+}
+
+impl AttnConfigAttr {
+    pub const fn new(config: AttnConfig) -> Self {
+        Self { config }
+    }
+
+    pub const fn config(self) -> AttnConfig {
+        self.config
+    }
+}
+
+impl Verify for AttnConfigAttr {
+    fn verify(&self, _ctx: &Context) -> pliron::result::Result<()> {
+        self.config
+            .validate()
+            .map_err(|reason| pliron::verify_error_noloc!("invalid mkt.attn_config: {reason}"))
     }
 }
 

@@ -4,7 +4,7 @@
 
 No GPU is needed: the elementwise math, the init step and the graph's wiring run on the host,
 and the kernels are cross-compiled to `sm_90a` PTX. The tiling and synchronisation of the
-kernels are only exercised by the emitted `main()` on Hopper hardware.
+kernels are only exercised by `test_hopper.py`, on an H100.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import unittest
 from pathlib import Path
 
 from obelisk.compiler import EmittedMojo
+from obelisk.artifact import RUNTIME_DIR
 from obelisk.graph import TensorType
 from obelisk.nn import SwiGLUBlock
 
@@ -25,7 +26,7 @@ DIM, HIDDEN, BATCH = 256, 512, 4
 CHECK = f"""
 from std.math import exp, sqrt
 from std.random import random_float64, seed
-from obelisk_sm90 import assert_rows_close
+from obelisk_rt.testing import assert_rows_close
 from swiglu import reference_swiglu, swiglu_init_host
 
 comptime D = {DIM}
@@ -92,15 +93,15 @@ class SwiGLUMojoTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         block = SwiGLUBlock(DIM, HIDDEN)
         x_type = TensorType(block.dtype, ["B", DIM], device=block.device)
-        cls.emitted = block.trace(x_type, name="swiglu").emit_mojo()
+        cls.emitted = block.trace(x_type, name="swiglu").emit_mojo(emit_checks=True)
         cls.dir = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.dir.cleanup)
-        cls.emitted.write(Path(cls.dir.name) / "swiglu.mojo")
+        cls.emitted.save(cls.dir.name)
 
     def _run(self, file: str) -> str:
         assert MOJO is not None
         done = subprocess.run(
-            [MOJO, "run", file],
+            [MOJO, "run", "-I", str(RUNTIME_DIR), file],
             cwd=self.dir.name,
             capture_output=True,
             text=True,
@@ -117,7 +118,11 @@ class SwiGLUMojoTests(unittest.TestCase):
 
     def test_kernels_compile_for_hopper(self) -> None:
         """Catches emitted kernels that do not compile, or that spill accumulators."""
-        self.assertIn("PTX Audit: swiglu_megakernel", self._run("swiglu.mojo"))
+        (Path(self.dir.name) / "audit.mojo").write_text(
+            "from swiglu import audit_swiglu\n\n\ndef main() raises:\n    audit_swiglu()\n",
+            encoding="utf-8",
+        )
+        self.assertIn("PTX Audit: swiglu_megakernel", self._run("audit.mojo"))
 
 
 if __name__ == "__main__":

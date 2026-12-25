@@ -205,7 +205,11 @@ leave it out.
 - Rust crates live under `compiler/` (`dialects/common`, `dialects/dialect-mkg`,
   `dialects/dialect-mkf`, `dialects/dialect-mks` when scheduling is added,
   `dialects/dialect-mkt` when task-graph execution is added, `mkgen`). The Python front-end goes
-  in `obelisk/`, the Mojo runtime in `compiler/mkgen/src/target/<arch>/runtime/`
-  (embedded in the crate and written next to the emitted kernel).
+  in `obelisk/`.
+- **Emit code only if it depends on the graph.** Everything else is the Mojo package `obelisk_rt`
+  in `obelisk/mojo/`, which emitted source imports: `hopper/` (what kernels are made of),
+  `host/` (buffers and the Python module of a graph) and `testing/` (CPU references, PTX audit).
+- Megakernels run from Python through `obelisk.engine.InferenceSession`. `obelisk.engine` and
+  `obelisk.artifact` must not import the compiler, because GPU machines do not have it.
 - The Rust toolchain is pinned in `rust-toolchain.toml`. Mojo/MAX nightly is installed through
   pixi: use `pixi run mojo …`.

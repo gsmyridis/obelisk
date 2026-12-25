@@ -5,7 +5,7 @@ pub mod analysis;
 pub use analysis::{
     DimAccessPattern, DimEventSpec, DimTriggerCount, EdgeEventSpec, EventAnalysisErr, EventPlan,
     EventSpan, KernelPhases, PhaseBody, StreamPass, StreamPlan, analyze_graph_events,
-    derive_phases,
+    derive_phases, is_schedulable_op,
 };
 
 pub mod attributes;

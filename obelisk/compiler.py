@@ -5,11 +5,24 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ._native import NativeContext
+from .artifact import BufferRole, BufferSpec, EmittedMojo
+from .dtype import DType
 
-__all__ = ["CompiledGraph", "EmittedMojo", "Rewrites", "Stage", "parse_ir"]
+if TYPE_CHECKING:
+    from ._native import RawBuffer
+
+__all__ = [
+    "BufferRole",
+    "BufferSpec",
+    "CompiledGraph",
+    "EmittedMojo",
+    "Rewrites",
+    "Stage",
+    "parse_ir",
+]
 
 
 class Stage(IntEnum):
@@ -107,64 +120,6 @@ class Rewrites:
         return (self.hoist_scales, self.fold_weight_scales, self.allow_f16_scale_hoist)
 
 
-@dataclass(frozen=True, slots=True)
-class EmittedMojo:
-    """Mojo source for NVIDIA Hopper (``sm_90a``), and its static resource use."""
-
-    source: str
-    """The source of the megakernel, its launcher and, optionally, a benchmark."""
-
-    graph_name: str
-    """The name of the graph, which the generated functions are named after."""
-
-    smem_bytes: int
-    """The shared memory that the megakernel uses on each SM."""
-
-    threads_per_cta: int
-    """The threads that it runs on each SM."""
-
-    register_budget_per_cta: int
-    """The registers that its roles may use together on each SM."""
-
-    num_task_families: int
-    """The number of task families, one per kernel."""
-
-    num_event_families: int
-    """The number of event families, which order tasks across SMs."""
-
-    runtime_file_name: str
-    """The file name under which ``source`` imports ``runtime_source``."""
-
-    runtime_source: str
-    """The source of the runtime module."""
-
-    input_names: tuple[str, ...] = ()
-    """What each buffer argument ``buf_i`` of the launcher holds.
-
-    A name like ``mlp_init.out_0`` is a derived weight: result 0 of ``run_mlp_init``.
-    """
-
-    init_input_names: tuple[str, ...] = ()
-    """The parameters that ``run_<graph>_init`` takes. Call it once they are loaded."""
-
-    def write(self, path: str | Path) -> Path:
-        """Writes the source to ``path`` and the runtime module next to it.
-
-        Args:
-            path: The file to write. Missing directories are created.
-
-        Returns:
-            ``path`` as a path.
-        """
-        out = Path(path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(self.source, encoding="utf-8")
-        out.with_name(self.runtime_file_name).write_text(
-            self.runtime_source, encoding="utf-8"
-        )
-        return out
-
-
 class CompiledGraph:
     """A graph lowered to one of the compiler's stages.
 
@@ -183,8 +138,9 @@ class CompiledGraph:
     It is ``None`` if there are none.
     """
 
-    input_names: tuple[str, ...]
-    """What each input holds. See :attr:`EmittedMojo.input_names`."""
+    inputs: tuple[tuple[str, BufferRole], ...]
+    """What each input holds: its name, and whether it is an input of the source graph, a
+    weight, or a weight that :attr:`init` derives. It is empty if the graph was parsed."""
 
     def __init__(
         self,
@@ -194,14 +150,14 @@ class CompiledGraph:
         stage: Stage | None = None,
         name: str | None = None,
         init: CompiledGraph | None = None,
-        input_names: Sequence[str] = (),
+        inputs: Sequence[tuple[str, BufferRole]] = (),
     ) -> None:
         self._native = native
         self._handle = handle
         self.stage = stage
         self.name = name
         self.init = init
-        self.input_names = tuple(input_names)
+        self.inputs = tuple(inputs)
 
     def verify(self) -> None:
         """Checks that the graph is well formed.
@@ -221,8 +177,7 @@ class CompiledGraph:
         num_sms: int = 132,
         group_m: int = 8,
         emit_baseline: bool = True,
-        emit_harness: bool = True,
-        harness_sym_size: int = 1024,
+        emit_checks: bool = False,
     ) -> EmittedMojo:
         """Generates Mojo source for NVIDIA Hopper.
 
@@ -232,9 +187,8 @@ class CompiledGraph:
                 SMs.
             emit_baseline: Whether to also generate the same math as separate kernels,
                 for comparison.
-            emit_harness: Whether to also generate a ``main`` that checks and measures
-                the megakernel.
-            harness_sym_size: The size that ``main`` gives to symbolic dimensions.
+            emit_checks: Whether to also generate a CPU reference and a check of the
+                kernels' PTX, for tests.
 
         Returns:
             The generated source and its static resource use.
@@ -243,18 +197,23 @@ class CompiledGraph:
             CompileError: If this graph is not at :attr:`Stage.MKT_STAGE_B`, or does not
                 fit the hardware.
         """
-        emitted = self._native.emit_hopper_mojo(
-            self._handle,
-            num_sms=num_sms,
-            group_m=group_m,
-            emit_baseline=emit_baseline,
-            emit_harness=emit_harness,
-            harness_sym_size=harness_sym_size,
+        source, graph_name, buffers, init_buffers, dims, *resources = (
+            self._native.emit_hopper_mojo(
+                self._handle,
+                num_sms=num_sms,
+                group_m=group_m,
+                emit_baseline=emit_baseline,
+                emit_checks=emit_checks,
+            )
         )
+        init_inputs = self.init.inputs if self.init is not None else ()
         return EmittedMojo(
-            *emitted,
-            input_names=self.input_names,
-            init_input_names=self.init.input_names if self.init is not None else (),
+            source,
+            graph_name,
+            _buffer_specs(buffers, self.inputs),
+            _buffer_specs(init_buffers, init_inputs),
+            tuple(dims),
+            *resources,
         )
 
     def __str__(self) -> str:
@@ -263,6 +222,28 @@ class CompiledGraph:
     def __repr__(self) -> str:
         stage = self.stage.name if self.stage is not None else "PARSED"
         return f"CompiledGraph({self.name!r}, stage={stage})"
+
+
+def _buffer_specs(
+    buffers: Sequence[RawBuffer], inputs: Sequence[tuple[str, BufferRole]]
+) -> tuple[BufferSpec, ...]:
+    """Combines what the emitter knows of each buffer with what the graph called it.
+
+    The graph's inputs come first in ``buffers``, and its outputs follow.
+    """
+    specs = []
+    num_outputs = 0
+    for i, (dims, dtype, access) in enumerate(buffers):
+        if access == "write":
+            name, role = f"output_{num_outputs}", BufferRole.OUTPUT
+            num_outputs += 1
+        else:
+            name, role = inputs[i] if inputs else (f"input_{i}", BufferRole.INPUT)
+            if access == "read_write":
+                role = BufferRole.STATE
+        shape = tuple(sym if is_sym and sym else size for is_sym, size, sym in dims)
+        specs.append(BufferSpec(name, DType(dtype), shape, role))
+    return tuple(specs)
 
 
 def parse_ir(ir_text: str) -> CompiledGraph:

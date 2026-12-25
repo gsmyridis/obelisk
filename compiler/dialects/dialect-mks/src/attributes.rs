@@ -9,13 +9,14 @@ use dialect_mkf::{
 use pliron::{
     combine::{self, Parser, token},
     common_traits::Verify,
-    context::Context,
+    context::{Context, Ptr},
     derive::pliron_attr,
     identifier::Identifier,
     impl_printable_for_display, input_error,
     irfmt::parsers::{delimited_list_parser, int_parser, location, spaced},
     location::Location,
     op::Op,
+    operation::Operation,
     parsable::{IntoParseResult, Parsable, ParseResult, StateStream},
     printable::{self, Printable},
     result::Result,
@@ -821,14 +822,33 @@ impl KernelScheduleExt for KernelOp {
     }
 
     fn remove_schedule(&self, ctx: &mut Context) -> Option<ScheduleAttr> {
-        self.get_operation()
-            .deref_mut(ctx)
-            .attributes
-            .0
-            .remove(&ATTR_KEY_SCHEDULE)
-            .and_then(|attr| attr.downcast::<ScheduleAttr>().ok())
-            .map(|boxed| *boxed)
+        remove_op_schedule(ctx, self.get_operation())
     }
+}
+
+/// Returns the attached `mks.schedule` on any operation, if present.
+pub fn op_schedule(ctx: &Context, op: Ptr<Operation>) -> Option<ScheduleAttr> {
+    op.deref(ctx)
+        .attributes
+        .get::<ScheduleAttr>(&ATTR_KEY_SCHEDULE)
+        .cloned()
+}
+
+/// Attaches `schedule` to any operation's `attr_dict`.
+pub fn set_op_schedule(ctx: &mut Context, op: Ptr<Operation>, schedule: ScheduleAttr) {
+    op.deref_mut(ctx)
+        .attributes
+        .set(ATTR_KEY_SCHEDULE.clone(), schedule);
+}
+
+/// Removes and returns any `mks.schedule` attached to `op`.
+pub fn remove_op_schedule(ctx: &mut Context, op: Ptr<Operation>) -> Option<ScheduleAttr> {
+    op.deref_mut(ctx)
+        .attributes
+        .0
+        .remove(&ATTR_KEY_SCHEDULE)
+        .and_then(|attr| attr.downcast::<ScheduleAttr>().ok())
+        .map(|boxed| *boxed)
 }
 
 // =======================================================================

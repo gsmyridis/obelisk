@@ -14,14 +14,7 @@ pub use config::{
 };
 
 use crate::{
-    EmittedMojo, HostInit, MkgenError, RuntimeModule, extract::extract_plan, host::emit_init,
-    plan::MegakernelPlan,
-};
-
-/// Runtime primitives imported by every emitted Hopper megakernel.
-const RUNTIME: RuntimeModule = RuntimeModule {
-    name: "obelisk_sm90",
-    source: include_str!("runtime/obelisk_sm90.mojo"),
+    EmittedMojo, HostInit, MkgenError, extract::extract_plan, host::emit_init, plan::MegakernelPlan,
 };
 
 /// Lowers a verified Stage-B (warp-specialized) [`GraphOp`] into Hopper
@@ -48,7 +41,6 @@ fn init_step(
     plan: &MegakernelPlan,
     init: HostInit,
 ) -> Result<emit::InitStep, MkgenError> {
-    let emitted = emit_init(ctx, init.graph)?;
     // Graph inputs become the first external buffers, in order.
     let fills: Vec<(usize, usize)> = init
         .main_inputs
@@ -59,6 +51,11 @@ fn init_step(
             InputSource::Original(_) => None,
         })
         .collect();
+    // `fills` in the order of the init graph's results.
+    let mut targets = fills.clone();
+    targets.sort_unstable();
+    let targets: Vec<usize> = targets.into_iter().map(|(_, buf)| buf).collect();
+    let emitted = emit_init(ctx, init.graph, &targets)?;
     let matches = fills.len() == emitted.results.len()
         && fills.iter().all(|&(result, buf)| {
             let pair = (emitted.results.get(result), plan.external_bufs.get(buf));
@@ -128,8 +125,8 @@ mod tests {
     /// Emits Hopper Mojo for a verified two-layer Stage-B `mkt.graph` under
     /// both `stream_step` and `task` wait granularities.
     #[rstest]
-    #[case::stream_step(TWO_LAYER.to_string(), "ev_0, ti * 4 + (k // 2), UInt32(1)")]
-    #[case::task_wait(two_layer_task_wait(), "ev_0, ti * 1 + 0, UInt32(4)")]
+    #[case::stream_step(TWO_LAYER.to_string(), "slot_at + 0), ti * 4 + (k // 2), UInt32(1)")]
+    #[case::task_wait(two_layer_task_wait(), "slot_at + 0), ti * 1 + 0, UInt32(4)")]
     fn emits_valid_hopper_mojo(#[case] mkt_ir: String, #[case] expected_wait_snippet: &str) {
         let ctx = &mut Context::new();
         let mkt = parse_and_maybe_specialize(ctx, &mkt_ir, Some(WarpSpecConfig::default()));
@@ -147,8 +144,8 @@ mod tests {
         assert!(emitted.source.contains("def two_layer_megakernel("));
         assert!(emitted.source.contains("def two_layer_baseline_k0("));
         assert!(emitted.source.contains("def two_layer_baseline_k1("));
-        assert!(emitted.source.contains("def run_two_layer_megakernel("));
-        assert!(emitted.source.contains("def run_two_layer_baseline("));
+        assert!(emitted.source.contains("def launch_two_layer_megakernel("));
+        assert!(emitted.source.contains("def launch_two_layer_baseline("));
         assert!(
             emitted.source.contains(expected_wait_snippet),
             "expected `{expected_wait_snippet}` in emitted Mojo:\n{}",

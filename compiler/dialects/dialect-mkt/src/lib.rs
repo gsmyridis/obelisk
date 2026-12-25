@@ -15,16 +15,17 @@ pub mod types;
 pub mod verify;
 
 pub use attributes::{
-    BoundAttr, BoundExpr, BoundsAttr, CombinerAttr, DimTriggerCount, DimsAttr, EventCoordAttr,
-    EventCoordEntry, EventTriggerAttr, MktAttrVerifyErr, PadFill, PadFillAttr, RoleConfigAttr,
-    RoleKind, TileOffsetAttr, TileOffsetEntry,
+    AttnConfigAttr, BoundAttr, BoundExpr, BoundsAttr, CombinerAttr, DimTriggerCount, DimsAttr,
+    EventCoordAttr, EventCoordEntry, EventTriggerAttr, MktAttrVerifyErr, PadFill, PadFillAttr,
+    RoleConfigAttr, RoleKind, TileOffsetAttr, TileOffsetEntry, TileSizeAttr,
 };
 pub use ops::{
-    AllocaOp, ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp, EventSignalOp,
-    EventWaitOp, EventsOp, ForOp, GraphOp, LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, ReadPageOp,
-    RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp, TasksOp, TileAddOp, TileBroadcastOp, TileCastOp,
-    TileConstOp, TileMathOpInterface, TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp,
-    TileZeroOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
+    AllocaOp, ArgmaxRowsOp, ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp,
+    DecodeAttnOp, EventSignalOp, EventWaitOp, EventsOp, ForOp, GatherRowsOp, GraphOp, HbmAccess,
+    HbmAccessKind, LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, ReadPageOp, RoleEndOp, RoleOp,
+    StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TaskDim, TasksOp, TileAddOp,
+    TileBroadcastOp, TileCastOp, TileConstOp, TileMathOpInterface, TileMulOp, TileReduceOp,
+    TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
 };
 pub use passes::{
     LowerMksErr, RoleBudget, WarpSpecConfig, WarpSpecErr, WarpSpecialize, lower_mks_to_mkt,
@@ -34,4 +35,4 @@ pub use types::{
     ChannelRxType, ChannelTxType, CoordType, EventsType, GBufferType, MktTypeVerifyErr, PageType,
     TileType, TokenType, is_linear_type,
 };
-pub use verify::{MktVerifyErr, is_task_warp_specialized, verify_mkt_graph};
+pub use verify::{MktVerifyErr, is_task_structured, is_task_warp_specialized, verify_mkt_graph};

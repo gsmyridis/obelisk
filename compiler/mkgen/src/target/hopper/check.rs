@@ -1,15 +1,17 @@
 //! Checks a [`MegakernelPlan`] against Hopper (`sm_90a`) limits before anything is emitted.
 
+use std::collections::HashSet;
+
 use common::{DType, Device, Dim};
 
 use super::config::{
-    HOPPER_MAX_REGS_PER_CTA, HOPPER_MAX_SMEM_BYTES, HOPPER_MAX_THREADS_PER_CTA, HOPPER_WARP_SIZE,
-    HOPPER_WARPS_PER_WG, MBARRIER_BYTES, SETMAXNREG_RANGE, SETMAXNREG_STEP, SWIZZLE_SPAN,
-    TMA_MAX_BOX, TMA_PITCH_ALIGN,
+    HOPPER_MAX_REGS_PER_CTA, HOPPER_MAX_SMEM_BYTES, HOPPER_MAX_THREADS_PER_CTA,
+    HOPPER_PAGE_POOL_BYTES, HOPPER_WARP_SIZE, HOPPER_WARPS_PER_WG, MBARRIER_BYTES,
+    SETMAXNREG_RANGE, SETMAXNREG_STEP, SWIZZLE_SPAN, TMA_MAX_BOX, TMA_PITCH_ALIGN,
 };
 use crate::{
     MkgenError,
-    plan::{BufSpec, MegakernelPlan, TaskSpec},
+    plan::{AttentionTaskSpec, BufRef, BufSpec, GemmTaskSpec, MegakernelPlan, TaskKind, TaskSpec},
 };
 
 /// Unified CTA resource allocation shared across the persistent megakernel.
@@ -33,9 +35,30 @@ pub struct CtaSpec {
 
 /// Checks every Task family, then sizes the one CTA they all share.
 pub fn check_plan(plan: &MegakernelPlan) -> Result<CtaSpec, MkgenError> {
+    let mut tma_bufs: HashSet<BufRef> = HashSet::new();
+    for task in &plan.tasks {
+        if let TaskKind::Gemm(g) = &task.kind {
+            for inp in g.inputs() {
+                tma_bufs.insert(inp.load.buf);
+            }
+            tma_bufs.insert(g.store_out.buf);
+        }
+    }
+
     let mut device = None;
-    for buf in plan.external_bufs.iter().chain(&plan.alloc_bufs) {
-        check_buffer(buf)?;
+    for (bref, buf) in plan
+        .external_bufs
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (BufRef::External(i), b))
+        .chain(
+            plan.alloc_bufs
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (BufRef::Alloc(i), b)),
+        )
+    {
+        check_buffer(buf, tma_bufs.contains(&bref))?;
         if *device.get_or_insert(buf.device) != buf.device {
             return Err(MkgenError::Unsupported {
                 detail: "buffers live on different devices; one megakernel runs on one GPU"
@@ -44,14 +67,48 @@ pub fn check_plan(plan: &MegakernelPlan) -> Result<CtaSpec, MkgenError> {
         }
     }
     for task in &plan.tasks {
-        check_task(task)?;
+        match &task.kind {
+            TaskKind::Gemm(g) => check_gemm_task(&task.name, g)?,
+            TaskKind::Attention(a) => check_attention_task(&task.name, a)?,
+            TaskKind::Gather(_) | TaskKind::Argmax(_) => {}
+        }
     }
     unify_cta_spec(&plan.tasks)
 }
 
+/// Each lane of a warp holds `head_dim / 32` consecutive elements, as one vector.
+fn check_attention_task(task_name: &str, a: &AttentionTaskSpec) -> Result<(), MkgenError> {
+    let warp = i64::from(HOPPER_WARP_SIZE);
+    let head_dim = a.config.head_dim;
+    if head_dim % warp != 0 || !matches!(head_dim / warp, 1 | 2 | 4 | 8) {
+        return Err(MkgenError::Unsupported {
+            detail: format!(
+                "task `@{task_name}` has head_dim {head_dim}; Hopper attention needs 32, 64, 128 or 256"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// SMEM a Task family needs besides mbarriers, on a CTA with `consumer_warps`.
+fn page_bytes(task: &TaskSpec, consumer_warps: u32) -> usize {
+    let warps = consumer_warps as usize;
+    match &task.kind {
+        TaskKind::Gemm(g) => g.page_bytes(),
+        TaskKind::Gather(_) => 0,
+        // For each warp and query head: the peak score, the total weight and the weighted sum.
+        TaskKind::Attention(a) => {
+            let group = a.config.num_heads / a.config.num_kv_heads;
+            warps * (group * (a.config.head_dim + 2)) as usize * size_of::<f32>()
+        }
+        // For each warp: its best value and where it is.
+        TaskKind::Argmax(_) => warps * (size_of::<f32>() + size_of::<i32>()),
+    }
+}
+
 /// TMA reads buffers through a descriptor whose row pitch must be a multiple of 16
 /// bytes. Symbolic widths are checked by the launcher instead.
-fn check_buffer(buf: &BufSpec) -> Result<(), MkgenError> {
+fn check_buffer(buf: &BufSpec, uses_tma: bool) -> Result<(), MkgenError> {
     if !matches!(buf.device, Device::Gpu(_)) {
         return Err(MkgenError::Unsupported {
             detail: format!(
@@ -60,7 +117,8 @@ fn check_buffer(buf: &BufSpec) -> Result<(), MkgenError> {
             ),
         });
     }
-    if let Some(Dim::Static(cols)) = buf.shape.last()
+    if uses_tma
+        && let Some(Dim::Static(cols)) = buf.shape.last()
         && !(*cols as usize * buf.dtype.size_bytes()).is_multiple_of(TMA_PITCH_ALIGN)
     {
         return Err(MkgenError::Unsupported {
@@ -73,8 +131,7 @@ fn check_buffer(buf: &BufSpec) -> Result<(), MkgenError> {
     Ok(())
 }
 
-fn check_task(t: &TaskSpec) -> Result<(), MkgenError> {
-    let task_name = &t.name;
+fn check_gemm_task(task_name: &str, t: &GemmTaskSpec) -> Result<(), MkgenError> {
     let (bm, bn, bk) = (t.bm, t.bn, t.bk);
     let (in_dtype, accum_dtype, out_dtype) = (t.in_dtype, t.accum_dtype, t.out_dtype);
     let (loader_warps, consumer_warps, storer_warps) =
@@ -237,17 +294,40 @@ fn check_task(t: &TaskSpec) -> Result<(), MkgenError> {
 fn unify_cta_spec(tasks: &[TaskSpec]) -> Result<CtaSpec, MkgenError> {
     let consumer_wgs = tasks
         .iter()
-        .map(|t| t.consumer_warps / HOPPER_WARPS_PER_WG)
+        .filter_map(TaskSpec::as_gemm)
+        .map(|g| g.consumer_warps / HOPPER_WARPS_PER_WG)
         .max()
-        .unwrap_or(2);
+        .unwrap_or(1);
     let service_wgs = 1u32;
     let service_regs = tasks
         .iter()
-        .map(|t| t.loader_regs.max(t.storer_regs))
+        .filter_map(TaskSpec::as_gemm)
+        .map(|g| g.loader_regs.max(g.storer_regs))
         .max()
         .unwrap_or(40);
-    let consumer_regs = tasks.iter().map(|t| t.consumer_regs).max().unwrap_or(232);
-    let smem_bytes = tasks.iter().map(TaskSpec::page_bytes).max().unwrap_or(0);
+    let consumer_regs = tasks
+        .iter()
+        .filter_map(TaskSpec::as_gemm)
+        .map(|g| g.consumer_regs)
+        .max()
+        .unwrap_or(128);
+    let structured_warps = if service_regs >= 128 {
+        (service_wgs + consumer_wgs) * HOPPER_WARPS_PER_WG
+    } else {
+        consumer_wgs * HOPPER_WARPS_PER_WG
+    };
+    let mut smem_bytes = 1024;
+    for task in tasks {
+        let needed_bytes = page_bytes(task, structured_warps);
+        if needed_bytes > HOPPER_PAGE_POOL_BYTES {
+            return Err(MkgenError::SmemBudgetExceeded {
+                task: task.name.clone(),
+                needed_bytes,
+                max_bytes: HOPPER_PAGE_POOL_BYTES,
+            });
+        }
+        smem_bytes = smem_bytes.max(needed_bytes);
+    }
 
     let threads_per_cta = (service_wgs + consumer_wgs) * HOPPER_WARPS_PER_WG * HOPPER_WARP_SIZE;
     let total_regs_per_cta = service_wgs * HOPPER_WARPS_PER_WG * HOPPER_WARP_SIZE * service_regs

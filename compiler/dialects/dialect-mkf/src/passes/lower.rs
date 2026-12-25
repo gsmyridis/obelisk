@@ -7,10 +7,12 @@
 
 use common::{DType, Dim, TypeExt};
 use dialect_mkg::{
+    interfaces::StructuredOpInterface,
     ops::{
         AddOp as MkgAddOp, BroadcastOp as MkgBroadcastOp, CastOp as MkgCastOp,
         ConstOp as MkgConstOp, GraphOp, MatmulOp as MkgMatmulOp, MulOp as MkgMulOp, OutputOp,
         ReduceOp as MkgReduceOp, ReluOp as MkgReluOp, RsqrtOp as MkgRsqrtOp, SiluOp as MkgSiluOp,
+        TransposeOp as MkgTransposeOp,
     },
     types::TensorType,
 };
@@ -23,7 +25,7 @@ use pliron::{
         rewriter::{IRRewriter, Rewriter},
     },
     location::Location,
-    op::Op,
+    op::{Op, op_impls},
     operation::Operation,
     pass::{AnalysisManager, Pass, PassResult},
     result::Result,
@@ -136,6 +138,7 @@ pub fn lower_graph(ctx: &mut Context, graph: GraphOp, opts: &LowerOptions) -> Re
         } else if let Some(reduce) = Operation::get_op::<MkgReduceOp>(op, ctx) {
             lower_reduce(ctx, reduce)?
         } else if is_view(ctx, op)
+            || is_structured_op(ctx, op)
             || Operation::is_op::<OutputOp>(op, ctx)
             || Operation::is_op::<KernelOp>(op, ctx)
         {
@@ -144,6 +147,25 @@ pub fn lower_graph(ctx: &mut Context, graph: GraphOp, opts: &LowerOptions) -> Re
             return unsupported(ctx, op);
         };
 
+        let loc = op.deref(ctx).loc().clone();
+        inherit_loc(ctx, kernel, &loc);
+        let kernel_op = kernel.get_operation();
+        kernel_op.insert_before(ctx, op);
+        rewriter.replace_operation(ctx, op, kernel_op);
+    }
+
+    remove_dead_ops(ctx, graph)?;
+    // Any surviving `mkg.transpose` (e.g. a standalone output of an init graph
+    // when weight-scale folding is disabled) lowers to an identity kernel with
+    // permuted input access map.
+    let leftover_transposes: Vec<MkgTransposeOp> = graph
+        .get_entry_block(ctx)
+        .iter(ctx)
+        .filter_map(|op| Operation::get_op::<MkgTransposeOp>(op, ctx))
+        .collect();
+    for tr in leftover_transposes {
+        let op = tr.get_operation();
+        let kernel = lower_transpose(ctx, tr)?;
         let loc = op.deref(ctx).loc().clone();
         inherit_loc(ctx, kernel, &loc);
         let kernel_op = kernel.get_operation();
@@ -236,7 +258,14 @@ fn unsupported<T>(ctx: &Context, op: Ptr<Operation>) -> Result<T> {
 
 /// Whether `op` only says how to read another value.
 fn is_view(ctx: &Context, op: Ptr<Operation>) -> bool {
-    Operation::is_op::<MkgBroadcastOp>(op, ctx) || Operation::is_op::<MkgConstOp>(op, ctx)
+    Operation::is_op::<MkgBroadcastOp>(op, ctx)
+        || Operation::is_op::<MkgConstOp>(op, ctx)
+        || Operation::is_op::<MkgTransposeOp>(op, ctx)
+}
+
+/// Ops that no `mkf.kernel` can express pass through `mkf` unchanged.
+fn is_structured_op(ctx: &Context, op: Ptr<Operation>) -> bool {
+    op_impls::<dyn StructuredOpInterface>(&*Operation::get_op_dyn(op, ctx))
 }
 
 /// The elementwise `mkg` ops and the `mkf` op each one becomes.
@@ -299,6 +328,17 @@ fn resolve_views(ctx: &Context, mut value: Value, mut entries: Vec<AccessEntry>)
         if let Some(c) = Operation::get_op::<MkgConstOp>(op, ctx) {
             let dtype = TensorType::of_value(ctx, value)?.dtype();
             return Ok(Source::Const(c.value(ctx), dtype));
+        }
+        if let Some(tr) = Operation::get_op::<MkgTransposeOp>(op, ctx) {
+            let input = tr.get_operand_input(ctx);
+            let perm = tr.perm(ctx);
+            let mut in_entries = vec![AccessEntry::PinnedZero; perm.len()];
+            for (res_dim, &in_dim) in perm.iter().enumerate() {
+                in_entries[in_dim] = entries[res_dim];
+            }
+            entries = in_entries;
+            value = input;
+            continue;
         }
         let Some(broadcast) = Operation::get_op::<MkgBroadcastOp>(op, ctx) else {
             break;
@@ -389,6 +429,32 @@ fn lower_elementwise(ctx: &mut Context, op: Ptr<Operation>, kind: Elementwise) -
     body_op.insert_at_back(body, ctx);
     let result = body_op.deref(ctx).get_result(0);
     kernel.set_yield(ctx, vec![result])?;
+    Ok(kernel)
+}
+
+/// Lowers a standalone `mkg.transpose` into an identity `mkf.kernel` whose
+/// input access map encodes the permutation.
+fn lower_transpose(ctx: &mut Context, tr: MkgTransposeOp) -> Result<KernelOp> {
+    let input = tr.get_operand_input(ctx);
+    let res_ty = tr.get_result_res(ctx).get_type(ctx);
+    let perm = tr.perm(ctx);
+    let mut next_id = 0;
+    let out_entries: Vec<AccessEntry> = (0..perm.len())
+        .map(|_| next_axis(&mut next_id).map(AccessEntry::Axis))
+        .collect::<Result<_>>()?;
+    let mut in_entries = vec![AccessEntry::PinnedZero; perm.len()];
+    for (res_dim, &in_dim) in perm.iter().enumerate() {
+        in_entries[in_dim] = out_entries[res_dim];
+    }
+    let kernel = KernelOp::new(
+        ctx,
+        vec![input],
+        vec![res_ty],
+        AccessesAttr::new(vec![AccessMap::new(in_entries)?]),
+        AccessesAttr::new(vec![AccessMap::new(out_entries)?]),
+    )?;
+    let arg = kernel.get_body_block(ctx).deref(ctx).get_argument(0);
+    kernel.set_yield(ctx, vec![arg])?;
     Ok(kernel)
 }
 

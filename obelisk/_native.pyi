@@ -12,6 +12,9 @@ type RawDim = tuple[bool, int, str | None]
 type RawTensorType = tuple[list[RawDim], str, Literal["cpu", "gpu"], int]
 """``(dims, dtype, device_type, device_id)``."""
 
+type RawBuffer = tuple[list[RawDim], str, Literal["read", "write", "read_write"]]
+"""``(dims, dtype, access)`` of a buffer that the megakernel's caller provides."""
+
 class NativeLibraryError(ImportError):
     """The compiler's extension module cannot be found or loaded."""
 
@@ -98,6 +101,44 @@ class NativeContext:
         dims: Sequence[int],
         loc_name: str | None = None,
     ) -> int: ...
+    def add_transpose(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        perm: Sequence[int],
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_gather(
+        self,
+        graph_handle: int,
+        table_handle: int,
+        indices_handle: int,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_attention(
+        self,
+        graph_handle: int,
+        qkv_handle: int,
+        k_cache_handle: int,
+        v_cache_handle: int,
+        cos_handle: int,
+        sin_handle: int,
+        pos_handle: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        scale: float,
+        rms_norm_eps: float,
+        q_norm_handle: int | None = None,
+        k_norm_handle: int | None = None,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_argmax(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        loc_name: str | None = None,
+    ) -> int: ...
     def set_output(self, graph_handle: int, outputs: Sequence[int]) -> None: ...
     def verify_graph(self, graph_handle: int) -> None: ...
     def print_ir(self, graph_handle: int) -> str: ...
@@ -128,8 +169,17 @@ class NativeContext:
         num_sms: int = 132,
         group_m: int = 8,
         emit_baseline: bool = True,
-        emit_harness: bool = True,
-        harness_sym_size: int = 1024,
-    ) -> tuple[str, str, int, int, int, int, int, str, str]:
-        """Returns the fields of :class:`~obelisk.compiler.EmittedMojo`, in order, up to
-        ``runtime_source``."""
+        emit_checks: bool = False,
+    ) -> tuple[
+        str,
+        str,
+        list[RawBuffer],
+        list[RawBuffer],
+        list[str],
+        int,
+        int,
+        int,
+        int,
+        int,
+    ]:
+        """Returns the fields of :class:`~obelisk.artifact.EmittedMojo`, in order."""

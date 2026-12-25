@@ -9,38 +9,70 @@
 //!   (Criterion 8).
 //! - Static Hopper SMEM/thread/register-budget validation before emitting Mojo.
 //!
-//! [`plan`], [`extract`], [`mojo`] and [`runtime`] are shared by every target and know no
-//! hardware. Each module under [`target`] owns one architecture: its limits, its emitter and
-//! its Mojo runtime. Targets use the shared modules, never the reverse, and never each other.
+//! [`plan`], [`extract`] and [`mojo`] are shared by every target and know no hardware. Each
+//! module under [`target`] owns one architecture: its limits and its emitter. Targets use the
+//! shared modules, never the reverse, and never each other.
+//!
+//! Only code that depends on the graph is emitted. The rest is the Mojo package `obelisk_rt`, in
+//! `obelisk/mojo`, which emitted source imports.
 
 pub mod extract;
 pub mod host;
 pub mod mojo;
 pub mod plan;
-pub mod runtime;
 mod scalar;
 pub mod target;
 
-use std::{fs, io, path::Path};
-
+use common::{DType, Dim};
 use thiserror::Error;
 
 pub use host::HostInit;
 pub use plan::MegakernelPlan;
-pub use runtime::RuntimeModule;
 pub use target::hopper::{
     HOPPER_MAX_REGS_PER_CTA, HOPPER_MAX_SMEM_BYTES, HOPPER_MAX_THREADS_PER_CTA,
     HOPPER_PAGE_POOL_BYTES, HopperConfig, emit_hopper_mojo,
 };
 
+/// How a megakernel uses one of its buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    /// It fills the buffer: a result.
+    Write,
+    /// It updates the buffer in place: state that lives from one run to the next.
+    ReadWrite,
+}
+
+/// The type of a buffer that the caller provides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferSpec {
+    pub dtype: DType,
+    pub shape: Vec<Dim>,
+    pub access: Access,
+}
+
+impl BufferSpec {
+    fn new(buf: &plan::BufSpec, access: Access) -> Self {
+        Self {
+            dtype: buf.dtype,
+            shape: buf.shape.clone(),
+            access,
+        }
+    }
+}
+
 /// Generated Mojo source plus statically computed hardware
 /// resource metrics (Criteria 4, 5, and 8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmittedMojo {
-    /// Complete Mojo source file (imports [`Self::runtime`]).
+    /// Complete Mojo source file. Built as a shared library, it is a Python module.
     pub source: String,
-    /// Runtime module that `source` imports; must sit next to it to compile.
-    pub runtime: RuntimeModule,
+    /// The graph's inputs, then its outputs, in the order the module takes them.
+    pub buffers: Vec<BufferSpec>,
+    /// The inputs of the init graph, or none if no weight is derived.
+    pub init_buffers: Vec<BufferSpec>,
+    /// Sizes of the symbolic dimensions are passed in this order.
+    pub sym_dims: Vec<String>,
     /// Graph symbol name (used for generated function identifiers).
     pub graph_name: String,
     /// Peak dynamic shared memory required per CTA (bytes), shared across all Task families.
@@ -53,20 +85,6 @@ pub struct EmittedMojo {
     pub num_task_families: usize,
     /// Number of cross-SM Event families allocated by the host launcher.
     pub num_event_families: usize,
-}
-
-impl EmittedMojo {
-    /// Writes the source to `path` and its runtime module next to it, creating parent directories.
-    pub fn write(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, &self.source)?;
-        fs::write(
-            path.with_file_name(self.runtime.file_name()),
-            self.runtime.source,
-        )
-    }
 }
 
 /// Errors returned by `mkgen` during `mkt.graph` validation or codegen.

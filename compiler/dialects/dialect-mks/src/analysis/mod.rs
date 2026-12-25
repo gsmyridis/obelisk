@@ -3,7 +3,7 @@
 pub mod events;
 pub use events::{
     DimAccessPattern, DimEventSpec, DimTriggerCount, EdgeEventSpec, EventAnalysisErr, EventPlan,
-    EventSpan, analyze_graph_events,
+    EventSpan, analyze_graph_events, is_schedulable_op,
 };
 
 pub mod phases;

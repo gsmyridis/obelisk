@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Any
 
 from .._native import NativeContext
-from ..compiler import CompiledGraph, EmittedMojo, Rewrites, Stage
+from ..compiler import BufferRole, CompiledGraph, EmittedMojo, Rewrites, Stage
 from ..errors import GraphBuildError
 from .type import TensorType
 from .value import StrongTensorValueLike, TensorValue
@@ -196,17 +196,27 @@ class Graph:
                 self._native,
                 init_handle,
                 name=f"{self.name}_init",
-                input_names=self._native.graph_input_names(init_handle),
+                inputs=[
+                    (name, BufferRole.WEIGHT)
+                    for name in self._native.graph_input_names(init_handle)
+                ],
             )
-        names = [name or f"input_{i}" for i, name in enumerate(self._argument_names)]
+        arguments = [
+            (name or f"input_{i}", BufferRole.WEIGHT if is_param else BufferRole.INPUT)
+            for i, (name, is_param) in enumerate(
+                zip(self._argument_names, self._parameter_flags(), strict=True)
+            )
+        ]
         return CompiledGraph(
             self._native,
             handle,
             stage=stage,
             name=self.name,
             init=init,
-            input_names=[
-                f"{self.name}_init.out_{i}" if from_init else names[i]
+            inputs=[
+                (f"{self.name}_init.out_{i}", BufferRole.DERIVED)
+                if from_init
+                else arguments[i]
                 for from_init, i in sources
             ],
         )
@@ -217,8 +227,7 @@ class Graph:
         num_sms: int = 132,
         group_m: int = 8,
         emit_baseline: bool = True,
-        emit_harness: bool = True,
-        harness_sym_size: int = 1024,
+        emit_checks: bool = False,
         rewrites: Rewrites = Rewrites(),
     ) -> EmittedMojo:
         """Compiles the graph and generates Mojo source for NVIDIA Hopper.
@@ -227,8 +236,7 @@ class Graph:
             num_sms: As :meth:`obelisk.compiler.CompiledGraph.emit_mojo`.
             group_m: As :meth:`obelisk.compiler.CompiledGraph.emit_mojo`.
             emit_baseline: As :meth:`obelisk.compiler.CompiledGraph.emit_mojo`.
-            emit_harness: As :meth:`obelisk.compiler.CompiledGraph.emit_mojo`.
-            harness_sym_size: As :meth:`obelisk.compiler.CompiledGraph.emit_mojo`.
+            emit_checks: As :meth:`obelisk.compiler.CompiledGraph.emit_mojo`.
             rewrites: The algebraic rewrites to apply.
 
         Returns:
@@ -241,8 +249,7 @@ class Graph:
             num_sms=num_sms,
             group_m=group_m,
             emit_baseline=emit_baseline,
-            emit_harness=emit_harness,
-            harness_sym_size=harness_sym_size,
+            emit_checks=emit_checks,
         )
 
     def dump_stages(

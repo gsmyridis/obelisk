@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use common::{TypeExt, ir::find_producer_in_block};
+use common::{Dim, TypeExt, ir::find_producer_in_block};
 use dialect_mkf::{
     access::AccessEntry,
     axis::{AxisId, AxisSet},
@@ -16,6 +16,7 @@ use dialect_mkf::{
     ops::kernel::{KernelOp, YieldOp},
 };
 use dialect_mkg::{
+    interfaces::{GridAxis, StructuredOpInterface},
     ops::{GraphOp, OutputOp},
     types::TensorType,
 };
@@ -32,9 +33,13 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    analysis::events::{align_dim, consumer_dim_access, producer_dim_access},
+    analysis::events::{
+        DimAccessPattern, align_dim, consumer_dim_access, is_schedulable_op,
+        op_producer_dim_accesses,
+    },
     attributes::{
-        AxisCluster, AxisPlacement, AxisTile, KernelScheduleExt, ScheduleAttr, WaitGranularity,
+        AxisCluster, AxisPlacement, AxisTile, ScheduleAttr, WaitGranularity, op_schedule,
+        remove_op_schedule, set_op_schedule,
     },
     verify::verify_scheduled_graph,
 };
@@ -73,6 +78,10 @@ pub struct ScheduleConfig {
     /// Tile size for the column (`N`) grid axis (`grid[len - 1]` when
     /// `grid.len() >= 2`).
     pub tile_n: i64,
+    /// Rows per Task of a structured op (lookup, attention, argmax), whose rows are independent.
+    /// One row per Task spreads a batch over as many SMs as possible. A symbolic batch uses
+    /// `tile_m` instead.
+    pub tile_row: i64,
     /// Tile size for streamed axes (`stream`, e.g. reduction axis `K`).
     pub tile_k: i64,
     /// Cooperating CTA cluster factor along the row (`M`) grid axis (`1` =
@@ -99,6 +108,7 @@ impl Default for ScheduleConfig {
             tile_batch: 1,
             tile_m: 128,
             tile_n: 128,
+            tile_row: 1,
             tile_k: 64,
             cluster_m: 1,
             cluster_n: 1,
@@ -113,6 +123,7 @@ impl ScheduleConfig {
             ("tile_batch", self.tile_batch),
             ("tile_m", self.tile_m),
             ("tile_n", self.tile_n),
+            ("tile_row", self.tile_row),
             ("tile_k", self.tile_k),
             ("cluster_m", self.cluster_m),
             ("cluster_n", self.cluster_n),
@@ -153,8 +164,8 @@ pub fn schedule_graph(
 
     let entry = graph.get_entry_block(ctx);
 
-    // Step 1: collect kernels and derive base `grid` / `stream` schedules.
-    let mut kernels: Vec<KernelOp> = Vec::new();
+    // Step 1: collect kernels / structured ops and derive base `grid` / `stream` schedules.
+    let mut ops: Vec<Ptr<Operation>> = Vec::new();
     let mut schedules: Vec<ScheduleAttr> = Vec::new();
     let mut op_to_idx: HashMap<Ptr<Operation>, usize> = HashMap::new();
 
@@ -162,25 +173,30 @@ pub fn schedule_graph(
         if Operation::is_op::<OutputOp>(op, ctx) {
             continue;
         }
-        let Some(kernel) = Operation::get_op::<KernelOp>(op, ctx) else {
+        let sched = if let Some(kernel) = Operation::get_op::<KernelOp>(op, ctx) {
+            build_base_schedule(ctx, kernel, config)?
+        } else if is_schedulable_op(ctx, op) {
+            build_structured_schedule(ctx, op, config)?
+        } else {
             let op_name = Operation::get_opid(op, ctx).to_string();
             return verify_err!(
                 op.deref(ctx).loc(),
                 ScheduleErr::UnloweredOpInGraph { op_name }
             );
         };
-        let sched = build_base_schedule(ctx, kernel, config)?;
-        let idx = kernels.len();
+        let idx = ops.len();
         op_to_idx.insert(op, idx);
-        kernels.push(kernel);
+        ops.push(op);
         schedules.push(sched);
     }
 
-    // Step 2: attach `wait = stream_step` on eligible gated edges.
+    // Step 2: attach `wait = stream_step` on eligible gated edges into `mkf.kernel`s.
     if config.enable_stream_step_wait {
-        for cons_idx in 0..kernels.len() {
-            let consumer = kernels[cons_idx];
-            let cons_op = consumer.get_operation();
+        for cons_idx in 0..ops.len() {
+            let cons_op = ops[cons_idx];
+            let Some(consumer) = Operation::get_op::<KernelOp>(cons_op, ctx) else {
+                continue;
+            };
             let mut stream_step_opds = Vec::new();
 
             for opd_idx in 0..cons_op.deref(ctx).get_num_operands() {
@@ -191,10 +207,9 @@ pub fn schedule_graph(
                 let Some(&prod_idx) = op_to_idx.get(&prod_op) else {
                     continue;
                 };
-                let producer = kernels[prod_idx];
                 if should_use_stream_step_wait(
                     ctx,
-                    producer,
+                    prod_op,
                     &schedules[prod_idx],
                     prod_res_idx,
                     consumer,
@@ -218,22 +233,22 @@ pub fn schedule_graph(
 
     // Step 3: write changed schedules and verify all schedule and static Event rules.
     // On failure, put the old schedules back so a caller can retry another config.
-    let mut replaced: Vec<(KernelOp, Option<ScheduleAttr>)> = Vec::new();
-    for (kernel, sched) in kernels.into_iter().zip(schedules) {
-        let current = kernel.schedule(ctx).map(|cur| cur.clone());
+    let mut replaced: Vec<(Ptr<Operation>, Option<ScheduleAttr>)> = Vec::new();
+    for (op, sched) in ops.into_iter().zip(schedules) {
+        let current = op_schedule(ctx, op);
         if current.as_ref() != Some(&sched) {
-            kernel.set_schedule(ctx, sched);
-            replaced.push((kernel, current));
+            set_op_schedule(ctx, op, sched);
+            replaced.push((op, current));
         }
     }
     let changed = !replaced.is_empty();
 
     if let Err(err) = verify_scheduled_graph(ctx, graph) {
-        for (kernel, previous) in replaced {
+        for (op, previous) in replaced {
             match previous {
-                Some(sched) => kernel.set_schedule(ctx, sched),
+                Some(sched) => set_op_schedule(ctx, op, sched),
                 None => {
-                    kernel.remove_schedule(ctx);
+                    remove_op_schedule(ctx, op);
                 }
             }
         }
@@ -364,10 +379,47 @@ fn build_base_schedule(
     Ok(ScheduleAttr::new(grid_tiles, stream_tiles).with_cluster(cluster_entries))
 }
 
+/// Derives the `grid` of a structured op, which has one axis per result dimension.
+fn build_structured_schedule(
+    ctx: &Context,
+    op: Ptr<Operation>,
+    config: &ScheduleConfig,
+) -> Result<ScheduleAttr> {
+    let loc = op.deref(ctx).loc().clone();
+    let malformed = || pliron::verify_error!(loc.clone(), ScheduleErr::MalformedKernel);
+    let op_dyn = Operation::get_op_dyn(op, ctx);
+    let axes = op_cast::<dyn StructuredOpInterface>(&*op_dyn)
+        .ok_or_else(malformed)?
+        .grid_axes(ctx);
+    let result = op.deref(ctx).get_result(0);
+    let shape = TensorType::of_value(ctx, result)?.shape().to_vec();
+    if axes.len() != shape.len() {
+        return Err(malformed());
+    }
+    let grid = axes
+        .into_iter()
+        .zip(shape)
+        .enumerate()
+        .map(|(i, (axis, extent))| {
+            let tile = match (axis, extent) {
+                (GridAxis::Rows, Dim::Static(_)) => config.tile_row,
+                // The next kernel waits for `tile_m` rows at once. With fewer rows per Task the
+                // number of Tasks to wait for would depend on the symbol.
+                (GridAxis::Rows, Dim::Symbolic(_)) => config.tile_m,
+                (GridAxis::Fixed(n), _) | (GridAxis::Whole, Dim::Static(n)) => n,
+                (GridAxis::Whole, Dim::Symbolic(_)) => return Err(malformed()),
+            };
+            let id = u8::try_from(i).map_err(|_| malformed())?;
+            Ok(AxisTile::new(AxisId::id(id), tile))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ScheduleAttr::new(grid, vec![]))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn should_use_stream_step_wait(
     ctx: &Context,
-    producer: KernelOp,
+    producer: Ptr<Operation>,
     prod_sched: &ScheduleAttr,
     prod_res_idx: usize,
     consumer: KernelOp,
@@ -381,14 +433,10 @@ fn should_use_stream_step_wait(
         .shape()
         .to_vec();
 
-    let p_entries = producer
-        .get_attr_out_accesses(ctx)
-        .and_then(|outs| {
-            outs.accesses()
-                .get(prod_res_idx)
-                .map(|m| m.entries().to_vec())
-        })
-        .ok_or_else(|| pliron::verify_error!(producer.loc(ctx), ScheduleErr::MalformedKernel))?;
+    let p_accesses =
+        op_producer_dim_accesses(ctx, producer, prod_sched, prod_res_idx).ok_or_else(|| {
+            pliron::verify_error!(producer.deref(ctx).loc(), ScheduleErr::MalformedKernel)
+        })?;
 
     let c_entries = consumer
         .get_attr_in_accesses(ctx)
@@ -399,17 +447,17 @@ fn should_use_stream_step_wait(
         })
         .ok_or_else(|| pliron::verify_error!(loc.clone(), ScheduleErr::MalformedKernel))?;
 
-    if p_entries.len() != shape.len() || c_entries.len() != shape.len() {
+    if p_accesses.len() != shape.len() || c_entries.len() != shape.len() {
         return verify_err!(loc, ScheduleErr::MalformedKernel);
     }
 
     // `wait = stream_step` requires at least one dimension pairing a producer
     // `grid` axis with a consumer `stream` axis.
-    let has_matching_axis = p_entries.iter().zip(&c_entries).any(|(&p, &c)| {
-        let (AccessEntry::Axis(pa), AccessEntry::Axis(ca)) = (p, c) else {
+    let has_matching_axis = p_accesses.iter().zip(&c_entries).any(|(p, &c)| {
+        let AccessEntry::Axis(ca) = c else {
             return false;
         };
-        matches!(prod_sched.placement(pa), Some(AxisPlacement::Grid { .. }))
+        matches!(p, DimAccessPattern::Tiled { .. })
             && matches!(cons_sched.placement(ca), Some(AxisPlacement::Stream { .. }))
     });
     if !has_matching_axis {
@@ -419,9 +467,7 @@ fn should_use_stream_step_wait(
     // Every dimension must admit a compile-time constant Event trigger count
     // under `WaitGranularity::StreamStep`.
     for (dim_idx, extent) in shape.iter().enumerate() {
-        let Some(prod_acc) = producer_dim_access(p_entries[dim_idx], prod_sched) else {
-            return verify_err!(producer.loc(ctx), ScheduleErr::MalformedKernel);
-        };
+        let prod_acc = p_accesses[dim_idx];
         let Some(cons_acc) =
             consumer_dim_access(c_entries[dim_idx], cons_sched, WaitGranularity::StreamStep)
         else {

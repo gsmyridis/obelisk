@@ -1,6 +1,6 @@
 //! **T4:** every HBM read sees finished data, and every Event fires.
 //!
-//! The proof has three parts, checked for all values of the symbolic sizes:
+//! The proof has four parts, checked for all values of the symbolic sizes:
 //!
 //! 1. **One writer.** A buffer is written by one store in one Task family, and the
 //!    family's tiles partition it exactly: no overlap, no hole.
@@ -8,7 +8,10 @@
 //!    the ones the producer's grid implies. Its producer comes earlier in program
 //!    order than every waiter; each SM runs families in that order, so the earliest
 //!    unfinished family never waits on an unfinished one.
-//! 3. **Waits cover loads.** The Event instance a load waits for is triggered only
+//! 3. **Updates are private.** A buffer updated in place, such as a KV cache, is a graph
+//!    input that one Task family touches through one operand, and the family's tiles are
+//!    disjoint. No Event orders its accesses, so nothing else may read or write it.
+//! 4. **Waits cover loads.** The Event instance a load waits for is triggered only
 //!    after every producer tile the load touches has reached memory.
 
 use std::collections::{HashMap, HashSet};
@@ -19,7 +22,7 @@ use pliron::{
     context::{Context, Ptr},
     linked_list::ContainsLinkedList,
     location::Location,
-    op::Op,
+    op::{Op, op_cast},
     operation::Operation,
     result::Result,
     value::Value,
@@ -30,8 +33,8 @@ use super::{MktVerifyErr, op_id_string};
 use crate::{
     attributes::{BoundExpr, DimTriggerCount, EventCoordEntry, TileOffsetAttr, TileOffsetEntry},
     ops::{
-        EventSignalOp, EventWaitOp, EventsOp, ForOp, LoadAsyncOp, LoadTileOp, StoreAsyncOp,
-        StoreTileOp, WaitOp,
+        EventSignalOp, EventWaitOp, EventsOp, ForOp, HbmAccess, HbmAccessKind, LoadAsyncOp,
+        LoadTileOp, StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TaskDim, WaitOp,
     },
     types::{EventsType, GBufferType},
 };
@@ -60,11 +63,21 @@ impl Coord {
     }
 }
 
-/// A box of one buffer. Per dimension: `Some((c, t))` is `[c*t, c*t + t)`,
-/// `None` is the single index 0.
+/// The part of one buffer dimension that a tile covers.
+#[derive(Clone)]
+enum DimBox {
+    /// The single index 0.
+    First,
+    /// Every index.
+    Whole,
+    /// `[c * t, c * t + t)`.
+    Tile(Coord, i64),
+}
+
+/// A box of one buffer.
 struct TileAccess {
     gbuf: Value,
-    dims: Vec<Option<(Coord, i64)>>,
+    dims: Vec<DimBox>,
     loc: Location,
 }
 
@@ -95,6 +108,8 @@ pub(super) struct TaskAccesses {
     grid: Vec<BoundExpr>,
     loads: Vec<Load>,
     stores: Vec<TileAccess>,
+    /// Boxes that are read and overwritten in place.
+    updates: Vec<TileAccess>,
     waits: Vec<EventAccess>,
     signals: Vec<Signal>,
 }
@@ -218,6 +233,27 @@ impl TaskAccesses {
                 && let Some(gbuf) = seq.pending_stores.remove(&w.token(ctx))
             {
                 seq.done_stores.push(gbuf);
+            } else if let Some(structured) =
+                op_cast::<dyn StructuredTaskOpInterface>(&*Operation::get_op_dyn(op, ctx))
+            {
+                if in_loop {
+                    return repeated(ctx);
+                }
+                for access in structured.hbm_accesses(ctx) {
+                    let tile = scope.structured_tile(&access, loc.clone());
+                    match access.kind {
+                        HbmAccessKind::Load => self.loads.push(Load {
+                            tile,
+                            after: seq.waits.clone(),
+                        }),
+                        HbmAccessKind::Store => {
+                            let gbuf = tile.gbuf;
+                            self.record_store(tile, seq)?;
+                            seq.done_stores.push(gbuf);
+                        }
+                        HbmAccessKind::Update => self.updates.push(tile),
+                    }
+                }
             }
         }
         // A wait inside a loop body only orders the rest of that iteration.
@@ -256,14 +292,30 @@ impl Scope {
             .entries()
             .iter()
             .map(|e| match *e {
-                TileOffsetEntry::Zero => None,
+                TileOffsetEntry::Zero => DimBox::First,
                 TileOffsetEntry::Scaled { arg_idx, stride } => {
-                    Some((self.coords[&coords[arg_idx]].clone(), stride))
+                    DimBox::Tile(self.coords[&coords[arg_idx]].clone(), stride)
                 }
             })
             .collect();
         TileAccess {
             gbuf: self.graph_vals[&gbuf],
+            dims,
+            loc,
+        }
+    }
+
+    fn structured_tile(&self, access: &HbmAccess, loc: Location) -> TileAccess {
+        let dims = access
+            .dims
+            .iter()
+            .map(|d| match *d {
+                TaskDim::Whole => DimBox::Whole,
+                TaskDim::Tile { coord, size } => DimBox::Tile(self.coords[&coord].clone(), size),
+            })
+            .collect();
+        TileAccess {
+            gbuf: self.graph_vals[&access.gbuf],
             dims,
             loc,
         }
@@ -313,6 +365,7 @@ pub(super) fn verify_hbm(
             verify_store_partitions_buffer(ctx, store, &task.grid)?;
         }
     }
+    verify_updates(ctx, allocas, tasks)?;
 
     let mut signals: HashMap<Value, (usize, &Signal)> = HashMap::new();
     for (idx, task) in tasks.iter().enumerate() {
@@ -363,6 +416,27 @@ pub(super) fn verify_hbm(
     Ok(())
 }
 
+/// No Event orders accesses to an updated buffer, so its Task family must be the only one that
+/// touches it, through one operand, with tiles that do not overlap.
+fn verify_updates(ctx: &Context, allocas: &HashSet<Value>, tasks: &[TaskAccesses]) -> Result<()> {
+    let mut touched: HashMap<Value, usize> = HashMap::new();
+    for task in tasks {
+        let loads = task.loads.iter().map(|l| &l.tile);
+        for tile in loads.chain(&task.stores).chain(&task.updates) {
+            *touched.entry(tile.gbuf).or_default() += 1;
+        }
+    }
+    for task in tasks {
+        for update in &task.updates {
+            if allocas.contains(&update.gbuf) || touched[&update.gbuf] != 1 {
+                return verify_err!(update.loc.clone(), MktVerifyErr::UpdatedBufferIsShared);
+            }
+            verify_store_partitions_buffer(ctx, update, &task.grid)?;
+        }
+    }
+    Ok(())
+}
+
 /// The store's tiles must hit every element of the buffer exactly once.
 fn verify_store_partitions_buffer(
     ctx: &Context,
@@ -373,11 +447,12 @@ fn verify_store_partitions_buffer(
     let mut used = vec![false; grid.len()];
     for (access, extent) in store.dims.iter().zip(&shape) {
         let partitions = match access {
-            None => *extent == Dim::Static(1),
-            Some((Coord::Grid { dim, bound }, tile)) => {
+            DimBox::First => *extent == Dim::Static(1),
+            DimBox::Whole => true,
+            DimBox::Tile(Coord::Grid { dim, bound }, tile) => {
                 !std::mem::replace(&mut used[*dim], true) && *bound == cdiv_dim(extent, *tile)
             }
-            Some((Coord::Step { .. }, _)) => false,
+            DimBox::Tile(Coord::Step { .. }, _) => false,
         };
         if !partitions {
             return verify_err!(store.loc.clone(), MktVerifyErr::StoreNotAPartition);
@@ -524,7 +599,7 @@ fn wait_covers_load(
 ) -> bool {
     let ev_ty = EventsType::of_value(ctx, wait.event).expect("verified event value");
     store.dims.iter().zip(&load.dims).all(|(stored, loaded)| {
-        let Some((Coord::Grid { dim, .. }, store_tile)) = stored else {
+        let DimBox::Tile(Coord::Grid { dim, .. }, store_tile) = stored else {
             return true;
         };
         let signalled = sig.at.dims.iter().enumerate().find_map(|(j, d)| match d {
@@ -540,10 +615,14 @@ fn wait_covers_load(
         }
         let span = i128::from(q) * i128::from(*store_tile);
         match (loaded, &wait.dims[j]) {
-            (None, None) => true,
-            (None, Some((c, _))) => c.is_always_zero(),
-            (Some((c, tile)), None) => c.is_always_zero() && i128::from(*tile) <= span,
-            (Some((c, tile)), Some((w, r))) => c == w && i128::from(*r) * i128::from(*tile) == span,
+            // One instance out of several never covers the whole dimension.
+            (DimBox::Whole, _) => false,
+            (DimBox::First, None) => true,
+            (DimBox::First, Some((c, _))) => c.is_always_zero(),
+            (DimBox::Tile(c, tile), None) => c.is_always_zero() && i128::from(*tile) <= span,
+            (DimBox::Tile(c, tile), Some((w, r))) => {
+                c == w && i128::from(*r) * i128::from(*tile) == span
+            }
         }
     })
 }

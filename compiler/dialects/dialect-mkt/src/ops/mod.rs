@@ -5,6 +5,7 @@ pub mod control;
 pub mod graph;
 pub mod math;
 pub mod role;
+pub mod structured;
 pub mod tile;
 
 pliron::dict_key!(ATTR_KEY_COORD, "coord");
@@ -20,5 +21,9 @@ pub use math::{
 pub use role::{
     ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp, LoadAsyncOp, MmaAsyncOp,
     ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, WaitOp, WritePageOp,
+};
+pub use structured::{
+    ArgmaxRowsOp, DecodeAttnOp, GatherRowsOp, HbmAccess, HbmAccessKind, StructuredTaskOpInterface,
+    TaskDim,
 };
 pub use tile::{LoadTileOp, MmaOp, StoreTileOp, TileCastOp, TileReluOp, TileZeroOp};

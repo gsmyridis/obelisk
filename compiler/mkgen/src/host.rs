@@ -122,8 +122,13 @@ fn define(ctx: &Context, scope: &mut ScalarBuilder, op: &dyn Op) -> Option<()> {
     Some(())
 }
 
-/// Emits `init`. Only elementwise kernels have a host form.
-pub(crate) fn emit_init(ctx: &Context, graph: GraphOp) -> Result<EmittedInit, MkgenError> {
+/// Emits `init`, whose result `i` goes to buffer `targets[i]` of the megakernel. Only
+/// elementwise kernels have a host form.
+pub(crate) fn emit_init(
+    ctx: &Context,
+    graph: GraphOp,
+    targets: &[usize],
+) -> Result<EmittedInit, MkgenError> {
     let name = graph.get_symbol_name(ctx).to_string();
     let entry = graph.get_entry_block(ctx);
     let mut bufs: HashMap<Value, BufSpec> = HashMap::new();
@@ -276,31 +281,52 @@ pub(crate) fn emit_init(ctx: &Context, graph: GraphOp) -> Result<EmittedInit, Mk
     }
     source.push_str("    return results^\n\n\n");
 
-    let buffer = |b: &BufSpec| format!("{}: DeviceBuffer[{}]", b.name, mojo::dtype(b.dtype));
+    if results.len() != targets.len() {
+        return Err(unsupported(
+            "its results do not match the megakernel's inputs",
+        ));
+    }
     let _ = writeln!(
         source,
-        "def run_{name}({}, {}{sym_args}) raises:\n\
-         \x20   \"\"\"Fills the `out_*` buffers. Call once, after loading the weights.\"\"\"",
-        list(&params, &buffer),
-        list(&results, &buffer),
+        "def run_{name}(params: Buffers, bufs: Buffers{sym_args}) raises:\n\
+         \x20   \"\"\"Fills the derived weights among `bufs`. Call once, after loading the weights.\"\"\"\n\
+         \x20   var errors = FirstError()\n\
+         \x20   errors.check_count(\"parameters\", len(params), {})\n\
+         \x20   errors.check()",
+        params.len(),
     );
-    for buf in params.iter().chain(&results) {
+    let places = (params.iter().enumerate().map(|(i, p)| (p, "params", i)))
+        .chain(results.iter().zip(targets).map(|(r, &at)| (r, "bufs", at)));
+    for (buf, list, at) in places {
         let _ = writeln!(
             source,
-            "    check_length(\"{0}\", len({0}), {1})",
+            "    errors.check_length(\"{}\", len({list}[{at}]), {}, {})",
             buf.name,
-            mojo::num_elems(buf)
+            mojo::num_elems(buf),
+            buf.dtype.size_bytes()
         );
     }
     let _ = writeln!(
         source,
-        "    var results = {name}_host({}{sym_pass})",
-        list(&params, &|p| format!("read_as_f32({})", p.name))
+        "    errors.check()\n    var results = {name}_host({}{sym_pass})\n    errors.check()",
+        params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!(
+                "try_read_as_f32(errors, buffer_as[{}](params, {i}))",
+                mojo::dtype(p.dtype)
+            ))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
-    for (i, r) in results.iter().enumerate() {
-        let _ = writeln!(source, "    write_from_f32(results[{i}], {})", r.name);
+    for (i, (r, at)) in results.iter().zip(targets).enumerate() {
+        let _ = writeln!(
+            source,
+            "    try_write_from_f32(errors, results[{i}], buffer_as[{}](bufs, {at}))",
+            mojo::dtype(r.dtype)
+        );
     }
-    source.push('\n');
+    source.push_str("    errors.check()\n\n");
 
     Ok(EmittedInit {
         source,

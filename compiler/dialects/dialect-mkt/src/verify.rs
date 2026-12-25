@@ -30,7 +30,7 @@ use pliron::{
     builtin::op_interfaces::SymbolOpInterface,
     context::{Context, Ptr},
     linked_list::ContainsLinkedList,
-    op::Op,
+    op::{Op, op_impls},
     operation::{Operation, verify_operation},
     result::Result,
     value::Value,
@@ -43,8 +43,8 @@ use crate::{
     ops::{
         AllocaOp, ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp,
         EventSignalOp, EventWaitOp, EventsOp, ForOp, GraphOp, LoadAsyncOp, LoadTileOp, MmaAsyncOp,
-        MmaOp, ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp, TasksOp, TileZeroOp,
-        WaitOp, WritePageOp, YieldOp, is_tile_math,
+        MmaOp, ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface,
+        TasksOp, TileZeroOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
     },
     types::ChannelTxType,
 };
@@ -129,6 +129,8 @@ pub enum MktVerifyErr {
     SignalBeforeStoreComplete,
     #[error("T4: HBM load reads an intermediate buffer that no Task writes")]
     ReadOfUnwrittenBuffer,
+    #[error("T4: a buffer updated in place must be an input that no other op touches")]
+    UpdatedBufferIsShared,
     #[error("T4: a Task family cannot load from a buffer it also stores to")]
     TaskReadsOwnOutput,
     #[error("T4: no earlier mkt.event_wait guarantees that every tile this load touches is stored")]
@@ -150,6 +152,19 @@ pub fn is_task_warp_specialized(ctx: &Context, task: TasksOp) -> bool {
     body.deref(ctx)
         .iter(ctx)
         .any(|op| Operation::is_op::<ChannelOp>(op, ctx) || Operation::is_op::<RoleOp>(op, ctx))
+}
+
+/// Returns `true` if the body of `task` is a structured op such as `mkt.decode_attn`.
+/// `WarpSpecialize` leaves such a Task in Stage A.
+pub fn is_task_structured(ctx: &Context, task: TasksOp) -> bool {
+    let body = task.get_body_block(ctx);
+    body.deref(ctx)
+        .iter(ctx)
+        .any(|op| is_structured_task_op(ctx, op))
+}
+
+fn is_structured_task_op(ctx: &Context, op: Ptr<Operation>) -> bool {
+    op_impls::<dyn StructuredTaskOpInterface>(&*Operation::get_op_dyn(op, ctx))
 }
 
 /// Verifies a [`GraphOp`] (both Stage A and Stage B) against op-local
@@ -363,6 +378,7 @@ fn is_stage_a_op(ctx: &Context, op: Ptr<Operation>) -> bool {
         || Operation::is_op::<LoadTileOp>(op, ctx)
         || Operation::is_op::<StoreTileOp>(op, ctx)
         || Operation::is_op::<MmaOp>(op, ctx)
+        || is_structured_task_op(ctx, op)
 }
 
 fn is_stage_b_op(ctx: &Context, op: Ptr<Operation>) -> bool {

@@ -31,16 +31,20 @@ from .tensor import Tensor, defaults
 
 __all__ = [
     "add",
+    "argmax",
+    "attention",
     "broadcast_to",
     "cast",
     "constant",
     "functional",
+    "gather",
     "matmul",
     "mul",
     "relu",
     "rsqrt",
     "silu",
     "sum",
+    "transpose",
 ]
 
 
@@ -74,14 +78,18 @@ def functional[**P](op: Callable[P, TensorValue]) -> Callable[P, Tensor]:
 
 
 add = functional(ops.add)
+argmax = functional(ops.argmax)
+attention = functional(ops.attention)
 broadcast_to = functional(ops.broadcast_to)
 cast = functional(ops.cast)
+gather = functional(ops.gather)
 matmul = functional(ops.matmul)
 mul = functional(ops.mul)
 relu = functional(ops.relu)
 rsqrt = functional(ops.rsqrt)
 silu = functional(ops.silu)
 sum = functional(ops.sum)
+transpose = functional(ops.transpose)
 
 
 def constant(

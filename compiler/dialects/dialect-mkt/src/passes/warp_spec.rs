@@ -42,7 +42,7 @@ use crate::{
         WritePageOp, YieldOp, is_tile_math,
     },
     types::{PageType, TileType},
-    verify::{is_task_warp_specialized, verify_mkt_graph},
+    verify::{is_task_structured, is_task_warp_specialized, verify_mkt_graph},
 };
 
 // =======================================================================
@@ -156,7 +156,7 @@ pub fn warp_specialize_graph(
 
     let mut changed = false;
     for task in tasks {
-        if is_task_warp_specialized(ctx, task) {
+        if is_task_warp_specialized(ctx, task) || is_task_structured(ctx, task) {
             continue;
         }
         specialize_task(ctx, task, config)?;

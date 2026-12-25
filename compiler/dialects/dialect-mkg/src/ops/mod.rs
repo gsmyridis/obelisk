@@ -15,3 +15,15 @@ pub use broadcast::BroadcastOp;
 
 pub mod reduce;
 pub use reduce::ReduceOp;
+
+pub mod transpose;
+pub use transpose::TransposeOp;
+
+pub mod gather;
+pub use gather::GatherOp;
+
+pub mod attention;
+pub use attention::AttentionOp;
+
+pub mod argmax;
+pub use argmax::ArgmaxOp;

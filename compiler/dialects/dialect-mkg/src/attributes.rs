@@ -1,6 +1,6 @@
 //! MKG dialect attributes.
 
-use common::Combiner;
+use common::{AttnConfig, Combiner};
 use pliron::derive::pliron_attr;
 
 // =======================================================================
@@ -55,5 +55,27 @@ impl CombinerAttr {
 
     pub const fn combiner(self) -> Combiner {
         self.combiner
+    }
+}
+
+// =======================================================================
+// AttnConfigAttr
+// =======================================================================
+
+/// Static grouped-query attention hyperparameters, e.g.
+/// `mkg.attn_config <heads = 16, kv_heads = 8, head_dim = 128, scale = 0.08838834764831845, eps = 1e-6>`.
+#[pliron_attr(name = "mkg.attn_config", format = "$config", verifier = "succ")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AttnConfigAttr {
+    config: AttnConfig,
+}
+
+impl AttnConfigAttr {
+    pub const fn new(config: AttnConfig) -> Self {
+        Self { config }
+    }
+
+    pub const fn config(self) -> AttnConfig {
+        self.config
     }
 }

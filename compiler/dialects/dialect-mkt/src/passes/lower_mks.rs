@@ -27,12 +27,14 @@ use dialect_mkf::{
     types::FieldType,
 };
 use dialect_mkg::{
-    ops::{GraphOp as MkgGraphOp, OutputOp},
+    interfaces::{DimRead, StructuredOpInterface},
+    ops::{ArgmaxOp, AttentionOp, GatherOp, GraphOp as MkgGraphOp, OutputOp},
     types::TensorType,
 };
 use dialect_mks::{
     AxisPlacement, EdgeEventSpec, EventSpan, PhaseBody, ScheduleAttr, WaitGranularity,
-    attributes::KernelScheduleExt, derive_phases, verify_scheduled_graph,
+    attributes::{KernelScheduleExt, op_schedule},
+    derive_phases, is_schedulable_op, verify_scheduled_graph,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -55,9 +57,10 @@ use crate::{
         TileOffsetAttr, TileOffsetEntry,
     },
     ops::{
-        AllocaOp, EventSignalOp, EventWaitOp, EventsOp, ForOp, GraphOp, LoadTileOp, MmaOp,
-        StoreTileOp, TasksOp, TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMulOp,
-        TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp, YieldOp,
+        AllocaOp, ArgmaxRowsOp, DecodeAttnOp, EventSignalOp, EventWaitOp, EventsOp, ForOp,
+        GatherRowsOp, GraphOp, LoadTileOp, MmaOp, StoreTileOp, TasksOp, TileAddOp, TileBroadcastOp,
+        TileCastOp, TileConstOp, TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp,
+        TileZeroOp, YieldOp,
     },
     types::{EventsType, GBufferType, TileType},
     verify::verify_mkt_graph,
@@ -130,13 +133,13 @@ pub fn lower_mks_to_mkt(ctx: &mut Context, graph: MkgGraphOp) -> Result<GraphOp>
         }
     }
 
-    // Collect kernels in topological block order & allocate Stage-1 logical HBM buffers
-    // for every intermediate kernel result not directly aliased to a graph output.
-    let mut kernels: Vec<KernelOp> = Vec::new();
+    // Collect scheduled ops in topological block order & allocate Stage-1 logical HBM
+    // buffers for every intermediate result not directly aliased to a graph output.
+    let mut scheduled_ops: Vec<Ptr<Operation>> = Vec::new();
     let mkg_ops: Vec<Ptr<Operation>> = mkg_entry.deref(ctx).iter(ctx).collect();
     for op in mkg_ops {
-        if let Some(kernel) = Operation::get_op::<KernelOp>(op, ctx) {
-            kernels.push(kernel);
+        if is_schedulable_op(ctx, op) {
+            scheduled_ops.push(op);
             let num_res = op.deref(ctx).get_num_results();
             for r in 0..num_res {
                 let res_val = op.deref(ctx).get_result(r);
@@ -180,18 +183,31 @@ pub fn lower_mks_to_mkt(ctx: &mut Context, graph: MkgGraphOp) -> Result<GraphOp>
         );
     }
 
-    // 3. Lower each scheduled `mkf.kernel` to a Stage-A `mkt.tasks`.
-    for (k_idx, &kernel) in kernels.iter().enumerate() {
-        lower_kernel_to_tasks(
-            ctx,
-            mkt_entry,
-            k_idx,
-            kernel,
-            &val_to_gbuf,
-            &event_plan.edges,
-            &producer_edges,
-            &consumer_edge,
-        )?;
+    // 3. Lower each scheduled op to a Stage-A `mkt.tasks`.
+    for (k_idx, &op) in scheduled_ops.iter().enumerate() {
+        if let Some(kernel) = Operation::get_op::<KernelOp>(op, ctx) {
+            lower_kernel_to_tasks(
+                ctx,
+                mkt_entry,
+                k_idx,
+                kernel,
+                &val_to_gbuf,
+                &event_plan.edges,
+                &producer_edges,
+                &consumer_edge,
+            )?;
+        } else {
+            lower_structured_op_to_tasks(
+                ctx,
+                mkt_entry,
+                k_idx,
+                op,
+                &val_to_gbuf,
+                &event_plan.edges,
+                &producer_edges,
+                &consumer_edge,
+            )?;
+        }
     }
 
     verify_mkt_graph(ctx, mkt_graph)?;
@@ -473,6 +489,208 @@ fn lower_kernel_to_tasks(
                 let sig = EventSignalOp::new(ctx, ev_arg, ev_coords, ev_coord_attr)?;
                 sig.get_operation().insert_at_back(tbody, ctx);
             }
+        }
+    }
+
+    YieldOp::new(ctx, vec![])
+        .get_operation()
+        .insert_at_back(tbody, ctx);
+    Ok(())
+}
+
+/// Lowers a scheduled structured op (`mkg.gather`, `mkg.attention`, or `mkg.argmax`)
+/// into a Stage-A `mkt.tasks` op with exact Event waits and signals.
+#[allow(clippy::too_many_arguments)]
+fn lower_structured_op_to_tasks(
+    ctx: &mut Context,
+    mkt_entry: Ptr<BasicBlock>,
+    k_idx: usize,
+    op: Ptr<Operation>,
+    val_to_gbuf: &HashMap<Value, Value>,
+    edges: &[EdgeEventSpec],
+    producer_edges: &ProducerEdgeMap,
+    consumer_edge: &ConsumerEdgeMap,
+) -> Result<()> {
+    let schedule = op_schedule(ctx, op)
+        .ok_or_else(|| pliron::input_error_noloc!(LowerMksErr::MalformedKernel))?;
+    let num_inputs = op.deref(ctx).get_num_operands();
+    let res_val = op.deref(ctx).get_result(0);
+    let out_shape = TensorType::of_value(ctx, res_val)?.shape().to_vec();
+
+    // Grid bounds from `schedule.grid()` matched against `out_shape`.
+    let mut grid_bounds = Vec::with_capacity(schedule.grid().len());
+    for (dim_idx, at) in schedule.grid().iter().enumerate() {
+        grid_bounds.push(dim_to_bound(&out_shape[dim_idx], at.tile_size));
+    }
+    let tile_m = schedule.grid()[0].tile_size;
+
+    // Collect deduplicated graph-level operands for this TasksOp.
+    let mut task_operands: Vec<Value> = Vec::new();
+    let mut outer_to_pos: HashMap<Value, usize> = HashMap::new();
+    let mut add_operand = |v: Value| {
+        if let Entry::Vacant(e) = outer_to_pos.entry(v) {
+            let idx = task_operands.len();
+            e.insert(idx);
+            task_operands.push(v);
+        }
+    };
+
+    let mut in_gbufs = Vec::with_capacity(num_inputs);
+    for i in 0..num_inputs {
+        let g = val_to_gbuf[&op.deref(ctx).get_operand(i)];
+        in_gbufs.push(g);
+        add_operand(g);
+        if let Some(&(_, ev_val)) = consumer_edge.get(&(op, i)) {
+            add_operand(ev_val);
+        }
+    }
+    let out_gbuf = val_to_gbuf[&res_val];
+    add_operand(out_gbuf);
+    if let Some(outs) = producer_edges.get(&(op, 0)) {
+        for &(_, ev_val) in outs {
+            add_operand(ev_val);
+        }
+    }
+
+    let task_name = Identifier::try_from(format!("task_{k_idx}")).expect("valid task identifier");
+    let task = TasksOp::new(ctx, task_name, task_operands, BoundsAttr::new(grid_bounds))?;
+    task.get_operation().insert_at_back(mkt_entry, ctx);
+    let tbody = task.get_body_block(ctx);
+    let grid_len = schedule.grid().len();
+
+    let mut axis_coords: HashMap<AxisId, Value> = HashMap::new();
+    for (g_idx, at) in schedule.grid().iter().enumerate() {
+        let c = tbody.deref(ctx).get_argument(g_idx);
+        axis_coords.insert(at.axis, c);
+    }
+    let task_arg = |ctx: &Context, outer_val: Value| -> Value {
+        let pos = outer_to_pos[&outer_val];
+        tbody.deref(ctx).get_argument(grid_len + pos)
+    };
+
+    // Helper: build EventCoordAttr from a DimAccessPattern slice (for waits and signals).
+    let emit_event_op = |ctx: &mut Context,
+                         edge: &EdgeEventSpec,
+                         ev_val: Value,
+                         accesses: &[Option<AxisId>],
+                         is_wait: bool|
+     -> Result<()> {
+        let mut coords = Vec::new();
+        let mut entries = Vec::with_capacity(edge.dims.len());
+        for (dim_spec, &axis_opt) in edge.dims.iter().zip(accesses) {
+            match dim_spec.span {
+                EventSpan::WholeDim => entries.push(EventCoordEntry::Zero),
+                EventSpan::Tiled(span) => match axis_opt {
+                    None => entries.push(EventCoordEntry::Zero),
+                    Some(ax) => {
+                        let &c = axis_coords.get(&ax).ok_or_else(|| {
+                            pliron::input_error_noloc!(LowerMksErr::UnmappedAxis { axis: ax })
+                        })?;
+                        let tile = schedule
+                            .placement(ax)
+                            .ok_or_else(|| {
+                                pliron::input_error_noloc!(LowerMksErr::MalformedKernel)
+                            })?
+                            .tile();
+                        let arg_idx = coords.len();
+                        coords.push(c);
+                        entries.push(EventCoordEntry::Div {
+                            arg_idx,
+                            divisor: span / tile,
+                        });
+                    }
+                },
+            }
+        }
+        let ev_arg = task_arg(ctx, ev_val);
+        let coord_attr = EventCoordAttr::new(entries);
+        if is_wait {
+            EventWaitOp::new(ctx, ev_arg, coords, coord_attr)?
+                .get_operation()
+                .insert_at_back(tbody, ctx);
+        } else {
+            EventSignalOp::new(ctx, ev_arg, coords, coord_attr)?
+                .get_operation()
+                .insert_at_back(tbody, ctx);
+        }
+        Ok(())
+    };
+
+    // Emit incoming EventWaits.
+    let op_dyn = Operation::get_op_dyn(op, ctx);
+    let structured = op_cast::<dyn StructuredOpInterface>(&*op_dyn)
+        .ok_or_else(|| pliron::input_error_noloc!(LowerMksErr::MalformedKernel))?;
+    let reads: Vec<Vec<DimRead>> = (0..num_inputs)
+        .map(|i| structured.operand_reads(ctx, i))
+        .collect();
+    for (i, reads) in reads.iter().enumerate() {
+        if let Some(&(edge_idx, ev_val)) = consumer_edge.get(&(op, i)) {
+            let edge = &edges[edge_idx];
+            let accesses: Vec<Option<AxisId>> = reads
+                .iter()
+                .map(|read| match *read {
+                    DimRead::Whole => None,
+                    DimRead::Axis(axis) => Some(schedule.grid()[axis].axis),
+                })
+                .collect();
+            emit_event_op(ctx, edge, ev_val, &accesses, true)?;
+        }
+    }
+
+    // Emit the structured body op.
+    let b_coord = tbody.deref(ctx).get_argument(0);
+    if Operation::is_op::<GatherOp>(op, ctx) {
+        let g = GatherRowsOp::new(
+            ctx,
+            task_arg(ctx, in_gbufs[0]),
+            task_arg(ctx, in_gbufs[1]),
+            task_arg(ctx, out_gbuf),
+            b_coord,
+            tile_m,
+        )?;
+        g.get_operation().insert_at_back(tbody, ctx);
+    } else if let Some(attn) = Operation::get_op::<AttentionOp>(op, ctx) {
+        let cfg = attn.config(ctx);
+        let hkv_coord = tbody.deref(ctx).get_argument(1);
+        let qk_norm = attn
+            .has_qk_norm(ctx)
+            .then(|| (task_arg(ctx, in_gbufs[6]), task_arg(ctx, in_gbufs[7])));
+        let a = DecodeAttnOp::new(
+            ctx,
+            task_arg(ctx, in_gbufs[0]),
+            task_arg(ctx, in_gbufs[1]),
+            task_arg(ctx, in_gbufs[2]),
+            task_arg(ctx, in_gbufs[3]),
+            task_arg(ctx, in_gbufs[4]),
+            task_arg(ctx, in_gbufs[5]),
+            task_arg(ctx, out_gbuf),
+            b_coord,
+            hkv_coord,
+            qk_norm,
+            tile_m,
+            cfg,
+        )?;
+        a.get_operation().insert_at_back(tbody, ctx);
+    } else if Operation::is_op::<ArgmaxOp>(op, ctx) {
+        let am = ArgmaxRowsOp::new(
+            ctx,
+            task_arg(ctx, in_gbufs[0]),
+            task_arg(ctx, out_gbuf),
+            b_coord,
+            tile_m,
+        )?;
+        am.get_operation().insert_at_back(tbody, ctx);
+    } else {
+        let op_name = Operation::get_opid(op, ctx).to_string();
+        return input_err_noloc!(LowerMksErr::UnsupportedOp { op_name });
+    }
+
+    // Emit outgoing EventSignals.
+    let out_accesses: Vec<Option<AxisId>> =
+        schedule.grid().iter().map(|at| Some(at.axis)).collect();
+    if let Some(outs) = producer_edges.get(&(op, 0)) {
+        for &(edge_idx, ev_val) in outs {
+            emit_event_op(ctx, &edges[edge_idx], ev_val, &out_accesses, false)?;
         }
     }
 

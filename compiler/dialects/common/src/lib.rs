@@ -7,6 +7,9 @@ pub use dtype::DType;
 pub mod combiner;
 pub use combiner::Combiner;
 
+pub mod attn;
+pub use attn::AttnConfig;
+
 pub mod device;
 pub use device::Device;
 

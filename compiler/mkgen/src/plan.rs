@@ -2,7 +2,7 @@
 //!
 //! Holds no hardware limits: each target checks a [`MegakernelPlan`] against its own.
 
-use common::{DType, Device, Dim};
+use common::{AttnConfig, DType, Device, Dim};
 use dialect_mkt::{BoundExpr, DimTriggerCount};
 
 /// Everything a target needs to emit one verified Stage-B `mkt.graph`.
@@ -142,7 +142,8 @@ impl ScalarProgram {
     }
 }
 
-/// One Task family. Its consumer computes, for a tile `[BM, BN]` streamed over `k`:
+/// One GEMM Task family (Stage B warp-specialized). Its consumer computes, for a tile
+/// `[BM, BN]` streamed over `k`:
 ///
 /// ```text
 /// product_i[m, n] = sum_k  A_k @ B_i_k
@@ -150,9 +151,7 @@ impl ScalarProgram {
 /// out[m, n]       = epilogue(product_*[m, n], row_sum_*[m], side_*[m, n])
 /// ```
 #[derive(Debug, Clone)]
-pub struct TaskSpec {
-    pub index: usize,
-    pub name: String,
+pub struct GemmTaskSpec {
     /// 2D grid bounds `[grid_m, grid_n]`.
     pub grid: [BoundExpr; 2],
     /// K-loop trip count (`mkt.for` bound).
@@ -176,14 +175,10 @@ pub struct TaskSpec {
     pub row_sums: Vec<ScalarProgram>,
     /// Inputs: the products, then the row sums, then the side tiles.
     pub epilogue: ScalarProgram,
-    /// Task-level event waits before the K-loop (`wait = task`).
-    pub task_waits: Vec<EventSyncSpec>,
     /// Per-step event waits inside `@loader`'s K-loop (`wait = stream_step`).
     pub step_waits: Vec<EventSyncSpec>,
     /// Tile store in `@storer`.
     pub store_out: TransferSpec,
-    /// Cross-SM event signals in `@storer` after store wait.
-    pub signals: Vec<EventSyncSpec>,
     /// Per-role warp/reg budgets extracted from `mkt.role`.
     pub loader_warps: u32,
     pub loader_regs: u32,
@@ -193,7 +188,7 @@ pub struct TaskSpec {
     pub storer_regs: u32,
 }
 
-impl TaskSpec {
+impl GemmTaskSpec {
     /// Every `loader -> consumer` channel, in SMEM pool order.
     pub fn inputs(&self) -> impl Iterator<Item = &InputSpec> {
         std::iter::once(&self.a).chain(&self.b).chain(&self.side)
@@ -203,8 +198,84 @@ impl TaskSpec {
         self.inputs().map(|i| &i.channel).chain([&self.ch_out])
     }
 
-    /// Bytes of SMEM pages this Task family needs.
+    /// Bytes of SMEM pages this GEMM Task family needs.
     pub fn page_bytes(&self) -> usize {
         self.channels().map(ChannelSpec::total_bytes).sum()
+    }
+}
+
+/// Row-gather / embedding lookup task (`mkt.gather_rows`).
+#[derive(Debug, Clone)]
+pub struct GatherTaskSpec {
+    pub grid_m: BoundExpr,
+    pub tile_m: i64,
+    pub table: BufRef,
+    pub indices: BufRef,
+    pub out: BufRef,
+}
+
+/// Grouped-query decode attention task with RoPE, KV-cache append, and optional QK-Norm
+/// (`mkt.decode_attn`).
+#[derive(Debug, Clone)]
+pub struct AttentionTaskSpec {
+    pub grid_m: BoundExpr,
+    pub tile_m: i64,
+    pub config: AttnConfig,
+    pub qkv: BufRef,
+    pub k_cache: BufRef,
+    pub v_cache: BufRef,
+    pub cos: BufRef,
+    pub sin: BufRef,
+    pub pos: BufRef,
+    pub out: BufRef,
+    pub qk_norm: Option<(BufRef, BufRef)>,
+}
+
+/// Row-wise argmax task (`mkt.argmax_rows`).
+#[derive(Debug, Clone)]
+pub struct ArgmaxTaskSpec {
+    pub grid_m: BoundExpr,
+    pub tile_m: i64,
+    pub logits: BufRef,
+    pub out: BufRef,
+}
+
+#[derive(Debug, Clone)]
+pub enum TaskKind {
+    Gemm(Box<GemmTaskSpec>),
+    Gather(GatherTaskSpec),
+    Attention(AttentionTaskSpec),
+    Argmax(ArgmaxTaskSpec),
+}
+
+/// One Task family in the megakernel (either Stage-B warp-specialized GEMM or a
+/// structured Stage-A op).
+#[derive(Debug, Clone)]
+pub struct TaskSpec {
+    pub index: usize,
+    pub name: String,
+    /// Task-level event waits before the task runs (`wait = task`).
+    pub task_waits: Vec<EventSyncSpec>,
+    /// Cross-SM event signals after the task's writes reach memory.
+    pub signals: Vec<EventSyncSpec>,
+    pub kind: TaskKind,
+}
+
+impl TaskSpec {
+    /// Buffer written by this Task family.
+    pub fn out_buf(&self) -> BufRef {
+        match &self.kind {
+            TaskKind::Gemm(g) => g.store_out.buf,
+            TaskKind::Gather(g) => g.out,
+            TaskKind::Attention(a) => a.out,
+            TaskKind::Argmax(a) => a.out,
+        }
+    }
+
+    pub fn as_gemm(&self) -> Option<&GemmTaskSpec> {
+        match &self.kind {
+            TaskKind::Gemm(g) => Some(g),
+            _ => None,
+        }
     }
 }

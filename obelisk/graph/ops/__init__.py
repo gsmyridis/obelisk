@@ -6,19 +6,26 @@ Each function adds to the active :class:`~obelisk.graph.Graph` and returns a
 :class:`~obelisk.tensor.Tensor`.
 """
 
+from .argmax import argmax
+from .attention import attention
 from .broadcast_to import broadcast_to
 from .cast import cast
 from .constant import constant
 from .elementwise import add, mul, relu, rsqrt, silu
+from .gather import gather
 from .matmul import matmul
 from .reduction import sum
 from .rms_norm import rms_norm
+from .transpose import transpose
 
 __all__ = [
     "add",
+    "argmax",
+    "attention",
     "broadcast_to",
     "cast",
     "constant",
+    "gather",
     "matmul",
     "mul",
     "relu",
@@ -26,4 +33,5 @@ __all__ = [
     "rsqrt",
     "silu",
     "sum",
+    "transpose",
 ]

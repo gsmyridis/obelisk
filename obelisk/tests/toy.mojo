@@ -1,0 +1,65 @@
+"""A graph written by hand against `obelisk_rt`, which runs on any GPU.
+
+`y = total * w * scale`, where `total` is state that `x` is added to on every run, and `scale`
+is derived from `gain` by the init step. Run as `separate` kernels, `y` is negated.
+"""
+
+from std.python import PythonObject
+from max.gpu import global_idx
+from max.gpu.host import DeviceBuffer, DeviceContext
+from obelisk_rt.host import (
+    Buffers,
+    Megakernel,
+    buffer_as,
+    python_module,
+    read_as_f32,
+    write_from_f32,
+)
+
+comptime F32 = DType.float32
+comptime Ptr = MutPointer[Float32, MutAnyOrigin]
+
+
+def step(x: Ptr, w: Ptr, scale: Ptr, total: Ptr, y: Ptr, sign: Float32):
+    var i = global_idx.x
+    total[unsafe_offset=i] += x[unsafe_offset=i]
+    y[unsafe_offset=i] = (
+        sign * total[unsafe_offset=i] * w[unsafe_offset=i] * scale[unsafe_offset=i]
+    )
+
+
+struct Program(Megakernel):
+    comptime Prepared = Buffers
+
+    @staticmethod
+    def init(params: Buffers, bufs: Buffers, dims: List[Int]) raises:
+        # `w` is an input of the megakernel too, so it is shared rather than uploaded twice.
+        var gain = read_as_f32(buffer_as[F32](params, 0))
+        var w = read_as_f32(buffer_as[F32](params, 1))
+        for i in range(dims[0]):
+            gain[i] += w[i]
+        write_from_f32(gain, buffer_as[F32](bufs, 2))
+
+    @staticmethod
+    def prepare(ctx: DeviceContext, bufs: Buffers, dims: List[Int]) raises -> Buffers:
+        return bufs.copy()
+
+    @staticmethod
+    def launch(
+        ctx: DeviceContext, mut prepared: Buffers, dims: List[Int], separate: Bool
+    ) raises:
+        ctx.enqueue_function[step](
+            buffer_as[F32](prepared, 0),
+            buffer_as[F32](prepared, 1),
+            buffer_as[F32](prepared, 2),
+            buffer_as[F32](prepared, 3),
+            buffer_as[F32](prepared, 4),
+            Float32(-1 if separate else 1),
+            grid_dim=1,
+            block_dim=dims[0],
+        )
+
+
+@export
+def PyInit_toy() abi("C") -> PythonObject:
+    return python_module[Program]("toy")

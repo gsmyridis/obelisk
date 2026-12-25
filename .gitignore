@@ -16,4 +16,4 @@ __pycache__/
 # Benchmark outputs and pod-side venvs
 /bench/results/
 /bench/envs/
-/bench/
+/bench/artifacts/

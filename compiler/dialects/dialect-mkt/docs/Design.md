@@ -275,6 +275,16 @@ wait (t1, b1', up');  wait (t2, a3, b2', gate')
   `WarpSpecialize` fails if they do not fit at the smallest depth. The driver passes the target's page
   pool size; `None` keeps the configured depths.
 
+### Structured Tasks
+
+`mkt.gather_rows`, `mkt.decode_attn` and `mkt.argmax_rows` are the whole body of their Task, between its
+`event_wait`s and `event_signal`s. Each works on HBM buffers directly, so `WarpSpecialize` leaves it alone:
+it has no roles, channels or asynchronous loads, and does not overlap with the Task before or after it.
+
+`StructuredTaskOpInterface::hbm_accesses` lists every buffer the op loads, stores or updates, and which
+tile of it, so the verifier checks these ops like any `load_tile` or `store_tile`. An index only known at
+run time, such as a cache position, counts as the whole dimension.
+
 ---
 
 ## 4. Target-Neutral Hardware Lowering Contract (Criterion 7)
@@ -294,6 +304,7 @@ Every `mkt` op has an explicit, documented lowering in `mkgen`:
 | `write_page` + `ch_push` | RF→SMEM swizzled store + `fence.proxy.async` + `full_mbar.arrive()` | TMEM→RF→SMEM (or `tcgen05.st`) + `full_mbar.arrive()` |
 | `store_async` + `wait` | `cp.async.bulk.tensor` SMEM→HBM + `cp.async.bulk.wait_group 0` | Same |
 | `event_signal` / `event_wait` | `atom.add.release.gpu` / `ld.acquire.gpu` spin-wait in HBM/L2 | Same |
+| `decode_attn`, `argmax_rows`, `gather_rows` | Ordinary loads and stores on the consumer warps, with partial results merged through the page pool; one thread waits and signals for the CTA | Same |
 | `mkt.role (warps, regs)` | Warp-group specialization + `setmaxnreg.inc` / `setmaxnreg.dec` | Same |
 
 ---
@@ -342,7 +353,10 @@ program order. The launcher must guarantee the first; code generation must guara
    - **Waits cover loads:** a load from a stored buffer needs an earlier `event_wait`, in the same or
      an enclosing scope, on an Event signalled by the role that stored it. If the producer stores
      tiles of `s` and signals `p / q`, a load of tile `t` at coordinate `c` that waits for `c / r`
-     is covered when `r * t == q * s`.
+     is covered when `r * t == q * s`. A load of a whole dimension needs an Event that counts all of the
+     dimension's tiles.
+   - **In-place updates:** a buffer that an op updates must be a graph input that no other op touches,
+     and the Tasks of the family must update disjoint tiles.
 5. **T5 — Static SMEM & resource bounds:**
    - Every `mkt.page` and `mkt.tile` has strictly positive static dimensions.
    - Every `mkt.role` has `warps > 0` and `regs > 0`.
