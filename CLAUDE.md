@@ -161,12 +161,45 @@ leave it out.
   constant function returns its constant.
 - **Don't pin incidental output**, such as exact printed text or generated value names. Prefer
   a round trip: print → parse → verify.
+- **A bug fix comes with a test that fails without it.**
+- **Compile a graph once** per test class or module, not in every test, when the cases differ only in
+  their data. Compiling is what makes the suites slow.
 - When you write tests for me, say which ones you considered and left out, and why.
 
 ## Coding conventions
 
+### All languages
+
+- **Look for an existing mechanism first**, and reuse it. A helper that two files need moves to a
+  shared place and is never copied.
+- **Put logic where someone who knows the architecture would look for it.** Before adding a special
+  case, ask whether another level of the pipeline has the information already.
+- **An exception is not a precedent.** `docs/Improvements.md` lists the places that fall short of
+  the design. Don't copy them, and don't widen them.
+- **Load the `code-comments` skill** whenever you write or change code that isn't trivial, or its
+  comments. It says which comments are worth writing.
+- **Comments say what holds now and why**, not how the code got there. An interface is described
+  without its implementation, and a comment does not explain a distant component. Use the terms of
+  `CONTEXT.md` instead of inventing new ones.
+- **Claim only what was measured.** A passing test says nothing about speed. A performance claim
+  needs a benchmark, and a claim about generated code needs a look at the PTX.
+- **Keep mechanical changes apart** from changes of behaviour, in commits of their own. A commit
+  message says why.
+- **Use the formatter and linter** of the language before considering work done, and fix a warning
+  instead of silencing it. If it must be silenced, say why next to it.
+
 ### Rust
 
+- **Decide by structure, not by name.** A pass asks an op's interfaces and access maps what it may
+  do with it. Matching on one named op needs a reason that the structure cannot express.
+- **Passes don't depend on their neighbours.** A pass documents what it requires and guarantees,
+  and does not rely on what the next one happens to look at.
+- **Keep locations.** An op that replaces another takes its `Location`, or the user's error message
+  loses the line of Python it came from.
+- **Errors or panics:** what a user can cause is a typed `<Subject>Err` with a location. A panic is
+  only for a bug of ours, as `expect("<the invariant>")` instead of `unwrap()`.
+- **Compile time grows linearly** with the number of layers. Avoid analyses over all pairs of ops,
+  buffers or Tasks.
 - **Shared dialect functionality goes in `common`:** whenever logic, types, interfaces, or helpers
   can be reused across dialects, place them in the `common` crate (`compiler/dialects/common`).
 - **Pair `mod` declarations with their re-exports:** in `lib.rs` and `mod.rs`, list each module's
@@ -199,6 +232,37 @@ leave it out.
   index loops.
 - **Formatting and lints:** run `cargo clippy --all-targets` and `cargo fmt` before considering
   Rust work done.
+
+### Python
+
+- **Types on every function**, checked with `mypy`. Lint and format with `uvx ruff check` and
+  `uvx ruff format`; the rules are in `pyproject.toml`.
+- **Google-style docstrings** (`Args:`, `Returns:`, `Raises:`) on everything public. A layer's
+  docstring has a short example that runs, and each attribute has its own docstring.
+- **Layers are `Module[[Tensor], Tensor]`**, generic over the signature of `forward`, with a
+  `__rich_repr__` that yields the constructor's arguments.
+- **Use operators and methods of `Tensor`** (`x + y`, `x @ w`) where they exist, and `F.*` for the
+  rest.
+- **Options are keyword-only.** `f(x, True)` does not say what `True` means.
+
+### Mojo
+
+- **Format** with `pixi run mojo format -l 100`.
+- **Docstrings** start with a verb in the third person ("Returns", not "Return"), end with a period
+  and make sense on their own. Use `Parameters:`, `Args:`, `Returns:` and `Raises:` where a name
+  does not say enough.
+- **Names:** types and type parameters are `PascalCase`, functions, arguments and value parameters
+  are `snake_case`, and module constants are `SCREAMING_SNAKE_CASE`. Type parameters come before
+  values.
+- **Import what is used by name.** No `import *`.
+- **`match` instead of an `if`/`elif` chain over one value**, and `comptime match` over a
+  parameter.
+- **Unwrap an `Optional` with a pattern** (`guard case .some(x) = o else:`) or `or_else`, not with
+  a test followed by `value()`.
+- **Copies are visible:** call `.copy()`, and don't make a type that owns memory
+  `ImplicitlyCopyable`.
+- **Messages are t-strings:** `Error(t"expected {n} but got {m}")`.
+- **The GPU is reached through `DeviceContext`.** No direct calls of `libcuda` or `cu*` functions.
 
 ## Repo notes
 
