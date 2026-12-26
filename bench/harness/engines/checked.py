@@ -1,8 +1,8 @@
 """What Obelisk and MPK share: a kernel per batch size, checked before it is timed.
 
 Both compile a separate kernel for every batch size and run it in a driver process of its own. A
-fast wrong answer is not a result, so a new driver must first reproduce the greedy tokens of
-eager HuggingFace. Until it has, `driver` refuses to hand it out, so it cannot be timed.
+fast wrong answer is not a result, so a new driver must first agree with eager HuggingFace. Until it
+has, `driver` refuses to hand it out, so it cannot be timed.
 """
 
 from __future__ import annotations
@@ -19,9 +19,8 @@ from ..status import status
 class CheckedEngine[Driver: DriverProcess](Engine):
     """An engine that runs its own kernels, one per batch size."""
 
-    def __init__(self, model: str, check_margin: float) -> None:
+    def __init__(self, model: str) -> None:
         self.model = model
-        self._check_margin = check_margin
         self._checks: dict[str, dict] = {}
         self._driver: Driver | None = None
         self._checked_batch: int | None = None
@@ -31,10 +30,12 @@ class CheckedEngine[Driver: DriverProcess](Engine):
         """Starts the kernel for one batch size."""
 
     @abstractmethod
-    def decode(
-        self, driver: Driver, prompts: list[list[int]], new_tokens: int
-    ) -> list[list[int]]:
-        """The greedy tokens of each prompt."""
+    def compare(self, driver: Driver, reference: dict, batch: int) -> dict:
+        """Compares the kernel with the reference tokens and returns what to record about it.
+
+        Raises:
+            RuntimeError: If its output is wrong.
+        """
 
     def describe(self) -> dict:
         return {"matches_huggingface": self._checks}
@@ -49,15 +50,12 @@ class CheckedEngine[Driver: DriverProcess](Engine):
         self.stop()  # two models at once may not fit in GPU memory
         self._driver = self.launch_driver(batch)
         reference = json.loads(reference_tokens.reference_path(self.model).read_text())
-        prompts = reference["prompts"][:batch]
-        if len(prompts) < batch:
+        available = len(reference["prompts"])
+        if available < batch:
             raise RuntimeError(
-                f"there are reference tokens for {len(prompts)} prompts, batch {batch} needs more"
+                f"there are reference tokens for {available} prompts, batch {batch} needs more"
             )
-        got = self.decode(self._driver, prompts, len(reference["tokens"][0]))
-        self._checks[str(batch)] = reference_tokens.check(
-            reference, got, self._check_margin
-        )
+        self._checks[str(batch)] = self.compare(self._driver, reference, batch)
         self._checked_batch = batch
         print(f"B={batch} matches HuggingFace: {self._checks[str(batch)]}", flush=True)
         compared = self._checks[str(batch)]["tokens_compared"]

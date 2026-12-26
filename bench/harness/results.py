@@ -1,8 +1,8 @@
-"""Result files: one per (engine, model), holding raw samples and what is needed to read them.
+"""Result files: one per (engine, model, round), with raw samples and what is needed to read them.
 
 No metric is stored in them. `report.py` derives every number, so an old run can be reported again
-with new definitions. Files of schema 1, which stored `backend` and timed only the differential
-pass, are converted when they are read.
+with new definitions. Older files are converted when they are read: schema 1 stored `backend` and
+timed only the differential pass, schema 2 had one prompt length and one round.
 """
 
 from __future__ import annotations
@@ -13,21 +13,22 @@ from pathlib import Path
 
 from .config import EngineConfig, Workload, slug
 
-SCHEMA = 2
+SCHEMA = 3
 
 _KINDS_OF_SCHEMA_1 = {"hf_torch": "huggingface"}
 _PROMPT_PROCESSING_OF_SCHEMA_1 = {"obelisk": "token_by_token", "mpk": "one_token"}
 
 
-def result_name(engine: str, model: str) -> str:
-    """The stem of the files of one (engine, model) in a run directory."""
-    return f"{engine}__{slug(model)}"
+def result_name(engine: str, model: str, round_number: int) -> str:
+    """The stem of the files of one start of an engine in a run directory."""
+    return f"{engine}__{slug(model)}__round{round_number}"
 
 
 def new_result(
     run_id: str,
     engine: EngineConfig,
     model: str,
+    round_number: int,
     workload: Workload,
     system: dict,
     info: dict | None,
@@ -38,6 +39,7 @@ def new_result(
         "run_id": run_id,
         "engine": {"name": engine.name, "kind": engine.kind, "versions": {}},
         "model": model,
+        "round": round_number,
         "model_info": info,
         "system": system,
         "workload": asdict(workload),
@@ -56,24 +58,97 @@ def write_result(path: Path, result: dict) -> None:
 
 
 def load_results(run_dir: Path) -> list[dict]:
-    """Every result of a run, in the current schema.
+    """The results of a run, one per (engine, model), in the current schema.
+
+    `points` has the samples of all rounds together, and `rounds` has the points of each round by
+    its number.
 
     Raises:
         SystemExit: If a file has a schema that this version does not know.
     """
+    by_engine: dict[tuple[str, str], list[dict]] = {}
+    for path in sorted(run_dir.glob("*__*.json")):
+        result = _upgrade(json.loads(path.read_text()), path)
+        key = (result["model"], result["engine"]["name"])
+        by_engine.setdefault(key, []).append(result)
     return [
-        _upgrade(json.loads(p.read_text()), p)
-        for p in sorted(run_dir.glob("*__*.json"))
+        _merge_rounds(sorted(rounds, key=lambda r: r["round"]))
+        for rounds in by_engine.values()
     ]
 
 
+# =======================================================================
+# ROUNDS
+# =======================================================================
+
+
+def _merge_rounds(rounds: list[dict]) -> dict:
+    # What an engine says about itself is only complete if it did not fail.
+    merged = dict(next((r for r in rounds if not r["error"]), rounds[0]))
+    del merged["round"]
+    cases: dict[tuple[int, int], list[dict]] = {}
+    for result in rounds:
+        for point in result["points"]:
+            cases.setdefault((point["batch"], point["prompt_len"]), []).append(point)
+    errors = [
+        f"round {r['round']}: {r['error']}" if len(rounds) > 1 else r["error"]
+        for r in rounds
+        if r["error"]
+    ]
+    return {
+        **merged,
+        "points": [_merge_points(points) for points in cases.values()],
+        "rounds": {r["round"]: r["points"] for r in rounds},
+        "error": "\n".join(errors) or None,
+    }
+
+
+def _merge_points(points: list[dict]) -> dict:
+    observed = [p["prompt_tokens_observed"] for p in points]
+    peaks = [p["peak_gpu_memory_bytes"] for p in points]
+    return {
+        **points[0],
+        "prompt_tokens_observed": {
+            "min": min(o["min"] for o in observed),
+            "max": max(o["max"] for o in observed),
+        },
+        "peak_gpu_memory_bytes": max((p for p in peaks if p is not None), default=None),
+        "differential": [s for p in points for s in p["differential"]],
+        "traces": [t for p in points for t in p["traces"]],
+    }
+
+
+# =======================================================================
+# OLDER SCHEMAS
+# =======================================================================
+
+
 def _upgrade(result: dict, path: Path) -> dict:
-    if result.get("schema") == SCHEMA:
-        return result
-    if result.get("schema") != 1:
-        raise SystemExit(
-            f"{path} has schema {result.get('schema')!r}; this version reads 1 and {SCHEMA}"
-        )
+    match result.get("schema"):
+        case 1:
+            return _from_schema_2(_from_schema_1(result))
+        case 2:
+            return _from_schema_2(result)
+        case 3:
+            return result
+        case unknown:
+            raise SystemExit(
+                f"{path} has schema {unknown!r}; this version reads 1 to {SCHEMA}"
+            )
+
+
+def _from_schema_2(result: dict) -> dict:
+    prompt_len = result["workload"]["prompt_len"]
+    return {
+        **result,
+        "schema": 3,
+        "round": 1,
+        "workload": {**result["workload"], "prompt_lens": [prompt_len]},
+        "points": [{**p, "prompt_len": prompt_len} for p in result["points"]],
+    }
+
+
+def _from_schema_1(result: dict) -> dict:
     engine = result.pop("backend")
     kind = engine["kind"]
     engine["kind"] = _KINDS_OF_SCHEMA_1.get(kind, kind)
@@ -91,4 +166,4 @@ def _upgrade(result: dict, path: Path) -> dict:
         }
         for point in result["points"]
     ]
-    return {**result, "schema": SCHEMA, "engine": engine, "points": points}
+    return {**result, "schema": 2, "engine": engine, "points": points}

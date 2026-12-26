@@ -36,7 +36,7 @@ REFERENCE = {
 
 class StubEngine(CheckedEngine[DriverProcess]):
     def __init__(self, tokens: str, log: Path) -> None:
-        super().__init__("a/b", check_margin=0.5)
+        super().__init__("a/b")
         self.tokens, self.log = tokens, log
 
     def launch_driver(self, batch: int) -> DriverProcess:
@@ -47,6 +47,10 @@ class StubEngine(CheckedEngine[DriverProcess]):
     def decode(self, driver, prompts, new_tokens):
         flat = [int(t) for t in driver.ask("go", "tokens").split()]
         return [flat[i : i + new_tokens] for i in range(0, len(flat), new_tokens)]
+
+    def compare(self, driver, reference, batch):
+        got = self.decode(driver, reference["prompts"][:batch], 2)
+        return reference_tokens.check_generated(reference, got, margin=0.5)
 
     def generate(self, prompts, new_tokens) -> BatchTiming:
         self.decode(self.driver(len(prompts)), prompts, new_tokens)
@@ -93,3 +97,29 @@ class CorrectnessGateTests(unittest.TestCase):
             self.engine("hang").prepare(2)
         with self.assertRaisesRegex(RuntimeError, "fell off the bus"):
             self.engine("die").prepare(2)
+
+
+class PredictionCheckTests(unittest.TestCase):
+    """2000 positions at which token 1 is best, 2 is a near-tie, 3 is off, and 4 is far off."""
+
+    LENGTH = 2000
+
+    def check(self, changes: dict[int, int]) -> dict:
+        top = {"1": 9.0, "2": 8.75, "3": 8.0, "4": 6.0}
+        reference = {"sequences_top_logits": [[top] * self.LENGTH]}
+        predicted = [changes.get(i, 1) for i in range(self.LENGTH)]
+        return reference_tokens.check_predictions(reference, [predicted], margin=0.5)
+
+    def test_a_near_tie_does_not_end_the_comparison(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "after 1901 tokens .* 3.00 below"):
+            self.check({0: 2, 1900: 4})
+
+    def test_rounding_is_tolerated_at_a_few_positions(self) -> None:
+        found = self.check(dict.fromkeys(range(10), 3))
+        self.assertEqual((found["equal"], found["outliers"]), (1990, 10))
+        with self.assertRaisesRegex(RuntimeError, "too many"):
+            self.check(dict.fromkeys(range(11), 3))
+
+    def test_a_token_outside_of_the_recorded_ones(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "at least 3.00"):
+            self.check({5: 77})

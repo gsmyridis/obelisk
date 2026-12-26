@@ -1,11 +1,16 @@
 """Reference tokens from HuggingFace, and the check that an engine reproduces them.
 
-    python -m harness.reference_tokens MODEL      (in the venv of a huggingface engine)
+    python -m harness.reference_tokens MODEL LENGTH      (in the venv of a huggingface engine)
 
-A fast wrong answer is not a result, so a compiler under test must first generate the same
-text as eager PyTorch. Bit-equality is too strict: kernels sum in different orders, so where
-the two best logits nearly tie, either token is right. After such a tie the texts differ and
-say nothing more, so each sequence is compared up to its first difference.
+A fast wrong answer is not a result, so a compiler under test must first agree with eager PyTorch.
+Bit-equality is too strict: kernels sum in different orders, so where the two best logits nearly
+tie, either token is right. There are two checks, because not every engine can do the better one:
+
+- `check_predictions` feeds the engine a given sequence and compares the token that it predicts at
+  every position. A near-tie has no consequences, so every position of a long sequence counts, and
+  so do the entries of the KV cache that only long sequences reach.
+- `check_generated` lets the engine generate freely. After a near-tie the texts differ and say
+  nothing more, so each sequence is compared up to its first difference.
 """
 
 from __future__ import annotations
@@ -20,7 +25,16 @@ from .config import BENCH_DIR, slug
 BATCH = 16
 PROMPT_LEN = 32
 NEW_TOKENS = 64
+"""What `check_generated` compares at most."""
 TOP = 5
+
+FAR = 2.0
+"""A predicted token whose logit is this far below the best one is wrong by itself. An estimate:
+16 steps of bf16 at logits of 16 to 32, which rounding should not reach."""
+MAX_OUTLIERS = 0.005
+"""The share of positions that may miss the margin without being far off. Tens of thousands of
+positions are compared, so rounding exceeds any useful margin at some of them. An estimate too: a
+result records the share that was found, from which it can be set."""
 
 TEXT = """\
 A graphics processor spends most of its energy moving data. Reading one number from memory
@@ -43,8 +57,9 @@ def reference_path(model: str) -> Path:
     return BENCH_DIR / "reference" / f"{slug(model)}.json"
 
 
-def generate(model: str) -> dict:
+def generate(model: str, length: int) -> dict:
     """Decodes the reference prompts with eager HuggingFace on the GPU."""
+    import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     ids = AutoTokenizer.from_pretrained(model).encode(TEXT, add_special_tokens=False)
@@ -56,34 +71,111 @@ def generate(model: str) -> dict:
     lm = AutoModelForCausalLM.from_pretrained(
         model, dtype="bfloat16", device_map="cuda"
     ).eval()
-    return {"model": model, **greedy(lm, prompts, NEW_TOKENS)}
+    greedy, top = decode(lm, prompts, PROMPT_LEN + NEW_TOKENS)
+    # Sampled, because greedy text soon repeats itself. The next token of a repetition can be
+    # guessed from few of the entries in the KV cache, so wrong entries could go unnoticed.
+    sampler = torch.Generator(lm.device).manual_seed(0)
+    sequences, sequences_top = decode(lm, prompts, length, sampler)
+    return {
+        "model": model,
+        "prompts": prompts,
+        "tokens": [sequence[PROMPT_LEN:] for sequence in greedy],
+        "top_logits": [logits[PROMPT_LEN - 1 : -1] for logits in top],
+        "sequences": sequences,
+        "sequences_top_logits": sequences_top,
+    }
 
 
-def greedy(lm: Any, prompts: list[list[int]], new_tokens: int) -> dict:
-    """Decodes with a HuggingFace model, keeping the best logits of every step."""
+def decode(
+    lm: Any, prompts: list[list[int]], length: int, sampler: Any = None
+) -> tuple[list[list[int]], list[list[dict[str, float]]]]:
+    """Continues the prompts to `length` tokens with a HuggingFace model.
+
+    Args:
+        lm: The model.
+        prompts: Prompts of the same length.
+        length: The length of the sequences, prompt included.
+        sampler: The `torch.Generator` to draw tokens with. Greedy without one.
+
+    Returns:
+        The sequences, and for each of their positions the best logits after reading it, by token.
+    """
     import torch
 
-    tokens: list[list[int]] = [[] for _ in prompts]
-    top: list[list[dict]] = [[] for _ in prompts]
+    sequences = [list(p) for p in prompts]
+    top: list[list[dict[str, float]]] = [[] for _ in prompts]
     with torch.inference_mode():
         step, cache = torch.tensor(prompts, device=lm.device), None
-        for _ in range(new_tokens):
+        while True:
             out = lm(input_ids=step, past_key_values=cache, use_cache=True)
             cache = out.past_key_values
-            best = out.logits[:, -1].float().topk(TOP)
-            step = best.indices[:, :1]
+            logits = out.logits.float()
+            best = logits.topk(TOP)
+            ids, values = best.indices.tolist(), best.values.tolist()
             for b in range(len(prompts)):
-                tokens[b].append(int(step[b, 0]))
-                top[b].append(
-                    {
-                        str(int(i)): float(v)
-                        for i, v in zip(best.indices[b], best.values[b], strict=True)
-                    }
+                for i, v in zip(ids[b], values[b], strict=True):
+                    top[b].append({str(t): x for t, x in zip(i, v, strict=True)})
+            if len(sequences[0]) == length:
+                return sequences, top
+            if sampler is None:
+                step = best.indices[:, -1, :1]
+            else:
+                step = logits[:, -1].softmax(-1).multinomial(1, generator=sampler)
+            for sequence, token in zip(sequences, step[:, 0].tolist(), strict=True):
+                sequence.append(token)
+
+
+# =======================================================================
+# CHECKS
+# =======================================================================
+
+
+def check_predictions(
+    reference: dict, predicted: list[list[int]], margin: float
+) -> dict:
+    """Compares what an engine predicts after every token of the reference sequences.
+
+    Args:
+        reference: What `generate` returned.
+        predicted: Per sequence, the token predicted at each position, for as many positions as the
+            engine was given.
+        margin: The distance from the best logit up to which another token counts as a near-tie.
+
+    Raises:
+        RuntimeError: If a prediction is far off, or too many are outside of the margin.
+    """
+    compared = equal = outliers = 0
+    largest = 0.0
+    for b, tokens in enumerate(predicted):
+        for at, token in enumerate(tokens):
+            top = reference["sequences_top_logits"][b][at]
+            best = max(top.values())
+            # A token that is not among the recorded ones is at least as far away as the last one.
+            gap = best - top.get(str(token), min(top.values()))
+            if gap > FAR:
+                raise RuntimeError(
+                    f"wrong output: after {at + 1} tokens of sequence {b} it predicts token "
+                    f"{token}, whose logit in HuggingFace is at least {gap:.2f} below the best"
                 )
-    return {"prompts": prompts, "tokens": tokens, "top_logits": top}
+            compared += 1
+            equal += str(token) in top and gap == 0
+            outliers += gap > margin
+            largest = max(largest, gap)
+    if outliers > MAX_OUTLIERS * compared:
+        raise RuntimeError(
+            f"wrong output: {outliers} of {compared} predicted tokens are more than {margin} "
+            "below the best logit in HuggingFace, too many for rounding"
+        )
+    return {
+        "sequences": len(predicted),
+        "tokens_compared": compared,
+        "equal": equal,
+        "outliers": outliers,
+        "largest_gap": largest,
+    }
 
 
-def check(reference: dict, got: list[list[int]], margin: float) -> dict:
+def check_generated(reference: dict, got: list[list[int]], margin: float) -> dict:
     """Compares generated tokens with the reference.
 
     Raises:
@@ -123,10 +215,10 @@ def check(reference: dict, got: list[list[int]], margin: float) -> dict:
 
 def main() -> None:
     """Writes the reference tokens of the model named on the command line."""
-    model = sys.argv[1]
+    model, length = sys.argv[1], int(sys.argv[2])
     out = reference_path(model)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(generate(model)))
+    out.write_text(json.dumps(generate(model, length)))
     print(f"reference tokens of {model}: {out}", flush=True)
 
 

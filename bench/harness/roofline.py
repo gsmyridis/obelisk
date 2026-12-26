@@ -26,10 +26,13 @@ def hf_home() -> Path:
 
 
 def find_snapshot(model: str) -> Path | None:
-    """The newest downloaded checkpoint of a model."""
-    repo_dir = hf_home() / "hub" / f"models--{slug(model)}" / "snapshots"
-    snaps = sorted(repo_dir.glob("*/config.json"), key=lambda p: p.stat().st_mtime)
-    return snaps[-1].parent if snaps else None
+    """The downloaded checkpoint that the engines load, which is what the cache calls `main`."""
+    repo_dir = hf_home() / "hub" / f"models--{slug(model)}"
+    main = repo_dir / "refs" / "main"
+    if not main.exists():
+        return None
+    snapshot = repo_dir / "snapshots" / main.read_text().strip()
+    return snapshot if (snapshot / "config.json").exists() else None
 
 
 def _tensor_bytes(path: Path) -> dict[str, int]:

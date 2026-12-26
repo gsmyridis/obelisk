@@ -11,11 +11,14 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
 
+from .config import Case
 from .metrics import (
     PROMPT_PROCESSING,
-    BatchSizeMetrics,
+    CaseMetrics,
     Distribution,
-    batch_size_metrics,
+    Ratio,
+    case_metrics,
+    tpot_ratio,
 )
 from .results import load_results
 from .roofline import roofline_tpot_s
@@ -34,14 +37,14 @@ def write_report(run_dir: Path) -> None:
 
 
 def metrics_json(results: list[dict]) -> list[dict]:
-    """Every statistic of every engine, model and batch size."""
+    """Every statistic of every engine, model and case."""
     return [
         {
             "engine": r["engine"]["name"],
             "model": r["model"],
             "startup_s": r.get("startup_s"),
             "prompt_processing": r["engine"].get("prompt_processing"),
-            "batch_sizes": [asdict(m) for m in metrics_by_batch(r).values()],
+            "cases": [asdict(m) for m in metrics_by_case(r).values()],
             "error": r["error"],
         }
         for r in results
@@ -65,9 +68,10 @@ def summary_markdown(results: list[dict]) -> str:
     else:
         lines.append("GPU: none (simulated run)")
     lines.append(
-        f"Workload: prompt {w['prompt_len']} · decode {w['decode_len']} · "
+        f"Workload: prompt {', '.join(map(str, w['prompt_lens']))} · decode {w['decode_len']} · "
         f"{w['repeats']} repeats after {w['warmup']} warmup · "
-        f"{w.get('latency_repeats', 0)} latency repeats · greedy · bf16"
+        f"{w.get('latency_repeats', 0)} latency repeats · "
+        f"{w.get('rounds', 1)} rounds · greedy · bf16"
     )
     lines.append("")
     for model in dict.fromkeys(r["model"] for r in results):
@@ -84,7 +88,8 @@ def summary_markdown(results: list[dict]) -> str:
 
 
 def _model_section(model: str, results: list[dict]) -> list[str]:
-    info, batches = results[0]["model_info"], results[0]["workload"]["batch_sizes"]
+    info, w = results[0]["model_info"], results[0]["workload"]
+    batches, prompt_lens = w["batch_sizes"], w["prompt_lens"]
     lines = [f"## {model}", ""]
     if info and info.get("weight_bytes_per_step"):
         weights, kv = (
@@ -97,36 +102,50 @@ def _model_section(model: str, results: list[dict]) -> list[str]:
         ]
     elif info:
         lines += ["MoE: no roofline", ""]
-    metrics = [metrics_by_batch(r) for r in results]
+    metrics = [metrics_by_case(r) for r in results]
     names = [r["engine"]["name"] for r in results]
 
-    def by_batch(cell: Callable[[BatchSizeMetrics], str]) -> list[list[str]]:
+    def by_batch(
+        cell: Callable[[CaseMetrics], str], prompt_len: int
+    ) -> list[list[str]]:
+        cases = [Case(b, prompt_len) for b in batches]
         rows = []
-        for name, result, of_batch in zip(names, results, metrics, strict=True):
+        for name, result, of_case in zip(names, results, metrics, strict=True):
             missing = FAILED if result["error"] else NOT_MEASURED
             rows.append(
                 [
                     name,
-                    *(cell(of_batch[b]) if b in of_batch else missing for b in batches),
+                    *(cell(of_case[c]) if c in of_case else missing for c in cases),
                 ]
             )
         return rows
 
-    def tpot(m: BatchSizeMetrics) -> str:
+    def tpot(m: CaseMetrics) -> str:
         share = f" ({m.roofline_fraction:.0%})" if m.roofline_fraction else ""
         return f"{m.differential_tpot_s.p50 * 1e3:.3f}{share}"
 
     header = ["engine", *(f"B={b}" for b in batches)]
-    floors = [roofline_s(results[0], b) for b in batches]
-    floor_row = (
-        [["*roofline*", *(f"*{f * 1e3:.3f}*" if f else NOT_MEASURED for f in floors)]]
-        if any(floors)
-        else []
-    )
-    lines += ["### Differential TPOT, median ms (share of the roofline)", ""]
-    lines += _table(header, floor_row + by_batch(tpot))
-    lines += ["### Decode throughput, tok/s over the batch (B / differential TPOT)", ""]
-    lines += _table(header, by_batch(lambda m: f"{m.decode_tok_per_s:.0f}"))
+    for p in prompt_lens:
+        at = at_prompt(p, w)
+        floors = [roofline_s(results[0], Case(b, p)) for b in batches]
+        floor_row = (
+            [
+                [
+                    "*roofline*",
+                    *(f"*{f * 1e3:.3f}*" if f else NOT_MEASURED for f in floors),
+                ]
+            ]
+            if any(floors)
+            else []
+        )
+        lines += [f"### Differential TPOT, median ms (share of the roofline){at}", ""]
+        lines += _table(header, floor_row + by_batch(tpot, p))
+        lines += [
+            f"### Decode throughput, tok/s over the batch (B / differential TPOT){at}",
+            "",
+        ]
+        lines += _table(header, by_batch(lambda m: f"{m.decode_tok_per_s:.0f}", p))
+    lines += _comparison_section(results)
 
     footnotes = _Footnotes()
 
@@ -137,19 +156,63 @@ def _model_section(model: str, results: list[dict]) -> list[str]:
         note = "TTFT, E2E and the throughputs are not comparable with other engines"
         return f"{name} {footnotes.mark(f'{note}: {why}')}"
 
-    for b in batches:
+    for case in (Case(b, p) for p in prompt_lens for b in batches):
         rows = [
-            _latency_row(marked(name, r), of_batch[b], footnotes)
-            for name, r, of_batch in zip(names, results, metrics, strict=True)
-            if b in of_batch
+            _latency_row(marked(name, r), of_case[case], footnotes)
+            for name, r, of_case in zip(names, results, metrics, strict=True)
+            if case in of_case
         ]
         if rows:
             lines += [
-                f"### Latency and throughput at B={b}",
+                f"### Latency and throughput at B={case.batch}{at_prompt(case.prompt_len, w)}",
                 "",
                 *_table(_LATENCY_HEADER, rows),
             ]
     return lines + footnotes.lines()
+
+
+def at_prompt(prompt_len: int, workload: dict) -> str:
+    """What to add to a title if the workload has several prompt lengths."""
+    return f", prompt {prompt_len}" if len(workload["prompt_lens"]) > 1 else ""
+
+
+def _comparison_section(results: list[dict]) -> list[str]:
+    compared = comparison(results)
+    if compared is None:
+        return []
+    baseline, ratios = compared
+    batches = results[0]["workload"]["batch_sizes"]
+    lines = [
+        f"### Time per token relative to {baseline}, with the 95% interval over the rounds",
+        "",
+    ]
+    for p in results[0]["workload"]["prompt_lens"]:
+        rows = [
+            [name, *(_ratio(of_case.get(Case(b, p))) for b in batches)]
+            for name, of_case in ratios.items()
+        ]
+        if at := at_prompt(p, results[0]["workload"]):
+            lines += [at.removeprefix(", ").capitalize() + ":", ""]
+        lines += _table(["engine", *(f"B={b}" for b in batches)], rows)
+    return [
+        *lines,
+        "Bold: the interval excludes 1, so the difference is more than that between two starts.",
+        "",
+    ]
+
+
+def _ratio(ratio: Ratio | None) -> str:
+    if ratio is None:
+        return NOT_MEASURED
+    shown = show_ratio(ratio)
+    return f"**{shown}**" if ratio.is_significant else shown
+
+
+def show_ratio(ratio: Ratio) -> str:
+    """A ratio with its interval, or with the reason why there is none."""
+    if ratio.low is None or ratio.high is None:
+        return f"{ratio.mean:.3f} (one round)"
+    return f"{ratio.mean:.3f} ({ratio.low:.3f} to {ratio.high:.3f})"
 
 
 _LATENCY_HEADER = [
@@ -174,7 +237,7 @@ _LATENCY_HEADER = [
 ]
 
 
-def _latency_row(name: str, m: BatchSizeMetrics, footnotes: _Footnotes) -> list[str]:
+def _latency_row(name: str, m: CaseMetrics, footnotes: _Footnotes) -> list[str]:
     def show(
         d: Distribution | None, percentile: str, scale: float = 1.0, digits: int = 0
     ) -> str:
@@ -244,17 +307,22 @@ def _correctness_section(results: list[dict]) -> list[str]:
     lines = []
     for r in results:
         if checks := r["engine"].get("matches_huggingface"):
-            per_batch = ", ".join(
-                f"B={b}: {c['tokens_compared']} tokens equal (shortest sequence {c['min_prefix']})"
-                for b, c in checks.items()
-            )
+            per_batch = ", ".join(f"B={b}: {_check(c)}" for b, c in checks.items())
             lines.append(f"- **{r['engine']['name']}** ({r['model']}): {per_batch}")
     if not lines:
         return []
-    intro = (
-        "Greedy tokens against eager HuggingFace, up to each sequence's first near-tie."
-    )
+    intro = "Output against eager HuggingFace, see `harness/reference_tokens.py`."
     return ["", "## Correctness", "", intro, "", *lines]
+
+
+def _check(check: dict) -> str:
+    compared = check["tokens_compared"]
+    if "outliers" not in check:  # the engine generated freely
+        return f"{compared} tokens equal (shortest sequence {check['min_prefix']})"
+    return (
+        f"{check['equal']} of {compared} predictions equal, {check['outliers']} beyond the "
+        f"margin, at most {check['largest_gap']:.2f} below the best logit"
+    )
 
 
 def _failures_section(results: list[dict]) -> list[str]:
@@ -265,11 +333,12 @@ def _failures_section(results: list[dict]) -> list[str]:
             lines.append(
                 f"- {who}: `{r['error'].strip().splitlines()[-1]}` (see logs/)"
             )
-        for b, m in metrics_by_batch(r).items():
+        for case, m in metrics_by_case(r).items():
             if m.failed_requests:
                 lines.append(
-                    f"- {who}, B={b}: {m.failed_requests} of {m.requests} streamed "
-                    f"requests failed, so {m.incomplete_batches} batches are left out: "
+                    f"- {who}, B={case.batch}, prompt {case.prompt_len}: "
+                    f"{m.failed_requests} of {m.requests} streamed requests failed, "
+                    f"so {m.incomplete_batches} batches are left out: "
                     f"`{'; '.join(m.failure_reasons)[:300]}`"
                 )
     return ["", "## Failures", "", *lines] if lines else []
@@ -280,21 +349,62 @@ def _failures_section(results: list[dict]) -> list[str]:
 # =======================================================================
 
 
-def metrics_by_batch(result: dict) -> dict[int, BatchSizeMetrics]:
-    """The metrics of one engine on one model."""
+def metrics_by_case(result: dict) -> dict[Case, CaseMetrics]:
+    """The metrics of one engine on one model, over all rounds."""
+    return _metrics_of(result, result["points"])
+
+
+def _metrics_of(result: dict, points: list[dict]) -> dict[Case, CaseMetrics]:
     decode_len = result["workload"]["decode_len"]
+    cases = [(Case(p["batch"], p["prompt_len"]), p) for p in points]
     return {
-        p["batch"]: batch_size_metrics(p, decode_len, roofline_s(result, p["batch"]))
-        for p in result["points"]
+        case: case_metrics(point, decode_len, roofline_s(result, case))
+        for case, point in cases
     }
 
 
-def roofline_s(result: dict, batch: int) -> float | None:
+def comparison(
+    results: Sequence[dict],
+) -> tuple[str, dict[str, dict[Case, Ratio]]] | None:
+    """Each engine against one baseline on the same model, or None if there was only one round or
+    one engine.
+
+    The baseline is Obelisk if it ran, and otherwise the first engine. Only rounds in which both
+    engines were timed count.
+    """
+    if len(results) < 2 or results[0]["workload"].get("rounds", 1) < 2:
+        return None
+    baseline = next(
+        (r for r in results if r["engine"]["kind"] == "obelisk"), results[0]
+    )
+
+    def tpots(result: dict) -> dict[Case, dict[int, float]]:
+        found: dict[Case, dict[int, float]] = {}
+        for number, points in result["rounds"].items():
+            for case, m in _metrics_of(result, points).items():
+                found.setdefault(case, {})[number] = m.differential_tpot_s.p50
+        return found
+
+    base = tpots(baseline)
+    ratios: dict[str, dict[Case, Ratio]] = {}
+    for result in results:
+        if result is baseline:
+            continue
+        of_case = ratios.setdefault(result["engine"]["name"], {})
+        for case, own in tpots(result).items():
+            if shared := sorted(own.keys() & base.get(case, {}).keys()):
+                of_case[case] = tpot_ratio(
+                    [own[r] for r in shared], [base[case][r] for r in shared]
+                )
+    return baseline["engine"]["name"], ratios
+
+
+def roofline_s(result: dict, case: Case) -> float | None:
     """The least time per token that the bandwidth of the HBM allows, if it is known."""
     w, gpu = result["workload"], result["system"].get("gpu")
     peak = gpu and gpu.get("peak_hbm_bw")
     return roofline_tpot_s(
-        result["model_info"], batch, w["prompt_len"], w["decode_len"], peak
+        result["model_info"], case.batch, case.prompt_len, w["decode_len"], peak
     )
 
 

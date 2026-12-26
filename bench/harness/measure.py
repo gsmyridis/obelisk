@@ -1,4 +1,4 @@
-"""The two passes that time an engine at one batch size. Both return raw samples only.
+"""The two passes that time an engine in one case. Both return raw samples only.
 
 **Differential pass.** T(n) is the wall time in which an engine takes a batch of B fresh prompts
 and generates n tokens for each: request overhead, prefill, first token and n - 1 decode steps.
@@ -22,7 +22,7 @@ import random
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 
-from .config import Workload
+from .config import Case, Workload
 from .gpu import GpuMemorySampler
 
 
@@ -80,14 +80,14 @@ class Engine(ABC):
         raise NotImplementedError
 
 
-def measure_batch_size(
-    engine: Engine, batch: int, workload: Workload, rng: random.Random
+def measure_case(
+    engine: Engine, case: Case, workload: Workload, rng: random.Random
 ) -> dict:
-    """Runs both passes at one batch size and returns the raw samples, ready for JSON."""
-    engine.prepare(batch)
+    """Runs both passes and returns the raw samples, ready for JSON. The engine must be prepared for
+    the batch size."""
 
     def prompts() -> list[list[int]]:
-        return random_prompts(rng, batch, workload.prompt_len, engine.vocab_size)
+        return random_prompts(rng, case.batch, case.prompt_len, engine.vocab_size)
 
     # Sampled while warming up, which runs the same calls as the timed repetitions but is discarded.
     with GpuMemorySampler() as memory:
@@ -102,7 +102,7 @@ def measure_batch_size(
         full = engine.generate(prompts(), workload.decode_len)
         if full.elapsed_s <= short.elapsed_s:
             raise RuntimeError(
-                f"batch {batch}: T(1)={short.elapsed_s:.4f}s is not less than "
+                f"{case}: T(1)={short.elapsed_s:.4f}s is not less than "
                 f"T({workload.decode_len})={full.elapsed_s:.4f}s: "
                 "the engine did not generate the requested tokens?"
             )
@@ -119,7 +119,8 @@ def measure_batch_size(
         ]
 
     return {
-        "batch": batch,
+        "batch": case.batch,
+        "prompt_len": case.prompt_len,
         "prompt_tokens_observed": {
             "min": min(prompt_tokens),
             "max": max(prompt_tokens),

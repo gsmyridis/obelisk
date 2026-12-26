@@ -22,10 +22,11 @@ bench/cli.py fetch --host root@203.0.113.7:22 RUN_ID
 bench/cli.py run --new-pod --dry-run               # the request and every step; no network, no cost
 bench/cli.py run --new-pod --workload smoke        # the shortest real run
 bench/cli.py run --new-pod --engines vllm obelisk --models Qwen/Qwen3-1.7B
+bench/cli.py run --new-pod --workload context      # the headline table, takes hours
 
 # The same pod for many runs. Only the first one installs anything.
 bench/cli.py run --new-pod --keep-pod --workload smoke
-bench/cli.py run --pod last --engines obelisk      # as often as you like
+bench/cli.py run --pod last --workload quick       # after each change of the compiler
 bench/cli.py run --pod last --terminate-pod        # or: bench/cli.py down last
 
 bench/cli.py report bench/results/RUN_ID           # the tables of a recorded run
@@ -65,7 +66,8 @@ variable and is never printed. On any other host, log in to HuggingFace there.
 ## What is declared where
 
 ```
-configs/workloads/*.toml    models, batch sizes, lengths, repetitions
+configs/workloads/*.toml    models, batch sizes, lengths, repetitions, rounds
+configs/models.toml         the commit of each model that is benchmarked
 configs/engines.toml        engines: pinned packages, launch command, options
 configs/gpus.toml           GPU profiles: architecture, bandwidth, minimum driver, disk, RAM
 configs/dependencies.toml   what a machine needs: check command, version, install command
@@ -74,6 +76,13 @@ machine/                    laptop: ssh, RunPod, check and install, their displa
 harness/                    GPU machine: engines, timing, metrics, report
 tests/                      run on the laptop, see tests/__init__.py for the command
 ```
+
+| workload | models | batch sizes | prompt + decode | engines | for |
+|---|---|---|---|---|---|
+| `decode` | 1.7B, 8B | 1, 4, 16 | 64 + 1024 | all | the setting of MPK, an average over growing contexts |
+| `context` | 1.7B, 8B | 1, 4, 16 | 128, 1024, 3072 + 256 | Obelisk, vLLM, SGLang, 3 rounds | the headline table |
+| `quick` | 1.7B | 1, 16 | 128, 2048 + 256 | Obelisk | after each change of the compiler, on a kept pod |
+| `smoke` | 1.7B | 1, 4 | 16 + 32 | all | whether everything runs |
 
 - **Another engine behind an OpenAI-compatible server**: a table in `engines.toml`.
 - **Another kind of engine**: a subclass of `Engine` (`harness/measure.py`) in `harness/engines/`, its
@@ -88,7 +97,7 @@ On the machine everything is in `~/obelisk-bench`, except the caches in `~/hf` (
 ## Results
 
 `results/<run-id>/` holds `summary.md`, `metrics.json` with every statistic, a JSON file per (engine,
-model) with the raw samples and versions, `system.json`, the exact `workload.toml` and `engines.toml`,
+model, round) with the raw samples and versions, `system.json`, the exact `workload.toml` and `engines.toml`,
 `run.log`, and the logs of each worker and server. `log.md` has everything in one file, for finding
 out what went wrong and for agents: the component tables, the whole output of the compiler, the
 installations and the run, the report, and the logs of the engines (the start and the end of those
@@ -100,12 +109,13 @@ from it. Faint values with a `*` are not comparable (see [METRICS.md](METRICS.md
 From the machine, only the lines that `harness/status.py` marks are shown.
 
 `report` derives the tables from the raw samples
-again. It also reads the files of older runs (schema 1), which have only the differential pass.
+again. It also reads the files of older runs (schema 1), which have only the differential pass, and of schema 2, from before rounds.
 
 ## Rules that the harness enforces
 
 - Fresh random prompts on every call, so prefix caches never hit.
 - Each response has exactly the requested number of tokens (`min_tokens` + `ignore_eos`).
+- The commit of every checkpoint is pinned, and engines cannot reach HuggingFace for another one.
 - Warmup repetitions are discarded, so compiles and CUDA graph capture are not timed.
 - Every engine runs with its default production settings (CUDA graphs on), bf16, greedy.
 - The GPU must be idle before a run, and engines run one at a time.
@@ -121,9 +131,10 @@ the working tree. The GPU machine gets the emitted Mojo and the `obelisk` Python
   per task family, so the difference between the two is what fusion buys.
 - **Tests first.** `obelisk.tests.test_hopper` runs small graphs on the GPU and compares them with
   their definition in numpy, before any checkpoint is loaded.
-- **Correctness gate.** Before a batch size is timed, it must reproduce the greedy tokens of eager
-  HuggingFace (`harness/reference_tokens.py`). Each sequence is compared up to its first difference,
-  which must be a near-tie (`check_margin`). Wrong output is a failure, not a result.
+- **Correctness gate.** Before a batch size is timed, it must agree with eager HuggingFace
+  (`harness/reference_tokens.py`). It is fed sequences that HuggingFace sampled, as long as the longest
+  case, and the token that it predicts after every position is compared. A token whose logit is within
+  `check_margin` of the best is as good. Wrong output is a failure, not a result.
 - **No prefill graph yet.** Prompts are fed token by token. That cancels in the differential TPOT, but
   the time to first token is not comparable with the other engines.
 - **Every step is synchronised**: the host reads each token before it launches the next step.
@@ -137,7 +148,9 @@ its own Qwen3 demo for Hopper up to the launch, so the graph and the grid sizes 
 
 - **One patch**: at this revision no Hopper graph can be generated, because a template placeholder is
   missing upstream. The script adds it, and fails if the fix stops applying.
-- **Same correctness gate** as Obelisk, on the same prompts.
+- **A weaker correctness gate** than Obelisk's. The decode loop runs on the GPU, so MPK cannot be fed a
+  sequence. It continues the reference prompts freely, by 64 tokens, and each sequence is compared up to
+  its first difference, which must be a near-tie.
 - **One-token prompts when timed**, so that all sequences of a batch move in step.
   `harness/engines/mpk.py` explains why the differential TPOT still covers the same decode steps.
 - **Tuning**: one batched token per sequence was fastest at every batch size on an H100.

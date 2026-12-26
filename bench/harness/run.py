@@ -1,8 +1,8 @@
-"""Runs every (engine, model) pair, one worker process each, and writes the report.
+"""Runs every engine on every model, one worker process per round, and writes the report.
 
     python -m harness.run --run-id ID [--workload decode] [--engines ...] [--models ...]
 
-Pairs run one after another on one GPU, and a worker that exits frees all its GPU memory. An
+Workers run one after another on one GPU, and one that exits frees all its GPU memory. An
 engine that fails is recorded and skipped: a machine hour is too expensive to lose to one engine's
 bug. The machine must be set up, see `cli.py`.
 """
@@ -49,7 +49,9 @@ def run(
     """Runs the benchmark on this machine and returns the directory of its results."""
     workload_path = CONFIGS / "workloads" / f"{workload_name}.toml"
     workload = Workload.load(workload_path)
-    engines = EngineCatalog.load(CONFIGS / "engines.toml").select(engine_names)
+    engines = EngineCatalog.load(CONFIGS / "engines.toml").select(
+        engine_names or workload.engines
+    )
     run_dir = results_dir / run_id
     (run_dir / "logs").mkdir(parents=True, exist_ok=True)
 
@@ -61,16 +63,21 @@ def run(
     print(f"run {run_id}: GPU={system['gpu'] and system['gpu']['name']}", flush=True)
 
     for model in models or workload.models:
-        for engine in engines:
-            name = results.result_name(engine.name, model)
-            status(f"{engine.name} starts on {model}")
-            failure = _run_worker(engine, model, run_dir, workload.engine_timeout_s)
+        for round_number, engine in _schedule(engines, workload.rounds):
+            name = results.result_name(engine.name, model, round_number)
+            of_rounds = f", round {round_number} of {workload.rounds}"
+            status(
+                f"{engine.name} starts on {model}{of_rounds if workload.rounds > 1 else ''}"
+            )
+            failure = _run_worker(
+                engine, model, round_number, run_dir, workload.engine_timeout_s
+            )
             result_path = run_dir / f"{name}.json"
             if not result_path.exists():
                 # The worker died before writing: OOM kill, missing venv, ...
                 info = bytes_per_step(model)
                 result = results.new_result(
-                    run_id, engine, model, workload, system, info
+                    run_id, engine, model, round_number, workload, system, info
                 )
                 results.write_result(result_path, {**result, "error": failure})
             if error := json.loads(result_path.read_text())["error"]:
@@ -80,9 +87,29 @@ def run(
     return run_dir
 
 
-def _run_worker(engine: EngineConfig, model: str, run_dir: Path, timeout_s: int) -> str:
+def _schedule(
+    engines: list[EngineConfig], rounds: int
+) -> list[tuple[int, EngineConfig]]:
+    """Every engine once per round. Every other round goes backwards, so that a GPU that gets slower
+    during the run does not always slow down the same engine."""
+    return [
+        (i + 1, engine)
+        for i in range(rounds)
+        for engine in (engines if i % 2 == 0 else reversed(engines))
+    ]
+
+
+def _run_worker(
+    engine: EngineConfig, model: str, round_number: int, run_dir: Path, timeout_s: int
+) -> str:
     """Runs one worker and returns how it ended, for the case that it left no result."""
-    env = {**os.environ, "PYTHONPATH": str(BENCH_DIR)}
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(BENCH_DIR),
+        # Otherwise a library asks HuggingFace for the newest commit, instead of taking the one that
+        # was downloaded, which `pinned_revision` names.
+        "HF_HUB_OFFLINE": "1",
+    }
     python = sys.executable
     if engine.kind != "fake":
         venv = BENCH_DIR / "envs" / engine.env
@@ -94,10 +121,12 @@ def _run_worker(engine: EngineConfig, model: str, run_dir: Path, timeout_s: int)
         if not Path(python).exists():
             return f"engine {engine.name!r} is not installed: no {python}"
 
-    command = [python, "-m", "harness.worker", str(run_dir), engine.name, model]
-    log_path = (
-        run_dir / "logs" / f"{results.result_name(engine.name, model)}.worker.log"
-    )
+    name = results.result_name(engine.name, model, round_number)
+    command = [
+        *(python, "-m", "harness.worker"),
+        *(str(run_dir), engine.name, model, str(round_number)),
+    ]
+    log_path = run_dir / "logs" / f"{name}.worker.log"
     with (
         log_path.open("w") as log,
         subprocess.Popen(

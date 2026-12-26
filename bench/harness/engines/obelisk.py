@@ -20,6 +20,7 @@ from pathlib import Path
 from obelisk.artifact import EmittedMojo
 from obelisk.engine import InferenceSession
 
+from .. import reference_tokens
 from ..config import BENCH_DIR, ObeliskOptions, Workload, slug
 from ..driver_process import DriverProcess
 from ..measure import BatchTiming, RequestTrace
@@ -31,6 +32,13 @@ from .checked import CheckedEngine
 
 class ObeliskDriver(DriverProcess):
     """A running `obelisk_driver.py`."""
+
+    def predict(self, sequences: list[list[int]]) -> list[list[int]]:
+        """The next token after every position of sequences of the same length."""
+        words = " ".join(str(t) for sequence in sequences for t in sequence)
+        tokens = [int(t) for t in self.ask(f"predict {words}", "tokens").split()]
+        length = len(sequences[0])
+        return [tokens[i : i + length] for i in range(0, len(tokens), length)]
 
     def decode(self, prompts: list[list[int]], new_tokens: int) -> list[list[int]]:
         if len({len(p) for p in prompts}) != 1:
@@ -58,9 +66,10 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
     def __init__(
         self, options: ObeliskOptions, model: str, workload: Workload, log_path: Path
     ) -> None:
-        super().__init__(model, options.check_margin)
+        super().__init__(model)
         self._options = options
         self._batches = workload.batch_sizes
+        self._longest_sequence = workload.longest_sequence
         self._artifacts = BENCH_DIR / "artifacts" / slug(model)
         self._weights = BENCH_DIR / "weights" / slug(model)
         self._log_path = log_path
@@ -135,10 +144,13 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
             cwd=BENCH_DIR,
         )
 
-    def decode(
-        self, driver: ObeliskDriver, prompts: list[list[int]], new_tokens: int
-    ) -> list[list[int]]:
-        return driver.decode(prompts, new_tokens)
+    def compare(self, driver: ObeliskDriver, reference: dict, batch: int) -> dict:
+        # Every position that the timed runs reach.
+        length = self._longest_sequence
+        given = [sequence[:length] for sequence in reference["sequences"][:batch]]
+        return reference_tokens.check_predictions(
+            reference, driver.predict(given), self._options.check_margin
+        )
 
     def generate(self, prompts: list[list[int]], new_tokens: int) -> BatchTiming:
         driver = self.driver(len(prompts))

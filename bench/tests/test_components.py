@@ -102,7 +102,10 @@ class SelectionTests(LocalMachineTestCase):
     def names(self, *engines: str) -> list[str]:
         catalog = EngineCatalog.load(CONFIGS / "engines.toml")
         found = components_for(
-            catalog, catalog.select(list(engines)), ["a/b"], load_profiles()["h100"]
+            catalog,
+            catalog.select(list(engines)),
+            ["Qwen/Qwen3-8B"],
+            load_profiles()["h100"],
         )
         self.assertEqual(
             {c.name for c in found if "{" in c.needed}, set(), "unfilled placeholder"
@@ -113,14 +116,19 @@ class SelectionTests(LocalMachineTestCase):
         self.assertIn("nvcc", self.names("mpk"))
         vllm = self.names("vllm")
         self.assertNotIn("nvcc", vllm)
-        self.assertNotIn("reference tokens a--b", vllm)
+        self.assertNotIn("reference tokens Qwen--Qwen3-8B", vllm)
 
     def test_a_checked_engine_brings_the_reference_venv(self) -> None:
         """Without it there are no tokens to check against. It comes before they are generated."""
         names = self.names("obelisk", "obelisk-separate")
         self.assertEqual(
             names[-4:],
-            ["venv obelisk", "venv torch", "checkpoint a--b", "reference tokens a--b"],
+            [
+                "venv obelisk",
+                "venv torch",
+                "checkpoint Qwen--Qwen3-8B",
+                "reference tokens Qwen--Qwen3-8B",
+            ],
         )
 
 
@@ -129,7 +137,9 @@ class DeclarationTests(LocalMachineTestCase):
         """Nothing else would notice a typo in these strings before a GPU is billed."""
         catalog = EngineCatalog.load(CONFIGS / "engines.toml")
         engines = catalog.select(None)
-        for c in components_for(catalog, engines, ["a/b"], load_profiles()["h100"]):
+        for c in components_for(
+            catalog, engines, ["Qwen/Qwen3-8B"], load_profiles()["h100"]
+        ):
             for script in filter(None, (c.check, c.install)):
                 with self.subTest(c.name):
                     path = Path(self.root / "script")

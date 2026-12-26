@@ -1,0 +1,16 @@
+# Decode speed at fixed context lengths, where decode.toml gives one average over 64 to 1088.
+# The longer the context, the more of a step is reading the KV cache instead of the weights.
+engines = ["obelisk", "vllm", "sglang"]
+models = ["Qwen/Qwen3-1.7B", "Qwen/Qwen3-8B"]
+batch_sizes = [1, 4, 16]
+prompt_lens = [128, 1024, 3072]
+# Short, so that the context stays near the prompt length. Not shorter, because Obelisk decodes the
+# prompt too: at 3072 the differential TPOT is the small difference of two long times.
+decode_len = 256
+max_model_len = 4096     # as in decode.toml, so that all workloads can use the same megakernels
+seed = 0
+warmup = 2
+repeats = 5
+latency_repeats = 2
+rounds = 3               # the fewest that give a usable confidence interval of the ratios
+engine_timeout_s = 7200

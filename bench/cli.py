@@ -78,7 +78,7 @@ class Selection:
     def of(cls, args: argparse.Namespace) -> Selection:
         workload = Workload.load(CONFIGS / "workloads" / f"{args.workload}.toml")
         catalog = EngineCatalog.load(CONFIGS / "engines.toml")
-        engines = catalog.select(args.engines)
+        engines = catalog.select(args.engines or workload.engines)
         for engine in engines:
             engine.check_workload(workload)
         return cls(
@@ -503,7 +503,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     selection.add_argument(
         "--engines",
         nargs="+",
-        help="default: every enabled one in configs/engines.toml",
+        help="default: those of the workload, or every enabled one in configs/engines.toml",
     )
     selection.add_argument("--models", nargs="+", help="default: those of the workload")
 

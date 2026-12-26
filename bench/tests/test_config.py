@@ -23,6 +23,12 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(changed), self.assertRaisesRegex(SystemExit, "mpk"):
                 mpk.check_workload(replace(workload, **changed))
 
+    def test_obelisk_is_not_timed_beyond_what_is_checked(self) -> None:
+        workload = Workload.load(CONFIGS / "workloads" / "context.toml")
+        obelisk = EngineCatalog.load(CONFIGS / "engines.toml").engines["obelisk"]
+        with self.assertRaisesRegex(SystemExit, "REFERENCE_LEN"):
+            obelisk.check_workload(replace(workload, prompt_lens=[3500]))
+
     def test_mistakes_in_an_engine(self) -> None:
         for toml, message in (
             ('[engines.a]\nkind = "vllm"', "kind must be"),

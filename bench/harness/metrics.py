@@ -118,15 +118,16 @@ def request_metrics(trace: RequestTrace) -> RequestMetrics:
 
 
 # =======================================================================
-# ONE BATCH SIZE
+# ONE CASE
 # =======================================================================
 
 
 @dataclass(frozen=True)
-class BatchSizeMetrics:
-    """Everything reported about one engine at one batch size."""
+class CaseMetrics:
+    """Everything reported about one engine in one case."""
 
     batch: int
+    prompt_len: int
     differential_tpot_s: Distribution
     decode_tok_per_s: float
     roofline_fraction: float | None
@@ -147,17 +148,15 @@ class BatchSizeMetrics:
     peak_gpu_memory_bytes: int | None
 
 
-def batch_size_metrics(
+def case_metrics(
     point: dict, decode_len: int, roofline_tpot_s: float | None
-) -> BatchSizeMetrics:
-    """Derives the metrics of one batch size from what `measure.measure_batch_size` returned."""
+) -> CaseMetrics:
+    """Derives the metrics of one case from what `measure.measure_case` returned."""
     batch, runs = point["batch"], point["differential"]
     tpot = distribution(
         [differential_tpot(r["t_short_s"], r["t_full_s"], decode_len) for r in runs]
     )
-    assert tpot is not None, (
-        "a batch size is recorded only with at least one repetition"
-    )
+    assert tpot is not None, "a case is recorded only with at least one repetition"
 
     traces = [
         [RequestTrace(**trace) for trace in batch_traces]
@@ -192,8 +191,9 @@ def batch_size_metrics(
         )
 
     failed = [why for batch_reasons in reasons for why in batch_reasons if why]
-    return BatchSizeMetrics(
+    return CaseMetrics(
         batch=batch,
+        prompt_len=point["prompt_len"],
         differential_tpot_s=tpot,
         decode_tok_per_s=batch / tpot.p50,
         roofline_fraction=roofline_tpot_s / tpot.p50 if roofline_tpot_s else None,
@@ -222,3 +222,48 @@ def batch_size_metrics(
 def differential_tpot(t_short_s: float, t_full_s: float, decode_len: int) -> float:
     """`(T(N) - T(1)) / (N - 1)`: see `measure.py`."""
     return (t_full_s - t_short_s) / (decode_len - 1)
+
+
+# =======================================================================
+# COMPARISON OF TWO ENGINES
+# =======================================================================
+
+_T_95 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262)
+"""The 97.5% quantile of Student's t distribution for 1 to 9 degrees of freedom. More rounds use the
+last one, which makes the interval slightly too wide."""
+
+
+@dataclass(frozen=True)
+class Ratio:
+    """The time per token of an engine over that of another, with its 95% confidence interval."""
+
+    mean: float
+    low: float | None
+    high: float | None
+    """None with fewer than two rounds: repetitions in one process do not show how much a new start
+    changes the result."""
+    rounds: int
+
+    @property
+    def is_significant(self) -> bool:
+        """Whether the interval excludes equal speed."""
+        if self.low is None or self.high is None:
+            return False
+        return not self.low <= 1.0 <= self.high
+
+
+def tpot_ratio(tpots: Sequence[float], baseline: Sequence[float]) -> Ratio:
+    """Compares two engines by their median differential TPOT in the same rounds.
+
+    The ratio is taken in each round, so what the engines share in it, such as the temperature of
+    the GPU, cancels. The mean is the geometric one, for which A over B is the inverse of B over A.
+    """
+    logs = [math.log(a / b) for a, b in zip(tpots, baseline, strict=True)]
+    mean = statistics.fmean(logs)
+    if len(logs) < 2:
+        return Ratio(math.exp(mean), None, None, len(logs))
+    t = _T_95[min(len(logs) - 1, len(_T_95)) - 1]
+    margin = t * statistics.stdev(logs) / math.sqrt(len(logs))
+    return Ratio(
+        math.exp(mean), math.exp(mean - margin), math.exp(mean + margin), len(logs)
+    )

@@ -92,7 +92,7 @@ class CliTests(LocalMachineTestCase):
             "h200",
         )
         (metrics,) = json.loads((run_dir / "metrics.json").read_text())
-        self.assertEqual(metrics["batch_sizes"][0]["peak_gpu_memory_bytes"], 4 << 20)
+        self.assertEqual(metrics["cases"][0]["peak_gpu_memory_bytes"], 4 << 20)
 
     def test_a_machine_with_another_gpu_is_refused(self) -> None:
         with self.assertRaisesRegex(SystemExit, "missing: gpu"):

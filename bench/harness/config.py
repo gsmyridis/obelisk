@@ -15,6 +15,10 @@ from typing import Any
 BENCH_DIR = Path(__file__).resolve().parent.parent
 CONFIGS = BENCH_DIR / "configs"
 
+REFERENCE_LEN = 3328
+"""Positions of the reference sequences that a checked engine must reproduce. It covers the longest
+workload, `context`: a check of the first positions says nothing about a full KV cache."""
+
 
 def slug(model: str) -> str:
     """The name of a HuggingFace model as one path component."""
@@ -27,12 +31,20 @@ def slug(model: str) -> str:
 
 
 @dataclass(frozen=True)
+class Case:
+    """One combination of batch size and prompt length, which is timed by itself."""
+
+    batch: int
+    prompt_len: int
+
+
+@dataclass(frozen=True)
 class Workload:
-    """What is decoded: batches of random prompts, always to the same length."""
+    """What is decoded: batches of random prompts, always by the same number of tokens."""
 
     models: list[str]
     batch_sizes: list[int]
-    prompt_len: int
+    prompt_lens: list[int]
     decode_len: int
     max_model_len: int
     seed: int
@@ -40,8 +52,23 @@ class Workload:
     repeats: int
     latency_repeats: int
     engine_timeout_s: int
+    """For one start of one engine on one model."""
+    rounds: int = 1
+    """How often every engine is started, in reverse order in every other round."""
+    engines: list[str] | None = None
+    """The engines to run if the command line names none, default every enabled one."""
+
+    @property
+    def longest_sequence(self) -> int:
+        """Prompt and output of the longest case, in tokens."""
+        return max(self.prompt_lens) + self.decode_len
 
     def __post_init__(self) -> None:
+        _check(self.rounds >= 1, "rounds must be >= 1")
+        _check(
+            bool(self.prompt_lens) and min(self.prompt_lens) >= 1,
+            "prompt lengths must be positive",
+        )
         _check(
             self.decode_len >= 2,
             "decode_len must be >= 2: the differential TPOT subtracts a 1-token run",
@@ -53,8 +80,8 @@ class Workload:
         )
         _check(all(b >= 1 for b in self.batch_sizes), "batch sizes must be positive")
         _check(
-            self.prompt_len + self.decode_len <= self.max_model_len,
-            "prompt_len + decode_len > max_model_len",
+            self.longest_sequence <= self.max_model_len,
+            "prompt length + decode_len > max_model_len",
         )
 
     @classmethod
@@ -158,6 +185,12 @@ class EngineConfig:
 
     def check_workload(self, workload: Workload) -> None:
         """Fails if the engine cannot run the workload, before anything is installed or billed."""
+        if isinstance(self.options, ObeliskOptions):
+            _check(
+                workload.longest_sequence <= REFERENCE_LEN,
+                f"engine {self.name!r}: prompt length + decode_len exceeds REFERENCE_LEN, "
+                "so its output could not be checked",
+            )
         if isinstance(self.options, MpkOptions):
             budget = self.options.batched_tokens
             _check(
@@ -166,9 +199,8 @@ class EngineConfig:
                 "for every batch size",
             )
             _check(
-                self.options.max_seq_length
-                >= workload.prompt_len + workload.decode_len,
-                f"engine {self.name!r}: prompt_len + decode_len exceeds `max_seq_length`",
+                self.options.max_seq_length >= workload.longest_sequence,
+                f"engine {self.name!r}: prompt length + decode_len exceeds `max_seq_length`",
             )
 
 
@@ -235,6 +267,18 @@ def _engine(name: str, table: dict[str, Any]) -> EngineConfig:
         },
         what,
     )
+
+
+# =======================================================================
+# MODELS
+# =======================================================================
+
+
+def pinned_revision(model: str) -> str:
+    """The commit of a model's repository on HuggingFace that is benchmarked."""
+    revisions = tomllib.loads((CONFIGS / "models.toml").read_text())["revisions"]
+    _check(model in revisions, f"configs/models.toml has no revision of {model!r}")
+    return revisions[model]
 
 
 # =======================================================================

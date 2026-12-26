@@ -18,7 +18,15 @@ import tomllib
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 
-from harness.config import BENCH_DIR, CONFIGS, EngineCatalog, EngineConfig, slug
+from harness.config import (
+    BENCH_DIR,
+    CONFIGS,
+    REFERENCE_LEN,
+    EngineCatalog,
+    EngineConfig,
+    pinned_revision,
+    slug,
+)
 from harness.gpu import GpuProfile
 
 from .display import SetupDisplay, Status
@@ -148,24 +156,34 @@ def _venv(engine: EngineConfig, users: set[str], python: str) -> Component:
 def _checkpoint(model: str) -> Component:
     # In the cache entry, so that it is deleted together with the weights.
     entry = f'"$HF_HOME"/hub/models--{slug(model)}'
-    download = f"uvx --from huggingface_hub hf download {shlex.quote(model)}"
+    revision = pinned_revision(model)
+    download = (
+        f"uvx --from huggingface_hub hf download {shlex.quote(model)}"
+        f" --revision {revision}"
+    )
+    # A download by commit does not say what `main` is, and engines ask the cache for that.
+    name_it = f"mkdir -p {entry}/refs && printf %s {revision} > {entry}/refs/main"
     return _stamped(
         f"checkpoint {slug(model)}",
-        [download],
+        [download, name_it],
         f"{entry}/.obelisk-bench-complete",
-        model,
-        model,
+        f"{model}@{revision}",
+        f"{model} at {revision[:8]}",
         None,
     )
 
 
 def _reference_tokens(model: str, catalog: EngineCatalog, users: set[str]) -> Component:
     reference = catalog.reference_engine()
-    generate = f"envs/{reference.env}/bin/python -m harness.reference_tokens {shlex.quote(model)}"
+    generate = (
+        f"HF_HUB_OFFLINE=1 envs/{reference.env}/bin/python -m harness.reference_tokens"
+        f" {shlex.quote(model)} {REFERENCE_LEN}"
+    )
     # The prompts and the decoding are in that file.
     inputs = "\0".join(
         [
-            model,
+            generate,
+            pinned_revision(model),
             *reference.packages,
             (BENCH_DIR / "harness" / "reference_tokens.py").read_text(),
         ]

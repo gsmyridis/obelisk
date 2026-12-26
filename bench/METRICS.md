@@ -3,9 +3,9 @@
 `harness/measure.py` records raw samples, `harness/metrics.py` derives every number from them, and
 `harness/report.py` shows them. This file defines the numbers and says when they can be compared.
 
-A run decodes **batches**: B prompts of `prompt_len` random tokens are sent together, and each must
-produce exactly N = `decode_len` tokens. The next batch starts when the last one is complete. There
-are two passes per batch size. Warmup repetitions come first and are discarded.
+A run decodes **batches**: B prompts of the same number of random tokens are sent together, and each
+must produce exactly N = `decode_len` tokens. The next batch starts when the last one is complete. A
+**case** is one batch size with one prompt length, and there are two passes per case. Warmup repetitions come first and are discarded.
 
 | pass | what is timed | repetitions |
 |---|---|---|
@@ -42,8 +42,8 @@ the client, and it may bring several tokens.
 | batch throughput | B · N / wall time of the batch, prefill included | batch |
 | total throughput | (input tokens + B · N) / wall time of the batch | batch |
 | requests/s | B / wall time of the batch | batch |
-| tokens per arrival | N / number of arrivals, mean over the requests | batch size |
-| peak GPU memory | most memory in use on the GPU, sampled during warmup | batch size |
+| tokens per arrival | N / number of arrivals, mean over the requests | case |
+| peak GPU memory | most memory in use on the GPU, sampled during warmup | case |
 
 ## Rules
 
@@ -60,7 +60,7 @@ the client, and it may bring several tokens.
 5. **A request fails** if it returns an error, breaks off, or does not have exactly N tokens.
    Failures are counted and reported with their reasons. Their whole batch is left out of the
    latency metrics, because the other requests then ran in a smaller batch. In the differential
-   pass a failure ends the engine's run, and the batch sizes measured before it are kept.
+   pass a failure ends the engine's round, and the cases measured before it are kept.
 6. **A percentile needs at least one sample beyond it**: 10 samples for p90, 20 for p95, 100 for p99.
    Otherwise it is `None`. The standard deviation needs two samples. Percentiles always count from
    the smallest value, also for throughput, whose slow tail is therefore near `min`.
@@ -69,6 +69,25 @@ the client, and it may bring several tokens.
 8. **Reports derive from raw samples.** Result files hold no metric, so `cli.py report` reproduces
    the tables, and an old run can be read with new definitions.
 
+## Comparing two engines
+
+Repetitions in one process agree far better than two starts of the same engine, and those agree
+better than two machines. So the percentages in the tables are not evidence for a small difference.
+
+With `rounds` above 1, every engine is started once per round, on the same machine. Every other round
+runs the engines in reverse order. The report then has the **time per token relative to a baseline**,
+which is Obelisk if it ran:
+
+- The ratio of the median differential TPOTs is taken **in each round**, so what the engines share in
+  it cancels.
+- The table shows the geometric mean of the ratios and its 95% confidence interval, from Student's t
+  distribution over the rounds. A round in which one of the two engines failed does not count.
+- **Claim a difference only if the interval excludes 1.** With three rounds the interval is wide: t is
+  4.3. More rounds help more than more repetitions.
+- With many cases, some intervals exclude 1 by chance, about one in twenty.
+
+All other tables pool the samples of all rounds.
+
 ## What is not comparable
 
 **The TTFT of Obelisk and MPK is another quantity**, and with it their E2E latency, batch
@@ -76,9 +95,9 @@ throughput, total throughput and requests/s. Tables mark these engines and say w
 differential TPOT, ITL and TPOT are comparable.
 
 - *Obelisk* has no prefill graph. It feeds the prompt token by token, so its TTFT is the time of
-  `prompt_len` decode steps, where other engines process the prompt in one pass.
+  as many decode steps as the prompt has tokens, where other engines process the prompt in one pass.
 - *MPK* is timed with one-token prompts and decodes the rest of the prompt length as output
-  (`harness/engines/mpk.py` says why), so its TTFT also contains `prompt_len` decode steps.
+  (`harness/engines/mpk.py` says why), so its TTFT also contains as many decode steps as the prompt has tokens.
 
 **Engines that do not stream** (MPK, whose whole decode loop runs on the GPU) have no arrivals. Their
 TTFT is T(1), the time of a request for one token, and their E2E latency is T(N), both from the
@@ -92,6 +111,9 @@ In-process engines (transformers, Obelisk) note an arrival when the tokens of a 
 The latencies of servers include HTTP on the local machine.
 
 ## Not measured yet
+
+**Clocks, power and throttling** are not recorded next to the samples, and the number of warmup
+repetitions is fixed instead of lasting until the times are stable.
 
 **Goodput**, the rate of requests that meet latency targets, only makes sense when requests arrive on
 their own schedule and may have to queue (an open-loop benchmark). Obelisk cannot run one: its batch

@@ -9,7 +9,9 @@ length is decoded as well. All sequences then move in step, T(n) covers the same
 in the other engines, and the difference of two runs is n - 1 full steps. Correctness is checked
 on the full reference prompts.
 
-The whole decode loop runs on the GPU, which reports nothing before it ends: MPK cannot stream.
+The whole decode loop runs on the GPU, which reports nothing before it ends: MPK cannot stream. For
+the same reason it cannot be given the tokens of a sequence one by one, so the check compares what
+it generates freely.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from pathlib import Path
 
 from transformers import AutoConfig
 
+from .. import reference_tokens
 from ..config import BENCH_DIR, MpkOptions
 from ..driver_process import DriverProcess
 from ..measure import BatchTiming
@@ -38,7 +41,7 @@ class MpkEngine(CheckedEngine[DriverProcess]):
     def __init__(
         self, options: MpkOptions, model: str, env: str, log_path: Path
     ) -> None:
-        super().__init__(model, options.check_margin)
+        super().__init__(model)
         self._options = options
         self._source = BENCH_DIR / "envs" / env / "src" / "mirage"
         self._log_path = log_path
@@ -84,10 +87,13 @@ class MpkEngine(CheckedEngine[DriverProcess]):
             },
         )
 
-    def decode(
-        self, driver: DriverProcess, prompts: list[list[int]], new_tokens: int
-    ) -> list[list[int]]:
-        return _run(driver, prompts, len(prompts[0]) + new_tokens)["tokens"]
+    def compare(self, driver: DriverProcess, reference: dict, batch: int) -> dict:
+        prompts = reference["prompts"][:batch]
+        length = len(prompts[0]) + len(reference["tokens"][0])
+        got = _run(driver, prompts, length)["tokens"]
+        return reference_tokens.check_generated(
+            reference, got, self._options.check_margin
+        )
 
     def generate(self, prompts: list[list[int]], new_tokens: int) -> BatchTiming:
         answer = _run(

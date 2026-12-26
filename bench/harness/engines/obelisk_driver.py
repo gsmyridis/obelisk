@@ -3,9 +3,13 @@
     python -m harness.engines.obelisk_driver ARTIFACT_DIR WEIGHTS_DIR megakernel|separate
 
 Reads one request per line from stdin: the number of new tokens, then the prompts, one sequence
-after another. Answers with a line `tokens ...` in the same order. The request `times` is answered
-with a line `times ...`: when each token of the previous request was ready on the host, in seconds
-after that request was read. It is separate, so that timed requests do not pay for printing it.
+after another. Answers with a line `tokens ...` in the same order. Two more requests:
+
+- `times` is answered with a line `times ...`: when each token of the previous request was ready on
+  the host, in seconds after that request was read. It is separate, so that timed requests do not
+  pay for printing it.
+- `predict`, followed by sequences instead of prompts, is answered with a line `tokens ...` that has
+  the next token after every position of every sequence.
 """
 
 from __future__ import annotations
@@ -40,6 +44,17 @@ def greedy_decode(
     return generated, done_at
 
 
+def predict(model: Model, sequences: np.ndarray) -> np.ndarray:
+    """The most likely next token after every position of `sequences [batch, length]`."""
+    batch, length = sequences.shape
+    predicted = np.empty((batch, length), np.int32)
+    for pos in range(length):
+        (predicted[:, pos],) = model.execute(
+            sequences[:, pos], np.full(batch, pos, np.int32)
+        )
+    return predicted
+
+
 def main(artifact: str, weights: str, launch: str) -> None:
     """Loads the megakernel and answers requests until stdin closes."""
     session = InferenceSession()
@@ -54,6 +69,10 @@ def main(artifact: str, weights: str, launch: str) -> None:
     for line in sys.stdin:
         if line.strip() == "times":
             print("times", *(f"{t:.6f}" for t in times), flush=True)
+            continue
+        if line.startswith("predict "):
+            given = np.array(line.split()[1:], np.int32).reshape(batch, -1)
+            print("tokens", *predict(model, given).ravel(), flush=True)
             continue
         started = time.perf_counter()
         new_tokens, *prompts = map(int, line.split())

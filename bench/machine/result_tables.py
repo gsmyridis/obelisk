@@ -16,8 +16,15 @@ from rich.console import RenderableType
 from rich.table import Table
 from rich.text import Text
 
-from harness.metrics import PROMPT_PROCESSING, BatchSizeMetrics, Distribution
-from harness.report import metrics_by_batch, roofline_s
+from harness.config import Case
+from harness.metrics import PROMPT_PROCESSING, CaseMetrics, Distribution
+from harness.report import (
+    at_prompt,
+    comparison,
+    metrics_by_case,
+    roofline_s,
+    show_ratio,
+)
 
 # =======================================================================
 # MEASURES
@@ -26,10 +33,10 @@ from harness.report import metrics_by_batch, roofline_s
 
 @dataclass(frozen=True)
 class Measure:
-    """One number per engine and batch size."""
+    """One number per engine and case."""
 
     label: str
-    value: Callable[[BatchSizeMetrics], float | None]
+    value: Callable[[CaseMetrics], float | None]
     digits: int = 0
     lower_is_better: bool | None = None
     """None if neither direction is better."""
@@ -39,8 +46,8 @@ class Measure:
 
 def _of(
     field: str, percentile: str, scale: float = 1.0
-) -> Callable[[BatchSizeMetrics], float | None]:
-    def value(m: BatchSizeMetrics) -> float | None:
+) -> Callable[[CaseMetrics], float | None]:
+    def value(m: CaseMetrics) -> float | None:
         distribution: Distribution | None = getattr(m, field)
         found = distribution and getattr(distribution, percentile)
         return None if found is None else found * scale
@@ -73,7 +80,7 @@ def _scaled(size: int | None) -> float | None:
     return None if size is None else size / 1e9
 
 
-def _is_comparable(needs: str, result: dict, m: BatchSizeMetrics) -> bool:
+def _is_comparable(needs: str, result: dict, m: CaseMetrics) -> bool:
     """The rules of METRICS.md under "What is not comparable" and about the ITL."""
     has_prefill = (
         PROMPT_PROCESSING[result["engine"].get("prompt_processing", "prefill")] is None
@@ -95,9 +102,9 @@ def _is_comparable(needs: str, result: dict, m: BatchSizeMetrics) -> bool:
 def compared(
     measure: Measure,
     results: Sequence[dict],
-    metrics: Sequence[BatchSizeMetrics | None],
+    metrics: Sequence[CaseMetrics | None],
 ) -> list[Text]:
-    """The cells of one measure at one batch size, a cell per engine."""
+    """The cells of one measure in one case, a cell per engine."""
     values = [m and measure.value(m) for m in metrics]
     takes_part = [
         m is not None and v is not None and _is_comparable(measure.needs, r, m)
@@ -144,51 +151,90 @@ def result_tables(results: Sequence[dict]) -> list[RenderableType]:
 
 def _heading(result: dict) -> Text:
     gpu, w = result["system"].get("gpu"), result["workload"]
+    prompts = ", ".join(map(str, w["prompt_lens"]))
     return Text(
-        f"{gpu['name'] if gpu else 'simulated, no GPU'} · prompt {w['prompt_len']} · "
-        f"decode {w['decode_len']} · {w['repeats']} repeats · greedy · bf16",
+        f"{gpu['name'] if gpu else 'simulated, no GPU'} · prompt {prompts} · "
+        f"decode {w['decode_len']} · {w['repeats']} repeats · "
+        f"{w.get('rounds', 1)} rounds · greedy · bf16",
         "dim",
     )
 
 
 def _model(model: str, results: list[dict]) -> list[RenderableType]:
-    batches = results[0]["workload"]["batch_sizes"]
+    w = results[0]["workload"]
+    batches = w["batch_sizes"]
     names = [r["engine"]["name"] for r in results]
-    metrics = [metrics_by_batch(r) for r in results]
+    metrics = [metrics_by_case(r) for r in results]
 
-    def by_batch(measure: Measure, title: str) -> Table:
+    def by_batch(measure: Measure, title: str, prompt_len: int) -> Table:
         """A row per engine, a column per batch size."""
         table = _table(title, ["engine", *(f"B={b}" for b in batches)])
         columns = [
-            compared(measure, results, [m.get(b) for m in metrics]) for b in batches
+            compared(measure, results, [m.get(Case(b, prompt_len)) for m in metrics])
+            for b in batches
         ]
         for name, *cells in zip(names, *columns, strict=True):
             table.add_row(Text(name, "bold"), *cells)
         return table
 
-    tpot = by_batch(TPOT, "Decode, ms per token")
-    floors = [roofline_s(results[0], b) for b in batches]
-    if any(floors):
-        tpot.add_section()
-        cells = [Text(f"{f * 1e3:.3f}" if f else "—", "dim") for f in floors]
-        tpot.add_row(Text("HBM limit", "dim"), *cells)
-    throughput = by_batch(THROUGHPUT, "Decode, tok/s")
-
+    decode: list[RenderableType] = []
     details = []
-    for b in batches:
-        of_batch = [m.get(b) for m in metrics]
-        table = _table(f"Latency and throughput, B={b}", ["", *names])
-        for measure in LATENCIES:
-            if any(m and measure.value(m) is not None for m in of_batch):
-                table.add_row(measure.label, *compared(measure, results, of_batch))
-        if table.row_count:
-            details.append(table)
-    # `Columns` puts tables next to each other where the terminal is wide enough.
+    for p in w["prompt_lens"]:
+        at = at_prompt(p, w)
+        tpot = by_batch(TPOT, f"Decode, ms per token{at}", p)
+        floors = [roofline_s(results[0], Case(b, p)) for b in batches]
+        if any(floors):
+            tpot.add_section()
+            cells = [Text(f"{f * 1e3:.3f}" if f else "—", "dim") for f in floors]
+            tpot.add_row(Text("HBM limit", "dim"), *cells)
+        throughput = by_batch(THROUGHPUT, f"Decode, tok/s{at}", p)
+        # `Columns` puts tables next to each other where the terminal is wide enough.
+        decode.append(Columns([tpot, throughput], padding=(0, 4)))
+        for b in batches:
+            of_case = [m.get(Case(b, p)) for m in metrics]
+            table = _table(f"Latency, B={b}{at}", ["", *names])
+            for measure in LATENCIES:
+                if any(m and measure.value(m) is not None for m in of_case):
+                    table.add_row(measure.label, *compared(measure, results, of_case))
+            if table.row_count:
+                details.append(table)
     return [
         Text(f"\n{model}", "bold underline"),
-        Columns([tpot, throughput], padding=(0, 4)),
+        *decode,
+        *_comparison(results),
         Columns(details, padding=(0, 4)),
     ]
+
+
+def _comparison(results: list[dict]) -> list[RenderableType]:
+    """The ratios over the rounds. Green or red only where the difference is significant."""
+    found = comparison(results)
+    if found is None:
+        return []
+    baseline, ratios = found
+    w = results[0]["workload"]
+    tables = []
+    for p in w["prompt_lens"]:
+        title = f"Time per token relative to {baseline}{at_prompt(p, w)}"
+        table = _table(title, ["engine", *(f"B={b}" for b in w["batch_sizes"])])
+        for name, of_case in ratios.items():
+            cells = []
+            for b in w["batch_sizes"]:
+                ratio = of_case.get(Case(b, p))
+                if ratio is None:
+                    cells.append(Text("—", "dim"))
+                    continue
+                style = "dim"
+                if ratio.is_significant:
+                    style = "green" if ratio.mean > 1 else "red"
+                cells.append(Text(show_ratio(ratio), style))
+            table.add_row(Text(name, "bold"), *cells)
+        tables.append(table)
+    note = (
+        f"95% interval over the rounds. Green: {baseline} is faster, red: slower, "
+        "faint: a new start could cause such a difference."
+    )
+    return [Columns(tables, padding=(0, 4)), Text(note, "dim")]
 
 
 def _table(title: str, header: Sequence[str]) -> Table:
@@ -224,7 +270,7 @@ def _notes(results: Sequence[dict]) -> list[Text]:
         if r["error"]:
             last = r["error"].strip().splitlines()[-1]
             notes.append(Text(f"✗ {who} failed: {last}", "bold red"))
-        failed = sum(m.failed_requests for m in metrics_by_batch(r).values())
+        failed = sum(m.failed_requests for m in metrics_by_case(r).values())
         if failed:
             notes.append(Text(f"✗ {who}: {failed} streamed requests failed", "red"))
     return notes
