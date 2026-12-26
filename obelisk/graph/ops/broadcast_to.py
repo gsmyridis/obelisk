@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from ..._native import NativeContext
 from ..graph import Graph
 from ..shape import ShapeLike
 from ..type import TensorType
@@ -52,5 +51,5 @@ def broadcast_to(
     graph = Graph.current
     type_handle = target._to_native(graph._native)
     return graph._add_op(
-        "broadcast", NativeContext.add_broadcast, x, type_handle, list(dims)
+        "broadcast", graph._native.add_broadcast, x, type_handle, list(dims)
     )

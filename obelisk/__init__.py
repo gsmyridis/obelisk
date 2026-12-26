@@ -16,11 +16,17 @@ and compile the graph into one persistent GPU program:
 The package has one module per concern:
 
 - :mod:`obelisk.nn`: modules, the building blocks of models.
+- :mod:`obelisk.pipelines`: published models, and how to load their checkpoints.
 - :mod:`obelisk.functional`: operations on :class:`~obelisk.tensor.Tensor`.
 - :mod:`obelisk.tensor`: the tensor type that modules are written against.
 - :mod:`obelisk.graph`: the graph under them, its types and its operations.
-- :mod:`obelisk.compiler`: compilation stages, rewrites and compiled artifacts.
+- :mod:`obelisk.compiler`: compilation stages, rewrites and lowered graphs.
 - :mod:`obelisk.artifact`: what the compiler emits, and how to move it between machines.
 - :mod:`obelisk.engine`: builds emitted megakernels and runs them on the GPU.
 - :mod:`obelisk.dtype`: element types.
+- :mod:`obelisk.errors`: exceptions.
+
+Importing any of them does not load the compiler, which is a native extension. Creating a
+:class:`~obelisk.graph.Graph` does. A machine that only runs megakernels needs neither the
+extension nor ``rich``.
 """

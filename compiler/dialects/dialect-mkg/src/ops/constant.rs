@@ -14,8 +14,22 @@ use pliron::{
     result::Result,
     verify_err,
 };
+use thiserror::Error;
 
 use crate::types::TensorType;
+
+// =======================================================================
+// Errors
+// =======================================================================
+
+/// Errors from verifying an `mkg.const`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ConstErr {
+    #[error("mkg.const is missing its value")]
+    MissingValue,
+    #[error("mkg.const must be a rank-0 floating-point tensor")]
+    NotAFloatScalar,
+}
 
 // =======================================================================
 // ConstOp (`mkg.const`)
@@ -69,13 +83,10 @@ impl Verify for ConstOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let ty = TensorType::of_value(ctx, self.get_result_res(ctx))?;
         if self.get_attr_mkg_const_value(ctx).is_none() {
-            return verify_err!(self.loc(ctx), "mkg.const is missing its value");
+            return verify_err!(self.loc(ctx), ConstErr::MissingValue);
         }
         if !ty.dtype().is_float() || ty.rank() != 0 {
-            return verify_err!(
-                self.loc(ctx),
-                "mkg.const must be a rank-0 floating-point tensor"
-            );
+            return verify_err!(self.loc(ctx), ConstErr::NotAFloatScalar);
         }
         Ok(())
     }

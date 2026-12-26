@@ -1,7 +1,18 @@
 """The runtime of emitted megakernels.
 
-- `hopper`: what kernels for NVIDIA Hopper (`sm_90a`) are made of.
-- `scalar`: elementwise functions that kernels and host code share.
-- `host`: owns the buffers of a graph, launches it, and makes it a Python module.
-- `testing`: CPU references and PTX checks. Nothing here runs in production.
+The compiler emits one Mojo file per graph, and only code that depends on the graph. That file
+imports everything else from this package.
+
+| Package   | Runs on        | Holds                                                               |
+|-----------|----------------|---------------------------------------------------------------------|
+| `hopper`  | GPU, host      | The parts of Tasks on `sm_90a`: Events, tiles, kernels without a    |
+|           |                | GEMM. Also `launch`, host code that fills the tables they read.     |
+| `scalar`  | GPU, host      | Elementwise functions, shared so that both round alike.             |
+| `host`    | host           | Checks and converts buffers. Makes the graph a Python module.       |
+| `testing` | host           | CPU references and checks of the PTX. Nothing here runs in          |
+|           |                | production: only files emitted with `emit_checks=True` import it.   |
+
+Emitted code imports from these four names and never from a file inside them, so files can be
+split or moved as long as the `__init__` of their package exports the same names.
+`obelisk/engine.py` builds the emitted file and drives the module that `host` makes of it.
 """

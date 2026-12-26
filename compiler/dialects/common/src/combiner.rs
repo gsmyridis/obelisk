@@ -3,13 +3,11 @@
 use std::fmt;
 
 use pliron::{
-    combine::{self, Parser},
-    identifier::Identifier,
-    impl_printable_for_display, input_error,
-    irfmt::parsers::location,
-    location::Location,
-    parsable::{IntoParseResult, Parsable, ParseResult, StateStream},
+    impl_printable_for_display,
+    parsable::{Parsable, ParseResult, StateStream},
 };
+
+use crate::parse::parse_keyword;
 
 /// The operation a reduction folds its elements with, e.g. the `add` in
 /// `mkg.reduce <add>`.
@@ -55,16 +53,6 @@ impl Parsable for Combiner {
     type Parsed = Self;
 
     fn parse<'a>(state_stream: &mut StateStream<'a>, _arg: ()) -> ParseResult<'a, Self> {
-        location()
-            .and(Identifier::parser(()))
-            .then(|(loc, word): (Location, Identifier)| {
-                combine::parser(move |_: &mut StateStream<'a>| {
-                    Combiner::from_keyword(word.as_ref())
-                        .ok_or_else(|| input_error!(loc.clone(), "unknown combiner `{}`", word))
-                        .into_parse_result()
-                })
-            })
-            .parse_stream(state_stream)
-            .into()
+        parse_keyword(state_stream, "combiner", Self::from_keyword)
     }
 }

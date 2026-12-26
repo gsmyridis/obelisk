@@ -1,18 +1,18 @@
 """SwiGLU and Qwen3 written out from their definitions, in float64 numpy.
 
-They share nothing with the compiler: no rewrite, no fusion, no KV cache. ``config`` has the
-fields of :class:`~obelisk.nn.Qwen3Config`, which cannot be imported without the compiler.
+They share nothing with the compiler: no rewrite, no fusion, no KV cache. The tests of emitted
+code compare with them, both on the host and on an H100.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
 
 import numpy as np
 
 from obelisk.artifact import BufferRole, EmittedMojo
 from obelisk.dtype import DType
+from obelisk.pipelines.architectures.qwen3 import Qwen3Config
 
 
 def to_bf16(x: np.ndarray) -> np.ndarray:
@@ -22,10 +22,28 @@ def to_bf16(x: np.ndarray) -> np.ndarray:
 
 
 def from_bf16(bits: np.ndarray) -> np.ndarray:
+    """The float64 values of the bits of bfloat16 numbers."""
     return (bits.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
 
 
-def random_weights(emitted: EmittedMojo, rng: np.random.Generator) -> dict[str, np.ndarray]:
+def assert_rows_close(got: np.ndarray, expected: np.ndarray, tol: float) -> None:
+    """Fails unless ``got`` is within ``tol`` of ``expected``, relative to the RMS of each row.
+
+    Dot products cancel, so a bound relative to each element would reject correct results
+    near zero.
+    """
+    assert got.shape == expected.shape, f"{got.shape} is not {expected.shape}"
+    bound = tol * np.sqrt((expected**2).mean(-1, keepdims=True)) + 1e-6
+    # Written so that NaN fails.
+    wrong = ~(np.abs(got - expected) <= bound)
+    assert not wrong.any(), (
+        f"{wrong.sum()} of {wrong.size} elements differ, first {np.argwhere(wrong)[0]}"
+    )
+
+
+def random_weights(
+    emitted: EmittedMojo, rng: np.random.Generator
+) -> dict[str, np.ndarray]:
     """Random bf16 weights: matrices around 0, the gains of norms around 1."""
     weights = {}
     for spec in (*emitted.buffers, *emitted.init_buffers):
@@ -42,19 +60,23 @@ def rms_norm(x: np.ndarray, gain: np.ndarray, eps: float) -> np.ndarray:
     return x / np.sqrt((x**2).mean(-1, keepdims=True) + eps) * gain
 
 
-def swiglu(x: np.ndarray, gate: np.ndarray, up: np.ndarray, down: np.ndarray) -> np.ndarray:
+def swiglu(
+    x: np.ndarray, gate: np.ndarray, up: np.ndarray, down: np.ndarray
+) -> np.ndarray:
     g = x @ gate
     return (g / (1 + np.exp(-g)) * (x @ up)) @ down
 
 
-def rope_tables(config: Any, max_seq_len: int) -> dict[str, np.ndarray]:
-    half = config.head_dim // 2
-    angles = np.outer(np.arange(max_seq_len), config.rope_theta ** (-np.arange(half) / half))
-    return {"cos": np.cos(angles).astype("f"), "sin": np.sin(angles).astype("f")}
+def swiglu_block(
+    x: np.ndarray, bits: Mapping[str, np.ndarray], eps: float
+) -> np.ndarray:
+    """What :class:`~obelisk.nn.SwiGLUBlock` computes, given the bits of its weights."""
+    parts = (from_bf16(bits[f"mlp_{p}_proj_weight"]) for p in ("gate", "up", "down"))
+    return x + swiglu(rms_norm(x, from_bf16(bits["norm_weight"]), eps), *parts)
 
 
 def qwen3_logits(
-    config: Any, bits: Mapping[str, np.ndarray], tokens: np.ndarray
+    config: Qwen3Config, bits: Mapping[str, np.ndarray], tokens: np.ndarray
 ) -> np.ndarray:
     """The logits after every token of ``tokens [batch, length]``, computed all at once."""
     w = {name: from_bf16(value) for name, value in bits.items()}
@@ -90,10 +112,16 @@ def qwen3_logits(
         scores = np.where(causal, scores, -np.inf)
         scores = np.exp(scores - scores.max(-1, keepdims=True))
         scores /= scores.sum(-1, keepdims=True)
-        out = np.einsum("bhqk,bkhd->bqhd", scores, v).reshape(batch, length, heads * dim)
+        out = np.einsum("bhqk,bkhd->bqhd", scores, v).reshape(
+            batch, length, heads * dim
+        )
         x = x + out @ w[f"{layer}_self_attn_o_proj_weight"]
         h = rms_norm(x, w[f"{layer}_post_attention_layernorm_weight"], eps)
         names = (f"{layer}_mlp_{part}_proj_weight" for part in ("gate", "up", "down"))
         x = x + swiglu(h, *(w[name] for name in names))
-    head = w["embed_tokens_weight"].T if config.tie_word_embeddings else w["lm_head_weight"]
+    head = (
+        w["embed_tokens_weight"].T
+        if config.tie_word_embeddings
+        else w["lm_head_weight"]
+    )
     return rms_norm(x, w["norm_weight"], eps) @ head

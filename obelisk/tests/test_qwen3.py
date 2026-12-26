@@ -1,0 +1,273 @@
+"""Tests of the Qwen3 model and of converting its checkpoints:
+
+    pixi run python -m unittest obelisk.tests.test_qwen3
+
+`test_emitted_mojo.py` and `test_hopper.py` check what the model computes.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+import math
+import re
+import unittest
+from collections.abc import Iterator, Mapping
+
+import numpy as np
+
+from obelisk.artifact import BufferRole
+from obelisk.compiler import parse_ir
+from obelisk.dtype import DType
+from obelisk.errors import CompileError, VerificationError
+from obelisk.graph import DeviceRef, Graph, TensorType, ops
+from obelisk.nn import rope_tables
+from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
+from obelisk.pipelines.architectures.qwen3.weight_adapters import convert_state_dict
+
+TINY = Qwen3Config(
+    hidden_size=256,
+    intermediate_size=512,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    head_dim=64,
+    vocab_size=256,
+)
+LLAMA = dataclasses.replace(TINY, tie_word_embeddings=False, qk_norm=False)
+
+
+class FakeCheckpoint(Mapping[str, np.ndarray]):
+    """Random arrays with the names and shapes of a HuggingFace checkpoint, which records
+    what is read."""
+
+    def __init__(self, config: Qwen3Config) -> None:
+        dim, hidden = config.hidden_size, config.intermediate_size
+        heads = config.num_attention_heads * config.head_dim
+        shapes: dict[str, tuple[int, ...]] = {
+            "model.embed_tokens.weight": (config.vocab_size, dim),
+            "model.norm.weight": (dim,),
+        }
+        if not config.tie_word_embeddings:
+            shapes["lm_head.weight"] = (config.vocab_size, dim)
+        for i in range(config.num_hidden_layers):
+            layer = {
+                "input_layernorm": (dim,),
+                "post_attention_layernorm": (dim,),
+                "self_attn.q_proj": (heads, dim),
+                "self_attn.k_proj": (config.kv_dim, dim),
+                "self_attn.v_proj": (config.kv_dim, dim),
+                "self_attn.o_proj": (dim, heads),
+                "mlp.gate_proj": (hidden, dim),
+                "mlp.up_proj": (hidden, dim),
+                "mlp.down_proj": (dim, hidden),
+            }
+            if config.qk_norm:
+                layer["self_attn.q_norm"] = layer["self_attn.k_norm"] = (
+                    config.head_dim,
+                )
+            shapes |= {f"model.layers.{i}.{k}.weight": v for k, v in layer.items()}
+        rng = np.random.default_rng(0)
+        self.arrays = {
+            name: rng.integers(0, 1 << 16, shape, np.uint16)
+            for name, shape in shapes.items()
+        }
+        self.read: list[str] = []
+
+    def __getitem__(self, name: str) -> np.ndarray:
+        self.read.append(name)
+        return self.arrays[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.arrays)
+
+    def __len__(self) -> int:
+        return len(self.arrays)
+
+
+class CheckpointTests(unittest.TestCase):
+    def test_converts_to_exactly_the_inputs_of_the_graph(self) -> None:
+        """Catches a module that is renamed or added in the model but not in the conversion, a
+        tensor of the checkpoint that is dropped, and a missing transposition. The weights that
+        are square would load without an error and give wrong tokens."""
+        for config in (TINY, LLAMA):
+            with self.subTest(config=config):
+                checkpoint = FakeCheckpoint(config)
+                converted = convert_state_dict(checkpoint, config, max_seq_len=64)
+                self.assertEqual(checkpoint.read, [], "conversion must be lazy")
+
+                graph = Qwen3ForCausalLM(config).trace_decode(max_seq_len=64)
+                types = {name: value.type for name, value in graph.parameters.items()}
+                types |= {"cos": graph.inputs[2].type, "sin": graph.inputs[3].type}
+                arrays = dict(converted)
+                self.assertEqual(
+                    {name: list(array.shape) for name, array in arrays.items()},
+                    {name: list(type.shape) for name, type in types.items()},
+                )
+                self.assertCountEqual(checkpoint.read, checkpoint.arrays)
+
+                layer = "model.layers.1.self_attn"
+                q, k, v, o = (
+                    checkpoint.arrays[f"{layer}.{p}_proj.weight"].T for p in "qkvo"
+                )
+                np.testing.assert_array_equal(
+                    arrays["layers_1_self_attn_qkv_proj_weight"], np.hstack([q, k, v])
+                )
+                np.testing.assert_array_equal(
+                    arrays["layers_1_self_attn_o_proj_weight"], o
+                )
+
+    def test_rejects_a_checkpoint_with_other_hyperparameters(self) -> None:
+        """Catches a wrong `rope_theta` that is ignored because transformers 5 nests it: no
+        shape depends on it, so only the output would be wrong."""
+        theirs = dataclasses.asdict(TINY)
+        TINY.check_checkpoint(theirs)
+        del theirs["rope_theta"]
+        TINY.check_checkpoint(theirs | {"rope_parameters": {"rope_theta": 1e6}})
+        for wrong in ({}, {"rope_parameters": {"rope_theta": 1e4}}):
+            with self.subTest(wrong), self.assertRaisesRegex(ValueError, "rope_theta"):
+                TINY.check_checkpoint(theirs | wrong)
+
+    def test_rope_tables_are_the_rounded_definition(self) -> None:
+        """Catches angles computed in float32, which are visibly off at late positions, and a
+        change of any bit that kernels were validated with."""
+        config = Qwen3Config.qwen3_1_7b()
+        frequencies = [
+            1 / config.rope_theta ** (2 * i / config.head_dim)
+            for i in range(config.head_dim // 2)
+        ]
+        tables = rope_tables(4096, config.head_dim, config.rope_theta)
+        for table, function in zip(tables, (math.cos, math.sin), strict=True):
+            exact = [[function(pos * f) for f in frequencies] for pos in range(4096)]
+            np.testing.assert_array_equal(table, np.array(exact, np.float32))
+            self.assertEqual(table.dtype, np.float32)
+
+
+class Qwen3GraphTests(unittest.TestCase):
+    def test_compiles_with_and_without_tied_embeddings_and_qk_norm(self) -> None:
+        """Catches layers that no longer fuse, norms that are not folded into the weights, and
+        KV caches that the caller would have to pass."""
+        for config in (TINY, LLAMA):
+            graph = Qwen3ForCausalLM(config).trace_decode(max_seq_len=64)
+            emitted = graph.emit_mojo(emit_baseline=False)
+            # The embedding, the LM head and argmax. Per layer: QKV, attention, O, gate with
+            # up, and down.
+            self.assertEqual(
+                emitted.num_task_families, 3 + 5 * config.num_hidden_layers
+            )
+            self.assertGreater(len(emitted.init_buffers), 0)
+            state = [b.name for b in emitted.buffers if b.role is BufferRole.STATE]
+            self.assertEqual(state, [f"kv_caches_{i}" for i in range(4)])
+
+    def test_code_does_not_grow_with_depth(self) -> None:
+        """Catches anything specific to one layer, such as a name, that leaks into the code of
+        a task family. Layers would then stop sharing code, and the kernel would outgrow the
+        instruction cache."""
+
+        def num_functions(num_layers: int) -> int:
+            config = dataclasses.replace(TINY, num_hidden_layers=num_layers)
+            graph = Qwen3ForCausalLM(config).trace_decode(max_seq_len=64)
+            source = graph.emit_mojo(emit_baseline=False).source
+            return source.count("_tasks[with_events: Bool]")
+
+        self.assertEqual(num_functions(4), num_functions(7))
+
+    def test_rejects_a_head_size_the_kernel_cannot_split(self) -> None:
+        """Catches the attention kernel being emitted for a head size it would get wrong."""
+        config = dataclasses.replace(TINY, head_dim=96)
+        graph = Qwen3ForCausalLM(config).trace_decode(max_seq_len=64)
+        with self.assertRaisesRegex(CompileError, "head_dim 96"):
+            graph.emit_mojo()
+
+    def test_attention_must_own_its_caches(self) -> None:
+        """Catches a KV cache that something else reads or writes. Attention updates it in
+        place, so the result would depend on which of them runs first."""
+        gpu = DeviceRef.GPU()
+        table = TensorType(DType.float32, [16, 32], gpu)
+        types = [
+            TensorType(DType.bfloat16, [1, 512], gpu),
+            *[TensorType(DType.bfloat16, [16, 128], gpu)] * 2,
+            *[table] * 2,
+            TensorType(DType.int32, [1], gpu),
+        ]
+
+        attend = functools.partial(
+            ops.attention, num_heads=4, num_kv_heads=2, head_dim=64
+        )
+
+        for case, reason in (
+            ("shared by two layers", "it has 2 uses"),
+            ("computed", "must be an input of the graph"),
+        ):
+            with (
+                self.subTest(case),
+                self.assertRaisesRegex(VerificationError, reason),
+                Graph("attn", input_types=types) as graph,
+            ):
+                qkv, k, v, *rest = graph.inputs
+                if case == "computed":
+                    graph.output(attend(qkv, ops.relu(k), v, *rest))
+                else:
+                    graph.output(attend(qkv, k, v, *rest) + attend(qkv, k, v, *rest))
+
+    def test_races_on_what_attention_and_argmax_access_are_rejected(self) -> None:
+        """Catches the race verifier ignoring what attention and argmax tasks access."""
+        text = (
+            Qwen3ForCausalLM(TINY).trace_decode(max_seq_len=64).compile("mkt_a").to_ir()
+        )
+        parse_ir(text).verify()
+        attention = [t for t in _tasks(text) if "mkt.decode_attn" in t]
+        argmax = next(t for t in _tasks(text) if "mkt.argmax_rows" in t)
+        lm_head = _tasks(text)[-2]
+
+        # Both layers update the cache of the first.
+        first, second = (_operands(t) for t in attention)
+        shared = attention[1].replace(second[2], first[2], 1)
+
+        # The LM head signals once per tile of logits, but argmax waits for the first alone.
+        event = _operands(argmax)[1]
+        signal = re.search(r"mkt.event_signal \((v\d+), (v\d+)\)", lm_head)
+        coords = re.search(r"\((v\d+): mkt.coord , (v\d+): mkt.coord", lm_head)
+        waited = re.search(r"mkt.event_wait \((v\d+),", argmax)
+        declared = re.search(rf"{event} = mkt.events .*;", text)
+        grid = re.search(r"<grid = \[1, (\d+)\]>", lm_head)
+        assert signal and coords and waited and declared and grid
+        n_tiles = grid[1]
+        per_tile = {
+            declared[0]: f"{event} = mkt.events <trigger = [uniform(1), uniform(1)]>"
+            f" : mkt.events <[1, {n_tiles}]>;",
+            f"{signal[1]}: mkt.events <[1, 1]>": f"{signal[1]}: mkt.events <[1, {n_tiles}]>",
+            f"{waited[1]}: mkt.events <[1, 1]>": f"{waited[1]}: mkt.events <[1, {n_tiles}]>",
+            f"{signal[0]} <coord = [c0 / 1, 0]>": "mkt.event_signal "
+            f"({signal[1]}, {coords[1]}, {coords[2]}) <coord = [c0 / 1, c1 / 1]>",
+        }
+        partial = text
+        for old, new in per_tile.items():
+            self.assertEqual(partial.count(old), 1, old)
+            partial = partial.replace(old, new)
+
+        for mutated, reason in (
+            (text.replace(attention[1], shared), "no other op touches"),
+            (partial, "no earlier mkt.event_wait guarantees"),
+        ):
+            with (
+                self.subTest(reason),
+                self.assertRaisesRegex(VerificationError, reason),
+            ):
+                parse_ir(mutated).verify()
+
+
+def _tasks(text: str) -> list[str]:
+    """The text of each task family of a task graph."""
+    return re.findall(r"^    mkt\.tasks .*?^    \}", text, re.MULTILINE | re.DOTALL)
+
+
+def _operands(task: str) -> list[str]:
+    """The buffers and events passed to a task family."""
+    found = re.search(r"\(([^)]*)\)", task)
+    assert found
+    return found[1].split(", ")
+
+
+if __name__ == "__main__":
+    unittest.main()

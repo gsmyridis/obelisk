@@ -1,0 +1,576 @@
+//! [`NativeContext`]: everything that Python can ask of the compiler.
+//!
+//! All methods are in one block, because PyO3 needs an extra dependency to spread them over
+//! several.
+
+use std::{collections::HashMap, path::Path};
+
+use common::{AttentionConfig, TypeExt};
+use dialect_mkg::{
+    ops::{
+        AddOp, ArgmaxOp, AttentionOp, BroadcastOp, CastOp, ConstOp, GatherOp, GraphOp, MatmulOp,
+        MulOp, ReduceOp, ReluOp, RsqrtOp, SiluOp, TransposeOp,
+    },
+    passes::InitSplit,
+    types::TensorType,
+};
+use mkgen::{
+    pipeline::{CompileOptions, Stage, StageGraph, compile, compile_and_dump},
+    target::hopper::{HopperConfig, choose_configs, emit_hopper_mojo},
+};
+use pliron::{
+    builtin::given_names::set_block_arg_name,
+    common_traits::{Named, Verify},
+    context::{Context, Ptr},
+    identifier::Identifier,
+    location::Location,
+    op::Op,
+    operation::{Operation, verify_operation},
+    parsable::parse_from_str,
+    printable::Printable,
+    r#type::TypeHandle,
+    value::Value,
+};
+use pyo3::prelude::*;
+
+use crate::{
+    errors::{
+        CompileError, GraphBuildError, VerificationError, build_error, compile_error,
+        verification_error,
+    },
+    handles::Handles,
+    marshal::{
+        RawDim, RawEmittedMojo, RawInputSource, RawRewrites, RawTensorType, parse_combiner,
+        parse_device, parse_dtype, parse_identifier, parse_rewrites, parse_shape, raw_emitted_mojo,
+        raw_input_sources, raw_tensor_type,
+    },
+};
+
+/// Owns the IR of a graph and everything compiled from it.
+///
+/// Marked `unsendable` because `pliron::Context` is `!Send`.
+#[pyclass(unsendable)]
+pub struct NativeContext {
+    ctx: Context,
+    types: Handles<TypeHandle>,
+    values: Handles<Value>,
+    graphs: Handles<StageGraph>,
+    /// How the compiled graphs that have an init graph were split, by graph handle.
+    inits: HashMap<u32, InitSplit>,
+}
+
+impl NativeContext {
+    fn mkg_graph(&self, handle: u32) -> PyResult<GraphOp> {
+        match self.graphs.get(handle)? {
+            StageGraph::Mkg(graph) => Ok(graph),
+            StageGraph::Mkt(_) => Err(GraphBuildError::new_err(format!(
+                "graph handle {handle} is an mkt.graph, expected mkg.graph"
+            ))),
+        }
+    }
+
+    /// Appends the op that `build` creates to `graph_handle` and returns its result.
+    fn append<F>(&mut self, graph_handle: u32, loc_name: Option<&str>, build: F) -> PyResult<u32>
+    where
+        F: FnOnce(&mut Context) -> pliron::result::Result<Ptr<Operation>>,
+    {
+        let graph = self.mkg_graph(graph_handle)?;
+        let op = build(&mut self.ctx).map_err(|e| build_error(&self.ctx, e))?;
+        if let Some(name) = loc_name.filter(|name| !name.is_empty()) {
+            op.deref_mut(&self.ctx).set_loc(Location::Named {
+                name: name.to_string(),
+                child_loc: Box::new(Location::Unknown),
+            });
+        }
+        op.insert_at_back(graph.get_entry_block(&self.ctx), &self.ctx);
+        let result = op.deref(&self.ctx).get_result(0);
+        Ok(self.values.add(result))
+    }
+}
+
+/// The options for the only target there is.
+fn hopper_options(params: &[bool], rewrites: RawRewrites) -> CompileOptions<'_> {
+    CompileOptions {
+        params,
+        rewrites: parse_rewrites(rewrites),
+        choose_configs,
+    }
+}
+
+#[pymethods]
+impl NativeContext {
+    #[new]
+    fn new() -> Self {
+        Self {
+            ctx: Context::new(),
+            types: Handles::new("type"),
+            values: Handles::new("value"),
+            graphs: Handles::new("graph"),
+            inits: HashMap::new(),
+        }
+    }
+
+    /// Constructs and verifies an `mkg.tensor` type, returning its handle.
+    fn tensor_type(
+        &mut self,
+        dims: Vec<RawDim>,
+        dtype: &str,
+        device_kind: &str,
+        device_id: u32,
+    ) -> PyResult<u32> {
+        let dtype = parse_dtype(dtype)?;
+        let device = parse_device(device_kind, device_id)?;
+        let shape = parse_shape(dims)?;
+        let ty = TensorType::get(&self.ctx, shape, dtype, device);
+        ty.verify(&self.ctx)
+            .map_err(|e| verification_error(&self.ctx, e))?;
+        Ok(self.types.add(ty.into()))
+    }
+
+    /// Reads the Rust-inferred `mkg.tensor` type of `value_handle` in a single call.
+    fn read_value_type(&self, value_handle: u32) -> PyResult<RawTensorType> {
+        let val = self.values.get(value_handle)?;
+        let tensor = TensorType::of_value(&self.ctx, val)
+            .map_err(|_| GraphBuildError::new_err("value type is not an mkg.tensor"))?;
+        Ok(raw_tensor_type(&tensor))
+    }
+
+    /// Creates a new `mkg.graph` with the given name, input types, and optional arg names.
+    #[pyo3(signature = (name, input_types, input_names=None))]
+    fn create_graph(
+        &mut self,
+        name: &str,
+        input_types: Vec<u32>,
+        input_names: Option<Vec<Option<String>>>,
+    ) -> PyResult<u32> {
+        let graph_name = parse_identifier(name, "name")?;
+        let types: Vec<TypeHandle> = input_types
+            .into_iter()
+            .map(|handle| self.types.get(handle))
+            .collect::<PyResult<_>>()?;
+        let names = input_names.unwrap_or_else(|| vec![None; types.len()]);
+        if names.len() != types.len() {
+            return Err(GraphBuildError::new_err(format!(
+                "`input_names` length ({}) does not match `input_types` length ({})",
+                names.len(),
+                types.len()
+            )));
+        }
+        // Checks every name before it creates anything.
+        let names: Vec<Option<Identifier>> = names
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let name = name.filter(|name| !name.is_empty());
+                name.map(|name| parse_identifier(&name, &format!("input_names[{i}]")))
+                    .transpose()
+            })
+            .collect::<PyResult<_>>()?;
+
+        let graph = GraphOp::new(&mut self.ctx, graph_name, types)
+            .map_err(|e| build_error(&self.ctx, e))?;
+        let entry = graph.get_entry_block(&self.ctx);
+        for (i, name) in names.into_iter().enumerate() {
+            if name.is_some() {
+                set_block_arg_name(&self.ctx, entry, i, name);
+            }
+        }
+        Ok(self.graphs.add(StageGraph::Mkg(graph)))
+    }
+
+    /// Returns a value handle for the `index`-th entry argument of `graph_handle`.
+    fn get_graph_input(&mut self, graph_handle: u32, index: usize) -> PyResult<u32> {
+        let graph = self.mkg_graph(graph_handle)?;
+        let entry = graph.get_entry_block(&self.ctx);
+        let num_args = entry.deref(&self.ctx).get_num_arguments();
+        if index >= num_args {
+            return Err(GraphBuildError::new_err(format!(
+                "input index {index} out of bounds for graph with {num_args} inputs"
+            )));
+        }
+        let val = entry.deref(&self.ctx).get_argument(index);
+        Ok(self.values.add(val))
+    }
+
+    /// Names of the entry arguments of `graph_handle`; unnamed ones are called `input_<i>`.
+    fn graph_input_names(&self, graph_handle: u32) -> PyResult<Vec<String>> {
+        let entry = self.mkg_graph(graph_handle)?.get_entry_block(&self.ctx);
+        let names = entry
+            .deref(&self.ctx)
+            .arguments()
+            .enumerate()
+            .map(|(i, arg)| {
+                arg.given_name(&self.ctx)
+                    .map_or_else(|| format!("input_{i}"), |n| n.to_string())
+            })
+            .collect();
+        Ok(names)
+    }
+
+    /// Appends `mkg.matmul(lhs, rhs)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, lhs_handle, rhs_handle, result_dtype=None, loc_name=None))]
+    fn add_matmul(
+        &mut self,
+        graph_handle: u32,
+        lhs_handle: u32,
+        rhs_handle: u32,
+        result_dtype: Option<&str>,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let lhs = self.values.get(lhs_handle)?;
+        let rhs = self.values.get(rhs_handle)?;
+        let res_dtype = match result_dtype {
+            Some(kw) => parse_dtype(kw)?,
+            None => TensorType::of_value(&self.ctx, lhs)
+                .map_err(|e| build_error(&self.ctx, e))?
+                .dtype(),
+        };
+
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(MatmulOp::new(ctx, lhs, rhs, res_dtype)?.get_operation())
+        })
+    }
+
+    /// Appends the elementwise op `mkg.<kind>(input)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, kind, input_handle, loc_name=None))]
+    fn add_unary(
+        &mut self,
+        graph_handle: u32,
+        kind: &str,
+        input_handle: u32,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let x = self.values.get(input_handle)?;
+        let build = match kind {
+            "relu" => |ctx: &mut Context, x| ReluOp::new(ctx, x).map(|o| o.get_operation()),
+            "silu" => |ctx: &mut Context, x| SiluOp::new(ctx, x).map(|o| o.get_operation()),
+            "rsqrt" => |ctx: &mut Context, x| RsqrtOp::new(ctx, x).map(|o| o.get_operation()),
+            _ => return Err(GraphBuildError::new_err(format!("unknown op `{kind}`"))),
+        };
+        self.append(graph_handle, loc_name, |ctx| build(ctx, x))
+    }
+
+    /// Appends the elementwise op `mkg.<kind>(lhs, rhs)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, kind, lhs_handle, rhs_handle, loc_name=None))]
+    fn add_binary(
+        &mut self,
+        graph_handle: u32,
+        kind: &str,
+        lhs_handle: u32,
+        rhs_handle: u32,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let (l, r) = (self.values.get(lhs_handle)?, self.values.get(rhs_handle)?);
+        let build = match kind {
+            "add" => |ctx: &mut Context, l, r| AddOp::new(ctx, l, r).map(|o| o.get_operation()),
+            "mul" => |ctx: &mut Context, l, r| MulOp::new(ctx, l, r).map(|o| o.get_operation()),
+            _ => return Err(GraphBuildError::new_err(format!("unknown op `{kind}`"))),
+        };
+        self.append(graph_handle, loc_name, |ctx| build(ctx, l, r))
+    }
+
+    /// Appends `mkg.cast(input)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, dtype, loc_name=None))]
+    fn add_cast(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
+        dtype: &str,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let x = self.values.get(input_handle)?;
+        let dtype = parse_dtype(dtype)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(CastOp::new(ctx, x, dtype)?.get_operation())
+        })
+    }
+
+    /// Appends a rank-0 `mkg.const` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, value, dtype, device_kind, device_id, loc_name=None))]
+    fn add_const(
+        &mut self,
+        graph_handle: u32,
+        value: f64,
+        dtype: &str,
+        device_kind: &str,
+        device_id: u32,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let dtype = parse_dtype(dtype)?;
+        let device = parse_device(device_kind, device_id)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            let op = ConstOp::new(ctx, value, dtype, device).get_operation();
+            verify_operation(op, ctx)?;
+            Ok(op)
+        })
+    }
+
+    /// Appends `mkg.broadcast(input) dims` to `graph_handle`. The result has the shape of the
+    /// tensor type `type_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, type_handle, dims, loc_name=None))]
+    fn add_broadcast(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
+        type_handle: u32,
+        dims: Vec<usize>,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let x = self.values.get(input_handle)?;
+        let ty = self.types.get(type_handle)?;
+        let shape = ty
+            .deref(&self.ctx)
+            .downcast_ref::<TensorType>()
+            .ok_or_else(|| GraphBuildError::new_err("broadcast target is not an mkg.tensor"))?
+            .shape()
+            .to_vec();
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(BroadcastOp::new(ctx, x, shape, dims)?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.reduce<combiner>(input) dims` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, combiner, input_handle, dims, loc_name=None))]
+    fn add_reduce(
+        &mut self,
+        graph_handle: u32,
+        combiner: &str,
+        input_handle: u32,
+        dims: Vec<usize>,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let combiner = parse_combiner(combiner)?;
+        let x = self.values.get(input_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(ReduceOp::new(ctx, combiner, x, dims)?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.transpose(input) perm` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, perm, loc_name=None))]
+    fn add_transpose(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
+        perm: Vec<usize>,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let x = self.values.get(input_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(TransposeOp::new(ctx, x, perm)?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.gather(table, indices)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, table_handle, indices_handle, loc_name=None))]
+    fn add_gather(
+        &mut self,
+        graph_handle: u32,
+        table_handle: u32,
+        indices_handle: u32,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let table = self.values.get(table_handle)?;
+        let indices = self.values.get(indices_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(GatherOp::new(ctx, table, indices)?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.attention(...)` to `graph_handle`.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        graph_handle,
+        qkv_handle,
+        k_cache_handle,
+        v_cache_handle,
+        cos_handle,
+        sin_handle,
+        pos_handle,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        scale,
+        rms_norm_eps,
+        q_norm_handle=None,
+        k_norm_handle=None,
+        loc_name=None
+    ))]
+    fn add_attention(
+        &mut self,
+        graph_handle: u32,
+        qkv_handle: u32,
+        k_cache_handle: u32,
+        v_cache_handle: u32,
+        cos_handle: u32,
+        sin_handle: u32,
+        pos_handle: u32,
+        num_heads: i64,
+        num_kv_heads: i64,
+        head_dim: i64,
+        scale: f64,
+        rms_norm_eps: f64,
+        q_norm_handle: Option<u32>,
+        k_norm_handle: Option<u32>,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let qkv = self.values.get(qkv_handle)?;
+        let k_cache = self.values.get(k_cache_handle)?;
+        let v_cache = self.values.get(v_cache_handle)?;
+        let cos = self.values.get(cos_handle)?;
+        let sin = self.values.get(sin_handle)?;
+        let pos = self.values.get(pos_handle)?;
+        let qk_norm = match (q_norm_handle, k_norm_handle) {
+            (Some(q), Some(k)) => Some((self.values.get(q)?, self.values.get(k)?)),
+            (None, None) => None,
+            _ => {
+                return Err(GraphBuildError::new_err(
+                    "attention requires both q_norm and k_norm, or neither",
+                ));
+            }
+        };
+        let config = AttentionConfig::new(num_heads, num_kv_heads, head_dim, scale, rms_norm_eps);
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(
+                AttentionOp::new(ctx, qkv, k_cache, v_cache, cos, sin, pos, qk_norm, config)?
+                    .get_operation(),
+            )
+        })
+    }
+
+    /// Appends `mkg.argmax(input)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, loc_name=None))]
+    fn add_argmax(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let x = self.values.get(input_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(ArgmaxOp::new(ctx, x)?.get_operation())
+        })
+    }
+
+    /// Terminates `graph_handle` with `mkg.output(outputs...)`.
+    fn set_output(&mut self, graph_handle: u32, outputs: Vec<u32>) -> PyResult<()> {
+        let graph = self.mkg_graph(graph_handle)?;
+        let outputs: Vec<Value> = outputs
+            .into_iter()
+            .map(|handle| self.values.get(handle))
+            .collect::<PyResult<_>>()?;
+        graph
+            .set_output(&mut self.ctx, outputs)
+            .map_err(|e| build_error(&self.ctx, e))?;
+        Ok(())
+    }
+
+    /// Runs the dialect verifier on an `mkg.graph` or `mkt.graph`.
+    fn verify_graph(&self, graph_handle: u32) -> PyResult<()> {
+        let graph = self.graphs.get(graph_handle)?;
+        graph
+            .verify(&self.ctx)
+            .map_err(|e| verification_error(&self.ctx, e))
+    }
+
+    /// Prints canonical `.plir` text for `graph_handle`.
+    fn print_ir(&self, graph_handle: u32) -> PyResult<String> {
+        let graph = self.graphs.get(graph_handle)?;
+        Ok(graph.operation().disp(&self.ctx).to_string())
+    }
+
+    /// Parses and verifies a canonical `.plir` `mkg.graph` or `mkt.graph`.
+    fn parse_ir(&mut self, ir_text: &str) -> PyResult<u32> {
+        let op = parse_from_str(Operation::top_level_parser(), &mut self.ctx, ir_text)
+            .map_err(|e| verification_error(&self.ctx, e))?;
+        let graph = StageGraph::from_operation(&self.ctx, op).ok_or_else(|| {
+            VerificationError::new_err(format!(
+                "parsed top-level op `{}` is neither mkg.graph nor mkt.graph",
+                Operation::get_opid(op, &self.ctx)
+            ))
+        })?;
+        graph
+            .verify(&self.ctx)
+            .map_err(|e| verification_error(&self.ctx, e))?;
+        Ok(self.graphs.add(graph))
+    }
+
+    /// Lowers a copy of `graph_handle` to the stage with number `target_stage`. Returns
+    /// `(graph, init_graph, main_inputs)`.
+    ///
+    /// `params[i]` says whether graph input `i` is a parameter, fixed before the graph first
+    /// runs. Whatever depends only on parameters moves into the init graph.
+    fn compile_graph(
+        &mut self,
+        graph_handle: u32,
+        target_stage: u32,
+        params: Vec<bool>,
+        rewrites: RawRewrites,
+    ) -> PyResult<(u32, Option<u32>, Vec<RawInputSource>)> {
+        let last = Stage::from_number(target_stage).ok_or_else(|| {
+            CompileError::new_err(format!("unknown compilation stage `{target_stage}`"))
+        })?;
+        let source = self.mkg_graph(graph_handle)?;
+        let options = hopper_options(&params, rewrites);
+        let compiled = compile(&mut self.ctx, source, &options, last)
+            .map_err(|e| compile_error(&self.ctx, e))?;
+
+        let sources = raw_input_sources(compiled.init.as_ref(), params.len());
+        let graph = self.graphs.add(compiled.graph);
+        let init = compiled.init.map(|split| {
+            let init = self.graphs.add(StageGraph::Mkg(split.init));
+            self.inits.insert(graph, split);
+            init
+        });
+        Ok((graph, init, sources))
+    }
+
+    /// Runs every stage on a copy of `graph_handle` and writes the result of each to `out_dir`,
+    /// as `<stage>.plir` and `<stage>.dot`.
+    fn trace_dir(
+        &mut self,
+        graph_handle: u32,
+        out_dir: &str,
+        params: Vec<bool>,
+        rewrites: RawRewrites,
+    ) -> PyResult<()> {
+        let source = self.mkg_graph(graph_handle)?;
+        let options = hopper_options(&params, rewrites);
+        compile_and_dump(&mut self.ctx, source, &options, Path::new(out_dir))
+            .map_err(|e| compile_error(&self.ctx, e))
+    }
+
+    /// Emits NVIDIA Hopper (`sm_90a`) Mojo source from a Stage-B `mkt.graph` handle.
+    #[pyo3(signature = (
+        graph_handle,
+        num_sms=132,
+        group_m=8,
+        emit_baseline=true,
+        emit_checks=false
+    ))]
+    fn emit_hopper_mojo(
+        &self,
+        graph_handle: u32,
+        num_sms: u32,
+        group_m: u32,
+        emit_baseline: bool,
+        emit_checks: bool,
+    ) -> PyResult<RawEmittedMojo> {
+        let StageGraph::Mkt(graph) = self.graphs.get(graph_handle)? else {
+            return Err(CompileError::new_err(
+                "emit_hopper_mojo expects a Stage-B mkt.graph (call compile('mkt') first)",
+            ));
+        };
+        let config = HopperConfig {
+            num_sms,
+            group_m,
+            emit_baseline,
+            emit_checks,
+            ..HopperConfig::default()
+        };
+        let init = self.inits.get(&graph_handle);
+        emit_hopper_mojo(&self.ctx, graph, init, &config)
+            .map(raw_emitted_mojo)
+            .map_err(|e| CompileError::new_err(e.to_string()))
+    }
+}

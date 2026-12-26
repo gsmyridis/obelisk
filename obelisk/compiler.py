@@ -1,4 +1,9 @@
-"""Compilation stages, rewrites, and what the compiler produces."""
+"""The compiler as the front end sees it: its stages, its options and lowered graphs.
+
+:meth:`obelisk.graph.Graph.compile` lowers a graph to a :class:`Stage`, applying the algebraic
+:class:`Rewrites` on the way. The result is a :class:`LoweredGraph`, which can be printed at any
+stage and turned into Mojo at the last one.
+"""
 
 from __future__ import annotations
 
@@ -7,18 +12,14 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING
 
-from ._native import NativeContext
 from .artifact import BufferRole, BufferSpec, EmittedMojo
 from .dtype import DType
 
 if TYPE_CHECKING:
-    from ._native import RawBuffer
+    from ._native import NativeContext, RawBuffer
 
 __all__ = [
-    "BufferRole",
-    "BufferSpec",
-    "CompiledGraph",
-    "EmittedMojo",
+    "LoweredGraph",
     "Rewrites",
     "Stage",
     "parse_ir",
@@ -58,34 +59,28 @@ class Stage(IntEnum):
         """Returns the stage that ``value`` names.
 
         Raises:
+            TypeError: If ``value`` is neither a stage nor a string.
             ValueError: If there is no such stage.
         """
         if isinstance(value, cls):
             return value
         if not isinstance(value, str):
             raise TypeError(f"expected Stage or str, got {type(value).__name__}")
-        key = value.strip().lower().replace("-", "_")
-        aliases = {
-            "mkg": cls.MKG,
-            "mkg_rewritten": cls.MKG_REWRITTEN,
+        name = value.strip().lower().replace("-", "_")
+        stages = {stage.name.lower(): stage for stage in cls} | {
             "rewritten": cls.MKG_REWRITTEN,
-            "mkf": cls.MKF,
-            "mkf_fused": cls.MKF_FUSED,
             "fused": cls.MKF_FUSED,
-            "mks": cls.MKS,
             "scheduled": cls.MKS,
-            "mkt_stage_a": cls.MKT_STAGE_A,
             "mkt_a": cls.MKT_STAGE_A,
-            "mkt_stage_b": cls.MKT_STAGE_B,
             "mkt_b": cls.MKT_STAGE_B,
             "mkt": cls.MKT_STAGE_B,
         }
-        if key in aliases:
-            return aliases[key]
-        valid = ", ".join(sorted(aliases))
-        raise ValueError(
-            f"unknown compilation stage `{value}`; expected one of: {valid}"
-        )
+        if name not in stages:
+            raise ValueError(
+                f"unknown compilation stage `{value}`; expected one of: "
+                + ", ".join(sorted(stages))
+            )
+        return stages[name]
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +115,7 @@ class Rewrites:
         return (self.hoist_scales, self.fold_weight_scales, self.allow_f16_scale_hoist)
 
 
-class CompiledGraph:
+class LoweredGraph:
     """A graph lowered to one of the compiler's stages.
 
     :meth:`obelisk.graph.Graph.compile` and :func:`parse_ir` create it.
@@ -132,7 +127,7 @@ class CompiledGraph:
     name: str | None
     """The name of the graph, or ``None`` if it was parsed."""
 
-    init: CompiledGraph | None
+    init: LoweredGraph | None
     """Computes the derived weights, once, before this graph first runs.
 
     It is ``None`` if there are none.
@@ -149,7 +144,7 @@ class CompiledGraph:
         *,
         stage: Stage | None = None,
         name: str | None = None,
-        init: CompiledGraph | None = None,
+        init: LoweredGraph | None = None,
         inputs: Sequence[tuple[str, BufferRole]] = (),
     ) -> None:
         self._native = native
@@ -183,6 +178,7 @@ class CompiledGraph:
 
         Args:
             num_sms: The number of SMs to run on. It must not exceed what the GPU has.
+                Defaults to the 132 of an H100.
             group_m: The height, in tiles, of the groups in which tiles are handed to
                 SMs.
             emit_baseline: Whether to also generate the same math as separate kernels,
@@ -221,7 +217,7 @@ class CompiledGraph:
 
     def __repr__(self) -> str:
         stage = self.stage.name if self.stage is not None else "PARSED"
-        return f"CompiledGraph({self.name!r}, stage={stage})"
+        return f"LoweredGraph({self.name!r}, stage={stage})"
 
 
 def _buffer_specs(
@@ -246,14 +242,20 @@ def _buffer_specs(
     return tuple(specs)
 
 
-def parse_ir(ir_text: str) -> CompiledGraph:
+def parse_ir(ir_text: str) -> LoweredGraph:
     """Reads a graph from the text that ``to_ir`` returns, and verifies it.
 
     Args:
         ir_text: The text of a graph before lowering, or of one lowered to a task graph.
 
     Returns:
-        The graph.
+        The graph. Its names and its stage are not known.
+
+    Raises:
+        VerificationError: If the text does not parse, or the graph is not well formed.
     """
+    # Loads the compiler, which not every machine that imports this module has.
+    from ._native import NativeContext
+
     native = NativeContext()
-    return CompiledGraph(native, native.parse_ir(ir_text))
+    return LoweredGraph(native, native.parse_ir(ir_text))

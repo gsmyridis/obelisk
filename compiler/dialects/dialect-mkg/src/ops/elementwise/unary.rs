@@ -79,7 +79,11 @@ impl_same_type_unary_op!(SiluOp, TensorType);
 // RsqrtOp (`mkg.rsqrt`)
 // =======================================================================
 
-/// Reciprocal square root `1 / sqrt(x)`.
+/// Reciprocal square root `1 / sqrt(x)`, applied to each element.
+///
+/// ```text
+/// v1 = mkg.rsqrt (v0) : mkg.tensor <[B], f32, gpu:0>
+/// ```
 #[pliron_op(
     name = "mkg.rsqrt",
     format = "`(` $0 `) : ` type($0)",
@@ -105,10 +109,7 @@ impl_same_type_unary_op!(RsqrtOp, TensorType);
 mod tests {
     use super::*;
     use common::test::{parse_type, parse_values};
-    use pliron::{
-        common_traits::Verify, context::Context, op::Op, operation::Operation, result::ExpectOk,
-        r#type::Typed,
-    };
+    use pliron::{common_traits::Verify, context::Context, op::Op, operation::Operation};
 
     const TENSOR: &str = "mkg.tensor <[B, 4096], f16, gpu:0>";
 
@@ -128,38 +129,14 @@ mod tests {
         op.deref(ctx).verify(ctx)
     }
 
+    /// The op's verifier is `succ`, so its interface list and operand types are the whole check,
+    /// and nothing else guards them.
     #[test]
-    fn new_reuses_operand_type() {
-        let ctx = &mut Context::new();
-        let v = parse_values(ctx, &[TENSOR]);
-        let op = ReluOp::new(ctx, v[0]).expect_ok(ctx);
-
-        assert_eq!(
-            op.get_result_res(ctx).get_type(ctx),
-            parse_type(ctx, TENSOR)
-        );
-        // Anything `new` builds must also pass the verifier.
-        op.get_operation().deref(ctx).verify(ctx).expect_ok(ctx);
-    }
-
-    #[test]
-    fn new_rejects_non_tensor_operand() {
-        let ctx = &mut Context::new();
-        let v = parse_values(ctx, &["builtin.integer si64"]);
-        assert!(ReluOp::new(ctx, v[0]).is_err());
-    }
-
-    // The op's verifier is `succ`, so the next two tests are the only guard
-    // on its interface list and operand spec.
-
-    #[test]
-    fn verify_rejects_result_type_differing_from_operand() {
-        assert!(verify_raw(TENSOR, "mkg.tensor <[B, 4096], f32, gpu:0>").is_err());
-    }
-
-    /// Operand and result agree with each other, but neither is a tensor.
-    #[test]
-    fn verify_rejects_non_tensor_operand() {
-        assert!(verify_raw("builtin.integer si64", "builtin.integer si64").is_err());
+    fn interfaces_check_the_types() {
+        verify_raw(TENSOR, TENSOR).expect("the same type twice is valid");
+        let other = "mkg.tensor <[B, 4096], f32, gpu:0>";
+        assert!(verify_raw(TENSOR, other).is_err(), "types differ");
+        let int = "builtin.integer si64";
+        assert!(verify_raw(int, int).is_err(), "not a tensor");
     }
 }

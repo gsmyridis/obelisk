@@ -1,10 +1,16 @@
-//! Target-neutral analyses over scheduled `mkf.kernel` and `mkg.graph` IR.
+//! What a schedule implies: the order of work inside one Task, and the Events between Tasks.
+//!
+//! Nothing here is stored in the IR. Verification and lowering derive it again from the kernel
+//! and its schedule, so it cannot get out of step with either.
 
 pub mod events;
-pub use events::{
-    DimAccessPattern, DimEventSpec, DimTriggerCount, EdgeEventSpec, EventAnalysisErr, EventPlan,
-    EventSpan, analyze_graph_events, is_schedulable_op,
-};
+pub use events::{DimEvents, EdgeEvents, EventPlan, EventPlanErr, EventSpan};
+
+pub mod footprint;
+pub use footprint::{GatedEdge, is_schedulable_op};
 
 pub mod phases;
-pub use phases::{KernelPhases, PhaseBody, StreamPass, StreamPlan, derive_phases};
+pub use phases::{PhaseBody, StreamPass, StreamPhases, derive_phases};
+
+pub mod trigger_count;
+pub use trigger_count::DimTriggerCount;

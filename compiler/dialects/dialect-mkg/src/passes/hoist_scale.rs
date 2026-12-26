@@ -84,7 +84,7 @@ fn find_site(ctx: &Context, graph: GraphOp, opts: HoistScaleOptions) -> Option<S
         broadcast_factors(ctx, mul)
             .into_iter()
             .find_map(|(unscaled, scale)| {
-                let (rank, dtype) = tensor_info(ctx, scale.get_result_res(ctx))?;
+                let (rank, dtype) = rank_and_dtype(ctx, scale.get_result_res(ctx))?;
                 let along_k = rank.checked_sub(1)?;
                 if !matches!(dtype, DType::F32 | DType::F64)
                     || !scale.repeated_dims(ctx).ok()?.contains(&along_k)
@@ -96,7 +96,7 @@ fn find_site(ctx: &Context, graph: GraphOp, opts: HoistScaleOptions) -> Option<S
                 // A literal-1 `K` in the scale needs an `N` to stretch along.
                 if scale.dims(ctx).contains(&along_k)
                     && matmuls.iter().any(|m| {
-                        tensor_info(ctx, m.get_operand_rhs(ctx)).is_none_or(|(rank, _)| rank < 2)
+                        rank_and_dtype(ctx, m.get_operand_rhs(ctx)).is_none_or(|(rank, _)| rank < 2)
                     })
                 {
                     return None;
@@ -149,7 +149,7 @@ fn linear_users(
             [_, _, ..] => return None,
             &[index] => {
                 if let Some(cast) = Operation::get_op::<CastOp>(op, ctx) {
-                    let (_, dtype) = tensor_info(ctx, cast.get_result_res(ctx))?;
+                    let (_, dtype) = rank_and_dtype(ctx, cast.get_result_res(ctx))?;
                     if !dtype.is_float() {
                         return None;
                     }
@@ -160,7 +160,7 @@ fn linear_users(
                     chain.push(op);
                 } else {
                     let m = Operation::get_op::<MatmulOp>(op, ctx)?;
-                    let (_, dtype) = tensor_info(ctx, m.get_operand_lhs(ctx))?;
+                    let (_, dtype) = rank_and_dtype(ctx, m.get_operand_lhs(ctx))?;
                     let in_range = match dtype {
                         DType::BF16 | DType::F32 | DType::F64 => true,
                         DType::F16 => opts.allow_f16,
@@ -276,7 +276,8 @@ fn undo_widening(ctx: &Context, value: Value, dtype: DType) -> Result<Option<Val
     Ok((widens && from == dtype).then_some(original))
 }
 
-fn tensor_info(ctx: &Context, value: Value) -> Option<(usize, DType)> {
+/// The rank and dtype of `value`, or `None` if it is not a tensor.
+fn rank_and_dtype(ctx: &Context, value: Value) -> Option<(usize, DType)> {
     let ty = TensorType::of_value(ctx, value).ok()?;
     Some((ty.rank(), ty.dtype()))
 }

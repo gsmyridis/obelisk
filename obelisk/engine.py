@@ -78,6 +78,9 @@ class InferenceSession:
             target_accelerator: The GPU to build for, such as ``"sm_90"``. Defaults to the
                 one in this machine.
 
+        Returns:
+            The built megakernel. The same ``model`` is built only once.
+
         Raises:
             CompileError: If the graph cannot be compiled.
             BuildError: If Mojo rejects the generated source.
@@ -119,6 +122,9 @@ class InferenceSession:
             separate_kernels: Whether to run each task family as a kernel of its own, to
                 measure what fusing them gains.
 
+        Returns:
+            The model, ready to run.
+
         Raises:
             KeyError: If a weight or size is missing, or names nothing in the graph.
             ValueError: If an array has the wrong dtype or shape.
@@ -127,10 +133,10 @@ class InferenceSession:
 
 
 class Model:
-    """A megakernel on the GPU, with its weights and state. :meth:`InferenceSession.init`
-    creates it.
+    """A megakernel on the GPU, with its weights and state.
 
-    State, such as a KV cache, starts as zeros and lives as long as the model.
+    :meth:`InferenceSession.init` creates it. State, such as a KV cache, starts as zeros
+    and lives as long as the model.
     """
 
     inputs: tuple[BufferSpec, ...]
@@ -147,7 +153,9 @@ class Model:
         separate_kernels: bool,
     ) -> None:
         emitted = compiled.emitted
-        _check_names("dim_sizes", dim_sizes, emitted.symbolic_dims, emitted.symbolic_dims)
+        _check_names(
+            "dim_sizes", dim_sizes, emitted.symbolic_dims, emitted.symbolic_dims
+        )
         self._dim_sizes = dict(dim_sizes)
         self._separate_kernels = separate_kernels
         self._buffers = emitted.buffers
@@ -166,21 +174,21 @@ class Model:
         self.inputs = tuple(spec for spec in inputs if spec not in fixed)
         self.outputs = tuple(by_role[BufferRole.OUTPUT])
 
-        self._native = _load(compiled).Model(
+        self._program = _import_library(compiled).LoadedGraph(
             [self._num_bytes(spec) for spec in emitted.buffers],
             [self._dim_sizes[name] for name in emitted.symbolic_dims],
         )
         for spec in [*by_role[BufferRole.WEIGHT], *fixed]:
             array = self._as_host_array(spec, weights_registry[spec.name])
-            self._native.write(self._index[spec.name], array.ctypes.data)
-            self._native.synchronize()
+            self._program.write(self._index[spec.name], array.ctypes.data)
+            self._program.synchronize()
         for spec in emitted.init_buffers:
             if spec.name in self._index:
-                self._native.share_param(self._index[spec.name])
+                self._program.share_param(self._index[spec.name])
             else:
                 array = self._as_host_array(spec, weights_registry[spec.name])
-                self._native.add_param(array.nbytes, array.ctypes.data)
-        self._native.prepare()
+                self._program.add_param(array.nbytes, array.ctypes.data)
+        self._program.prepare()
 
     def execute(self, *args: Any) -> list[np.ndarray]:
         """Runs the graph once and waits for the result.
@@ -190,30 +198,48 @@ class Model:
 
         Returns:
             An array for each of :attr:`outputs`.
+
+        Raises:
+            TypeError: If the number of arrays is wrong.
+            ValueError: If an array has the wrong dtype or shape.
         """
         if len(args) != len(self.inputs):
             names = [spec.name for spec in self.inputs]
             raise TypeError(f"expected {len(names)} inputs {names}, got {len(args)}")
         # The copies are asynchronous: `arrays` keeps their source alive until `read`.
-        arrays = [self._as_host_array(s, a) for s, a in zip(self.inputs, args, strict=True)]
+        arrays = [
+            self._as_host_array(s, a) for s, a in zip(self.inputs, args, strict=True)
+        ]
         for spec, array in zip(self.inputs, arrays, strict=True):
-            self._native.write(self._index[spec.name], array.ctypes.data)
-        self._native.launch(self._separate_kernels)
+            self._program.write(self._index[spec.name], array.ctypes.data)
+        self._program.launch(self._separate_kernels)
         return self._read(self.outputs)
 
     def read(self, name: str) -> np.ndarray:
-        """Returns a copy of any buffer of the graph, such as a KV cache, for debugging."""
+        """Copies any buffer of the graph from the GPU, such as a KV cache, for debugging.
+
+        Args:
+            name: The name of one of ``buffers`` of the
+                :class:`~obelisk.artifact.EmittedMojo`.
+
+        Returns:
+            Its content after the last run.
+        """
         return self._read([self._buffers[self._index[name]]])[0]
 
     def _read(self, specs: Sequence[BufferSpec]) -> list[np.ndarray]:
-        arrays = [np.empty(self._shape(spec), _NUMPY_DTYPES[spec.dtype]) for spec in specs]
+        arrays = [
+            np.empty(self._shape(spec), _NUMPY_DTYPES[spec.dtype]) for spec in specs
+        ]
         for spec, array in zip(specs, arrays, strict=True):
-            self._native.read(self._index[spec.name], array.ctypes.data)
-        self._native.synchronize()
+            self._program.read(self._index[spec.name], array.ctypes.data)
+        self._program.synchronize()
         return arrays
 
     def _shape(self, spec: BufferSpec) -> tuple[int, ...]:
-        return tuple(d if isinstance(d, int) else self._dim_sizes[d] for d in spec.shape)
+        return tuple(
+            d if isinstance(d, int) else self._dim_sizes[d] for d in spec.shape
+        )
 
     def _num_bytes(self, spec: BufferSpec) -> int:
         return math.prod(self._shape(spec)) * _NUMPY_DTYPES[spec.dtype].itemsize
@@ -272,6 +298,7 @@ def _mojo_version() -> str:
 
 
 def _build(emitted: EmittedMojo, library: Path, target_accelerator: str | None) -> None:
+    """Writes the shared library of ``emitted`` to ``library``."""
     try:
         from mojo.run import subprocess_run_mojo
     except ImportError as error:
@@ -295,7 +322,8 @@ def _build(emitted: EmittedMojo, library: Path, target_accelerator: str | None) 
         built.replace(library)
 
 
-def _load(compiled: CompiledModel) -> Any:
+def _import_library(compiled: CompiledModel) -> Any:
+    """Imports the shared library, whose ``Model`` runs the megakernel on raw pointers."""
     name = compiled.emitted.graph_name
     loader = importlib.machinery.ExtensionFileLoader(name, str(compiled.library))
     spec = importlib.util.spec_from_file_location(name, compiled.library, loader=loader)

@@ -1,0 +1,154 @@
+//! Converts between compiler types and the plain tuples that cross to Python.
+//!
+//! `obelisk/_native.pyi` documents the same tuples from the Python side.
+
+use common::{Combiner, DType, Device, Dim};
+use dialect_mkg::passes::{InitSplit, InputSource, RewriteOptions};
+use dialect_mkg::types::TensorType;
+use mkgen::{BufferAccess, BufferSpec, EmittedMojo};
+use pliron::identifier::Identifier;
+use pyo3::PyResult;
+
+use crate::errors::{GraphBuildError, VerificationError};
+
+/// `(is_symbolic, size, name)`.
+pub type RawDim = (bool, i64, Option<String>);
+
+/// `(dims, dtype, device_kind, device_id)`.
+pub type RawTensorType = (Vec<RawDim>, &'static str, &'static str, u32);
+
+/// The fields of a [`BufferSpec`]: `(dims, dtype, access)`.
+pub type RawBuffer = (Vec<RawDim>, &'static str, &'static str);
+
+/// The fields of [`RewriteOptions`]: `(hoist_scales, fold_weight_scales, allow_f16_scale_hoist)`.
+pub type RawRewrites = (bool, bool, bool);
+
+/// Where one input of a compiled graph comes from: `(true, r)` is result `r` of the init graph,
+/// and `(false, j)` is input `j` of the source graph.
+pub type RawInputSource = (bool, usize);
+
+/// The fields of an [`EmittedMojo`]: `(source, graph_name, buffers, init_buffers, sym_dims,
+/// smem_bytes, threads_per_cta, register_budget_per_cta, num_task_families,
+/// num_event_families)`.
+pub type RawEmittedMojo = (
+    String,
+    String,
+    Vec<RawBuffer>,
+    Vec<RawBuffer>,
+    Vec<String>,
+    usize,
+    u32,
+    u32,
+    usize,
+    usize,
+);
+
+// =======================================================================
+// From Python
+// =======================================================================
+
+pub fn parse_dtype(keyword: &str) -> PyResult<DType> {
+    DType::from_keyword(keyword)
+        .ok_or_else(|| VerificationError::new_err(format!("unknown dtype `{keyword}`")))
+}
+
+pub fn parse_combiner(keyword: &str) -> PyResult<Combiner> {
+    Combiner::from_keyword(keyword)
+        .ok_or_else(|| VerificationError::new_err(format!("unknown combiner `{keyword}`")))
+}
+
+pub fn parse_device(kind: &str, id: u32) -> PyResult<Device> {
+    match kind {
+        "cpu" => Ok(Device::Cpu(id)),
+        "gpu" => Ok(Device::Gpu(id)),
+        _ => Err(VerificationError::new_err(format!(
+            "unknown device kind `{kind}`"
+        ))),
+    }
+}
+
+/// Parses a name that Python passed as `field`.
+pub fn parse_identifier(raw: &str, field: &str) -> PyResult<Identifier> {
+    Identifier::try_from(raw).map_err(|e| {
+        GraphBuildError::new_err(format!("invalid identifier `{raw}` for `{field}`: {e}"))
+    })
+}
+
+pub fn parse_shape(dims: Vec<RawDim>) -> PyResult<Vec<Dim>> {
+    let parse = |(i, (is_symbolic, size, name)): (usize, RawDim)| {
+        if !is_symbolic {
+            return Ok(Dim::Static(size));
+        }
+        let name = name.ok_or_else(|| {
+            VerificationError::new_err(format!("missing symbol name for dims[{i}]"))
+        })?;
+        parse_identifier(&name, &format!("dims[{i}]")).map(Dim::Symbolic)
+    };
+    dims.into_iter().enumerate().map(parse).collect()
+}
+
+pub fn parse_rewrites(raw: RawRewrites) -> RewriteOptions {
+    let (hoist_scales, fold_weight_scales, allow_f16_scale_hoist) = raw;
+    RewriteOptions {
+        hoist_scales,
+        fold_weight_scales,
+        allow_f16_scale_hoist,
+    }
+}
+
+// =======================================================================
+// To Python
+// =======================================================================
+
+fn raw_dims(shape: &[Dim]) -> Vec<RawDim> {
+    let raw = |dim: &Dim| match dim {
+        Dim::Static(size) => (false, *size, None),
+        Dim::Symbolic(name) => (true, 0, Some(name.to_string())),
+    };
+    shape.iter().map(raw).collect()
+}
+
+pub fn raw_tensor_type(ty: &TensorType) -> RawTensorType {
+    let (kind, id) = match ty.device() {
+        Device::Cpu(id) => ("cpu", id),
+        Device::Gpu(id) => ("gpu", id),
+    };
+    (raw_dims(ty.shape()), ty.dtype().keyword(), kind, id)
+}
+
+/// Says where each input of a compiled graph comes from. Without an init graph, they are the
+/// `num_inputs` inputs of the source graph.
+pub fn raw_input_sources(init: Option<&InitSplit>, num_inputs: usize) -> Vec<RawInputSource> {
+    let Some(split) = init else {
+        return (0..num_inputs).map(|i| (false, i)).collect();
+    };
+    let raw = |source: &InputSource| match *source {
+        InputSource::Init(result) => (true, result),
+        InputSource::Original(input) => (false, input),
+    };
+    split.main_inputs.iter().map(raw).collect()
+}
+
+fn raw_buffer(buffer: &BufferSpec) -> RawBuffer {
+    let access = match buffer.access {
+        BufferAccess::Read => "read",
+        BufferAccess::Write => "write",
+        BufferAccess::ReadWrite => "read_write",
+    };
+    (raw_dims(&buffer.shape), buffer.dtype.keyword(), access)
+}
+
+pub fn raw_emitted_mojo(emitted: EmittedMojo) -> RawEmittedMojo {
+    (
+        emitted.source,
+        emitted.graph_name,
+        emitted.buffers.iter().map(raw_buffer).collect(),
+        emitted.init_buffers.iter().map(raw_buffer).collect(),
+        emitted.sym_dims,
+        emitted.smem_bytes,
+        emitted.threads_per_cta,
+        emitted.register_budget_per_cta,
+        emitted.num_task_families,
+        emitted.num_event_families,
+    )
+}

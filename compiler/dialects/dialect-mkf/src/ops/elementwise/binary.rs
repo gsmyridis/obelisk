@@ -32,15 +32,15 @@ macro_rules! impl_binary_op {
             /// Returns an error if an operand is not a [`FieldType`] or the dtypes
             /// differ.
             pub fn new(ctx: &mut Context, lhs: Value, rhs: Value) -> Result<Self> {
-                let (axes, l, r) = {
-                    let l = FieldType::of_value(ctx, lhs)?;
-                    let r = FieldType::of_value(ctx, rhs)?;
-                    (l.axes().union(r.axes()), l.dtype(), r.dtype())
-                };
-                if l != r {
-                    return input_err_noloc!(ElementwiseErr::DTypeMismatch { lhs: l, rhs: r });
+                let l = *FieldType::of_value(ctx, lhs)?;
+                let r = *FieldType::of_value(ctx, rhs)?;
+                if l.dtype() != r.dtype() {
+                    return input_err_noloc!(ElementwiseErr::DTypeMismatch {
+                        lhs: l.dtype(),
+                        rhs: r.dtype()
+                    });
                 }
-                let ty = FieldType::get(ctx, axes, l).into();
+                let ty = FieldType::get(ctx, l.axes().union(r.axes()), l.dtype()).into();
                 let info = Self::get_concrete_op_info();
                 let op = Operation::new(ctx, info, vec![ty], vec![lhs, rhs], vec![], 0);
                 Ok(Self { op })

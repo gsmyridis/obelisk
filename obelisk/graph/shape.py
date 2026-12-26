@@ -20,6 +20,7 @@ class Shape(tuple[Dim, ...]):
     """
 
     def __new__(cls, dims: ShapeLike = ()) -> Shape:
+        """Converts each of ``dims`` to a :class:`Dim`."""
         return super().__new__(cls, (Dim(dim) for dim in dims))
 
     @property

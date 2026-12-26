@@ -1,0 +1,122 @@
+//! Event waits and signals of a Task family.
+//!
+//! All of them go inside `comptime if with_events:`, because the baseline kernels run one
+//! family after another and need none. Only the part counters of split Tasks are always used.
+
+use common::DType;
+
+use super::family::{LoweredFamily, address_pointer};
+use crate::{
+    mojo,
+    plan::{EventRef, MegakernelPlan, TaskCoord},
+    source::{SourceWriter, emit},
+};
+
+const IF_EVENTS: &str = "comptime if with_events:";
+
+/// Emits what `body` writes for the megakernel only.
+pub fn emit_if_events(w: &mut SourceWriter, body: impl FnOnce(&mut SourceWriter)) {
+    w.block_unless_empty(IF_EVENTS, body);
+}
+
+/// Emits the waits of `wait = task`.
+pub fn emit_task_waits(w: &mut SourceWriter, family: &LoweredFamily) {
+    for (i, event) in family.task.task_waits.iter().enumerate() {
+        w.append(&wait_call(family.plan, event, family.task_wait_entry() + i));
+    }
+}
+
+/// Emits the waits of `wait = stream_step`, for the body of the loader's stream loop.
+///
+/// One Event may cover several steps, so a wait runs only on the first step that needs it: each
+/// wait costs a load from L2 and a proxy fence. With `once_per_row`, a wait is also skipped if
+/// the SM's previous Task had the same grid row.
+pub fn emit_step_waits(
+    w: &mut SourceWriter,
+    family: &LoweredFamily,
+    waits: &[EventRef],
+    once_per_row: bool,
+) {
+    let is_split = family.split > 1;
+    for (i, event) in waits.iter().enumerate() {
+        // A split Task starts at step `k_start`, which may lie inside an Event's span.
+        let on_first_step = match (steps_per_event(event), is_split) {
+            (Some(1), _) => None,
+            (Some(d), true) => Some(format!("(k_off == 0 or k % {d} == 0)")),
+            (Some(d), false) => Some(format!("k % {d} == 0")),
+            (None, true) => Some("k_off == 0".to_string()),
+            (None, false) => Some("k == 0".to_string()),
+        };
+        let on_new_row = once_per_row.then(|| "ti != prev_ti".to_string());
+        let conditions: Vec<String> = on_new_row.into_iter().chain(on_first_step).collect();
+        let call = wait_call(family.plan, event, family.step_wait_entry() + i);
+        if conditions.is_empty() {
+            w.append(&call);
+        } else {
+            w.block(&format!("if {}:", conditions.join(" and ")), |w| {
+                w.append(&call)
+            });
+        }
+    }
+}
+
+/// Emits the family's signals. The Task's writes must be visible before them.
+pub fn emit_signals(w: &mut SourceWriter, family: &LoweredFamily) {
+    for (i, event) in family.task.signals.iter().enumerate() {
+        emit!(
+            w,
+            "event_signal_release({}, {})",
+            address_pointer(DType::UI32, family.signal_entry() + i),
+            mojo::event_index(&family.plan.events[event.family], event)
+        );
+    }
+}
+
+/// Whether Tasks of the same grid row wait for the same Events, so that an SM need not repeat
+/// them.
+pub fn same_for_row(waits: &[EventRef]) -> bool {
+    let uses_column = |event: &EventRef| {
+        let mut coords = event.coords.iter().flatten();
+        coords.any(|&(coord, _)| coord == TaskCoord::GridColumn)
+    };
+    !waits.is_empty() && !waits.iter().any(uses_column)
+}
+
+fn wait_call(plan: &MegakernelPlan, event: &EventRef, entry: usize) -> String {
+    let events = &plan.events[event.family];
+    format!(
+        "event_wait_acquire({}, {}, {})",
+        address_pointer(DType::UI32, entry),
+        mojo::event_index(events, event),
+        mojo::event_trigger(events, event)
+    )
+}
+
+/// Stream steps that one Event covers, or `None` if it covers them all.
+fn steps_per_event(event: &EventRef) -> Option<i64> {
+    let mut coords = event.coords.iter().flatten();
+    coords.find_map(|&(coord, divisor)| (coord == TaskCoord::StreamStep).then_some(divisor))
+}
+
+// =======================================================================
+// On Behalf of the CTA
+// =======================================================================
+
+/// Emits the Task waits for code that every thread runs: one thread waits, and a barrier holds
+/// the others.
+pub fn emit_cta_waits(w: &mut SourceWriter, family: &LoweredFamily) {
+    if !family.task.task_waits.is_empty() {
+        emit_if_events(w, |w| {
+            w.block("if tid == 0:", |w| emit_task_waits(w, family));
+            emit!(w, "barrier()");
+        });
+    }
+}
+
+/// Emits the signals for code that every thread runs. The code before them must end with a
+/// barrier, so that the writes of all threads precede the signal of one.
+pub fn emit_cta_signals(w: &mut SourceWriter, family: &LoweredFamily) {
+    emit_if_events(w, |w| {
+        w.block_unless_empty("if tid == 0:", |w| emit_signals(w, family));
+    });
+}

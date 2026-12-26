@@ -1,9 +1,83 @@
-//! The mkg dialect: whole-tensor math.
+//! The `mkg` dialect: a tensor program as whole-tensor math.
 //!
-//! Ops and types register themselves: `Context::new()` registers every one
-//! that is linked into the binary. A binary that never names an item from
-//! this crate (e.g. a driver that only parses text IR) must add
-//! `use dialect_mkg as _;`, or the crate is not linked and parsing fails with
+//! This is the first level of the compiler. The front end builds one [`GraphOp`](ops::GraphOp)
+//! per program. Its values are whole tensors and its ops say what is computed, not how: there
+//! are no tiles, no memory and nothing about a GPU. Changes to the math itself, such as moving a
+//! scale past a matmul, happen here and nowhere below.
+//!
+//! ```text
+//! mkg.graph @layer: builtin.function <(mkg.tensor <[B, 256], bf16, gpu:0>, mkg.tensor <[256, 512], bf16, gpu:0>)
+//!                                  -> (mkg.tensor <[B, 512], bf16, gpu:0>)> {
+//!   ^entry(x: mkg.tensor <[B, 256], bf16, gpu:0>, w: mkg.tensor <[256, 512], bf16, gpu:0>):
+//!     h = mkg.matmul (x, w) : (mkg.tensor <[B, 256], bf16, gpu:0>, mkg.tensor <[256, 512], bf16, gpu:0>)
+//!                          -> (mkg.tensor <[B, 512], bf16, gpu:0>);
+//!     y = mkg.relu (h) : mkg.tensor <[B, 512], bf16, gpu:0>;
+//!     mkg.output (y)
+//! }
+//! ```
+//!
+//! # Types and ops
+//!
+//! The only type is [`TensorType`](types::TensorType), `mkg.tensor <[B, 256], bf16, gpu:0>`: a
+//! shape of integers and named symbols, a dtype and a device.
+//!
+//! | Op                                    | Computes                                             |
+//! | ------------------------------------- | ---------------------------------------------------- |
+//! | `mkg.graph`, `mkg.output`             | the program, and the values it returns               |
+//! | `mkg.matmul`                          | `[.., M, K] @ [.., K, N]`, with batch broadcasting   |
+//! | `mkg.relu`, `mkg.silu`, `mkg.rsqrt`   | a function of each element                           |
+//! | `mkg.add`, `mkg.mul`                  | two tensors of the same type, element by element     |
+//! | `mkg.cast`                            | the same elements in another dtype                   |
+//! | `mkg.reduce`                          | the sum along some dimensions, which disappear       |
+//! | `mkg.const`                           | a rank-0 constant                                    |
+//! | `mkg.broadcast`, `mkg.transpose`      | the same elements, repeated or in another order      |
+//! | `mkg.gather`                          | rows of a table, chosen by index                     |
+//! | `mkg.attention`                       | one decode step of attention, with its KV cache      |
+//! | `mkg.argmax`                          | the position of the largest element of each row      |
+//!
+//! The last three are *structured ops*: no `mkf.kernel` can express them, so they pass through
+//! `mkf` unchanged and describe themselves to the scheduler with
+//! [`StructuredOpInterface`](interfaces::StructuredOpInterface).
+//!
+//! # Passes, in order
+//!
+//! 1. [`rewrite_graph`](passes::rewrite_graph) changes the algebra: it hoists scales past
+//!    matmuls (AR1) and folds gains into weights (AR2). Both change rounding, so each has a
+//!    switch. `docs/AlgebraicRewrites.md` derives them.
+//! 2. [`split_init`](fn@passes::split_init) moves what depends only on parameters into a second
+//!    graph, which runs once after the weights are loaded.
+//!
+//! The `mkf` crate then turns each op into a kernel. `mkg.graph` and `mkg.tensor` stay in use
+//! down to `mks`, as the container of the kernels and the type of the values between them.
+//!
+//! # What the verifier guarantees
+//!
+//! - Every op's result has the shape that its operands imply. Two sizes are equal only if they
+//!   are the same integer or the same symbol; a symbol is never assumed to be 1.
+//! - An op's tensors are on one device.
+//! - The graph uses no value from outside, and every symbol in it appears in the type of an
+//!   input. So the host can read all sizes from the inputs, once, at launch.
+//! - A value that an op updates in place is an input of the graph that nothing else uses.
+//!
+//! # Files
+//!
+//! | File                | Holds                                                               |
+//! | ------------------- | ------------------------------------------------------------------- |
+//! | `types/tensor.rs`   | `mkg.tensor`                                                        |
+//! | `attributes.rs`     | the attributes that ops carry                                       |
+//! | `interfaces.rs`     | what passes ask of an op without knowing which one it is            |
+//! | `ops/graph/`        | `mkg.graph` and `mkg.output`: builder, text form, verifier          |
+//! | `ops/elementwise/`  | the elementwise ops                                                 |
+//! | `ops/*.rs`          | one file for each other op                                          |
+//! | `passes/`           | one file for each pass                                              |
+//!
+//! `docs/Design.md` records why the level looks like this.
+//!
+//! # Linking
+//!
+//! Ops and types register themselves: `Context::new()` registers every one that is linked into
+//! the binary. A binary that never names an item from this crate (e.g. a driver that only parses
+//! text IR) must add `use dialect_mkg as _;`, or the crate is not linked and parsing fails with
 //! `Unregistered dialect mkg`.
 
 pub mod attributes;

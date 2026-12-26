@@ -1,7 +1,11 @@
-//! Algebraic rewrites and graph-level transforms on `mkg.graph`.
+//! Transforms from `mkg.graph` to `mkg.graph`, one file for each.
 //!
-//! The rewrites here change rounding, so each one is its own pass that a
-//! caller turns on or off. Nothing below `mkg` may do what they do.
+//! [`rewrite_graph`] runs the algebraic rewrites, AR1 ([`hoist_scales`]) and AR2
+//! ([`fold_weight_scales`]). They change rounding, so a caller can turn each one
+//! off, and nothing below `mkg` may do what they do. [`split_init`](fn@split_init) runs after
+//! them and changes no result.
+//!
+//! `docs/AlgebraicRewrites.md` derives the rules.
 
 pub mod fold_weight_scale;
 pub use fold_weight_scale::fold_weight_scales;
@@ -14,6 +18,7 @@ pub use split_init::{InitSplit, InputSource, split_init};
 
 use pliron::{
     context::{Context, Ptr},
+    input_error_noloc,
     irbuild::IRStatus,
     op::Op,
     operation::Operation,
@@ -22,6 +27,7 @@ use pliron::{
     result::{ExpectOk, Result},
     value::Value,
 };
+use thiserror::Error;
 
 use crate::ops::{BroadcastOp, GraphOp, MulOp};
 
@@ -74,8 +80,32 @@ pub fn rewrite_graph(
     Ok(changed)
 }
 
+/// Error from running a graph pass on an op that is not an `mkg.graph`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("pass `{pass}` runs on an mkg.graph, got `{op_name}`")]
+pub struct NotAGraphErr {
+    pub pass: String,
+    pub op_name: String,
+}
+
+/// `op` as the graph that the pass called `pass` runs on.
+///
+/// For the `Pass` impls of `mkg` and of the dialects that keep its graph.
+///
+/// # Errors
+///
+/// Returns [`NotAGraphErr`] if `op` is another op.
+pub fn expect_graph(ctx: &Context, op: Ptr<Operation>, pass: &str) -> Result<GraphOp> {
+    Operation::get_op::<GraphOp>(op, ctx).ok_or_else(|| {
+        input_error_noloc!(NotAGraphErr {
+            pass: pass.to_string(),
+            op_name: Operation::get_opid(op, ctx).to_string(),
+        })
+    })
+}
+
 /// The pre-norm SwiGLU block of Qwen3-1.7B as the front end traces it, after
-/// [`rewrite_graph`] and [`split_init`]: a shared starting point for the tests
+/// [`rewrite_graph`] and [`split_init`](fn@split_init): a shared starting point for the tests
 /// of every later stage.
 ///
 /// # Panics
@@ -93,7 +123,7 @@ pub fn swiglu_fixture(ctx: &mut Context) -> (GraphOp, InitSplit) {
     (graph, split)
 }
 
-/// Inserts `op` before `mark` and gives it `mark_loc_of`'s source location, so
+/// Inserts `op` before `mark` and gives it the source location of `like`, so
 /// that a rewritten op still points at the source op it stands for.
 fn insert_like(ctx: &Context, op: Ptr<Operation>, mark: Ptr<Operation>, like: Ptr<Operation>) {
     let loc = like.deref(ctx).loc().clone();

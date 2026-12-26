@@ -10,13 +10,7 @@ from .linear import Linear
 from .mlp import SwiGLU, SwiGLUBlock
 from .module import Module
 from .norm import RMSNorm
-from .qwen3 import (
-    Qwen3Attention,
-    Qwen3Config,
-    Qwen3DecoderLayer,
-    Qwen3ForCausalLM,
-    rope_tables,
-)
+from .rope import rope_tables
 from .sequential import ModuleList, Sequential
 
 __all__ = [
@@ -24,10 +18,6 @@ __all__ = [
     "Linear",
     "Module",
     "ModuleList",
-    "Qwen3Attention",
-    "Qwen3Config",
-    "Qwen3DecoderLayer",
-    "Qwen3ForCausalLM",
     "RMSNorm",
     "ReLU",
     "Sequential",

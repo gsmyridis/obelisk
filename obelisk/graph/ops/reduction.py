@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from ..._native import NativeContext
 from ...errors import GraphBuildError
 from ..graph import Graph
 from ..value import StrongTensorValueLike, TensorValue
@@ -43,4 +42,5 @@ def sum(x: StrongTensorValueLike, axis: int | Sequence[int] = -1) -> TensorValue
                 f"axis {a} is out of range for a tensor of rank {x.rank}"
             )
     dims = sorted(a % x.rank for a in axes)
-    return Graph.current._add_op("sum", NativeContext.add_reduce, "add", x, dims)
+    graph = Graph.current
+    return graph._add_op("sum", graph._native.add_reduce, "add", x, dims)

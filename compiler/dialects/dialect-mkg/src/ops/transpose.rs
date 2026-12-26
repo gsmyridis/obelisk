@@ -1,4 +1,4 @@
-//! Axis permutation (`mkg.transpose`).
+//! Reordering dimensions (`mkg.transpose`).
 
 use common::{Dim, TypeExt, fmt_shape, impl_no_side_effects};
 use pliron::{
@@ -21,6 +21,7 @@ use crate::{attributes::DimsAttr, interfaces::SingleDeviceInterface, types::Tens
 // Errors
 // =======================================================================
 
+/// Errors from building or verifying an `mkg.transpose`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TransposeErr {
     #[error("mkg.transpose is missing `perm`")]
@@ -45,9 +46,11 @@ pub enum TransposeErr {
 ///         : (mkg.tensor <[151936, 2048], bf16, gpu:0>) -> (mkg.tensor <[2048, 151936], bf16, gpu:0>)
 /// ```
 ///
-/// When all operands are parameters (e.g. tied embeddings feeding `lm_head`),
-/// `split_init` moves the transpose (and any folded norm gain) into the host
-/// init step; inside `mkf`, a transpose folds into its consumer's access map.
+/// A transpose of a parameter runs once:
+/// [`split_init`](fn@crate::passes::split_init) moves it out of the graph. Tied
+/// embeddings that feed `lm_head` are an example. Otherwise the lowering to
+/// `mkf` folds it into the access map of each elementwise op that reads it.
+/// For any other reader it becomes a kernel that copies.
 #[pliron_op(
     name = "mkg.transpose",
     format = "`(` $0 `) perm ` attr($transpose_perm, $DimsAttr) ` : ` typesig",
@@ -63,6 +66,11 @@ impl_no_side_effects!(TransposeOp);
 
 impl TransposeOp {
     /// Creates `transpose(input, perm)`. The new op is not inserted into any block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `input` is not a tensor or `perm` is not a
+    /// permutation of its dimensions.
     pub fn new(ctx: &mut Context, input: Value, perm: Vec<usize>) -> Result<Self> {
         let perm = DimsAttr::new(perm);
         let res_ty = {
@@ -77,26 +85,30 @@ impl TransposeOp {
         Ok(this)
     }
 
-    /// The permutation `perm`: result dim `i` comes from input dim `perm[i]`.
+    /// The operand dimension that each result dimension reads.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the attribute is missing (the verifier rejects that).
     pub fn perm(&self, ctx: &Context) -> Vec<usize> {
         self.get_attr_transpose_perm(ctx)
             .expect("mkg.transpose has perm")
-            .dims
-            .clone()
+            .dims()
+            .to_vec()
     }
 }
 
 fn permuted_shape(shape: &[Dim], perm: &DimsAttr) -> std::result::Result<Vec<Dim>, TransposeErr> {
-    if perm.dims.len() != shape.len() {
+    if perm.dims().len() != shape.len() {
         return Err(TransposeErr::PermCount {
-            found: perm.dims.len(),
+            found: perm.dims().len(),
             rank: shape.len(),
         });
     }
     if let Some(dim) = perm.first_invalid(shape.len()) {
         return Err(TransposeErr::InvalidPerm { dim });
     }
-    Ok(perm.dims.iter().map(|&d| shape[d].clone()).collect())
+    Ok(perm.dims().iter().map(|&d| shape[d].clone()).collect())
 }
 
 impl Verify for TransposeOp {

@@ -1,5 +1,16 @@
-pub mod constant;
-pub mod contract;
-pub mod elementwise;
+//! The ops of `mkf`: the kernel, and the math that may stand in its body.
+
 pub mod kernel;
+pub use kernel::{KernelErr, KernelOp, YieldOp};
+
+pub mod contract;
+pub use contract::{ContractErr, ContractOp};
+
 pub mod reduce;
+pub use reduce::{ReduceErr, ReduceOp};
+
+pub mod elementwise;
+pub use elementwise::{AddOp, CastOp, ElementwiseErr, MulOp, ReluOp, RsqrtOp, SiluOp};
+
+pub mod constant;
+pub use constant::{ConstErr, ConstOp};

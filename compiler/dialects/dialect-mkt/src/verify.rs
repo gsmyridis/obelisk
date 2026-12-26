@@ -1,30 +1,31 @@
-//! Target-neutral static safety and progress verifier for `mkt` (`verify_mkt_graph`).
+//! The verifier of an `mkt.graph`: no races, no deadlocks, no misuse of SMEM pages.
 //!
-//! Works on both stages: unspecialized Tasks (Stage A) and Tasks split into roles,
-//! channels and pages (Stage B). Each rule lives in its own pass over the IR:
+//! It takes Tasks in Stage A and in Stage B. The rules, and where each one is checked:
 //!
-//! - **T1** (this file): graph structure, role isolation, and channel endpoints
-//!   owned by exactly one role each.
-//! - **T2** ([`linear`]): pages and tokens are used once, in order, and never while
-//!   a transfer or an MMA still owns them.
-//! - **T3** ([`progress`]): the roles of a Task always finish and leave their
-//!   channels empty.
-//! - **T4** ([`hbm`]): one writer per buffer, Events that always fire, and waits
-//!   that cover every tile a load touches.
-//! - **T5**: positive sizes, budgets, strides and divisors, checked by the
-//!   op, type and attribute verifiers.
+//! | Rule | Says | Where |
+//! | --- | --- | --- |
+//! | T1 | A Task is wholly in Stage A or wholly in Stage B. Roles share values only through channels, and each end of a channel belongs to one role. | here, and the verifiers of `mkt.tasks` and `mkt.role` |
+//! | T2 | A page or token is used exactly once, in order, and never while a transfer or an MMA still uses it. | `verify/linear.rs` |
+//! | T3 | The roles of a Task always finish and leave their channels empty. | `verify/progress.rs` |
+//! | T4 | A buffer has one writer, every Event fires, and a load waits for every tile that it touches. | `verify/hbm.rs`, on what `verify/accesses.rs` collects |
+//! | T5 | Sizes, counts, strides, divisors and budgets are positive. | the verifiers of ops, types and attributes |
 //!
-//! The result holds for every positive value of the symbolic sizes, assuming that
-//! every CTA of the megakernel is resident at the same time and that each one runs
-//! its Task families in program order.
+//! A graph that passes is safe for every positive value of the symbolic sizes. This assumes that
+//! all CTAs of the megakernel are resident at the same time, and that each SM runs its Tasks of one
+//! `mkt.tasks` before those of the next one.
 
+mod accesses;
 mod hbm;
 mod linear;
 mod progress;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{HashMap, HashSet};
 
 use common::TypeExt;
+use dialect_mks::DimTriggerCount;
 use pliron::{
     basic_block::BasicBlock,
     builtin::op_interfaces::SymbolOpInterface,
@@ -39,23 +40,25 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    attributes::DimTriggerCount,
     ops::{
-        AllocaOp, ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp,
-        EventSignalOp, EventWaitOp, EventsOp, ForOp, GraphOp, LoadAsyncOp, LoadTileOp, MmaAsyncOp,
-        MmaOp, ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface,
-        TasksOp, TileZeroOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
+        AllocBufferOp, ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp,
+        ChannelPushOp, ChannelReleaseOp, EventSignalOp, EventWaitOp, EventsOp, ForOp, GraphOp,
+        LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp,
+        StoreTileOp, StructuredTaskOpInterface, TasksOp, TileZeroOp, WaitOp, WritePageOp, YieldOp,
+        is_tile_math,
     },
     types::ChannelTxType,
 };
-use hbm::{Coord, Scope, TaskAccesses};
+use accesses::TaskAccesses;
 
 // =======================================================================
 // Errors
 // =======================================================================
 
+/// A graph breaks one of the rules T1 to T4. (T5 is [`TypeErr`](crate::TypeErr) and
+/// [`AttrErr`](crate::AttrErr).)
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum MktVerifyErr {
+pub enum GraphVerifyErr {
     // -- T1 --
     #[error("T1: unexpected op `{op_name}` directly inside mkt.graph")]
     UnexpectedGraphOp { op_name: String },
@@ -108,7 +111,7 @@ pub enum MktVerifyErr {
     EventWithoutSignaler,
     #[error("T4: mkt.events has more than one mkt.event_signal")]
     MultipleSignalers,
-    #[error("T4: mkt.events bounds do not match the instances its producer signals")]
+    #[error("T4: mkt.events bounds do not match the Events its producer signals")]
     EventBoundsMismatch,
     #[error("T4: mkt.event_signal cannot divide symbolic grid bound by non-unit divisor {divisor}")]
     SymbolicNonUnitTrigger { divisor: u64 },
@@ -119,67 +122,65 @@ pub enum MktVerifyErr {
         declared: Vec<DimTriggerCount>,
         computed: Vec<DimTriggerCount>,
     },
-    #[error("T4: mkt.event_wait must come after the Task family that signals its Event")]
+    #[error("T4: mkt.event_wait must come after the mkt.tasks that signals its Event")]
     WaitBeforeProducer,
-    #[error("T4: mkt.event_wait can name an instance past the Event's bounds")]
+    #[error("T4: mkt.event_wait can name an Event past the bounds of its mkt.events")]
     WaitOutOfBounds,
 
     // -- T4: ordering --
     #[error("T4: mkt.event_signal precedes HBM store (or store wait) in the same task/role")]
     SignalBeforeStoreComplete,
-    #[error("T4: HBM load reads an intermediate buffer that no Task writes")]
+    #[error("T4: HBM load reads an mkt.alloca buffer that no Task writes")]
     ReadOfUnwrittenBuffer,
     #[error("T4: a buffer updated in place must be an input that no other op touches")]
     UpdatedBufferIsShared,
-    #[error("T4: a Task family cannot load from a buffer it also stores to")]
+    #[error("T4: an mkt.tasks cannot load from a buffer it also stores to")]
     TaskReadsOwnOutput,
     #[error("T4: no earlier mkt.event_wait guarantees that every tile this load touches is stored")]
     LoadNotCovered,
 }
 
 fn op_id_string(ctx: &Context, op: Ptr<Operation>) -> String {
-    Operation::get_op_dyn(op, ctx).get_opid().to_string()
+    Operation::get_opid(op, ctx).to_string()
 }
 
 // =======================================================================
-// Public entry points
+// Entry Points
 // =======================================================================
 
-/// Returns `true` if `task` is in Stage B (warp-specialized, containing at
-/// least one `mkt.channel` or `mkt.role`), `false` if in Stage A.
-pub fn is_task_warp_specialized(ctx: &Context, task: TasksOp) -> bool {
-    let body = task.get_body_block(ctx);
-    body.deref(ctx)
-        .iter(ctx)
-        .any(|op| Operation::is_op::<ChannelOp>(op, ctx) || Operation::is_op::<RoleOp>(op, ctx))
+/// Whether the Tasks of `tasks` are in Stage B: their body has channels or roles.
+pub fn is_task_warp_specialized(ctx: &Context, tasks: TasksOp) -> bool {
+    let mut ops = tasks.get_body_block(ctx).deref(ctx).iter(ctx);
+    ops.any(|op| Operation::is_op::<ChannelOp>(op, ctx) || Operation::is_op::<RoleOp>(op, ctx))
 }
 
-/// Returns `true` if the body of `task` is a structured op such as `mkt.decode_attn`.
-/// `WarpSpecialize` leaves such a Task in Stage A.
-pub fn is_task_structured(ctx: &Context, task: TasksOp) -> bool {
-    let body = task.get_body_block(ctx);
-    body.deref(ctx)
-        .iter(ctx)
-        .any(|op| is_structured_task_op(ctx, op))
+/// Whether the Tasks of `tasks` run a structured op such as `mkt.decode_attn`. Warp specialization
+/// leaves them in Stage A.
+pub fn is_task_structured(ctx: &Context, tasks: TasksOp) -> bool {
+    let mut ops = tasks.get_body_block(ctx).deref(ctx).iter(ctx);
+    ops.any(|op| is_structured_task_op(ctx, op))
 }
 
 fn is_structured_task_op(ctx: &Context, op: Ptr<Operation>) -> bool {
     op_impls::<dyn StructuredTaskOpInterface>(&*Operation::get_op_dyn(op, ctx))
 }
 
-/// Verifies a [`GraphOp`] (both Stage A and Stage B) against op-local
-/// invariants and the safety and progress rules `T1–T5`.
+/// Checks `graph` against the rules T1 to T5.
+///
+/// # Errors
+///
+/// Returns the first violation: a [`GraphVerifyErr`], or the error of an op, type or attribute.
 pub fn verify_mkt_graph(ctx: &Context, graph: GraphOp) -> Result<()> {
-    // Op/type/attribute verifiers (T5, isolation) and def-before-use.
+    // The verifiers of ops, types and attributes, and that every value is defined before its use.
     verify_operation(graph.get_operation(), ctx)?;
 
     let mut events: Vec<EventsOp> = Vec::new();
-    let mut allocas: HashSet<Value> = HashSet::new();
+    let mut allocated: HashSet<Value> = HashSet::new();
     let mut tasks: Vec<TaskAccesses> = Vec::new();
 
     for op in graph.get_entry_block(ctx).deref(ctx).iter(ctx) {
-        if let Some(alloc) = Operation::get_op::<AllocaOp>(op, ctx) {
-            allocas.insert(alloc.get_result_buf(ctx));
+        if let Some(alloc) = Operation::get_op::<AllocBufferOp>(op, ctx) {
+            allocated.insert(alloc.get_result_buf(ctx));
         } else if let Some(ev) = Operation::get_op::<EventsOp>(op, ctx) {
             events.push(ev);
         } else if let Some(task) = Operation::get_op::<TasksOp>(op, ctx) {
@@ -188,82 +189,40 @@ pub fn verify_mkt_graph(ctx: &Context, graph: GraphOp) -> Result<()> {
             let op_name = op_id_string(ctx, op);
             return verify_err!(
                 op.deref(ctx).loc().clone(),
-                MktVerifyErr::UnexpectedGraphOp { op_name }
+                GraphVerifyErr::UnexpectedGraphOp { op_name }
             );
         }
     }
 
-    hbm::verify_hbm(ctx, &events, &allocas, &tasks)
+    hbm::verify_hbm(ctx, &events, &allocated, &tasks)
 }
 
 // =======================================================================
-// Per-Task verification (T1–T3) and HBM access collection
+// T1 to T3: One `mkt.tasks`
 // =======================================================================
 
-fn verify_task(ctx: &Context, task: TasksOp) -> Result<TaskAccesses> {
-    let body = task.get_body_block(ctx);
-    let grid = task
-        .get_attr_grid(ctx)
-        .expect("verified TasksOp has grid")
-        .bounds()
-        .to_vec();
-
-    let mut scope = Scope::default();
-    {
-        let task_op = task.get_operation().deref(ctx);
-        let b = body.deref(ctx);
-        for (dim, bound) in grid.iter().cloned().enumerate() {
-            scope
-                .coords
-                .insert(b.get_argument(dim), Coord::Grid { dim, bound });
-        }
-        for (inner_val, outer_val) in b.arguments().skip(grid.len()).zip(task_op.operands()) {
-            scope.graph_vals.insert(inner_val, outer_val);
-        }
-    }
-
-    let mut accesses = TaskAccesses::new(grid);
-    if is_task_warp_specialized(ctx, task) {
-        for role in verify_stage_b_task(ctx, task)? {
-            let role_scope = scope.enter_role(ctx, role);
-            accesses.collect(ctx, role.get_entry_block(ctx), role_scope)?;
-        }
+/// Checks T1 to T3 for `tasks`, and collects its accesses to HBM for T4.
+fn verify_task(ctx: &Context, tasks: TasksOp) -> Result<TaskAccesses> {
+    let roles = if is_task_warp_specialized(ctx, tasks) {
+        verify_stage_b_task(ctx, tasks)?
     } else {
-        check_op_kinds(ctx, body, &is_stage_a_op, &|op_name| {
-            MktVerifyErr::UnexpectedStageAOp { op_name }
+        check_op_kinds(ctx, tasks.get_body_block(ctx), is_stage_a_op, |op_name| {
+            GraphVerifyErr::UnexpectedStageAOp { op_name }
         })?;
-        accesses.collect(ctx, body, scope)?;
-    }
-    Ok(accesses)
+        Vec::new()
+    };
+    TaskAccesses::collect(ctx, tasks, &roles)
 }
 
-impl Scope {
-    /// Re-keys the Task's buffers, Events and coordinates by `role`'s block arguments.
-    fn enter_role(&self, ctx: &Context, role: RoleOp) -> Scope {
-        let role_op = role.get_operation().deref(ctx);
-        let entry = role.get_entry_block(ctx).deref(ctx);
-        let mut inner = Scope::default();
-        for (outer_val, inner_val) in role_op.operands().zip(entry.arguments()) {
-            if let Some(&g) = self.graph_vals.get(&outer_val) {
-                inner.graph_vals.insert(inner_val, g);
-            }
-            if let Some(c) = self.coords.get(&outer_val) {
-                inner.coords.insert(inner_val, c.clone());
-            }
-        }
-        inner
-    }
-}
-
-/// What the T3 check needs to know about one role.
-struct RoleView {
+/// A role and the ends of channels that it has.
+struct RoleEndpoints {
     name: String,
     entry: Ptr<BasicBlock>,
-    /// The role's channel endpoint arguments, mapped to channel indices.
+    /// From the block argument for the end of a channel to the index of the channel.
     channels: HashMap<Value, usize>,
 }
 
-/// Checks T1–T3 for a warp-specialized Task and returns its roles.
+/// Checks T1 to T3 for `tasks` in Stage B, and returns its roles.
 fn verify_stage_b_task(ctx: &Context, task: TasksOp) -> Result<Vec<RoleOp>> {
     let mut channels: Vec<ChannelOp> = Vec::new();
     let mut roles: Vec<RoleOp> = Vec::new();
@@ -275,14 +234,14 @@ fn verify_stage_b_task(ctx: &Context, task: TasksOp) -> Result<Vec<RoleOp>> {
         } else if !Operation::is_op::<YieldOp>(op, ctx) {
             return verify_err!(
                 op.deref(ctx).loc().clone(),
-                MktVerifyErr::MixedTaskSpecialization
+                GraphVerifyErr::MixedTaskSpecialization
             );
         }
     }
 
-    let mut views: Vec<RoleView> = roles
+    let mut endpoints: Vec<RoleEndpoints> = roles
         .iter()
-        .map(|role| RoleView {
+        .map(|role| RoleEndpoints {
             name: role.get_symbol_name(ctx).to_string(),
             entry: role.get_entry_block(ctx),
             channels: HashMap::new(),
@@ -294,24 +253,24 @@ fn verify_stage_b_task(ctx: &Context, task: TasksOp) -> Result<Vec<RoleOp>> {
         let (tx_role, tx_arg) = endpoint_owner(ctx, *ch, tx, "tx", &roles)?;
         let (rx_role, rx_arg) = endpoint_owner(ctx, *ch, ch.get_result_rx(ctx), "rx", &roles)?;
         if tx_role == rx_role {
-            return verify_err!(ch.loc(ctx), MktVerifyErr::ChannelSelfLoop);
+            return verify_err!(ch.loc(ctx), GraphVerifyErr::ChannelSelfLoop);
         }
-        views[tx_role].channels.insert(tx_arg, idx);
-        views[rx_role].channels.insert(rx_arg, idx);
+        endpoints[tx_role].channels.insert(tx_arg, idx);
+        endpoints[rx_role].channels.insert(rx_arg, idx);
         depths.push(ChannelTxType::of_value(ctx, tx)?.depth());
     }
 
-    for view in &views {
-        check_op_kinds(ctx, view.entry, &is_stage_b_op, &|op_name| {
-            MktVerifyErr::UnexpectedStageBOp { op_name }
+    for role in &endpoints {
+        check_op_kinds(ctx, role.entry, is_stage_b_op, |op_name| {
+            GraphVerifyErr::UnexpectedStageBOp { op_name }
         })?;
-        linear::verify_role_linearity(ctx, view.entry)?;
+        linear::verify_role_linearity(ctx, role.entry)?;
     }
-    progress::verify_progress(ctx, &views, &depths, task.loc(ctx))?;
+    progress::verify_progress(ctx, &endpoints, &depths, task.loc(ctx))?;
     Ok(roles)
 }
 
-/// The one role that `endpoint` is passed to, and the block argument it becomes there.
+/// The index of the one role that gets `endpoint`, and the block argument that stands for it there.
 fn endpoint_owner(
     ctx: &Context,
     ch: ChannelOp,
@@ -338,7 +297,7 @@ fn endpoint_owner(
         [owner] if uses == 1 => Ok(owner),
         _ => verify_err!(
             ch.loc(ctx),
-            MktVerifyErr::ChannelEndpointNotExclusive {
+            GraphVerifyErr::ChannelEndpointNotExclusive {
                 endpoint: which,
                 uses
             }
@@ -346,11 +305,13 @@ fn endpoint_owner(
     }
 }
 
+/// Checks that every op in `block` and in its loops is `allowed`. If one is not, `unexpected` makes
+/// the error from its name.
 fn check_op_kinds(
     ctx: &Context,
     block: Ptr<BasicBlock>,
-    allowed: &dyn Fn(&Context, Ptr<Operation>) -> bool,
-    unexpected: &dyn Fn(String) -> MktVerifyErr,
+    allowed: fn(&Context, Ptr<Operation>) -> bool,
+    unexpected: fn(String) -> GraphVerifyErr,
 ) -> Result<()> {
     for op in block.deref(ctx).iter(ctx) {
         if let Some(f) = Operation::get_op::<ForOp>(op, ctx) {
@@ -365,6 +326,7 @@ fn check_op_kinds(
     Ok(())
 }
 
+/// Whether a Stage A Task and a role may both contain `op`.
 fn is_shared_op(ctx: &Context, op: Ptr<Operation>) -> bool {
     Operation::is_op::<YieldOp>(op, ctx)
         || Operation::is_op::<TileZeroOp>(op, ctx)
@@ -384,11 +346,11 @@ fn is_stage_a_op(ctx: &Context, op: Ptr<Operation>) -> bool {
 fn is_stage_b_op(ctx: &Context, op: Ptr<Operation>) -> bool {
     is_shared_op(ctx, op)
         || Operation::is_op::<RoleEndOp>(op, ctx)
-        || Operation::is_op::<ChAcquireOp>(op, ctx)
-        || Operation::is_op::<ChPushOp>(op, ctx)
-        || Operation::is_op::<ChPushAsyncOp>(op, ctx)
-        || Operation::is_op::<ChPopOp>(op, ctx)
-        || Operation::is_op::<ChReleaseOp>(op, ctx)
+        || Operation::is_op::<ChannelAcquireOp>(op, ctx)
+        || Operation::is_op::<ChannelPushOp>(op, ctx)
+        || Operation::is_op::<ChannelPushAsyncOp>(op, ctx)
+        || Operation::is_op::<ChannelPopOp>(op, ctx)
+        || Operation::is_op::<ChannelReleaseOp>(op, ctx)
         || Operation::is_op::<LoadAsyncOp>(op, ctx)
         || Operation::is_op::<StoreAsyncOp>(op, ctx)
         || Operation::is_op::<MmaAsyncOp>(op, ctx)
@@ -396,6 +358,3 @@ fn is_stage_b_op(ctx: &Context, op: Ptr<Operation>) -> bool {
         || Operation::is_op::<ReadPageOp>(op, ctx)
         || Operation::is_op::<WaitOp>(op, ctx)
 }
-
-#[cfg(test)]
-mod tests;

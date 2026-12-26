@@ -5,12 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
-from ...functional import functional
-from ...graph import Dim, ops
+from ... import functional as F
+from ...graph import Dim
 from ...tensor import Tensor
 from ..module import Module
-
-rms_norm = functional(ops.rms_norm)
 
 
 class RMSNorm(Module[[Tensor], Tensor]):
@@ -59,4 +57,4 @@ class RMSNorm(Module[[Tensor], Tensor]):
 
     def forward(self, x: Tensor) -> Tensor:
         """Returns ``x`` normalized by its root mean square over the last dimension."""
-        return rms_norm(x, self.weight, self.eps)
+        return F.rms_norm(x, self.weight, self.eps)

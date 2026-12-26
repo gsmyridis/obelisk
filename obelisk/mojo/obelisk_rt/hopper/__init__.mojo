@@ -1,31 +1,45 @@
-"""Building blocks of the kernels emitted for NVIDIA Hopper (`sm_90a`)."""
+"""Building blocks of the kernels emitted for NVIDIA Hopper (`sm_90a`).
+
+- `events`: signal and wait on Events, the counters that order Tasks across SMs.
+- `tiles`: which Task computes which tile, and which thread holds which element of it.
+- `gather`, `attention`, `argmax`: whole kernels for the ops that are not a GEMM. They use no
+  Hopper instruction, so any GPU with 32-wide warps can run them.
+- `launch`: host code that fills the tables of descriptors and addresses that Tasks read.
+
+GEMMs are not here: their loops depend on the graph, so `compiler/mkgen` emits them.
+"""
+
+from .argmax import argmax_rows
+
+from .attention import (
+    decode_attention,
+    decode_attention_merge,
+    decode_attention_split,
+)
 
 from .events import (
-    dim_trigger_with_tail,
+    dim_trigger_count,
     event_signal_release,
     event_wait_acquire,
     wait_store_visible,
 )
+
+from .gather import gather_rows
+
 from .launch import (
     DESCRIPTOR_BYTES,
-    PreparedLaunch,
-    address_of,
+    LaunchState,
+    device_address,
     event_counters,
-    slot_ptr,
+    pointer_at,
     tensor_bytes,
 )
-from .structured import (
-    gpu_argmax_rows,
-    gpu_decode_attn,
-    gpu_decode_attn_merge,
-    gpu_decode_attn_split,
-    gpu_gather_rows,
-)
+
 from .tiles import (
     half_row_offset,
     row_sum_lane,
-    row_sum_row,
+    summed_row,
     share_row_sum,
-    swizzle_grid_2d,
+    grouped_task_coord,
     wgmma_fragment_coord,
 )

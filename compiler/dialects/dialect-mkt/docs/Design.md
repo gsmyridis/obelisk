@@ -1,71 +1,53 @@
 # `mkt` Dialect Design
 
-`mkt` (`mktgraph`) is Obelisk's **target-neutral megakernel execution IR**. It lowers scheduled
-[`mkf.kernel`](../../dialect-mkf/docs/Design.md) graphs (verified by
-[`dialect-mks`](../../dialect-mks/docs/Design.md)) into an explicit, statically verifiable abstract
-machine combining:
+`mkt` (`mktgraph`) describes the program that the SMs run. It lowers the scheduled
+[`mkf.kernel`](../../dialect-mkf/docs/Design.md)s that [`mks`](../../dialect-mks/docs/Design.md) has
+verified to Tasks, Events and HBM buffers on a **target-neutral abstract machine**, and proves that the
+result is free of races and deadlocks.
 
-- **Inter-SM (MPK `tGraph` upgraded for symbolic shapes):** parametric Task families, parametric
-  Event families (RAW data dependencies + future WAR buffer-reuse releases) with compile-time
-  constant trigger counts, and logical HBM buffers (`mkt.gbuffer`).
-- **Intra-SM (HazyResearch `mk-v2` / CUTLASS 3.x–4.x / Triton warp specialization):** isolated
-  `mkt.role` blocks (`loader` / `consumer` / `storer`) with explicit warp counts and register
-  budgets, communicating only through bounded FIFO `mkt.channel`s of linear SMEM `mkt.page`s and
-  explicit async `mkt.token`s.
+- **Between SMs:** grids of Tasks (`mkt.tasks`), grids of Events (`mkt.events`) with constant trigger counts,
+  and logical HBM buffers (`mkt.gbuffer`). This is the task graph of MPK, extended to symbolic shapes.
+- **Inside an SM:** isolated `mkt.role` blocks (`loader`, `consumer`, `storer`) with a warp count and a register
+  budget each. They share data only through bounded FIFO `mkt.channel`s that move SMEM `mkt.page`s. This is
+  warp specialization as in HazyResearch's mk-v2, CUTLASS and Triton.
 
-Shared terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md).
+Terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md). "Criterion N" refers to the numbered design
+criteria in [`CLAUDE.md`](../../../../CLAUDE.md). The crate documentation in [`src/lib.rs`](../src/lib.rs)
+lists every op and maps the source files.
 
 ---
 
-## 1. Two-Stage Progressive Lowering Inside `dialect-mkt`
-
-Rather than jumping directly from value-semantic `mks` into fully warp-specialized SMEM pipelines
-in a single monolithic pass, `dialect-mkt` splits lowering into **progressive, independently
-verifiable passes** over the same dialect:
+## 1. Two Stages in One Dialect
 
 ```text
-mks (scheduled mkf.kernel + KernelPhases + EventPlan)
+mks: scheduled mkf.kernels, with their phases and EventPlan
   │
-  ▼  Pass 1: LowerMksToMkt  (Inter-SM tGraph — Stage A)
-     • Allocates 1-to-1 logical HBM buffers (`mkt.gbuffer`)
-     • Emits exact `mkt.events` (preserving both `task` and `stream_step`
-       Events with interior/tail trigger counts — zero raising!)
-     • Lowers each kernel to `mkt.tasks` with a sequential tiled body
-       (`mkt.for`, `mkt.event_wait`, `mkt.load_tile`, `mkt.mma`, `mkt.tile_*`,
-       `mkt.store_tile`, `mkt.event_signal`)
-     ──► Verifies Inter-SM Event safety & progress (T4, T5)
+  ▼  lower_mks_to_mkt                                               ──► Stage A
+     • one HBM buffer per tensor (mkt.alloca for those between kernels)
+     • one mkt.events per gated edge, with the trigger counts of the EventPlan
+     • one mkt.tasks per kernel or structured op, with a sequential body
   │
-  ▼  [Planned] Pass 2: PlanBufferReuse  (Stage-2 HBM Bufferization)
-     • Event-graph-aware HBM arena reuse + explicit WAR `mkt.events`s
-     • Runs on the clean unspecialized tGraph (before roles/channels exist),
-       inserting `wait %ev_war` before `store_tile` and `signal %ev_war`
-       after the reader's stream loop so Pass 3 naturally places them in
-       `@storer` and `@consumer` with full overlap.
+  ▼  planned: buffer reuse
+     • buffers whose lifetimes do not overlap share memory, kept safe by release Events
   │
-  ▼  Pass 3: WarpSpecialize  (Intra-SM Roles & Channels — Stage B)
-     • Partitions each selected `mkt.tasks` body into isolated
-       `@loader`, `@consumer`, `@storer` `mkt.role` blocks (using tunable
-       `WarpSpecConfig`: channel depths, per-role warp counts & register budgets)
-     • Connects roles via typed bounded FIFO `mkt.channel`s moving linear
-       `mkt.page`s and async `mkt.token`s (`load_async` → `ch_push_async`,
-       `mma_async` → `wait`, `store_async` → `wait` → `event_signal`)
-     ──► Verifies full Inter-SM + Intra-SM safety & progress (T1–T5)
+  ▼  WarpSpecialize                                                 ──► Stage B
+     • splits each sequential body into a loader, a consumer and a storer
+     • connects them by channels of pages, and makes transfers and MMAs asynchronous
   │
-  ▼  mkgen → Mojo  (Target-locked codegen + persistent runtime)
-     • Maps `mkt.channel` to circular SMEM rings or a shared physical SMEM page
-       pool (Ada-MK / `mk-v2` style), `mkt.tile` to RF (Hopper) or TMEM
-       (Blackwell), `load_async`/`ch_push_async` to TMA + `mbarrier`,
-       `mma_async` to WGMMA/`tcgen05`, and assigns Tasks to SMs.
+  ▼  mkgen: instructions of one GPU, assignment of Tasks to SMs, Mojo source
 ```
 
-**Why Stage A + Stage B inside one `dialect-mkt` crate?**
-- **Criterion 1 (No raising):** Stage A emits the *exact* `Event` family from `EventPlan` (`task`
-  or `stream_step`) right away — Stage B only refines the interior of each `mkt.tasks`.
-- **Clean WAR bufferization:** Stage-2 HBM buffer reuse works on plain `load_tile` / `store_tile`
-  without touching channels, pages, or roles.
-- **Selective warp specialization:** Small/memory-bound kernels can stay unspecialized (single
-  sequential body) while compute-heavy GEMM tasks run through `WarpSpecialize`; toggling
-  `WarpSpecialize` also gives a clean ablation baseline for Criterion 8.
+`lower_mks_to_mkt` and `WarpSpecialize` both run the verifier (§5) on their result.
+
+**Why two stages, and why in one dialect?**
+
+- **No raising (Criterion 1).** Stage A already has the final Events, buffers and tile accesses. Stage B only
+  refines the inside of each `mkt.tasks`.
+- **Buffer reuse is simpler before roles exist.** The planned pass will see plain `load_tile` and `store_tile`
+  ops. A release Event that it adds is placed into the right role by `WarpSpecialize`.
+- **Specialization is optional per Task.** Structured ops stay in Stage A, and so can small kernels. A graph
+  without specialization is also the baseline to measure the pass against (Criterion 8). `mkgen` decides
+  which forms it can emit.
 
 ---
 
@@ -73,26 +55,38 @@ mks (scheduled mkf.kernel + KernelPhases + EventPlan)
 
 ### Types
 
-| Type | Syntax | Linearity | Meaning |
-|---|---|---|---|
-| `GBufferType` | `mkt.gbuffer <[B, 4096], f16, gpu:0>` | Value | Logical HBM buffer handle (may carry symbolic dims). |
-| `EventsType` | `mkt.events <[cdiv(B, 128), 32]>` | Value | Parametric cross-SM Event grid handle. |
-| `TileType` | `mkt.tile <[128, 128], f32>` | Value | Static on-chip compute/accumulator tile (RF on Hopper, RF/TMEM on Blackwell). |
-| `PageType` | `mkt.page <[128, 64], f16>` | **Linear** | Static SMEM tile slot ownership handle (use count == 1). |
-| `TokenType` | `mkt.token` | **Linear** | Async transfer/compute completion receipt (use count == 1). |
-| `ChannelTxType` | `mkt.tx <4, mkt.page <[128, 64], f16>>` | Value (role-unique) | Producer endpoint of a bounded FIFO channel of depth `4`. |
-| `ChannelRxType` | `mkt.rx <4, mkt.page <[128, 64], f16>>` | Value (role-unique) | Consumer endpoint of a bounded FIFO channel of depth `4`. |
-| `CoordType` | `mkt.coord` | Value | Parametric integer coordinate (grid tile index or stream step index). |
+| Rust type | Syntax | Meaning |
+|---|---|---|
+| `HbmBufferType` | `mkt.gbuffer <[B, 4096], f16, gpu:0>` | A logical HBM buffer |
+| `EventsType` | `mkt.events <[cdiv(B, 128), 32]>` | A grid of Events |
+| `CoordType` | `mkt.coord` | A coordinate of a Task in its grid, or a stream step |
+| `TileType` | `mkt.tile <[128, 128], f32>` | A tile on the SM: in registers on Hopper, in registers or TMEM on Blackwell |
+| `PageType` | `mkt.page <[128, 64], f16>` | **Linear.** The right to use one SMEM page |
+| `TokenType` | `mkt.token` | **Linear.** The receipt of an asynchronous transfer or MMA |
+| `ChannelTxType` | `mkt.tx <4, [128, 64], f16>` | The producer's end of a channel with 4 pages |
+| `ChannelRxType` | `mkt.rx <4, [128, 64], f16>` | The consumer's end |
 
-**Static SMEM shape rule (`CLAUDE.md`):** `mkt.gbuffer` and `mkt.events` may carry symbolic dimensions
-(`B`, `cdiv(B, 128)`). `mkt.page` and `mkt.tile` **always** have strictly positive static integer
-dimensions.
+A value of a **linear** type is used exactly once.
+
+**Shape rule:** buffers and grids of Events may have symbolic sizes. Tiles and pages are always static.
+
+### Attributes for Indexing
+
+Offsets and Event coordinates are attributes, not arithmetic ops such as `muli` and `divui`. So the verifier
+and `mkgen` read them directly and never have to recognize a pattern of scalar ops (Criterion 1).
+
+| Rust type | Syntax | Meaning |
+|---|---|---|
+| `BoundExpr` | `32`, `cdiv(B, 128)` | A number of tiles. Used for the grid of `mkt.tasks`, the shape of `mkt.events` and the trip count of `mkt.for` |
+| `TileOffsetAttr` | `[c0 * 128, 0]` | Where a tile starts in each buffer dimension: a coordinate operand times a stride, or 0 for a dimension of size 1 |
+| `EventCoordAttr` | `[c0 / 1, c1 / 2]` | Which Event along each dimension: a coordinate operand divided by a constant, or 0 if one Event covers the dimension |
+| `TriggerCountsAttr` | `[uniform(1), with_tail(2, 1)]` | How many signals an Event takes, per dimension: the same everywhere, or fewer for the last Event |
+| `PadFillAttr` | `zero`, `neg_inf`, `undef` | What a load puts into the part of a tile past the end of the buffer. The lowering from `mks` always uses `zero` today |
 
 ### Tile Math
 
 The math around `mkt.mma` works on tiles. These ops are pure, mean the same in both stages, and
-implement `TileMathOpInterface`, so `WarpSpecialize` moves them into the consumer without looking at
-which one it has.
+implement `TileMathOpInterface`, so `WarpSpecialize` moves them into the consumer without a case for each.
 
 | Op | Meaning |
 |---|---|
@@ -105,36 +99,14 @@ which one it has.
 the consumer sum `x^2` over the same page of `x` that the tensor cores are reading, so RMSNorm costs no
 extra load.
 
-### Structured Indexing Attributes (Zero Scalar-Op Pattern Matching)
-
-Rather than lowering tile offsets and Event coordinates into unstructured scalar arithmetic ops
-(`muli`/`divui`), `mkt` preserves affine coordinate structure directly in attributes:
-
-- **`BoundExpr`:** `Static(n)` (e.g. `32`) or `CdivSym { sym, tile }` (e.g. `cdiv(B, 128)`). Used
-  for `mkt.tasks` grid bounds, `mkt.events` bounds, and `mkt.for` trip counts.
-- **`DimTriggerCount`:** `Uniform(k)` or `WithTail { interior, tail }` (shared directly from
-  `dialect-mks`).
-- **`TileOffsetAttr`:** list of per-dimension entries:
-  - `Scaled { arg_idx, stride }` — operand coordinate `arg_idx` multiplied by static `stride`
-    (e.g. `c0 * 128`).
-  - `Zero` — pinned `0` for size-1 broadcast dimensions.
-- **`EventCoordAttr`:** list of per-dimension entries:
-  - `Div { arg_idx, divisor }` — operand coordinate `arg_idx` divided by static `divisor >= 1`
-    (e.g. `c1 / 2` when `T_p = 128` and `T_c = 64`, or `c0 / 1` when `T_p == T_c`).
-  - `Zero` — `EventSpan::WholeDim` (single Event along that dimension).
-- **`PadFill`:** `zero` | `neg_inf` | `undef` — hardware-neutral padding fill semantics for partial
-  edge tiles on `load_tile` / `load_async` (maps to TMA zero-fill or predicated loads in `mkgen`).
-- **`RoleKind`:** `loader` | `consumer` | `storer`.
-
-Because every tile offset and Event index is explicit in attributes, the verifier checks
-`signal_count == trigger_count` algebraically in `O(rank)` without pattern-matching scalar ops or
-invoking an SMT solver (Criteria 1 & 5).
-
 ---
 
 ## 3. Concrete IR Example: Two-Layer MLP (`MatMul → ReLU → MatMul`)
 
-### Stage A — After `LowerMksToMkt` (Inter-SM tGraph, Unspecialized)
+The listings leave out the types of some block arguments and results.
+[`two_layer.mkt`](../src/verify/testdata/two_layer.mkt) is a similar graph that the parser accepts.
+
+### Stage A: after `lower_mks_to_mkt`
 
 ```text
 mkt.graph @mlp {
@@ -186,10 +158,9 @@ mkt.graph @mlp {
 }
 ```
 
-### Stage B — After `WarpSpecialize` (Intra-SM Roles, Channels, Linear Pages & Tokens)
+### Stage B: after `WarpSpecialize`
 
-Inside each `mkt.tasks`, `WarpSpecialize` replaces the sequential body with channel
-declarations + three isolated `mkt.role` blocks:
+The sequential body becomes channels and three roles:
 
 ```text
 mkt.tasks @k0 (x, w1, r, ev_r) <grid = [cdiv(B, 128), 32]> {
@@ -248,16 +219,13 @@ mkt.tasks @k0 (x, w1, r, ev_r) <grid = [cdiv(B, 128), 32]> {
 }
 ```
 
-And in `@k1` (`MatMul2`), `@loader` runs `mkt.event_wait (ev_r, ti, k) <coord = [c0 / 1, c1 / 2]>`
-immediately before `ch_acquire (tx_a)` / `load_async (r, ...)`.
-
----
+In `@k1` the loader runs `mkt.event_wait (ev_r, ti, k) <coord = [c0 / 1, c1 / 2]>` in every step, before it
+loads from `r`.
 
 ### Several Products, Side Inputs and the SMEM Budget
 
-A Task family may stream more than one reduction. The gate and up projections of a SwiGLU block share
-the pages of `x`, so each step loads three pages, not four, and starts both products before waiting
-for either:
+A Task may stream more than one reduction. The gate and up projections of a SwiGLU block share the pages
+of `x`, so each step loads three pages, not four, and starts both products before it waits for either:
 
 ```text
 a = ch_pop (A);  b1 = ch_pop (Up);  b2 = ch_pop (Gate)
@@ -270,26 +238,26 @@ wait (t1, b1', up');  wait (t2, a3, b2', gate')
 
 - **Side inputs.** A tile the epilogue needs, such as the residual `x`, has its own channel of depth 1.
   The loader fills it before the stream starts, so it arrives while the products run.
-- **`WarpSpecConfig::smem_budget`.** More channels at the same depth can exceed shared memory. With a
-  budget, each Task family lowers the depth of its stream channels until its pages fit, and
-  `WarpSpecialize` fails if they do not fit at the smallest depth. The driver passes the target's page
-  pool size; `None` keeps the configured depths.
+- **`WarpSpecializeConfig::smem_budget`.** Many deep channels can exceed SMEM. With a budget, each Task gets
+  the deepest stream channels whose pages fit, up to the configured depth. If depth 1 does not fit either,
+  `WarpSpecialize` fails. The driver passes the size of the target's page pool, and `None` means no limit.
 
 ### Structured Tasks
 
-`mkt.gather_rows`, `mkt.decode_attn` and `mkt.argmax_rows` are the whole body of their Task, between its
-`event_wait`s and `event_signal`s. Each works on HBM buffers directly, so `WarpSpecialize` leaves it alone:
-it has no roles, channels or asynchronous loads, and does not overlap with the Task before or after it.
+`mkt.gather_rows`, `mkt.decode_attn` and `mkt.argmax_rows` are the whole body of their Task, apart from its
+waits and signals. They read and write HBM buffers directly. `WarpSpecialize` leaves them alone, so they
+have no roles, channels or asynchronous loads, and do not overlap with the Task before or after them.
 
-`StructuredTaskOpInterface::hbm_accesses` lists every buffer the op loads, stores or updates, and which
-tile of it, so the verifier checks these ops like any `load_tile` or `store_tile`. An index only known at
+`StructuredTaskOpInterface::hbm_accesses` lists every buffer that the op loads, stores or updates, and which
+tile of it, so the verifier treats them like any `load_tile` or `store_tile`. An index that is only known at
 run time, such as a cache position, counts as the whole dimension.
 
 ---
 
-## 4. Target-Neutral Hardware Lowering Contract (Criterion 7)
+## 4. Hardware Lowering Contract (Criterion 7)
 
-Every `mkt` op has an explicit, documented lowering in `mkgen`:
+Every `mkt` op is defined by what it does, and has a documented lowering in `mkgen`. `mkgen` targets Hopper
+today. The Blackwell column is the plan.
 
 | `mkt` construct | Hopper (`sm_90`) lowering | Blackwell (`sm_100`) lowering |
 |---|---|---|
@@ -309,55 +277,48 @@ Every `mkt` op has an explicit, documented lowering in `mkgen`:
 
 ---
 
-## 5. Static Safety & Progress Verifier (`verify_mkt_graph`, Criterion 5)
+## 5. Static Safety & Progress Verifier (`verify_mkt_graph`)
 
-The checks need no SMT solver and hold for every symbolic dimension `>= 1`. They assume that every
-CTA of the megakernel is resident at the same time, and that each CTA runs its Task families in
-program order. The launcher must guarantee the first; code generation must guarantee the second.
+The checks need no solver and hold for every symbolic size of at least 1 (Criterion 5). They rest on two
+assumptions. All CTAs of the megakernel are resident at the same time, which the launcher must guarantee. And
+each SM runs its Tasks of one `mkt.tasks` before those of the next, which code generation must guarantee.
 
-1. **T1 — Role isolation & channel exclusivity:**
-   - Every `mkt.role` uses no SSA value defined outside its own body (explicit walk, since Pliron's
-     `IsolatedFromAboveInterface` is declarative).
-   - Every `mkt.channel`'s `tx` endpoint is passed to **exactly one** role and its `rx` endpoint to
-     **exactly one different** role.
-   - A `mkt.tasks` is either **unspecialized** (zero `mkt.channel`/`mkt.role` ops; uses
-     `load_tile`/`store_tile`/`mma`) or **warp-specialized** (only `mkt.channel` + `mkt.role` ops
-     plus `mkt.yield ()` at top level). No mixed half-specialized Tasks.
+1. **T1: Roles are isolated, and each end of a channel has one owner.**
+   - A role uses no value that is defined outside of it.
+   - The `tx` end of a channel is passed to exactly one role, and the `rx` end to exactly one other role.
+   - An `mkt.tasks` is either wholly in Stage A, or has only channels, roles and a final `mkt.yield` at its top
+     level.
    - Every value is defined before it is used.
-2. **T2 — Page and token lifecycle:**
-   - Every `mkt.page` and `mkt.token` is used **exactly once**, in the block that defines it.
-   - A page is empty after `ch_acquire`, ready after `write_page`, `ch_pop` or `mkt.wait`, being
-     filled after `load_async`, and being read after `mma_async` or `store_async`. A page being filled
-     can only go to the `mkt.wait` or `ch_push_async` that consumes its token.
-   - A page may have several readers at once: another `mma_async` or a `read_page` can use it while it
-     is being read. It can be pushed, released or overwritten only when every reader's token has been
-     waited for.
-   - `mkt.wait` carries exactly the values its token guards. The accumulator tile returned by
-     `mma_async` cannot be used before that wait.
-   - Pages leave a channel endpoint in the order they were taken, as in the ring buffer.
-3. **T3 — Roles always finish:**
-   - Roles block only on channels with one producer and one consumer, so whether they finish does
-     not depend on how they interleave. The verifier finds one complete schedule by running the
-     channel ops of all roles.
-   - Loops that exchange pages must have equal trip counts, and one iteration must leave every
-     channel as it found it. By induction this covers any trip count, including symbolic ones.
+2. **T2: Pages and tokens have a strict life cycle.**
+   - Every page and token is used exactly once, in the block that defines it.
+   - A page is empty after `ch_acquire`, ready after `write_page`, `ch_pop` or `wait`, being filled after
+     `load_async`, and being read after `mma_async` or `store_async`. A page that is being filled can only go
+     to the `wait` or `ch_push_async` that takes its token.
+   - A page may have several readers: another `mma_async` or a `read_page` can use it while it is being read. It
+     can be pushed or released only after the token of every reader has been waited for.
+   - `mkt.wait` carries exactly the values that its token frees. The accumulator that `mma_async` returns
+     cannot be used before that wait.
+   - Pages go back to an end of a channel in the order in which they were taken, as in a ring buffer.
+3. **T3: Roles always finish.**
+   - Each channel has one producer and one consumer, so whether the roles finish does not depend on how they
+     interleave. The verifier runs the channel ops of all roles in one order and sees whether they get
+     to the end.
+   - Loops that exchange pages must have equal trip counts, and one step must leave every channel as it
+     found it. By induction this covers every trip count, also a symbolic one.
    - Every channel is empty when all roles have finished.
-4. **T4 — HBM reads see finished data, and Events fire:**
-   - **One writer:** a buffer (intermediate or graph output) has one store op, outside any loop. Its
-     tiles cover the buffer exactly once. A Task family cannot load from a buffer it stores to, and
-     an `mkt.alloca` that is loaded must be stored.
-   - **Events fire:** an Event has one signal op, outside any loop. Its bounds and `DimTriggerCount`s are
-     the ones the producer's grid implies. Its producer comes before every waiter in program order,
-     so the earliest unfinished family never waits on an unfinished one.
-   - **Store before signal:** all stores of a role, including their `mkt.wait`, precede its signals.
-   - **Waits cover loads:** a load from a stored buffer needs an earlier `event_wait`, in the same or
-     an enclosing scope, on an Event signalled by the role that stored it. If the producer stores
-     tiles of `s` and signals `p / q`, a load of tile `t` at coordinate `c` that waits for `c / r`
-     is covered when `r * t == q * s`. A load of a whole dimension needs an Event that counts all of the
-     dimension's tiles.
-   - **In-place updates:** a buffer that an op updates must be a graph input that no other op touches,
-     and the Tasks of the family must update disjoint tiles.
-5. **T5 — Static SMEM & resource bounds:**
-   - Every `mkt.page` and `mkt.tile` has strictly positive static dimensions.
-   - Every `mkt.role` has `warps > 0` and `regs > 0`.
-   - Every `BoundExpr` static value and `TileOffsetAttr`/`EventCoordAttr` stride/divisor is `> 0`.
+4. **T4: Loads from HBM see finished data, and Events fire.**
+   - **One writer:** a buffer has at most one store op, outside of any loop. Its tiles cover the buffer exactly
+     once. An `mkt.tasks` cannot load from a buffer that it stores to, and an `mkt.alloca` that is loaded must
+     be stored.
+   - **Events fire:** an `mkt.events` has one signal op, outside of any loop. Its bounds and trigger counts are the
+     ones that the grid of the signalling Tasks implies. Those Tasks come before every waiting Task in program
+     order, so the earliest unfinished `mkt.tasks` never waits for an unfinished one.
+   - **Store before signal:** all stores of a role, including their `mkt.wait`, come before its signals.
+   - **Waits cover loads:** a load from a stored buffer needs an earlier `event_wait`, in the same or an
+     enclosing block, on an Event that the storing role signals. If the producer stores tiles of `s` elements and
+     signals `p / q`, then a load of a tile of `t` elements at coordinate `c` that waits for `c / r` is covered
+     when `r * t == q * s`. A load of a whole dimension needs an Event that counts all of its tiles.
+   - **In-place updates:** a buffer that an op updates must be an argument of the graph that nothing else
+     touches, and the Tasks must update disjoint tiles.
+5. **T5: Sizes are positive.** This covers the dimensions of tiles and pages, warps and registers of a role,
+   and every static bound, stride and divisor. The verifiers of the types, attributes and ops check it.

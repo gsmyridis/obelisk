@@ -1,50 +1,36 @@
-//! Hopper (`sm_90a`) hardware limits and tunable codegen parameters.
+//! What a caller may tune about Hopper code generation.
 
-use crate::MkgenError;
+use crate::CodegenErr;
 
-/// Hopper (`sm_90a`, e.g. H100 SXM5) hardware ceilings checked statically before
-/// emitting Mojo source.
-pub const HOPPER_MAX_SMEM_BYTES: usize = 227 * 1024;
-/// SMEM a schedule may spend on pages. The rest holds the channels' mbarriers, which come out
-/// of the same per-CTA limit, and the padding that aligns the page pool to 128 bytes.
-pub const HOPPER_PAGE_POOL_BYTES: usize = HOPPER_MAX_SMEM_BYTES - 1024;
-/// Size of one `mbarrier` object.
-pub const MBARRIER_BYTES: usize = 8;
-pub const HOPPER_MAX_THREADS_PER_CTA: u32 = 1024;
-pub const HOPPER_MAX_REGS_PER_CTA: u32 = 65_536;
-pub const HOPPER_WARP_SIZE: u32 = 32;
-pub const HOPPER_WARPS_PER_WG: u32 = 4;
-/// Row pitch granularity of a TMA tensor descriptor, in bytes.
-pub const TMA_PITCH_ALIGN: usize = 16;
-/// Largest TMA box extent along one dimension, in elements.
-pub const TMA_MAX_BOX: i64 = 256;
-/// Width of one `SWIZZLE_128B` panel, in bytes.
-pub const SWIZZLE_SPAN: usize = 128;
-/// Register counts `setmaxnreg` accepts.
-pub const SETMAXNREG_RANGE: std::ops::RangeInclusive<u32> = 24..=256;
-pub const SETMAXNREG_STEP: u32 = 8;
-
-/// Tunable target-locked Hopper (`sm_90a`) codegen parameters (Criterion 8).
+/// Tunable parameters of the emitted code. They stay parameters, not constants in the templates,
+/// so that a benchmark can vary them (Criterion 8 in `CLAUDE.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HopperConfig {
-    /// Upper bound on the CTAs launched. The launcher clamps it to the device's SM count, because
-    /// a CTA that is not resident can never signal the Events that resident CTAs spin on.
+    /// Upper bound on the CTAs launched, one per SM. The default is the SM count of an H100
+    /// SXM5. The launcher clamps it to the device's SM count, because a CTA that is not resident
+    /// can never signal the Events that resident CTAs spin on.
     pub num_sms: u32,
-    /// L2 tile swizzle group height (`GROUP_M`) for 2D grid rasterization.
+    /// Height, in tiles, of the groups in which a GEMM's grid is handed to SMs. SMs that run at
+    /// the same time then read the same rows and columns, which L2 serves once.
     pub group_m: u32,
     /// Vectors that each thread of a decode-attention or argmax Task loads before it uses the
     /// first one. More hide more memory latency and take more registers.
     pub loads_in_flight: u32,
-    /// Maximum Split-K factor for under-utilized static-grid GEMMs (`1` disables Split-K).
+    /// Most SMs that may share the reduction of one GEMM Task (Split-K). `1` disables it. See
+    /// `emit/split.rs` for when a Task is split.
     pub max_split_k: u32,
-    /// Maximum Split-KV factor for under-utilized static-grid decode attention (`1` disables Split-KV).
+    /// Most SMs that may share the cached tokens of one attention Task (Split-KV). `1` disables
+    /// it.
     pub max_split_kv: u32,
-    /// Also emit the unfused per-Task-family 2-kernel Mojo baseline for benchmarking (Criterion 8).
+    /// Also emit every Task family as a kernel of its own: the baseline that the megakernel is
+    /// measured against.
     pub emit_baseline: bool,
     /// Also emit a CPU reference and a PTX audit, for tests.
     pub emit_checks: bool,
 }
 
+// No measurement behind `group_m`, `loads_in_flight` and the split limits is recorded in the
+// repository.
 impl Default for HopperConfig {
     fn default() -> Self {
         Self {
@@ -60,37 +46,20 @@ impl Default for HopperConfig {
 }
 
 impl HopperConfig {
-    pub fn validate(&self) -> Result<(), MkgenError> {
-        if self.num_sms == 0 {
-            return Err(MkgenError::InvalidConfig {
-                field: "num_sms",
+    pub(super) fn validate(&self) -> Result<(), CodegenErr> {
+        let counts = [
+            ("num_sms", self.num_sms),
+            ("group_m", self.group_m),
+            ("loads_in_flight", self.loads_in_flight),
+            ("max_split_k", self.max_split_k),
+            ("max_split_kv", self.max_split_kv),
+        ];
+        match counts.into_iter().find(|&(_, value)| value == 0) {
+            Some((field, _)) => Err(CodegenErr::InvalidConfig {
+                field,
                 detail: "must be > 0",
-            });
+            }),
+            None => Ok(()),
         }
-        if self.group_m == 0 {
-            return Err(MkgenError::InvalidConfig {
-                field: "group_m",
-                detail: "must be > 0",
-            });
-        }
-        if self.loads_in_flight == 0 {
-            return Err(MkgenError::InvalidConfig {
-                field: "loads_in_flight",
-                detail: "must be > 0",
-            });
-        }
-        if self.max_split_k == 0 {
-            return Err(MkgenError::InvalidConfig {
-                field: "max_split_k",
-                detail: "must be > 0",
-            });
-        }
-        if self.max_split_kv == 0 {
-            return Err(MkgenError::InvalidConfig {
-                field: "max_split_kv",
-                detail: "must be > 0",
-            });
-        }
-        Ok(())
     }
 }

@@ -9,8 +9,6 @@ from contextvars import ContextVar
 from types import MappingProxyType
 from typing import Any
 
-from rich.pretty import pretty_repr
-
 from .._context import contextvar_context
 from ..dtype import DType
 from ..graph import DeviceRef, Graph, TensorType
@@ -94,7 +92,8 @@ class Module[**P, R]:
         held in several places comes once, under the first name.
         """
         seen: set[Tensor] = set()
-        for path, module in [("", self), *self.descendants]:
+        holders: list[tuple[str, Module[..., Any]]] = [("", self), *self.descendants]
+        for path, module in holders:
             for name, tensor in module.local_parameters:
                 if tensor not in seen:
                     seen.add(tensor)
@@ -198,6 +197,10 @@ class Module[**P, R]:
         yield from self.children
 
     def __repr__(self) -> str:
+        # Imported here because it is the only use of `rich`, which a machine that only runs
+        # megakernels need not have.
+        from rich.pretty import pretty_repr
+
         return pretty_repr(self)
 
 

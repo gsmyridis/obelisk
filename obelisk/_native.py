@@ -1,6 +1,8 @@
 """Loads the compiler: the extension module ``_obelisk``, built from ``compiler/py``.
 
-``_native.pyi`` documents what it provides.
+``_native.pyi`` documents what it provides. Importing this module loads the compiler, which
+GPU machines do not have. So the rest of the package only imports it inside the functions
+that need it.
 """
 
 from __future__ import annotations
@@ -12,77 +14,52 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-
-class NativeLibraryError(ImportError):
-    """Raised when the PyO3 extension `obelisk._obelisk` cannot be located or loaded."""
+from .errors import NativeLibraryError
 
 
-def _shared_lib_filename() -> str:
-    if sys.platform == "darwin":
-        return "lib_obelisk.dylib"
-    if sys.platform == "win32":
-        return "_obelisk.dll"
-    return "lib_obelisk.so"
+def _load_extension() -> ModuleType:
+    """Returns the installed extension, or else the one that Cargo built last."""
+    try:
+        from . import _obelisk  # type: ignore[attr-defined]
+
+        return _obelisk
+    except ImportError:
+        pass
+
+    path = _find_cargo_build()
+    loader = importlib.machinery.ExtensionFileLoader("_obelisk", str(path))
+    spec = importlib.util.spec_from_file_location("_obelisk", path, loader=loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    try:
+        loader.exec_module(module)
+    except OSError as error:
+        raise NativeLibraryError(f"failed to load `{path}`: {error}") from error
+    return module
 
 
-def _find_dev_extension() -> Path:
-    env_override = os.environ.get("OBELISK_EXT_LIB")
-    if env_override:
-        path = Path(env_override)
+def _find_cargo_build() -> Path:
+    """Returns ``$OBELISK_EXT_LIB``, or else the newest library in ``target/``."""
+    if override := os.environ.get("OBELISK_EXT_LIB"):
+        path = Path(override)
         if not path.is_file():
             raise NativeLibraryError(
                 f"OBELISK_EXT_LIB points to `{path}`, which does not exist"
             )
         return path
 
-    lib_name = _shared_lib_filename()
-    repo_root = Path(__file__).resolve().parent.parent
-    candidates = [
-        repo_root / "target" / "debug" / lib_name,
-        repo_root / "target" / "release" / lib_name,
-    ]
-    existing = [p for p in candidates if p.is_file()]
-    if existing:
-        # Pick the most recently built artifact so `cargo build` overrides stale release builds.
-        return max(existing, key=lambda p: p.stat().st_mtime)
-
-    searched = ", ".join(str(p) for p in candidates)
-    raise NativeLibraryError(
-        f"could not find PyO3 extension `{lib_name}` (searched: {searched}). "
-        "Run `cargo build -p obelisk-py` (or `maturin develop`) from the workspace root."
-    )
+    names = {"darwin": "lib_obelisk.dylib", "win32": "_obelisk.dll"}
+    name = names.get(sys.platform, "lib_obelisk.so")
+    target = Path(__file__).resolve().parent.parent / "target"
+    candidates = [target / profile / name for profile in ("debug", "release")]
+    built = [path for path in candidates if path.is_file()]
+    if not built:
+        raise NativeLibraryError(
+            f"could not find the compiler (searched {', '.join(map(str, candidates))}). "
+            "Run `cargo build -p obelisk-py` or `maturin develop` in the repository."
+        )
+    # The newest, so that a debug build is not shadowed by an older release build.
+    return max(built, key=lambda path: path.stat().st_mtime)
 
 
-def _load_extension() -> ModuleType:
-    # 1. Standard installed extension (e.g. `maturin develop` or pip wheel).
-    try:
-        from . import _obelisk as ext  # type: ignore[attr-defined]
-
-        return ext
-    except ImportError:
-        pass
-
-    # 2. Dev fallback: load Cargo's built cdylib directly without copying files.
-    lib_path = _find_dev_extension()
-    loader = importlib.machinery.ExtensionFileLoader("_obelisk", str(lib_path))
-    spec = importlib.util.spec_from_file_location(
-        "_obelisk", str(lib_path), loader=loader
-    )
-    if spec is None or spec.loader is None:
-        raise NativeLibraryError(f"failed to create module spec for `{lib_path}`")
-    module = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(module)
-    except OSError as exc:
-        raise NativeLibraryError(f"failed to load `{lib_path}`: {exc}") from exc
-    return module
-
-
-_EXT = _load_extension()
-
-ObeliskError = _EXT.ObeliskError
-GraphBuildError = _EXT.GraphBuildError
-VerificationError = _EXT.VerificationError
-CompileError = _EXT.CompileError
-
-NativeContext = _EXT.NativeContext
+NativeContext = _load_extension().NativeContext

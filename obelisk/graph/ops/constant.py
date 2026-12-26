@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from ..._native import NativeContext
 from ...dtype import DType
 from ..graph import Graph
 from ..type import DeviceRef
@@ -22,9 +21,10 @@ def constant(value: float, dtype: DType, device: DeviceRef) -> TensorValue:
     Returns:
         A tensor of shape ``[]``.
     """
-    return Graph.current._add_op(
+    graph = Graph.current
+    return graph._add_op(
         "const",
-        NativeContext.add_const,
+        graph._native.add_const,
         float(value),
         DType(dtype).value,
         device.device_type,

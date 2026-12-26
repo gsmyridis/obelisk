@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,7 @@ RUNTIME_DIR = Path(__file__).resolve().parent / "mojo"
 _MANIFEST = "manifest.json"
 
 
-class BufferRole(str, Enum):
+class BufferRole(StrEnum):
     """Who fills a buffer, and when."""
 
     INPUT = "input"
@@ -115,6 +115,12 @@ class EmittedMojo:
     def load(cls, directory: str | Path) -> EmittedMojo:
         """Reads what :meth:`save` wrote.
 
+        Args:
+            directory: The directory that was passed to :meth:`save`.
+
+        Returns:
+            The megakernel.
+
         Raises:
             ValueError: If it was emitted for another version of the Mojo runtime.
         """
@@ -127,7 +133,10 @@ class EmittedMojo:
         for name in ("buffers", "init_buffers"):
             manifest[name] = tuple(
                 BufferSpec(
-                    b["name"], DType(b["dtype"]), tuple(b["shape"]), BufferRole(b["role"])
+                    b["name"],
+                    DType(b["dtype"]),
+                    tuple(b["shape"]),
+                    BufferRole(b["role"]),
                 )
                 for b in manifest[name]
             )
@@ -137,7 +146,11 @@ class EmittedMojo:
 
 
 def runtime_digest() -> str:
-    """Identifies the version of ``obelisk_rt`` by its content."""
+    """Identifies the version of ``obelisk_rt``, which emitted source has to match.
+
+    Returns:
+        The first 16 hexadecimal digits of a hash of its source files.
+    """
     digest = hashlib.sha256()
     for path in sorted(RUNTIME_DIR.rglob("*.mojo")):
         digest.update(str(path.relative_to(RUNTIME_DIR)).encode())

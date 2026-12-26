@@ -1,0 +1,118 @@
+"""Runs emitted Mojo on any machine that has `mojo` on `PATH`:
+
+    pixi run python -m unittest obelisk.tests.test_emitted_mojo
+
+The CPU reference of each graph is compared with its definition in numpy, and the kernels are
+cross-compiled for Hopper. The attention, argmax and gather kernels use no Hopper instruction,
+so they run on this machine's GPU if it has one. Only `test_hopper.py`, on an H100, runs whole
+megakernels.
+"""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from obelisk.engine import InferenceSession
+from obelisk.graph import TensorType
+from obelisk.nn import SwiGLUBlock, rope_tables
+from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
+from obelisk.tests import reference
+from obelisk.tests.mojo_host import (
+    MOJO,
+    TESTS_DIR,
+    audit_ptx,
+    run_mojo,
+    run_reference,
+)
+from obelisk.tests.reference import from_bf16, to_bf16
+
+DIM, HIDDEN, MAX_SEQ_LEN = 256, 512, 16
+
+QWEN3 = Qwen3Config(
+    hidden_size=DIM,
+    intermediate_size=HIDDEN,
+    num_hidden_layers=1,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    head_dim=64,
+    vocab_size=256,
+)
+
+
+@unittest.skipIf(MOJO is None, "mojo is not on PATH; use `pixi run`")
+class EmittedMojoTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.rng = np.random.default_rng(0)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = Path(directory.name)
+
+    def test_swiglu(self) -> None:
+        """Catches a rewrite, an epilogue or an init step that computes something else, e.g.
+        SiLU on the wrong branch or a gain folded along the wrong axis. Also catches kernels
+        that do not compile for Hopper or that spill accumulators."""
+        block = SwiGLUBlock(DIM, HIDDEN)
+        x_type = TensorType(block.dtype, ["B", DIM], device=block.device)
+        emitted = block.trace(x_type, name="swiglu").emit_mojo(emit_checks=True)
+
+        bits = reference.random_weights(emitted, self.rng)
+        # Rows of very different sizes: using another row's norm would show.
+        scale = np.array([[0.01], [0.1], [1.0], [3.0]])
+        x = to_bf16(scale * self.rng.uniform(-1, 1, (4, DIM)))
+        (got,) = run_reference(emitted, self.dir, bits, [{"x": x}], {"B": 4})
+        expected = reference.swiglu_block(from_bf16(x), bits, eps=1e-6)
+        reference.assert_rows_close(got, expected, 2e-2)
+
+        audit_ptx(emitted, self.dir)
+
+    def test_qwen3_logits(self) -> None:
+        """Catches bugs in gather, QK-norm, RoPE, the write to the KV cache, grouped-query
+        attention, residual wiring, weight folding or the transposed embedding as LM head."""
+        model = Qwen3ForCausalLM(QWEN3, return_logits=True)
+        graph = model.trace_decode(max_seq_len=MAX_SEQ_LEN)
+        emitted = graph.emit_mojo(emit_checks=True)
+
+        bits = reference.random_weights(emitted, self.rng)
+        cos, sin = rope_tables(MAX_SEQ_LEN, QWEN3.head_dim, QWEN3.rope_theta)
+        tokens = self.rng.integers(0, QWEN3.vocab_size, (1, 4)).astype(np.int32)
+        steps = [
+            {
+                "token_ids": tokens[:, pos],
+                "pos": np.array([pos], np.int32),
+                "cos": cos,
+                "sin": sin,
+            }
+            for pos in range(tokens.shape[1])
+        ]
+        got = np.stack(run_reference(emitted, self.dir, bits, steps, {}), axis=1)
+        # Over five seeds, bf16 rounding was at most 4.4e-2 off, and leaving out the rotation
+        # or swapping its tables at least 0.37 off at some position.
+        expected = reference.qwen3_logits(QWEN3, bits, tokens)
+        reference.assert_rows_close(got, expected, 8e-2)
+
+    def test_qwen3_compiles_for_hopper(self) -> None:
+        """Catches kernels that do not compile for Hopper or that spill accumulators, and
+        launchers or a Python binding that do not compile. Mojo only instantiates the latter
+        for an NVIDIA GPU, so they would first fail on the H100."""
+        graph = Qwen3ForCausalLM(QWEN3).trace_decode(max_seq_len=MAX_SEQ_LEN)
+        emitted = graph.emit_mojo(emit_checks=True)
+        audit_ptx(emitted, self.dir)
+        session = InferenceSession(cache_dir=self.dir)
+        compiled = session.compile(emitted, target_accelerator="sm_90")
+        self.assertTrue(compiled.library.is_file())
+
+    def test_structured_kernels_match_the_reference_on_a_gpu(self) -> None:
+        """Catches races between warps and wrong tiling in the attention, argmax and gather
+        kernels, which neither the CPU reference nor the PTX audit can see."""
+        program = Path(shutil.copy(TESTS_DIR / "structured_kernels.mojo", self.dir))
+        if "no GPU" in run_mojo(program):
+            self.skipTest("this machine has no GPU")
+
+
+if __name__ == "__main__":
+    unittest.main()

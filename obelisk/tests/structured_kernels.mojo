@@ -1,14 +1,23 @@
 """Checks the attention, argmax and gather kernels on this machine's GPU against the CPU
 reference. They use no Hopper instruction, so any GPU with 32-wide warps will do.
 
-`test_qwen3_mojo.py` runs this file.
+What can go wrong is which warp or lane handles which token, column or element, so the shapes
+below leave some warps, steps or slices with nothing to do. `test_emitted_mojo.py` runs this file.
 """
-from std.sys import has_accelerator
+
 from std.random import random_float64, seed
-from max.gpu import thread_idx, block_idx
-from max.gpu.host import DeviceContext, DeviceBuffer
+from std.sys import has_accelerator
+from std.testing import assert_equal
+from max.gpu import block_idx, thread_idx
+from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.memory import AddressSpace, external_memory
-from obelisk_rt.hopper import gpu_argmax_rows, gpu_decode_attn, gpu_gather_rows
+from obelisk_rt.hopper import (
+    argmax_rows,
+    decode_attention,
+    decode_attention_merge,
+    decode_attention_split,
+    gather_rows,
+)
 from obelisk_rt.host import read_as_f32
 from obelisk_rt.testing import (
     assert_rows_close,
@@ -18,157 +27,221 @@ from obelisk_rt.testing import (
     reference_gather_rows,
 )
 
-comptime BF = DType.bfloat16
-comptime Ptr = MutPointer[Scalar[BF], MutAnyOrigin]
-comptime F32 = MutPointer[Float32, MutAnyOrigin]
-comptime I32 = MutPointer[Int32, MutAnyOrigin]
+comptime BF16 = DType.bfloat16
+comptime BF16Ptr = MutPointer[Scalar[BF16], MutAnyOrigin]
+comptime F32Ptr = MutPointer[Float32, MutAnyOrigin]
+comptime I32Ptr = MutPointer[Int32, MutAnyOrigin]
 
-# `zero` is 0. Without it the offsets into shared memory are compile-time constants, which
-# crash Mojo's Metal backend.
+comptime THREADS_PER_CTA = 384
+comptime NUM_WARPS = 8
+comptime FIRST_WARP = 4
+"""The kernels leave the first warps of a CTA to other roles, as megakernels do."""
+
+comptime TOKENS_PER_STEP = 8
+comptime SCALE = Float32(0.0883883)
+comptime EPS = Float32(1e-6)
 
 
-def attn[
-    HQ: Int, HKV: Int, HD: Int, NORM: Bool
+# =======================================================================
+# Kernels: one Task per CTA
+# =======================================================================
+
+
+@inline(.always)
+def shared_memory(zero: Int64) -> MutPointer[Float32, MutAnyOrigin, address_space=.shared]:
+    """The CTA's shared memory. `zero` is 0: without it the offsets into shared memory are
+    compile-time constants, which crash Mojo's Metal backend."""
+    return external_memory[
+        Float32, address_space=AddressSpace.shared, alignment=128
+    ]().unsafe_offset(Int(zero))
+
+
+def attention[
+    num_heads: Int, num_kv_heads: Int, head_dim: Int, has_qk_norm: Bool
 ](
-    qkv: Ptr,
-    kc: Ptr,
-    vc: Ptr,
-    cos: F32,
-    sin: F32,
-    pos: I32,
-    qn: Ptr,
-    kn: Ptr,
-    dst: Ptr,
-    rows: Int64,
+    qkv: BF16Ptr,
+    k_cache: BF16Ptr,
+    v_cache: BF16Ptr,
+    cos: F32Ptr,
+    sin: F32Ptr,
+    pos: I32Ptr,
+    q_norm: BF16Ptr,
+    k_norm: BF16Ptr,
+    dst: BF16Ptr,
     s_max: Int64,
     zero: Int64,
 ):
-    var smem = external_memory[
-        Float32, address_space=AddressSpace.shared, alignment=128
-    ]().unsafe_offset(Int(zero))
-    var task = Int(block_idx.x)
-    var row = task // HKV
-    gpu_decode_attn[BF, HQ, HKV, HD, NORM, 8, 4, 8](
-        qkv,
-        kc,
-        vc,
-        cos,
-        sin,
-        pos,
-        qn,
-        kn,
-        dst,
-        smem,
-        row,
-        row + 1,
-        Int(s_max),
-        task % HKV,
-        Float32(0.0883883),
-        Float32(1e-6),
-        Int(thread_idx.x),
+    var row = block_idx.x // num_kv_heads
+    decode_attention[
+        BF16, num_heads, num_kv_heads, head_dim, has_qk_norm, NUM_WARPS, FIRST_WARP, TOKENS_PER_STEP
+    ](
+        qkv, k_cache, v_cache, cos, sin, pos, q_norm, k_norm, dst, shared_memory(zero),
+        row, row + 1, Int(s_max), block_idx.x % num_kv_heads, SCALE, EPS, thread_idx.x,
     )
 
 
-def argmax(logits: Ptr, dst: I32, cols: Int64, zero: Int64):
-    var smem = external_memory[
-        Float32, address_space=AddressSpace.shared, alignment=128
-    ]().unsafe_offset(Int(zero))
-    var r = Int(block_idx.x)
-    gpu_argmax_rows[BF, 8, 8, 4, 4](
-        logits,
-        dst,
-        smem,
-        smem.unsafe_offset(64).unsafe_bitcast[Int32](),
-        r,
-        r + 1,
-        Int(cols),
-        Int(thread_idx.x),
+def attention_split[
+    num_heads: Int, num_kv_heads: Int, head_dim: Int, has_qk_norm: Bool, num_splits: Int
+](
+    qkv: BF16Ptr,
+    k_cache: BF16Ptr,
+    v_cache: BF16Ptr,
+    cos: F32Ptr,
+    sin: F32Ptr,
+    pos: I32Ptr,
+    q_norm: BF16Ptr,
+    k_norm: BF16Ptr,
+    partial: F32Ptr,
+    s_max: Int64,
+    zero: Int64,
+):
+    var tile = block_idx.x // num_splits
+    decode_attention_split[
+        BF16, num_heads, num_kv_heads, head_dim, has_qk_norm, NUM_WARPS, FIRST_WARP,
+        TOKENS_PER_STEP, num_splits,
+    ](
+        qkv, k_cache, v_cache, cos, sin, pos, q_norm, k_norm, partial, shared_memory(zero),
+        tile // num_kv_heads, Int(s_max), tile % num_kv_heads, tile, block_idx.x % num_splits,
+        SCALE, EPS, thread_idx.x,
     )
 
 
-def gather(table: Ptr, idx: I32, dst: Ptr, cols: Int64):
-    var r = Int(block_idx.x)
-    gpu_gather_rows[BF, DType.int32, 8, 8, 4](
-        table, idx, dst, r, r + 1, Int(cols), Int(thread_idx.x)
+def attention_merge[
+    num_heads: Int, num_kv_heads: Int, head_dim: Int, num_splits: Int
+](partial: F32Ptr, dst: BF16Ptr):
+    var tile = block_idx.x
+    decode_attention_merge[BF16, num_heads, num_kv_heads, head_dim, FIRST_WARP, num_splits](
+        partial, dst, tile // num_kv_heads, tile % num_kv_heads, tile, thread_idx.x
     )
 
 
-def rnd(ctx: DeviceContext, n: Int, scale: Float64) raises -> DeviceBuffer[BF]:
-    var b = ctx.enqueue_create_buffer[BF](n)
-    with b.map_to_host() as h:
-        for i in range(n):
-            h[i] = random_float64(-scale, scale).cast[BF]()
-    return b^
+def argmax(logits: BF16Ptr, dst: I32Ptr, cols: Int64, zero: Int64):
+    var smem = shared_memory(zero)
+    var row = block_idx.x
+    argmax_rows[BF16, 8, NUM_WARPS, FIRST_WARP, 4](
+        logits, dst, smem, smem.unsafe_offset(64).unsafe_bitcast[Int32](),
+        row, row + 1, Int(cols), thread_idx.x,
+    )
 
 
-def check_attn[
-    HQ: Int, HKV: Int, HD: Int, NORM: Bool
-](ctx: DeviceContext, B: Int, S: Int, positions: List[Int]) raises:
-    var QKV = (HQ + 2 * HKV) * HD
-    var KV = HKV * HD
-    var qkv = rnd(ctx, B * QKV, 1.0)
-    var kc = rnd(ctx, B * S * KV, 1.0)
-    var vc = rnd(ctx, B * S * KV, 1.0)
-    var qn = rnd(ctx, HD, 1.5)
-    var kn = rnd(ctx, HD, 1.5)
-    var cos = ctx.enqueue_create_buffer[DType.float32](S * HD // 2)
-    var sin = ctx.enqueue_create_buffer[DType.float32](S * HD // 2)
-    fill_rope_tables(cos, sin, S, HD // 2)
-    var pos = ctx.enqueue_create_buffer[DType.int32](B)
-    with pos.map_to_host() as h:
-        for i in range(B):
-            h[i] = Int32(positions[i])
-    var dst = ctx.enqueue_create_buffer[BF](B * HQ * HD)
+def gather(table: BF16Ptr, indices: I32Ptr, dst: BF16Ptr, cols: Int64):
+    var row = block_idx.x
+    gather_rows[BF16, DType.int32, 8, NUM_WARPS, FIRST_WARP](
+        table, indices, dst, row, row + 1, Int(cols), thread_idx.x
+    )
+
+
+# =======================================================================
+# Checks
+# =======================================================================
+
+
+def check_attention[
+    num_heads: Int, num_kv_heads: Int, head_dim: Int, has_qk_norm: Bool, num_splits: Int = 1
+](ctx: DeviceContext, s_max: Int, positions: List[Int32]) raises:
+    """One decoding step with a new token at `positions[r]` in each row, whole or as Split-KV."""
+    comptime kv_stride = num_kv_heads * head_dim
+    var num_rows = len(positions)
+    var qkv = random_buffer(ctx, num_rows * (num_heads + 2 * num_kv_heads) * head_dim, 1.0)
+    var k_cache = random_buffer(ctx, num_rows * s_max * kv_stride, 1.0)
+    var v_cache = random_buffer(ctx, num_rows * s_max * kv_stride, 1.0)
+    var q_norm = random_buffer(ctx, head_dim, 1.5)
+    var k_norm = random_buffer(ctx, head_dim, 1.5)
+    var cos = ctx.enqueue_create_buffer[.float32](s_max * head_dim // 2)
+    var sin = ctx.enqueue_create_buffer[.float32](s_max * head_dim // 2)
+    fill_rope_tables(cos, sin, s_max, head_dim // 2)
+    var pos = int_buffer(ctx, positions)
+    var dst = ctx.enqueue_create_buffer[BF16](num_rows * num_heads * head_dim)
     dst.enqueue_fill(0.0)
-    var k0 = read_as_f32(kc)
-    var v0 = read_as_f32(vc)
-    comptime kernel = attn[HQ, HKV, HD, NORM]
-    ctx.enqueue_function[kernel](
-        qkv.unsafe_ptr(),
-        kc.unsafe_ptr(),
-        vc.unsafe_ptr(),
-        cos.unsafe_ptr(),
-        sin.unsafe_ptr(),
-        pos.unsafe_ptr(),
-        qn.unsafe_ptr(),
-        kn.unsafe_ptr(),
-        dst.unsafe_ptr(),
-        Int64(B),
-        Int64(S),
-        Int64(0),
-        grid_dim=B * HKV,
-        block_dim=384,
-        shared_mem_bytes=32768,
+
+    # The reference appends the new token to its own copy of the caches.
+    var expected_k_cache = read_as_f32(k_cache)
+    var expected_v_cache = read_as_f32(v_cache)
+    var expected = reference_decode_attn[BF16](
+        read_as_f32(qkv), expected_k_cache, expected_v_cache, read_as_f32(cos), read_as_f32(sin),
+        read_as_f32(pos), read_as_f32(q_norm), read_as_f32(k_norm), has_qk_norm,
+        num_rows, s_max, num_heads, num_kv_heads, head_dim, SCALE, EPS,
+    )
+
+    var num_tiles = num_rows * num_kv_heads
+    comptime if num_splits == 1:
+        comptime kernel = attention[num_heads, num_kv_heads, head_dim, has_qk_norm]
+        ctx.enqueue_function[kernel](
+            qkv, k_cache, v_cache, cos, sin, pos, q_norm, k_norm, dst, Int64(s_max), Int64(0),
+            grid_dim=num_tiles, block_dim=THREADS_PER_CTA, shared_mem_bytes=32768,
+        )
+    else:
+        comptime group = num_heads // num_kv_heads
+        var partial = ctx.enqueue_create_buffer[.float32](
+            num_tiles * num_splits * group * (head_dim + 2)
+        )
+        comptime split = attention_split[
+            num_heads, num_kv_heads, head_dim, has_qk_norm, num_splits
+        ]
+        ctx.enqueue_function[split](
+            qkv, k_cache, v_cache, cos, sin, pos, q_norm, k_norm, partial, Int64(s_max), Int64(0),
+            grid_dim=num_tiles * num_splits, block_dim=THREADS_PER_CTA, shared_mem_bytes=32768,
+        )
+        comptime merge = attention_merge[num_heads, num_kv_heads, head_dim, num_splits]
+        ctx.enqueue_function[merge](
+            partial, dst, grid_dim=num_tiles, block_dim=THREADS_PER_CTA
+        )
+    ctx.synchronize()
+
+    var cache_rows = [r for r in range(num_rows * s_max)]
+    assert_rows_close(
+        "attention", read_as_f32(dst), expected, num_heads * head_dim,
+        [r for r in range(num_rows)], 4e-2,
+    )
+    var got_k_cache = read_as_f32(k_cache)
+    var got_v_cache = read_as_f32(v_cache)
+    assert_rows_close("K cache", got_k_cache, expected_k_cache, kv_stride, cache_rows, 4e-2)
+    assert_rows_close("V cache", got_v_cache, expected_v_cache, kv_stride, cache_rows, 0.0)
+    print("ok attention", num_heads, num_kv_heads, head_dim, "splits", num_splits, "rows", num_rows)
+
+
+def check_argmax(ctx: DeviceContext, cols: Int) raises:
+    comptime NUM_ROWS = 2
+    var logits = random_buffer(ctx, NUM_ROWS * cols, 4.0)
+    var dst = ctx.enqueue_create_buffer[.int32](NUM_ROWS)
+    ctx.enqueue_function[argmax](
+        logits, dst, Int64(cols), Int64(0),
+        grid_dim=NUM_ROWS, block_dim=THREADS_PER_CTA, shared_mem_bytes=1024,
     )
     ctx.synchronize()
-    var want = reference_decode_attn[BF](
-        read_as_f32(qkv),
-        k0,
-        v0,
-        read_as_f32(cos),
-        read_as_f32(sin),
-        read_as_f32(pos),
-        read_as_f32(qn),
-        read_as_f32(kn),
-        NORM,
-        B,
-        S,
-        HQ,
-        HKV,
-        HD,
-        Float32(0.0883883),
-        Float32(1e-6),
+    assert_equal(read_as_f32(dst), reference_argmax_rows(read_as_f32(logits), NUM_ROWS, cols))
+    print("ok argmax", cols)
+
+
+def check_gather(ctx: DeviceContext) raises:
+    comptime COLS = 2048
+    var table = random_buffer(ctx, 50 * COLS, 1.0)
+    var indices = int_buffer(ctx, [49, 0, 17])
+    var dst = ctx.enqueue_create_buffer[BF16](3 * COLS)
+    ctx.enqueue_function[gather](
+        table, indices, dst, Int64(COLS), grid_dim=3, block_dim=THREADS_PER_CTA
     )
-    var rows = List[Int]()
-    for i in range(B):
-        rows.append(i)
-    assert_rows_close("attention", read_as_f32(dst), want, HQ * HD, rows, 4e-2)
-    var crows = List[Int]()
-    for i in range(B * S):
-        crows.append(i)
-    assert_rows_close("k_cache", read_as_f32(kc), k0, KV, crows, 4e-2)
-    assert_rows_close("v_cache", read_as_f32(vc), v0, KV, crows, 0.0)
-    print("ok attention", HQ, HKV, HD, NORM, "B", B, "S", S)
+    ctx.synchronize()
+    var expected = reference_gather_rows(read_as_f32(table), read_as_f32(indices), 3, COLS)
+    assert_equal(read_as_f32(dst), expected)
+    print("ok gather")
+
+
+def random_buffer(ctx: DeviceContext, len: Int, limit: Float64) raises -> DeviceBuffer[BF16]:
+    """Uniformly distributed between `-limit` and `limit`."""
+    var buf = ctx.enqueue_create_buffer[BF16](len)
+    with buf.map_to_host() as host:
+        for i in range(len):
+            host[i] = random_float64(-limit, limit).cast[BF16]()
+    return buf^
+
+
+def int_buffer(ctx: DeviceContext, values: List[Int32]) raises -> DeviceBuffer[.int32]:
+    var buf = ctx.enqueue_create_buffer[.int32](len(values))
+    with buf.map_to_host() as host:
+        for i in range(len(values)):
+            host[i] = values[i]
+    return buf^
 
 
 def main() raises:
@@ -177,55 +250,16 @@ def main() raises:
         return
     seed(1)
     var ctx = DeviceContext()
-    check_attn[16, 8, 128, True](ctx, 1, 64, [0])
-    check_attn[16, 8, 128, True](ctx, 3, 700, [1, 9, 699])
-    check_attn[32, 8, 128, True](ctx, 2, 300, [128, 129])
-    check_attn[4, 2, 64, False](ctx, 2, 300, [7, 255])
-    for cols in [8, 1000 * 8, 151936]:
-        var B = 2
-        var logits = rnd(ctx, B * cols, 4.0)
-        var idx = ctx.enqueue_create_buffer[DType.int32](B)
-        ctx.enqueue_function[argmax](
-            logits.unsafe_ptr(),
-            idx.unsafe_ptr(),
-            Int64(cols),
-            Int64(0),
-            grid_dim=B,
-            block_dim=384,
-            shared_mem_bytes=1024,
-        )
-        ctx.synchronize()
-        var want = reference_argmax_rows(read_as_f32(logits), B, cols)
-        var got = read_as_f32(idx)
-        for r in range(B):
-            if got[r] != want[r]:
-                raise Error(
-                    "argmax " + String(got[r]) + " != " + String(want[r])
-                )
-        print("ok argmax", cols)
-    var table = rnd(ctx, 50 * 2048, 1.0)
-    var ids = ctx.enqueue_create_buffer[DType.int32](3)
-    with ids.map_to_host() as h:
-        h[0] = 49
-        h[1] = 0
-        h[2] = 17
-    var out = ctx.enqueue_create_buffer[BF](3 * 2048)
-    ctx.enqueue_function[gather](
-        table.unsafe_ptr(),
-        ids.unsafe_ptr(),
-        out.unsafe_ptr(),
-        Int64(2048),
-        grid_dim=3,
-        block_dim=384,
-        shared_mem_bytes=1024,
-    )
-    ctx.synchronize()
-    assert_rows_close(
-        "gather",
-        read_as_f32(out),
-        reference_gather_rows(read_as_f32(table), read_as_f32(ids), 3, 2048),
-        2048,
-        [0, 1, 2],
-        0.0,
-    )
-    print("ok gather")
+    # No cached token, fewer than warps, and many with a last step that is not full.
+    check_attention[16, 8, 128, True](ctx, 64, [0])
+    check_attention[16, 8, 128, True](ctx, 700, [1, 9, 699])
+    # Four query heads per KV head. Positions on both sides of a full step of 8 x 8 tokens.
+    check_attention[32, 8, 128, True](ctx, 300, [128, 129])
+    # Two elements per lane, no QK-norm.
+    check_attention[4, 2, 64, False](ctx, 300, [7, 255])
+    # Split-KV: slices that are empty, shorter than the others, and all full.
+    check_attention[16, 8, 128, True, num_splits=4](ctx, 700, [0, 5, 256, 699])
+    # One vector, which a single lane reads. Less than a step of all warps. Qwen3's vocabulary.
+    for cols in [8, 8000, 151936]:
+        check_argmax(ctx, cols)
+    check_gather(ctx)

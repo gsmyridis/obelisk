@@ -21,6 +21,7 @@ use crate::{attributes::DimsAttr, interfaces::SingleDeviceInterface, types::Tens
 // Errors
 // =======================================================================
 
+/// Errors from building or verifying an `mkg.broadcast`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum BroadcastErr {
     #[error("mkg.broadcast is missing `dims`")]
@@ -102,8 +103,8 @@ impl BroadcastOp {
     pub fn dims(&self, ctx: &Context) -> Vec<usize> {
         self.get_attr_broadcast_dims(ctx)
             .expect("mkg.broadcast has dims")
-            .dims
-            .clone()
+            .dims()
+            .to_vec()
     }
 
     /// The result dimensions along which the value is constant: those that
@@ -121,10 +122,11 @@ impl BroadcastOp {
     }
 }
 
+/// Whether a tensor of shape `from` can be broadcast to `to` along `dims`.
 fn check(from: &[Dim], to: &[Dim], dims: &DimsAttr) -> std::result::Result<(), BroadcastErr> {
-    if dims.dims.len() != from.len() {
+    if dims.dims().len() != from.len() {
         return Err(BroadcastErr::DimCount {
-            found: dims.dims.len(),
+            found: dims.dims().len(),
             rank: from.len(),
         });
     }
@@ -133,13 +135,13 @@ fn check(from: &[Dim], to: &[Dim], dims: &DimsAttr) -> std::result::Result<(), B
     }
     if from
         .iter()
-        .zip(&dims.dims)
+        .zip(dims.dims())
         .any(|(f, &d)| *f != Dim::ONE && *f != to[d])
     {
         return Err(BroadcastErr::SizeMismatch {
             from: fmt_shape(from),
             to: fmt_shape(to),
-            dims: dims.dims.clone(),
+            dims: dims.dims().to_vec(),
         });
     }
     Ok(())

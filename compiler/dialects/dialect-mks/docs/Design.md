@@ -1,120 +1,111 @@
 # `mks` Dialect Design
 
-`mks` (`mksched`) is Obelisk's **separate, target-neutral scheduling dialect** (following MLIR/IREE's
-`#iree_codegen.lowering_config` pattern). It attaches declarative `mks.schedule` attributes onto
-[`mkf.kernel`](../../dialect-mkf/docs/Design.md) operations without duplicating `mkf` ops or types,
-and owns schedule verification, demand-driven task phase derivation, split-reduction transforms, and
-statically decidable cross-SM footprints and event trigger counts.
+`mks` (`mksched`) says when and where each kernel of a graph runs. It attaches a declarative
+`mks.schedule` attribute to [`mkf.kernel`](../../dialect-mkf/docs/Design.md), checks that the
+schedule is legal, and derives what the next level needs from it: the phases of a Task and the
+Events between Tasks. It has no ops or types of its own.
 
-Shared terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md). The schedule-free math and
-fusion IR lives in [`dialect-mkf/docs/Design.md`](../../dialect-mkf/docs/Design.md). Tile selection
-policy and hardware/runtime constraints live in [`TileSelection.md`](TileSelection.md).
+Terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md). "Criterion N" refers to the numbered
+design criteria in [`CLAUDE.md`](../../../../CLAUDE.md). The crate documentation in
+[`src/lib.rs`](../src/lib.rs) maps the source files. Three companion documents go deeper:
 
-Status: V1 implemented.
+| Document | Question |
+| --- | --- |
+| [`TileSelection.md`](TileSelection.md) | Which tile sizes and wait granularity should a schedule have? |
+| [`PhaseDerivation.md`](PhaseDerivation.md) | What does a Task run before, inside and after its loops? |
+| [`EventPlanning.md`](EventPlanning.md) | Which Events order the Tasks, and how often are they signalled? |
 
 ---
 
 ## 1. Pipeline Position & Crate Boundary
 
-`mks` sits at the boundary where a `TargetSpec` or autotuner supplies numeric tile sizes, while the
-IR and all analyses remain **target-neutral** (shared across every GPU architecture):
+A `TargetSpec` or an autotuner chooses the numbers in a schedule. The attribute itself and every
+analysis on it are target-neutral: the same code serves every GPU.
 
-1. **`mkg` & `mkf` (target-independent, schedule-free):** whole-tensor math, lowering to
-   `mkf.kernel`, and structural fusion. `dialect-mkf` knows nothing about schedules or GPUs.
-2. **`mks` (target-informed parameters, target-neutral IR & verifier):**
-   - Attach `schedule: mks.schedule <...>` onto each `mkf.kernel`'s `attr_dict` (grid/stream tile
-     sizes, wait granularity, multi-pass reuse policy).
-   - Run target-neutral schedule verification, demand-driven phase derivation, box-footprint
-     extraction, and static trigger-count verification.
-3. **`mkt` (target-neutral execution IR):** lower scheduled `mkf.kernel`s to parametric Task
-   families, Event families, logical HBM buffers (and later WAR buffer reuse), and isolated
-   `mkt.role` blocks.
-4. **`mkgen → Mojo` (target-locked codegen):** emit TMA, `mbarrier`, WGMMA/`tcgen05`, TMEM, SMEM
-   swizzles, and SM placement.
+1. **`mkg` and `mkf`** hold the math and fuse it into kernels. They know nothing about schedules or
+   GPUs.
+2. **`mks`** attaches `schedule: mks.schedule <...>` to every kernel, verifies the schedules, and
+   derives phases and Events.
+3. **`mkt`** turns each scheduled kernel into an `mkt.tasks`, each gated edge into an `mkt.events`,
+   and each tensor between kernels into a logical HBM buffer.
+4. **`mkgen`** emits Mojo with instructions of one GPU architecture.
 
-**Why attach `mks.schedule` onto `mkf.kernel` instead of duplicating `mkf` ops?**
+**Why an attribute on `mkf.kernel`, and not a second set of ops?** The separate crate enforces
+Criterion 2: a fusion pass in `dialect-mkf` cannot depend on a tile size, because the type does not
+exist there. An attribute avoids a copy of every `mkf` op and type, and a scheduled program is still
+textual IR that can be printed, parsed and verified.
 
-- Separating `dialect-mkf` and `dialect-mks` enforces **Criterion 2** (semantics separate from
-  schedule) at the Cargo crate level: fusion passes in `dialect-mkf` can never depend on target
-  info or tile sizes.
-- Attaching `schedule: mks.schedule <...>` inside `mkf.kernel`'s `attr_dict` avoids duplicating
-  `KernelOp`, `FieldType`, `ContractOp`, `ReluOp`, etc., while keeping scheduled programs printable,
-  parsable, and verifiable as standalone textual IR.
-
-**Why schedule in `mks` before `mkt` instead of deferring tile sizes to `mkgen`?**
-`mkt` cannot be built without tile sizes: Task footprints determine which cross-SM Events exist and
-their trigger counts, and every SMEM page (`!mkt.page`) in `mkt` must have a static shape. Keeping
-`mks` and `mkt` **target-neutral IR** means we write the hardest compiler components—footprint
-analysis, static trigger counts, bufferization/WAR reuse, and deadlock-freedom proofs—**once**, and
-share them across every GPU target.
+**Why choose tile sizes before `mkt`, and not in `mkgen`?** The footprint of a Task determines which
+Events exist and how often they are signalled, and every SMEM page in `mkt` has a static shape. Both
+need the tile sizes. In return, footprints, trigger counts and the proofs of race and deadlock
+freedom are written once for all targets.
 
 ---
 
-## 2. Declarative Schedule, Axis Partition, & Split-K
+## 2. Declarative Schedule & Axis Partition
 
 ```text
 mks.schedule <
   grid    = [d0: 128, d1: 128],
-  cluster = [d0: 2, d1: 1],          // optional; default = 1 per grid axis (single SM)
+  cluster = [d0: 2, d1: 1],          // optional, 1 SM per grid axis by default
   stream  = [d2: 64],
-  wait    = { in 0: stream_step },   // optional; default = task
-  reuse   = { in 0: reload }         // optional for multi-pass: reload | retain
+  wait    = { in 0: stream_step },   // optional, `task` by default
+  reuse   = { in 0: reload }         // optional, for operands that several passes read
 >
 ```
 
-- **Attribute safety in Pliron:** `mks.schedule` references kernel inputs by **operand index**
-  (`in 0`), never by SSA value names (attributes are context-interned and cannot hold `Value`s).
-- **Optional `cluster` (multi-SM cooperation):** every `cluster` axis must be a `grid` axis with a
-  strictly positive CTA count dividing that axis's `grid` tile size (`grid_tile % cluster_size ==
-  0`). Any omitted `grid` axis defaults to `1` (single SM). One `grid` tile remains one logical
-  cooperative Task for Event footprints and symbolic trigger counts, while `mkt` / `mkgen` lower
-  each cluster Task across `cluster_size` cooperating CTAs (e.g. Blackwell `tcgen05` `cta_group::2`
-  or Hopper TMA multicast), each owning a static `grid_tile / cluster_size` sub-tile.
-- **Strictly iteration-space only:** warp counts, register budgets, SMEM pipeline depth, SM count,
-  and SM assignment live in `mkt` / `mkgen`, never in `mks`.
-- **Padded axes allowed:** both static and symbolic axes may be non-divisible by their tile size.
-  Out-of-bounds reads along a reduction axis are masked to the reduction's identity element (`0.0`
-  for `add`/`contract`, `-inf` for `max`); out-of-bounds stores are clipped.
-- **Axis partition freedom (`reduced ⊆ stream`, _not_ `reduced == stream`):**
-  The legal space/time partition of a kernel's axes is bounded by two subset invariants:
-  ```text
-  reduced ⊆ stream           (every reduction axis runs sequentially inside one Task)
-  grid    ⊆ common_outputs   (every grid axis appears in every yielded output for disjoint writes)
-  grid ⊔ stream = all_axes
-  ```
-  Notice `stream` is **not** restricted to reduction axes — free axes legitimately belong in
-  `stream` in two situations:
-  1. **Multi-output kernels with differing output ranks (mandatory for correctness):** if a kernel
-     yields both `out0: [B, 4096]` (`{d0, d1}`) and `out1: [B]` (`{d0}`)—even with zero reductions
-     (`reduced = ∅`)—`d1` cannot go in `grid` because distinct `(ti, tj)` Tasks would race writing
-     the same `out1[ti]` slice. `d1` **must** be placed in `stream` (`grid = [d0: 128], stream = [d1: 64]`).
-  2. **Streaming a free axis inside one Task (space-vs-time scheduling choice):** any free axis in
-     `common_outputs \ reduced` may legally sit in either `grid` (parallel across SMs) or `stream`
-     (sequential inside one SM). For example:
-     - Elementwise row-streaming (`grid = [d0: 128], stream = [d1: 64]` on `[B, 4096]`,
-       `reduced = ∅`) walks a whole row per Task instead of spawning `32×` more tiny Tasks.
-     - Nested MatMul streaming (`grid = [d0: 128], stream = [d1: 128, d2: 64]`, `reduced = {d2}`)
-       sweeps output columns `d1` sequentially on one SM while keeping the `A` row hot in L1/SMEM.
-- **Split-K (when small-`B` decode needs it):** reduction axes never appear in `grid`. Instead, a
-  deterministic **Split-Reduction pass** in `dialect-mks` (like Halide/TVM `rfactor` and MLIR
-  `PartialReductionOpInterface`) splits a single-pass reduction into `@k_partial` (adds grid axis
-  `s: S`, strips epilogue, writes `[S, ...]` in `accum_dtype`) followed by `@k_merge` (reduces `s`
-  in `stream`, hosts the original epilogue, waits on `trigger_count = S`). Deterministic FP order,
-  zero atomic adds, zero special cases in `mkt`.
+- **Operands by index.** `in 0` is the first kernel input. An attribute cannot refer to an SSA value.
+- **`cluster`** lets several SMs share one Task. Each of its axes is a grid axis, and the count divides
+  the grid tile, so that every SM gets an equal static part. The Task stays one Task for footprints and
+  trigger counts. `mks` represents and verifies clusters, but the lowering to `mkt` rejects them for now.
+- **Only the iteration space.** Warp counts, register budgets, pipeline depth and the assignment of
+  Tasks to SMs belong to `mkt` and `mkgen`.
+- **Padded axes are legal.** A size, static or symbolic, need not be a multiple of the tile size. The
+  part of a tile past the end of a tensor is filled when it is loaded and dropped when it is stored.
+
+### Which axes go where
+
+```text
+reduced ⊆ stream            every reduction axis is walked inside one Task (S2)
+grid    ⊆ common_outputs    every grid axis appears in every output       (S3)
+grid ⊔ stream = all_axes    every axis is in exactly one of the two       (S1)
+```
+
+`stream` may hold more than the reduction axes. A free axis belongs there in two cases:
+
+1. **It is missing from some output.** Say a kernel yields `out0 {d0, d1}` and `out1 {d0}`. With `d1` in
+   `grid`, all Tasks `(ti, *)` would write the same elements of `out1`. So `d1` must be a stream axis:
+   `grid = [d0: 128], stream = [d1: 64]`.
+2. **One Task should cover more.** An elementwise kernel on `[B, 4096]` with
+   `grid = [d0: 128], stream = [d1: 64]` walks a whole row per Task instead of spreading it over many
+   small ones. A matrix product with `grid = [d0: 128], stream = [d1: 128, d2: 64]` keeps its row of the
+   left operand close while it goes through the output columns.
+
+`mks` accepts and verifies all of these. The lowering to `mkt` currently takes one stream axis with one
+pass, and rejects the rest with an error.
+
+### Planned: splitting a reduction (Split-K)
+
+With a small batch there may be fewer grid tiles than SMs. The usual answer is to split the reduction
+between Tasks, but a reduction axis never goes into `grid`. A planned rewrite, in the style of `rfactor`
+in Halide and TVM, will instead split the kernel in two: a partial kernel with a new free axis `s`, which
+can go into `grid` and writes `[S, ...]` in the accumulation dtype, and a merge kernel that reduces `s` in
+its stream and hosts the epilogue. The order of additions stays deterministic and `mkt` needs no
+special case.
 
 ### Structured ops
 
 A lookup by a runtime index, decode attention with its KV-cache update, and argmax have no
 projected-permutation access maps, so no `mkf.kernel` can express them. They pass through `mkf` as
-they are and become one Task family each. `StructuredOpInterface` (in `mkg`) tells `mks` what it needs:
+they are and become one `mkt.tasks` each. `StructuredOpInterface` (in `mkg`) tells `mks` what it needs:
 
 | Method             | Says                                                                                          |
 | ------------------ | --------------------------------------------------------------------------------------------- |
-| `grid_axes`        | For each result dimension: independent `Rows`, a `Fixed` number of elements per Task, or `Whole` |
+| `grid_tiles`        | For each result dimension: `Any` number of elements per Task, a `Fixed` number of elements per Task, or `Whole` |
 | `operand_reads`    | For each operand dimension: the Task's own tile along a grid axis, or `Whole`                 |
 | `updated_operands` | Operands whose buffer the op also writes                                                      |
 
-- **Schedule:** the grid follows from `grid_axes`; `stream` is empty and `wait` is always `task`.
+- **Schedule:** the grid follows from `grid_tiles`. `stream` is empty and every wait is per Task.
   `ScheduleConfig::tile_row` sets the rows per Task, 1 by default, so that a batch spreads over as many
   SMs as it can. A symbolic batch uses `tile_m`, because the next kernel waits for `tile_m` rows at
   once, and with smaller Tasks the trigger count would depend on the symbol (§5).
@@ -127,7 +118,7 @@ they are and become one Task family each. `StructuredOpInterface` (in `mkg`) tel
 
 ## 3. Concrete Scheduled IR Examples
 
-### 3.1 Two-Layer MLP: `MatMul → ReLU → MatMul` (scheduled via `mks.schedule` in `attr_dict`)
+### 3.1 Two-Layer MLP: `MatMul → ReLU → MatMul`
 
 ```text
 mkg.graph @mlp : builtin.function <(
@@ -211,143 +202,103 @@ y = mkf.kernel (x, g, w) [
 
 ## 4. Demand-Driven Task Phase Derivation
 
-Phases are **derived** from the scheduled kernel's SSA DAG rather than written as separate
-`prologue {}` / `epilogue {}` regions in `mkf` (so phases can never disagree with the math, and
-fusion never has to pick which region to inline into).
+`mkf` has no `prologue {}` or `epilogue {}` regions. What runs when is derived from the body of the
+kernel and the stream axes of its schedule, so it can never disagree with the math. For one stream axis
+`s`:
 
-Note that the naive rule _"no stream axis ⇒ epilogue"_ is wrong:
+- The **reduction depth** of a value is the number of reductions over `s` on the way to it.
+- A reduction at depth `d` runs in **pass** `d - 1`. An op or input with `s` runs in the passes whose
+  results need it, found by walking backward. An input that only pass 1 uses is not loaded in pass 0.
+- An op without `s` runs in the **prologue** if its depth is 0, **between two passes** if a later pass
+  needs it, and otherwise in the **epilogue**.
+- Every phase may contain passes over the remaining, inner stream axes.
 
-1. Loop-invariant inputs/constants (`bias[d1]`, `eps`) lack the stream axis yet run **before** the
-   stream (prologue), not after.
-2. If a free axis is also a stream axis (`grid [d0], stream [d1, d2]`), `relu(acc)` carries `d1`
-   (a stream axis) yet must still run as the `d2` epilogue.
-3. Forward-only pass numbering would load weights `w` in Pass 0 of a 2-pass kernel even when `w` is
-   only used in Pass 1.
+If several passes need an operand, `reuse` says whether each loads it again (`reload`) or whether it
+stays in SMEM (`retain`).
 
-**Exact derivation** for `grid` axes $G$ and ordered `stream` axes $[s_0, \dots, s_{m-1}]$
-(outer-to-inner):
-
-1. **Stream level:** each op $u$ belongs to the innermost stream axis present in its operands or
-   result (or $-1$ if none).
-2. **Reduction depth along stream axis $s$:**
-   - Block arguments have `r_depth = 0`.
-   - Reduction ops (`ReduceOpInterface`) eliminating $s$ have
-     `r_depth(u) = max(r_depth(operands)) + 1`.
-   - All other ops have `r_depth(u) = max(r_depth(operands))`.
-3. **Demand-driven (ALAP) pass assignment along $s$:**
-   - **Prologue:** ops not carrying $s$ with `r_depth == 0`.
-   - **Pass $p$ ($p = 0, 1, \dots$):** reductions with `r_depth == p + 1` run in Pass $p$. Each
-     $s$-carrying input or pure op is scheduled in the pass(es) of its consumers—so weights used
-     only in Pass 1 are never loaded in Pass 0. If an input is consumed in multiple passes,
-     `mks.schedule`'s `reuse` policy (`reload` vs `retain` in SMEM) selects how it crosses passes.
-   - **Inter-pass $p \to p+1$:** ops not carrying $s$ with $0 < \text{r\_depth} < \text{max\_pass}$
-     that feed a later pass.
-   - **Epilogue:** ops not carrying $s$ with `r_depth == max_pass` feeding `mkf.yield` (or an outer
-     stream level).
+[`PhaseDerivation.md`](PhaseDerivation.md) has the algorithm, the simpler rules that fail, and worked
+examples.
 
 ---
 
 ## 5. Footprints, Cross-SM Events, & Static Trigger Counts
 
-Before `mks.schedule` is attached, an unscheduled `mkf.kernel` spans the whole iteration space (and
-whole tensors). Once scheduled, each `grid` tile becomes a Task, and because every `mkf.kernel`
-access map binds each tensor dimension to at most one distinct axis (or pinned `0`), every Task's
-footprint is an **exact axis-aligned box**—one independent `[lo, hi)` interval per tensor dimension,
-with no diagonals, skews, or over-approximation:
+An access map binds each tensor dimension to at most one axis, so the footprint of a Task is an
+axis-aligned box: one interval per tensor dimension. For an axis with extent $E$ and tile size $T$ it is
 
-- `grid` axis `a` with tile $T_a$: $[g_a T_a,\, \min((g_a + 1) T_a, E_a))$.
-- `stream` axis `a` with tile $T_a$: synchronization footprint at `event_wait` is $[0, E_a)$ under
-  `wait = task` (the loop itself is still tiled by $T_a$), or
-  $[s \cdot T_a,\, \min((s + 1) T_a, E_a))$ under `wait = stream_step`.
-- Pinned `0`: $[0, 1)$.
+- on a **grid axis** at coordinate $g$: $[g T, \min((g + 1) T, E))$,
+- on a **stream axis**, under `wait = task`: $[0, E)$, since one wait covers all steps,
+- on a **stream axis**, under `wait = stream_step`: $[k T, \min((k + 1) T, E))$ at step $k$,
+- on a **pinned zero**: $[0, 1)$.
 
-Because box overlap decomposes into independent 1D interval checks per dimension, Obelisk V1
-enforces a **Single-Event-Per-Edge Constraint** (each producer Task signals **1** Event coordinate
-and each consumer synchronization point polls **1** Event coordinate, with a compile-time constant
-trigger count for all symbolic sizes $\ge 1$; see [`EventPlanning.md` §4](EventPlanning.md#tradeoff-on-straddling-tiles-false-waiting-vs-multi-event-polling)
-for the false-waiting vs. multi-Event polling tradeoff on non-dividing tile pairs). For a gated
-operand written by producer `P` (tile $T_p$) and read by consumer `C` (wait span $T_c$), per
-tensor dimension:
+Boxes overlap if their intervals overlap in every dimension, so Events can be planned one dimension at a
+time. The rule is that **each producer Task signals one Event, each wait polls one Event, and the
+trigger count is a constant**, for every value of the symbolic sizes. Per dimension, with producer tile
+$T_p$ and consumer tile $T_c$:
 
-| Producer on dim        | Consumer on dim                                 | Extent             | Event span $G$                   | Trigger factor                                                                                 |
-| ---------------------- | ----------------------------------------------- | ------------------ | -------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Untiled (stream / `0`) | Anything                                        | Any                | Whole dim                        | `1`                                                                                            |
-| Tile $T_p$             | Tile $T_c$ with $T_p = m \cdot T_c$ ($m \ge 1$) | Symbolic or static | $T_p$                            | `1` (exact for every $B \ge 1$, including unaligned tails)                                     |
-| Tile $T_p$             | Whole dim (`wait = task`)                       | Static $N$         | Whole dim                        | $\lceil N / T_p \rceil$                                                                        |
-| Tile $T_p$             | Tile $T_c$ with $T_p \bmod T_c \neq 0$          | Static $N$         | $\text{lcm}(T_p, T_c)$ (or whole dim if $\ge N$) | Interior: $G / T_p$; tail (when $N \bmod G \neq 0$): $\lceil N/T_p \rceil - \lfloor N/G \rfloor (G/T_p)$ |
-| Tile $T_p$             | Tile $T_c$ with $T_p \bmod T_c \neq 0$          | Symbolic           | _Rejected (V1)_                  | Tail count would depend on $B$ (relaxable later to host-computed closed form if needed)        |
-| Tile $T_p$             | Whole dim                                       | Symbolic           | _Rejected_                       | Fan-in over symbolic axis                                                                      |
+| Producer | Consumer | Extent | Elements per Event | Trigger count |
+| --- | --- | --- | --- | --- |
+| Whole dimension | Any | Any | Whole dimension | 1 |
+| $T_p$ | $T_c$ that divides $T_p$ | Any | $T_p$ | 1 |
+| $T_p$ | Whole dimension | Static $N$ | Whole dimension | $\lceil N / T_p \rceil$ |
+| $T_p$ | Any other $T_c$ | Static $N$ | $G = \text{lcm}(T_p, T_c)$, at most the whole dimension | $G / T_p$, fewer in a partial last span |
+| $T_p$ | Whole dimension, or any other $T_c$ | Symbolic | Rejected | Would depend on the symbol |
 
-Total trigger count = product of per-dimension factors—a **compile-time constant integer** for
-every Event family and every value of every symbolic dimension (Criterion 5).
+The trigger count of an Event is the product over the dimensions.
+[`EventPlanning.md`](EventPlanning.md) derives the table and discusses what the rule costs.
 
-![1D Cross-SM Event Alignment Rules](../../../../docs/assets/EventAlignmentCases.png)
-
-![Combining 1D Event Spans into a 2D Event Family](../../../../docs/assets/Event2DProduct.png)
-
-- **L2-hot K-loop pipelining:** setting `wait = { in 0: stream_step }` on `MatMul2` with
-  `MatMul1`'s `d1` tile `128 = 2 × 64` (`MatMul2`'s `d2` tile `64`) yields per-`(ti, tk)` events
-  with `trigger_count = 1`. `MatMul2`'s Loader streams `r[ti, tk]` while it is still hot in L2.
-- **`mks → mkt` handoff:** parametric **Task families** and **Event families** indexed by grid
-  coordinates (never flattened concrete task lists).
+Example: `MatMul1` has tiles of 128 along the dimension that `MatMul2` streams over in steps of 64. Under
+`wait = stream_step`, `MatMul2` waits for one Event with trigger count 1 every two steps, and reads the tile
+while it is likely still in L2.
 
 ---
 
 ## 6. Memory & Two-Stage Bufferization (`mks → mkt` Handoff)
 
-`mkg`, `mkf`, and `mks` are **100% value-semantic** (no buffers, no aliasing).
+`mkg`, `mkf` and `mks` have values, not buffers. Buffers appear in two stages:
 
-Naively running static arena buffer reuse at `mks → mkt` entry (based on graph-level liveness) is
-**unsound in a barrier-free megakernel**: without whole-GPU barriers, Tasks of K3 can start as soon
-as their tiles of K2 finish while other Tasks of K2 are still reading K1's buffer, causing a silent
-Write-After-Read (WAR) data race (violating Criterion 5).
+1. **On entry to `mkt`:** every tensor between two kernels gets its own logical HBM buffer. No memory is
+   shared.
+2. **Inside `mkt` (planned):** buffers whose lifetimes do not overlap share memory.
 
-Bufferization therefore runs in **two stages**:
-
-1. **`mks → mkt` entry (Logical Bufferization, no reuse):** assign one logical HBM buffer
-   (`mkt.gbuffer`) per crossing tensor (with zero-copy alias views for contiguous `mkg.reshape`,
-   `slice`, `concat`), and build the exact **RAW event graph**. _(For a single intermediate like
-   `r`, Stage 1 alone is optimal.)_
-2. **Inside `mkt` (Event-Graph-Aware Arena Planning, planned):** compute interference on the
-   Task/event partial order, inject explicit **WAR release `mkt.events`** (fired by readers of the
-   old occupant, waited on by the next writer's Storer role), compute symbolic arena offsets on the
-   host at launch, and verify acyclicity of **(RAW $\cup$ WAR $\cup$ per-SM Task order)**.
+The second stage has to know the Events. There are no barriers in a megakernel: Tasks of kernel K3 may
+start while Tasks of K2 still read the buffer of K1. Sharing memory by the order of ops in the graph alone
+would let K3 overwrite that buffer too early, which is a write-after-read race. So the planned pass works
+on the order that Events imply, adds release Events that the readers signal and the next writer waits
+for, and checks that data dependencies, releases and the Task order of each SM have no cycle together.
 
 ---
 
 ## 7. Verifier Specification (`verify_scheduled_graph`)
 
-All checks are `O(ops + rank)` structural/algebraic checks in Rust (no SMT solver), run after
-`mks.schedule` is attached to every `mkf.kernel` in an `mkg.graph`:
+The verifier looks at each op and each edge once and needs no solver. It runs after every kernel and
+structured op has a schedule. [`src/verify.rs`](../src/verify.rs) implements it.
 
-1. **Per-kernel schedule (`mks.schedule`):**
-   - **Exact axis partition:** `grid ∪ stream == all_axes`, `grid ∩ stream == ∅` (no missing,
-     duplicate, or out-of-bounds axes).
-   - **Reductions in `stream` (`reduced ⊆ stream`):** every axis eliminated by a `ReduceOpInterface`
-     op (`mkf.contract` or `mkf.reduce`) must sit in `stream` (free axes may also sit in `stream`;
-     see §2).
-   - **Disjoint output writes (`grid ⊆ common_outputs`):** every `grid` axis must appear in
-     **every** yielded `mkf.field`.
-   - **Positive extents & tiles:** every static axis extent and every tile size is a static integer
-     $> 0$.
-   - **Valid `cluster` (if present):** every `cluster` axis is unique, appears in `grid`, has a
-     strictly positive CTA count, and evenly divides that axis's `grid` tile size
-     (`grid_tile % cluster_size == 0`) so each CTA receives an equal static sub-tile.
-   - **Operand policy legality:** every `in <idx>` is in bounds; `wait = { in p: stream_step }`
-     requires operand `p` to be gated and carry a consumer `stream` axis matching a producer `grid`
-     axis; `reuse = { in p: ... }` requires operand `p` to be consumed in $\ge 2$ passes, and
-     `reuse = retain` requires static extents along every retained stream axis.
-2. **Graph-level events:** every producer → consumer edge satisfies an accepted row of the §5
-   alignment table.
+| Rule | Requirement |
+| --- | --- |
+| **S1** Exact partition | Every axis is in `grid` or in `stream`, once, and no other axis is named. |
+| **S2** Reductions stream | Every axis that an `mkf.contract` or `mkf.reduce` eliminates is in `stream`. |
+| **S3** Disjoint writes | Every grid axis appears in every output. |
+| **S4** Sizes | Static extents, tile sizes and cluster counts are positive. A cluster axis is a grid axis, and its count divides the tile. |
+| **S5** Operand clauses | Every `in <idx>` exists. `wait = stream_step` needs a gated operand and a stream axis over a dimension that the producer splits between Tasks. `reuse` needs an operand that at least two passes read, and `retain` needs static extents along the stream axes for which the operand is kept. |
+
+A **structured op** must have no `stream` axes and one grid axis per result dimension, with the tile size
+that `grid_tiles` asks for. The verifier does not look at its `wait` and `reuse` clauses, which have no
+effect.
+
+After these rules, every gated edge must match a row of the table in §5 that is not rejected. The verifier
+returns the resulting `EventPlan`.
 
 ---
 
 ## 8. Prior Art & Rejected Alternatives
 
-| Alternative                                              | Why rejected                                                                                                                                            | Criterion |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
-| TVM TensorIR / MLIR Transform (imperative loop mutation) | Entangles math with schedule and mutates loops in place.                                                                                                | 2, 5, 8   |
-| Mirage `threadblock::Graph` (baked tile shapes)          | Bakes `grid_dim`/`forloop_range` into tensor shapes inside the graph.                                                                                   | 2         |
-| Helion cross-loop SymPy analysis                         | General subscripts require ~6k LOC symbolic solver + whole-loop barrier fallbacks.                                                                      | 5         |
-| HazyResearch `mk-v2` / MPK concrete task lists           | Requires concrete shapes at compile time; cannot verify symbolic `B`.                                                                                   | 5         |
-| Duplicating all `mkf` ops into a second scheduled IR     | Doubles parsers/verifiers and adds a 1-to-1 copy pass; attaching `mks.schedule` to `mkf.kernel` achieves strict crate separation with zero duplication. | 2, scope  |
+A schedule as an attribute next to the op follows IREE's `#iree_codegen.lowering_config`.
+
+| Alternative | Why not | Criterion |
+| --- | --- | --- |
+| Loop transformations as in TVM TensorIR or MLIR Transform | They mix math with schedule and change loops in place. | 2, 5, 8 |
+| Tile shapes inside the graph, as in Mirage's `threadblock::Graph` | `grid_dim` and `forloop_range` become part of the tensor shapes. | 2 |
+| Symbolic analysis across loops, as in Helion | General subscripts need a symbolic solver, with a barrier as the fallback. | 5 |
+| Concrete task lists, as in mk-v2 and MPK | They need concrete shapes at compile time, so a symbolic `B` cannot be verified. | 5 |
+| A second, scheduled copy of all `mkf` ops | It doubles parsers and verifiers and needs a pass that only copies. | 2 |

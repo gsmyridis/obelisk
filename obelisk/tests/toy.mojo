@@ -1,15 +1,16 @@
 """A graph written by hand against `obelisk_rt`, which runs on any GPU.
 
 `y = total * w * scale`, where `total` is state that `x` is added to on every run, and `scale`
-is derived from `gain` by the init step. Run as `separate` kernels, `y` is negated.
+is `gain + w`, which the init step computes. Run as `separate` kernels, `y` is negated, so that a
+test can tell which of the two was launched.
 """
 
 from std.python import PythonObject
 from max.gpu import global_idx
-from max.gpu.host import DeviceBuffer, DeviceContext
+from max.gpu.host import DeviceContext
 from obelisk_rt.host import (
     Buffers,
-    Megakernel,
+    GraphProgram,
     buffer_as,
     python_module,
     read_as_f32,
@@ -28,7 +29,7 @@ def step(x: Ptr, w: Ptr, scale: Ptr, total: Ptr, y: Ptr, sign: Float32):
     )
 
 
-struct Program(Megakernel):
+struct Program(GraphProgram):
     comptime Prepared = Buffers
 
     @staticmethod

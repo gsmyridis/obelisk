@@ -107,6 +107,11 @@ class TensorValue:
         """The number of dimensions."""
         return self._type.rank
 
+    @property
+    def T(self) -> TensorValue:
+        """The transpose of a matrix. See :func:`obelisk.graph.ops.transpose`."""
+        return ops.transpose(self)
+
     def cast(self, dtype: DType) -> TensorValue:
         """Converts every element to ``dtype``. See :func:`obelisk.graph.ops.cast`."""
         return ops.cast(self, dtype)

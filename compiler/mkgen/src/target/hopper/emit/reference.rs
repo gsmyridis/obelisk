@@ -1,0 +1,219 @@
+//! `reference_<graph>`, for tests: computes the graph's outputs on the host with plain loops,
+//! one Task family at a time.
+//!
+//! It calls the same elementwise functions as the kernels, but shares none of the tiling,
+//! streaming or synchronization, so a test that compares the two finds mistakes there.
+
+use std::collections::HashMap;
+
+use super::{Emission, access, attention::max_tokens, bool_literal};
+use crate::{
+    BufferAccess, mojo,
+    plan::{BufferId, GemmTask, MegakernelPlan, TaskFamily, TaskKind},
+    source::{SourceWriter, emit},
+};
+
+pub fn emit_reference(w: &mut SourceWriter, e: &Emission) {
+    for family in e.families.distinct() {
+        if let Some(gemm) = family.task.as_gemm() {
+            emit_gemm_reference(w, family.id, gemm);
+        }
+    }
+
+    let plan = e.plan;
+    let buffers = plan.external_buffers.iter().enumerate().map(|(i, buffer)| {
+        let convention = match access(plan, BufferId::External(i)) {
+            BufferAccess::Read => "",
+            BufferAccess::Write | BufferAccess::ReadWrite => "mut ",
+        };
+        format!("{convention}{}: List[Float32], ", buffer.name)
+    });
+    let syms = plan.sym_dims.iter();
+    let syms: Vec<String> = syms.map(|s| format!("{}: Int", mojo::sym(s))).collect();
+    emit!(
+        w,
+        r#"
+        def reference_{name}({buffers}{syms}):
+            """CPU reference on sampled rows. It shares the elementwise functions with the kernels,
+            but none of the tiling, streaming or synchronisation."""
+        "#,
+        name = plan.graph_name,
+        buffers = buffers.collect::<String>(),
+        syms = syms.join(", "),
+    );
+    w.indented(|w| {
+        for (family, rows) in e.families.all.iter().zip(reference_rows(plan)) {
+            let output = family.task.output();
+            let declare = match output {
+                BufferId::External(_) => "",
+                BufferId::Internal(_) => "var ",
+            };
+            let result = &plan.buffer(output).name;
+            let call = reference_call(plan, family.task, family.id, rows);
+            emit!(w, "{declare}{result} = {call}");
+        }
+    });
+    w.blank();
+    w.blank();
+}
+
+/// Emits `reference_k<id>`, which computes a GEMM family from whole tensors.
+fn emit_gemm_reference(w: &mut SourceWriter, id: usize, t: &GemmTask) {
+    let numbered = |name, count| (0..count).map(move |i| format!("{name}{i}: List[Float32], "));
+    let tensors: String = std::iter::once("a: List[Float32], ".to_string())
+        .chain(numbered("b", t.b.len()))
+        .chain(numbered("s", t.side.len()))
+        .collect();
+    emit!(
+        w,
+        r#"
+        def reference_k{id}({tensors}k: Int, n: Int, rows: List[Int], num_rows: Int) -> List[Float32]:
+            """The listed rows of the result; the others stay zero."""
+            var out = List[Float32](length=num_rows * n, fill=0.0)
+        "#
+    );
+    w.indented(|w| {
+        w.block("for r in rows:", |w| {
+            // In the order of `GemmTask::epilogue`'s inputs.
+            let mut args = Vec::new();
+            for i in 0..t.b.len() {
+                emit!(w, "var product{i} = reference_matmul_row(a, b{i}, k, n, r)");
+                args.push(format!("product{i}[j]"));
+            }
+            for i in 0..t.row_sums.len() {
+                emit!(
+                    w,
+                    r#"
+                    var row_sum{i} = Float32(0.0)
+                    for c in range(k):
+                        row_sum{i} += k{id}_row_sum{i}[1](a[r * k + c])
+                    "#
+                );
+                args.push(format!("row_sum{i}"));
+            }
+            args.extend((0..t.side.len()).map(|i| format!("s{i}[r * n + j]")));
+            emit!(
+                w,
+                r#"
+                for j in range(n):
+                    out[r * n + j] = k{id}_epilogue[1]({args})
+                "#,
+                args = args.join(", "),
+            );
+        });
+        emit!(w, "return out^");
+    });
+    w.blank();
+    w.blank();
+}
+
+/// The call that computes `rows` of a family's result.
+fn reference_call(
+    plan: &MegakernelPlan,
+    task: &TaskFamily,
+    id: usize,
+    rows: ReferenceRows,
+) -> String {
+    let name = |id| plan.buffer(id).name.as_str();
+    let size = |id, axis: usize| mojo::dim(&plan.buffer(id).shape[axis]);
+    let result = task.output();
+    match &task.kind {
+        TaskKind::Gemm(t) => {
+            let num_rows = size(result, 0);
+            let inputs = t.inputs().map(|i| format!("{}, ", name(i.load.buffer)));
+            let num_samples = match rows {
+                ReferenceRows::Sampled => "NUM_REFERENCE_ROWS",
+                ReferenceRows::All => &num_rows,
+            };
+            format!(
+                "reference_k{id}({}{}, {}, sample_rows({num_rows}, {num_samples}), {num_rows})",
+                inputs.collect::<String>(),
+                size(t.a.load.buffer, 1),
+                size(result, 1)
+            )
+        }
+        TaskKind::Gather(g) => format!(
+            "reference_gather_rows({}, {}, {}, {})",
+            name(g.table),
+            name(g.indices),
+            size(result, 0),
+            size(result, 1)
+        ),
+        TaskKind::Attention(a) => {
+            let inputs = [a.qkv, a.k_cache, a.v_cache, a.cos, a.sin, a.pos].map(name);
+            let no_gain = "List[Float32]()";
+            let (q_gain, k_gain) = a
+                .qk_norm
+                .map_or((no_gain, no_gain), |(q, k)| (name(q), name(k)));
+            let config = a.config;
+            format!(
+                "reference_decode_attn[{dtype}]({inputs}, {q_gain}, {k_gain}, {has_qk_norm}, {num_rows}, {max_tokens}, {}, {}, {}, Float32({:e}), Float32({:e}))",
+                config.num_heads,
+                config.num_kv_heads,
+                config.head_dim,
+                config.scale,
+                config.rms_norm_eps,
+                dtype = mojo::dtype(plan.buffer(result).dtype),
+                inputs = inputs.join(", "),
+                has_qk_norm = bool_literal(a.qk_norm.is_some()),
+                num_rows = size(result, 0),
+                max_tokens = max_tokens(plan, a),
+            )
+        }
+        TaskKind::Argmax(a) => format!(
+            "reference_argmax_rows({}, {}, {})",
+            name(a.logits),
+            size(a.logits, 0),
+            size(a.logits, 1)
+        ),
+    }
+}
+
+/// Rows of a result that the reference computes: only what a test compares or a later Task
+/// needs, because plain loops over whole weights are slow.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReferenceRows {
+    /// Evenly spaced rows, including the first and last.
+    Sampled,
+    /// Every row, because a later product reads the buffer as its right operand.
+    All,
+}
+
+/// Works backwards from the graph's outputs to the rows that each family's reference needs.
+fn reference_rows(plan: &MegakernelPlan) -> Vec<ReferenceRows> {
+    let mut needed: HashMap<BufferId, ReferenceRows> = HashMap::new();
+    // Adds `rows` to what is needed of a buffer, and returns the total.
+    let mut need = |buffer, rows: ReferenceRows| {
+        let total = needed.entry(buffer).or_insert(rows);
+        *total = rows.max(*total);
+        *total
+    };
+    let mut per_family = Vec::with_capacity(plan.tasks.len());
+    for task in plan.tasks.iter().rev() {
+        let rows = need(task.output(), ReferenceRows::Sampled);
+        per_family.push(rows);
+        match &task.kind {
+            TaskKind::Gemm(t) => {
+                for input in std::iter::once(&t.a).chain(&t.side) {
+                    need(input.load.buffer, rows);
+                }
+                for b in &t.b {
+                    need(b.load.buffer, ReferenceRows::All);
+                }
+            }
+            TaskKind::Gather(g) => {
+                need(g.table, ReferenceRows::All);
+                need(g.indices, ReferenceRows::All);
+            }
+            // The check compares the cache rows it writes for every batch row.
+            TaskKind::Attention(a) => {
+                need(a.qkv, ReferenceRows::All);
+            }
+            TaskKind::Argmax(a) => {
+                need(a.logits, rows);
+            }
+        }
+    }
+    per_family.reverse();
+    per_family
+}

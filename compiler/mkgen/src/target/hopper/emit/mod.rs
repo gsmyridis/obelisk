@@ -1,0 +1,158 @@
+//! Writes Hopper (`sm_90a`) Mojo source from a checked [`MegakernelPlan`].
+//!
+//! The emitted file has these sections, one per file of this module:
+//!
+//! | Section | Emitted names | File |
+//! |---|---|---|
+//! | Imports and CTA constants | `NUM_SMS`, `SMEM_BYTES`, ... | `header.rs` |
+//! | Task families | `k<id>_tasks`, `k<id>_epilogue`, `k<id>_describe` | `family.rs`, `gemm/`, `structured.rs`, `attention.rs` |
+//! | Kernels | `<graph>_megakernel`, `<graph>_baseline_k<id>` | `kernels.rs` |
+//! | Host code | `prepare_<graph>`, `launch_<graph>_*` | `launch.rs` |
+//! | Python module | `Program`, `PyInit_<graph>` | `python_module.rs` |
+//! | Checks, for tests | `reference_<graph>`, `audit_<graph>` | `reference.rs`, `audit.rs` |
+//!
+//! Each Task family is one Mojo function. It finds its TMA descriptors, buffers and Events in
+//! two launch tables, at a cursor. Families whose code comes out identical share the function,
+//! and a repeated run of them, such as the layers of a model, becomes a loop (`sharing.rs`). So
+//! kernel parameters have a fixed size and code size does not grow with depth.
+//!
+//! The baseline kernels call the same `k<id>_tasks` as the megakernel, so comparing the two
+//! measures the megakernel itself and not a different implementation (Criterion 8 in
+//! `CLAUDE.md`).
+
+mod attention;
+mod audit;
+mod events;
+mod family;
+mod gemm;
+mod header;
+mod kernels;
+mod launch;
+mod python_module;
+mod reference;
+mod sharing;
+mod split;
+mod structured;
+
+use self::{sharing::FamilySet, split::is_split};
+use super::{config::HopperConfig, cta::CtaLayout};
+use crate::{
+    BufferAccess, BufferSpec, CodegenErr, EmittedMojo,
+    init::InitFn,
+    plan::{BufferId, MegakernelPlan, TaskKind},
+    source::{SourceWriter, emit},
+};
+
+/// What every section of the file is written from.
+struct Emission<'a> {
+    plan: &'a MegakernelPlan,
+    families: FamilySet<'a>,
+    cta: &'a CtaLayout,
+    config: &'a HopperConfig,
+}
+
+impl Emission<'_> {
+    /// Whether any Task is split over several SMs, which takes Events of its own.
+    fn has_splits(&self) -> bool {
+        self.families.all.iter().any(is_split)
+    }
+}
+
+pub fn emit_source(
+    plan: &MegakernelPlan,
+    init: Option<&InitFn>,
+    cta: &CtaLayout,
+    config: &HopperConfig,
+) -> Result<EmittedMojo, CodegenErr> {
+    let e = Emission {
+        plan,
+        families: FamilySet::new(plan, config)?,
+        cta,
+        config,
+    };
+    let mut w = SourceWriter::new();
+    header::emit_header(&mut w, &e);
+    e.families.emit(&mut w);
+    kernels::emit_megakernel(&mut w, &e);
+    if config.emit_baseline {
+        for family in e.families.distinct() {
+            kernels::emit_baseline_kernel(&mut w, plan, family);
+        }
+    }
+    launch::emit_launchers(&mut w, &e);
+    if let Some(init) = init {
+        emit_init_section(&mut w, plan, init);
+    }
+    python_module::emit_python_module(&mut w, plan, init, config)?;
+    if config.emit_checks {
+        emit_title(
+            &mut w,
+            "Checks for Tests (CPU Reference & sm_90a PTX Audit)",
+        );
+        reference::emit_reference(&mut w, &e);
+        audit::emit_audit(&mut w, &e);
+    }
+
+    let external = plan.external_buffers.iter().enumerate();
+    let init_params = init.map_or(&[][..], |init| &init.params);
+    Ok(EmittedMojo {
+        source: w.finish(),
+        buffers: external
+            .map(|(i, b)| BufferSpec::new(b, access(plan, BufferId::External(i))))
+            .collect(),
+        init_buffers: init_params
+            .iter()
+            .map(|p| BufferSpec::new(p, BufferAccess::Read))
+            .collect(),
+        sym_dims: plan.sym_dims.clone(),
+        graph_name: plan.graph_name.clone(),
+        smem_bytes: cta.smem_bytes,
+        threads_per_cta: cta.threads(),
+        register_budget_per_cta: cta.regs(),
+        num_task_families: plan.tasks.len(),
+        num_event_families: plan.events.len(),
+    })
+}
+
+/// How the megakernel uses a buffer. Only attention updates buffers in place: its KV caches.
+fn access(plan: &MegakernelPlan, buffer: BufferId) -> BufferAccess {
+    let is_cache = |kind: &TaskKind| match kind {
+        TaskKind::Attention(a) => [a.k_cache, a.v_cache].contains(&buffer),
+        _ => false,
+    };
+    if plan.tasks.iter().any(|t| t.output() == buffer) {
+        BufferAccess::Write
+    } else if plan.tasks.iter().any(|t| is_cache(&t.kind)) {
+        BufferAccess::ReadWrite
+    } else {
+        BufferAccess::Read
+    }
+}
+
+/// Emits the init function, and says which buffers its results are.
+fn emit_init_section(w: &mut SourceWriter, plan: &MegakernelPlan, init: &InitFn) {
+    emit_title(w, "Host-Side Init (runs once, after the weights load)");
+    for &(result, buffer) in &init.fills {
+        emit!(
+            w,
+            "# Result {result} of `run_{}` is `{}` of `@{}`.",
+            init.name,
+            plan.external_buffers[buffer].name,
+            plan.graph_name
+        );
+    }
+    w.blank();
+    w.append(&init.source);
+    w.blank();
+}
+
+/// Emits the banner that starts a section.
+fn emit_title(w: &mut SourceWriter, title: &str) {
+    let rule = "# =======================================================================";
+    emit!(w, "{rule}\n# {title}\n{rule}");
+}
+
+/// A Mojo `Bool` literal.
+fn bool_literal(value: bool) -> &'static str {
+    if value { "True" } else { "False" }
+}

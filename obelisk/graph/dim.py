@@ -22,6 +22,7 @@ class Dim:
     """
 
     def __new__(cls, value: DimLike) -> Dim:
+        """Creates a dimension of the kind that fits ``value``."""
         if cls is not Dim:
             return super().__new__(cls)
         if isinstance(value, Dim):

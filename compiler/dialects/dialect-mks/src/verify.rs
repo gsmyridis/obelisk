@@ -1,21 +1,25 @@
-//! Target-neutral schedule verification for `mkf.kernel` and `mkg.graph` IR.
+//! The rules that make a scheduled graph legal: S1 to S5 for each op, and constant trigger counts
+//! for each gated edge.
 //!
-//! Enforces per-kernel schedule legality (positive tile sizes, exact `grid` /
-//! `stream` axis partition, reduction axes in `stream`, `grid` axes present in
-//! every yielded output, operand bounds, and legal `reuse` policies) and
-//! graph-level synchronization legality (`stream_step` wait eligibility and
-//! compile-time constant cross-SM Event trigger counts) in `O(ops + rank)` time
-//! without an SMT solver (Design Criterion 5).
+//! | Rule | Says | Without it |
+//! | --- | --- | --- |
+//! | S1 | Every axis is in `grid` or in `stream`, and in only one of them | Elements are skipped or computed twice |
+//! | S2 | Every reduction axis is in `stream` | Several Tasks add to one output tile |
+//! | S3 | Every grid axis is in every output | Several Tasks write the same output tile |
+//! | S4 | Extents and tile sizes are positive, and a cluster divides its grid tile | Tile counts are undefined |
+//! | S5 | `wait` and `reuse` name operands for which they have an effect, and retained operands have a static size | A clause is silently ignored, or SMEM use depends on a symbol |
+//!
+//! [`ScheduleAttr`] checks the parts of S1 and S4 that need no op. The checks
+//! look at each op and each edge once and need no solver. `docs/Design.md` §7 is the
+//! specification.
 
-use common::{Dim, TypeExt, ir::find_producer_in_block};
+use common::{Dim, TypeExt};
 use dialect_mkf::{
-    access::AccessEntry,
     axis::{AxisId, AxisSet},
-    interfaces::ReduceOpInterface,
-    ops::kernel::{KernelOp, YieldOp},
+    ops::kernel::KernelOp,
 };
 use dialect_mkg::{
-    interfaces::{GridAxis, StructuredOpInterface},
+    interfaces::{GridTile, StructuredOpInterface},
     ops::{GraphOp, OutputOp},
     types::TensorType,
 };
@@ -25,29 +29,30 @@ use pliron::{
     op::{Op, op_cast},
     operation::Operation,
     result::Result,
-    verify_err,
+    verify_err, verify_error,
 };
 use thiserror::Error;
 
 use crate::{
     analysis::{
-        events::{
-            DimAccessPattern, EventPlan, analyze_graph_events, is_schedulable_op,
-            op_producer_dim_accesses,
-        },
+        events::{EventPlan, plan_events},
+        footprint::{GatedEdge, reduced_axes, streams_over_producer_tiles},
         phases::{PhaseBody, derive_phases},
     },
-    attributes::{AxisPlacement, KernelScheduleExt, ReusePolicy, WaitGranularity, op_schedule},
+    attributes::{ReusePolicy, ScheduleAttr, WaitGranularity, op_schedule},
 };
+
+#[cfg(test)]
+mod tests;
 
 // =======================================================================
 // Errors
 // =======================================================================
 
-/// Errors returned by [`verify_kernel_schedule`] and [`verify_scheduled_graph`].
+/// Violations of the schedule rules that [`verify_scheduled_graph`] finds.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ScheduleVerifyErr {
-    #[error("mkf.kernel is missing required `schedule` attribute")]
+    #[error("op is missing its `schedule` attribute")]
     MissingSchedule,
     #[error("mkf.kernel header is malformed (cannot derive axis extents)")]
     MalformedKernel,
@@ -96,243 +101,36 @@ pub enum ScheduleVerifyErr {
          matching a producer grid axis"
     )]
     StreamStepWaitWithoutMatchingProducerGrid { operand_index: usize },
+    #[error(
+        "schedule of a structured op must have no `stream` axes and one `grid` axis per result \
+         dimension, tiled the way the op allows"
+    )]
+    IllegalStructuredSchedule,
 }
 
 // =======================================================================
-// Per-Kernel Verification
+// Whole Graph
 // =======================================================================
 
-/// Verifies that `kernel` carries a valid `mks.schedule` attribute:
+/// Checks every schedule in `graph` and returns the Events that its gated edges need.
 ///
-/// - Every tile size is strictly positive and `grid` / `stream` axes are unique
-///   and disjoint (via [`ScheduleAttr::verify`]).
-/// - Every static kernel axis extent is strictly positive.
-/// - `grid` and `stream` form an exact partition of the kernel's axes
-///   (`grid ∪ stream == {d0..d{N-1}}`).
-/// - Every reduction axis eliminated by a `ReduceOpInterface` op is placed in
-///   `stream`, not `grid`.
-/// - Every `grid` axis appears in every yielded output (`out_accesses`), so
-///   distinct Tasks write disjoint output slices.
-/// - Every `in <idx>` referenced by `wait` or `reuse` is in bounds for the
-///   kernel's inputs.
-/// - Every `reuse` entry targets an operand consumed in at least 2 stream
-///   passes, and `reuse = retain` requires static extents along every stream
-///   axis retained in SMEM across passes.
-pub fn verify_kernel_schedule(ctx: &Context, kernel: KernelOp) -> Result<()> {
-    let loc = kernel.loc(ctx);
-    let Some(schedule) = kernel.schedule(ctx).map(|s| s.clone()) else {
-        return verify_err!(loc, ScheduleVerifyErr::MissingSchedule);
-    };
-
-    // Positive tile sizes and axis uniqueness / disjointness within `grid` & `stream`.
-    schedule.verify(ctx)?;
-
-    let Some(axis_dims) = kernel.axis_dims(ctx) else {
-        return verify_err!(loc, ScheduleVerifyErr::MalformedKernel);
-    };
-    let num_axes = axis_dims.len();
-
-    // Reject zero/negative static extents so tile counts are always well-defined.
-    for (idx, dim) in axis_dims.iter().enumerate() {
-        if let Dim::Static(n) = *dim
-            && n <= 0
-        {
-            let axis = AxisId::new(idx as u8).expect("verified kernel axis index");
-            return verify_err!(
-                loc,
-                ScheduleVerifyErr::NonPositiveAxisExtent { axis, extent: n }
-            );
-        }
-    }
-
-    // Exact axis partition: `grid ∪ stream == {d0..d{N-1}}` (`grid ∩ stream == ∅` checked above).
-    let grid_axes = schedule.grid_axes();
-    let stream_axes = schedule.stream_axes();
-    let scheduled_axes = grid_axes.union(stream_axes);
-
-    for axis in scheduled_axes {
-        if axis.index() >= num_axes {
-            return verify_err!(loc, ScheduleVerifyErr::AxisOutOfBounds { axis, num_axes });
-        }
-    }
-    for idx in 0..num_axes {
-        let axis = AxisId::new(idx as u8).expect("verified kernel axis index");
-        if !scheduled_axes.contains(axis) {
-            return verify_err!(loc, ScheduleVerifyErr::MissingAxis { axis });
-        }
-    }
-
-    // Every axis eliminated by a `ReduceOpInterface` op must be in `stream`, not `grid`.
-    let body = kernel.get_body_block(ctx);
-    for op in body.iter(ctx) {
-        if Operation::is_op::<YieldOp>(op, ctx) {
-            continue;
-        }
-        let op_dyn = Operation::get_op_dyn(op, ctx);
-        if let Some(red) = op_cast::<dyn ReduceOpInterface>(&*op_dyn)
-            && let Some(reduced) = red.reduced_axes(ctx)
-        {
-            for axis in reduced {
-                if !stream_axes.contains(axis) {
-                    return verify_err!(
-                        op.deref(ctx).loc(),
-                        ScheduleVerifyErr::ReductionAxisInGrid { axis }
-                    );
-                }
-            }
-        }
-    }
-
-    // Every `grid` axis must appear in every yielded output (`out_accesses`).
-    let Some(out_accesses) = kernel.get_attr_out_accesses(ctx) else {
-        return verify_err!(loc, ScheduleVerifyErr::MalformedKernel);
-    };
-    for (output_index, access) in out_accesses.accesses().iter().enumerate() {
-        let out_axes = access.axis_set();
-        for axis in grid_axes {
-            if !out_axes.contains(axis) {
-                return verify_err!(
-                    loc,
-                    ScheduleVerifyErr::GridAxisMissingFromOutput { axis, output_index }
-                );
-            }
-        }
-    }
-    drop(out_accesses);
-
-    // Operand index bounds for `wait` and `reuse`.
-    let num_inputs = kernel.get_operation().deref(ctx).get_num_operands();
-    for &operand_index in schedule.wait().keys() {
-        if operand_index >= num_inputs {
-            return verify_err!(
-                loc,
-                ScheduleVerifyErr::OperandIndexOutOfBounds {
-                    clause: "wait",
-                    operand_index,
-                    num_inputs,
-                }
-            );
-        }
-    }
-    for &operand_index in schedule.reuse_policies().keys() {
-        if operand_index >= num_inputs {
-            return verify_err!(
-                loc,
-                ScheduleVerifyErr::OperandIndexOutOfBounds {
-                    clause: "reuse",
-                    operand_index,
-                    num_inputs,
-                }
-            );
-        }
-    }
-
-    // `reuse` policy legality: requires >= 2 passes, and `retain` requires static
-    // extents along every stream axis retained across passes (the multi-pass
-    // axis and any stream axes nested inside it) so SMEM size is static.
-    if !schedule.reuse_policies().is_empty() {
-        let phases = derive_phases(ctx, kernel, &schedule);
-        let Some(in_accesses) = kernel.get_attr_in_accesses(ctx) else {
-            return verify_err!(loc, ScheduleVerifyErr::MalformedKernel);
-        };
-        let in_axes_per_opd: Vec<AxisSet> = in_accesses
-            .accesses()
-            .iter()
-            .map(|a| a.axis_set())
-            .collect();
-        drop(in_accesses);
-
-        for (&operand_index, &policy) in schedule.reuse_policies() {
-            let pass_count = phases.input_pass_count(operand_index);
-            if pass_count < 2 {
-                return verify_err!(
-                    loc,
-                    ScheduleVerifyErr::ReuseRequiresMultiPass {
-                        operand_index,
-                        pass_count,
-                    }
-                );
-            }
-            if policy == ReusePolicy::Retain {
-                let mut retained_stream = AxisSet::EMPTY;
-                collect_retained_stream_axes(
-                    &phases.root,
-                    operand_index,
-                    false,
-                    &mut retained_stream,
-                );
-                for axis in retained_stream.intersection(in_axes_per_opd[operand_index]) {
-                    if let Dim::Symbolic(sym) = &axis_dims[axis.index()] {
-                        return verify_err!(
-                            loc,
-                            ScheduleVerifyErr::RetainRequiresStaticStreamAxis {
-                                operand_index,
-                                axis,
-                                symbol: sym.to_string(),
-                            }
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Collects every stream axis across which `operand_index` would have to be
-/// retained in SMEM under `reuse = retain`: any stream level demanding
-/// `operand_index` in `>= 2` passes plus any inner stream axes nested beneath it.
-fn collect_retained_stream_axes(
-    body: &PhaseBody,
-    operand_index: usize,
-    in_retained_subtree: bool,
-    out: &mut AxisSet,
-) {
-    let PhaseBody::Stream(plan) = body else {
-        return;
-    };
-    let pass_count = plan
-        .passes
-        .iter()
-        .filter(|pass| pass.demanded_inputs.contains(&operand_index))
-        .count();
-    let retained_here = in_retained_subtree || pass_count >= 2;
-    if retained_here {
-        out.insert(plan.axis);
-    }
-    collect_retained_stream_axes(&plan.prologue, operand_index, retained_here, out);
-    for pass in &plan.passes {
-        collect_retained_stream_axes(&pass.body, operand_index, retained_here, out);
-    }
-    for inter in &plan.inter_pass {
-        collect_retained_stream_axes(inter, operand_index, retained_here, out);
-    }
-    collect_retained_stream_axes(&plan.epilogue, operand_index, retained_here, out);
-}
-
-// =======================================================================
-// Graph-Level Verification
-// =======================================================================
-
-/// Verifies every `mkf.kernel` in `graph` via [`verify_kernel_schedule`], checks
-/// cross-kernel `wait = stream_step` eligibility (operand must be gated and
-/// pair a producer `grid` axis with a consumer `stream` axis), and proves
-/// compile-time constant cross-SM Event trigger counts across every gated edge,
-/// returning the derived [`EventPlan`].
+/// # Errors
+///
+/// Returns a [`ScheduleVerifyErr`] for a violation of S1 to S5, a
+/// [`ScheduleAttrErr`](crate::ScheduleAttrErr) for a schedule that is illegal by itself, or an
+/// [`EventPlanErr`](crate::EventPlanErr) for an edge without constant trigger counts.
 pub fn verify_scheduled_graph(ctx: &Context, graph: GraphOp) -> Result<EventPlan> {
     let entry = graph.get_entry_block(ctx);
 
-    // 1. Every op in `graph` is a scheduled `mkf.kernel`, a scheduled structured op or
-    //    `mkg.output`.
     for op in entry.iter(ctx) {
         if Operation::is_op::<OutputOp>(op, ctx) {
             continue;
         }
+        let op_dyn = Operation::get_op_dyn(op, ctx);
         if let Some(kernel) = Operation::get_op::<KernelOp>(op, ctx) {
             verify_kernel_schedule(ctx, kernel)?;
-        } else if is_schedulable_op(ctx, op) {
-            verify_structured_op_schedule(ctx, op)?;
+        } else if let Some(structured) = op_cast::<dyn StructuredOpInterface>(&*op_dyn) {
+            verify_structured_schedule(ctx, op, &structured.grid_tiles(ctx))?;
         } else {
             let op_name = Operation::get_opid(op, ctx).to_string();
             return verify_err!(
@@ -341,426 +139,228 @@ pub fn verify_scheduled_graph(ctx: &Context, graph: GraphOp) -> Result<EventPlan
             );
         }
     }
-
-    // 2. Cross-kernel `wait = { in p: stream_step }` legality: `in p` must be
-    //    gated and carry a consumer `stream` axis matching a producer `grid` axis.
+    // The rest of S5 compares the schedules of two ops, so it needs all of them to be legal.
     for op in entry.iter(ctx) {
-        let Some(consumer) = Operation::get_op::<KernelOp>(op, ctx) else {
-            continue;
-        };
-        let cons_sched = consumer.schedule(ctx).expect("verified above").clone();
-
-        for (&operand_index, &granularity) in cons_sched.wait() {
-            if granularity != WaitGranularity::StreamStep {
-                continue;
-            }
-            let opd_val = op.deref(ctx).get_operand(operand_index);
-            let Some((prod_op, prod_res_idx)) = find_producer_in_block(ctx, opd_val, entry) else {
-                return verify_err!(
-                    consumer.loc(ctx),
-                    ScheduleVerifyErr::StreamStepWaitOnUngatedOperand { operand_index }
-                );
-            };
-            let prod_sched = op_schedule(ctx, prod_op).expect("verified above");
-            let p_accesses = op_producer_dim_accesses(ctx, prod_op, &prod_sched, prod_res_idx)
-                .expect("verified producer");
-            let c_entries = consumer
-                .get_attr_in_accesses(ctx)
-                .expect("verified kernel")
-                .accesses()[operand_index]
-                .entries()
-                .to_vec();
-
-            let has_matching_axis = p_accesses.iter().zip(&c_entries).any(|(p, &c)| {
-                let AccessEntry::Axis(ca) = c else {
-                    return false;
-                };
-                matches!(p, DimAccessPattern::Tiled { .. })
-                    && matches!(cons_sched.placement(ca), Some(AxisPlacement::Stream { .. }))
-            });
-
-            if !has_matching_axis {
-                return verify_err!(
-                    consumer.loc(ctx),
-                    ScheduleVerifyErr::StreamStepWaitWithoutMatchingProducerGrid { operand_index }
-                );
-            }
+        if Operation::is_op::<KernelOp>(op, ctx) {
+            verify_stream_step_waits(ctx, op)?;
         }
     }
 
-    // 3. Static footprint alignment & compile-time constant Event trigger counts.
-    analyze_graph_events(ctx, graph)
+    plan_events(ctx, graph)
 }
 
-/// The grid must have one axis per result dimension, tiled the way the op allows.
-fn verify_structured_op_schedule(ctx: &Context, op: Ptr<Operation>) -> Result<()> {
-    let loc = op.deref(ctx).loc().clone();
-    let Some(schedule) = op_schedule(ctx, op) else {
-        return verify_err!(loc, ScheduleVerifyErr::MissingSchedule);
-    };
+/// S5 for `wait = stream_step`: the operand is gated, and the consumer streams over a dimension
+/// that the producer splits between Tasks.
+fn verify_stream_step_waits(ctx: &Context, consumer: Ptr<Operation>) -> Result<()> {
+    let loc = consumer.deref(ctx).loc().clone();
+    let schedule = op_schedule(ctx, consumer).expect("verified before");
+    for (&operand_index, &granularity) in schedule.wait_overrides() {
+        if granularity != WaitGranularity::StreamStep {
+            continue;
+        }
+        let Some(edge) = GatedEdge::into_operand(ctx, consumer, operand_index) else {
+            return verify_err!(
+                loc,
+                ScheduleVerifyErr::StreamStepWaitOnUngatedOperand { operand_index }
+            );
+        };
+        let producer_schedule = op_schedule(ctx, edge.producer).expect("verified before");
+        if !streams_over_producer_tiles(ctx, edge, &producer_schedule, &schedule).unwrap_or(false) {
+            return verify_err!(
+                loc,
+                ScheduleVerifyErr::StreamStepWaitWithoutMatchingProducerGrid { operand_index }
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The schedule that `op` must have, checked by itself.
+fn verified_schedule(ctx: &Context, op: Ptr<Operation>) -> Result<ScheduleAttr> {
+    let schedule = op_schedule(ctx, op)
+        .ok_or_else(|| verify_error!(op.deref(ctx).loc(), ScheduleVerifyErr::MissingSchedule))?;
     schedule.verify(ctx)?;
-    let op_dyn = Operation::get_op_dyn(op, ctx);
-    let axes = op_cast::<dyn StructuredOpInterface>(&*op_dyn)
-        .expect("caller checked the interface")
-        .grid_axes(ctx);
+    Ok(schedule)
+}
+
+// =======================================================================
+// Structured Ops
+// =======================================================================
+
+/// Checks that the grid has one axis per result dimension, tiled the way the op allows.
+fn verify_structured_schedule(ctx: &Context, op: Ptr<Operation>, axes: &[GridTile]) -> Result<()> {
+    let schedule = verified_schedule(ctx, op)?;
     let result = op.deref(ctx).get_result(0);
     let shape = TensorType::of_value(ctx, result)?.shape().to_vec();
+    let mut dims = axes.iter().zip(&shape).zip(schedule.grid());
     let legal = schedule.stream().is_empty()
         && schedule.grid().len() == axes.len()
         && axes.len() == shape.len()
-        && axes
-            .iter()
-            .zip(&shape)
-            .zip(schedule.grid())
-            .all(|((axis, extent), at)| match (axis, extent) {
-                (GridAxis::Rows, _) => true,
-                (GridAxis::Fixed(n), _) | (GridAxis::Whole, Dim::Static(n)) => at.tile_size == *n,
-                (GridAxis::Whole, Dim::Symbolic(_)) => false,
-            });
+        && dims.all(|((axis, extent), at)| match (axis, extent) {
+            (GridTile::Any, _) => true,
+            (GridTile::Fixed(n), _) | (GridTile::Whole, Dim::Static(n)) => at.tile_size == *n,
+            (GridTile::Whole, Dim::Symbolic(_)) => false,
+        });
     if !legal {
-        return verify_err!(loc, ScheduleVerifyErr::MalformedKernel);
+        return verify_err!(
+            op.deref(ctx).loc(),
+            ScheduleVerifyErr::IllegalStructuredSchedule
+        );
     }
     Ok(())
 }
 
 // =======================================================================
-// Tests
+// Kernels
 // =======================================================================
 
-#[cfg(test)]
-mod tests {
-    use common::{
-        DType,
-        test::{parse_type, parse_values},
+/// Checks S1 to S5 on one kernel, except for the part of S5 that concerns its producers.
+fn verify_kernel_schedule(ctx: &Context, kernel: KernelOp) -> Result<()> {
+    let schedule = verified_schedule(ctx, kernel.get_operation())?;
+    let Some(axis_dims) = kernel.axis_dims(ctx) else {
+        return verify_err!(kernel.loc(ctx), ScheduleVerifyErr::MalformedKernel);
     };
-    use dialect_mkf::{
-        access::{AccessEntry, AccessMap},
-        attributes::AccessesAttr,
-        axis::{AxisId, AxisSet},
-        ops::{
-            contract::ContractOp,
-            elementwise::{CastOp, ReluOp},
-            kernel::KernelOp,
-        },
+    verify_axes(ctx, kernel, &schedule, &axis_dims)?;
+    verify_disjoint_writes(ctx, kernel, &schedule)?;
+    verify_operand_clauses(ctx, kernel, &schedule, &axis_dims)
+}
+
+/// S1 and S4: `grid` and `stream` share out all axes of the kernel, whose extents are positive.
+fn verify_axes(
+    ctx: &Context,
+    kernel: KernelOp,
+    schedule: &ScheduleAttr,
+    axis_dims: &[Dim],
+) -> Result<()> {
+    let num_axes = axis_dims.len();
+    let scheduled = schedule.grid_tiles().union(schedule.stream_axes());
+    if let Some(axis) = scheduled.iter().find(|axis| axis.index() >= num_axes) {
+        return verify_err!(
+            kernel.loc(ctx),
+            ScheduleVerifyErr::AxisOutOfBounds { axis, num_axes }
+        );
+    }
+    for (index, dim) in (0..).zip(axis_dims) {
+        let axis = AxisId::new(index).expect("a verified kernel has few enough axes");
+        if let Dim::Static(extent @ ..=0) = *dim {
+            return verify_err!(
+                kernel.loc(ctx),
+                ScheduleVerifyErr::NonPositiveAxisExtent { axis, extent }
+            );
+        }
+        if !scheduled.contains(axis) {
+            return verify_err!(kernel.loc(ctx), ScheduleVerifyErr::MissingAxis { axis });
+        }
+    }
+    Ok(())
+}
+
+/// S2 and S3: no two Tasks write the same element of an output.
+fn verify_disjoint_writes(ctx: &Context, kernel: KernelOp, schedule: &ScheduleAttr) -> Result<()> {
+    let grid = schedule.grid_tiles();
+    for op in kernel.get_body_block(ctx).iter(ctx) {
+        if let Some(axis) = reduced_axes(ctx, op).intersection(grid).iter().next() {
+            return verify_err!(
+                op.deref(ctx).loc(),
+                ScheduleVerifyErr::ReductionAxisInGrid { axis }
+            );
+        }
+    }
+
+    let out_accesses = kernel
+        .get_attr_out_accesses(ctx)
+        .expect("the axis extents were derived from it");
+    for (output_index, access) in out_accesses.accesses().iter().enumerate() {
+        if let Some(axis) = grid.difference(access.axis_set()).iter().next() {
+            return verify_err!(
+                kernel.loc(ctx),
+                ScheduleVerifyErr::GridAxisMissingFromOutput { axis, output_index }
+            );
+        }
+    }
+    Ok(())
+}
+
+/// S5: `wait` and `reuse` name existing operands, and `reuse` names operands that several passes
+/// read. An operand kept in SMEM must have a static size.
+fn verify_operand_clauses(
+    ctx: &Context,
+    kernel: KernelOp,
+    schedule: &ScheduleAttr,
+    axis_dims: &[Dim],
+) -> Result<()> {
+    let num_inputs = kernel.get_operation().deref(ctx).get_num_operands();
+    let waits = schedule.wait_overrides().keys().map(|&i| ("wait", i));
+    let reuses = schedule.reuse_policies().keys().map(|&i| ("reuse", i));
+    for (clause, operand_index) in waits.chain(reuses) {
+        if operand_index >= num_inputs {
+            return verify_err!(
+                kernel.loc(ctx),
+                ScheduleVerifyErr::OperandIndexOutOfBounds {
+                    clause,
+                    operand_index,
+                    num_inputs,
+                }
+            );
+        }
+    }
+
+    if schedule.reuse_policies().is_empty() {
+        return Ok(());
+    }
+    let phases = derive_phases(ctx, kernel, schedule);
+    let in_accesses = kernel
+        .get_attr_in_accesses(ctx)
+        .expect("the axis extents were derived from it");
+    for (&operand_index, &policy) in schedule.reuse_policies() {
+        let pass_count = phases.pass_count(operand_index);
+        if pass_count < 2 {
+            return verify_err!(
+                kernel.loc(ctx),
+                ScheduleVerifyErr::ReuseRequiresMultiPass {
+                    operand_index,
+                    pass_count,
+                }
+            );
+        }
+        if policy != ReusePolicy::Retain {
+            continue;
+        }
+        let mut retained = AxisSet::EMPTY;
+        collect_retained_axes(&phases, operand_index, false, &mut retained);
+        let operand_axes = in_accesses.accesses()[operand_index].axis_set();
+        for axis in retained.intersection(operand_axes) {
+            if let Dim::Symbolic(symbol) = &axis_dims[axis.index()] {
+                return verify_err!(
+                    kernel.loc(ctx),
+                    ScheduleVerifyErr::RetainRequiresStaticStreamAxis {
+                        operand_index,
+                        axis,
+                        symbol: symbol.to_string(),
+                    }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Adds to `retained` the stream axes along which all of `operand_index` stays in SMEM under
+/// `reuse = retain`: each axis with several passes that load it, and every axis inside one.
+fn collect_retained_axes(
+    body: &PhaseBody,
+    operand_index: usize,
+    inside_retained: bool,
+    retained: &mut AxisSet,
+) {
+    let PhaseBody::Stream(phases) = body else {
+        return;
     };
-    use dialect_mkg::ops::GraphOp;
-    use pliron::{common_traits::Verify, context::Context, ident, op::Op, result::ExpectOk};
-
-    use super::*;
-    use crate::attributes::{AxisTile, ScheduleAttr};
-
-    fn ax(n: u8) -> AxisId {
-        AxisId::new(n).unwrap()
+    let retain = inside_retained || phases.passes_loading(operand_index) >= 2;
+    if retain {
+        retained.insert(phases.axis);
     }
-
-    fn ae(n: u8) -> AccessEntry {
-        AccessEntry::Axis(ax(n))
-    }
-
-    fn am(entries: Vec<AccessEntry>) -> AccessMap {
-        AccessMap::new(entries).unwrap()
-    }
-
-    fn build_matmul_kernel(ctx: &mut Context, m_dim: &str, k_dim: &str, n_dim: &str) -> KernelOp {
-        let a_ty = format!("mkg.tensor <[{m_dim}, {k_dim}], f16, gpu:0>");
-        let b_ty = format!("mkg.tensor <[{k_dim}, {n_dim}], f16, gpu:0>");
-        let y_ty = format!("mkg.tensor <[{m_dim}, {n_dim}], f16, gpu:0>");
-        let in_vals = parse_values(ctx, &[&a_ty, &b_ty]);
-        let out_ty = parse_type(ctx, &y_ty);
-        let kernel = KernelOp::new(
-            ctx,
-            in_vals,
-            vec![out_ty],
-            AccessesAttr::new(vec![am(vec![ae(0), ae(2)]), am(vec![ae(2), ae(1)])]),
-            AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]),
-        )
-        .expect_ok(ctx);
-
-        let body = kernel.get_body_block(ctx);
-        let a = body.deref(ctx).get_argument(0);
-        let b = body.deref(ctx).get_argument(1);
-        let acc = ContractOp::new(ctx, a, b, AxisSet::singleton(ax(2)), DType::F32).expect_ok(ctx);
-        acc.get_operation().insert_at_back(body, ctx);
-        let cast = CastOp::new(ctx, acc.get_result_res(ctx), DType::F16).expect_ok(ctx);
-        cast.get_operation().insert_at_back(body, ctx);
-        kernel
-            .set_yield(ctx, vec![cast.get_result_res(ctx)])
-            .expect_ok(ctx);
-        kernel.get_operation().deref(ctx).verify(ctx).expect_ok(ctx);
-        kernel
-    }
-
-    fn assert_verify_err(res: Result<()>, expected: ScheduleVerifyErr) {
-        let err = res.expect_err("expected verification failure");
-        let got = err
-            .err
-            .downcast_ref::<ScheduleVerifyErr>()
-            .unwrap_or_else(|| panic!("expected ScheduleVerifyErr, got: {:?}", err.err));
-        assert_eq!(got, &expected);
-    }
-
-    /// Per-kernel verifier catches MissingSchedule, missing/out-of-bounds axes,
-    /// reduction axis placed in `grid`, `grid` axis missing from a yielded
-    /// output, zero static extent, operand index bounds, and `reuse` on a
-    /// single-pass operand.
-    #[test]
-    fn verify_kernel_schedule_enforces_axis_output_operand_and_reuse_rules() {
-        let ctx = &mut Context::new();
-        let k = build_matmul_kernel(ctx, "B", "4096", "4096");
-
-        // Missing schedule
-        assert_verify_err(
-            verify_kernel_schedule(ctx, k),
-            ScheduleVerifyErr::MissingSchedule,
-        );
-
-        // Missing axis d2 from exact grid/stream partition
-        k.set_schedule(
-            ctx,
-            ScheduleAttr::new(
-                vec![AxisTile::new(ax(0), 128), AxisTile::new(ax(1), 128)],
-                vec![],
-            ),
-        );
-        assert_verify_err(
-            verify_kernel_schedule(ctx, k),
-            ScheduleVerifyErr::MissingAxis { axis: ax(2) },
-        );
-
-        // Out-of-bounds axis d3
-        k.set_schedule(
-            ctx,
-            ScheduleAttr::new(
-                vec![AxisTile::new(ax(0), 128), AxisTile::new(ax(1), 128)],
-                vec![AxisTile::new(ax(2), 64), AxisTile::new(ax(3), 64)],
-            ),
-        );
-        assert_verify_err(
-            verify_kernel_schedule(ctx, k),
-            ScheduleVerifyErr::AxisOutOfBounds {
-                axis: ax(3),
-                num_axes: 3,
-            },
-        );
-
-        // Reduction axis d2 placed in grid instead of stream
-        k.set_schedule(
-            ctx,
-            ScheduleAttr::new(
-                vec![
-                    AxisTile::new(ax(0), 128),
-                    AxisTile::new(ax(1), 128),
-                    AxisTile::new(ax(2), 64),
-                ],
-                vec![],
-            ),
-        );
-        assert_verify_err(
-            verify_kernel_schedule(ctx, k),
-            ScheduleVerifyErr::ReductionAxisInGrid { axis: ax(2) },
-        );
-
-        // Operand index out of bounds
-        k.set_schedule(
-            ctx,
-            ScheduleAttr::new(
-                vec![AxisTile::new(ax(0), 128), AxisTile::new(ax(1), 128)],
-                vec![AxisTile::new(ax(2), 64)],
-            )
-            .with_wait(2, WaitGranularity::StreamStep),
-        );
-        assert_verify_err(
-            verify_kernel_schedule(ctx, k),
-            ScheduleVerifyErr::OperandIndexOutOfBounds {
-                clause: "wait",
-                operand_index: 2,
-                num_inputs: 2,
-            },
-        );
-
-        // `reuse` on a single-pass operand
-        k.set_schedule(
-            ctx,
-            ScheduleAttr::new(
-                vec![AxisTile::new(ax(0), 128), AxisTile::new(ax(1), 128)],
-                vec![AxisTile::new(ax(2), 64)],
-            )
-            .with_reuse(0, ReusePolicy::Reload),
-        );
-        assert_verify_err(
-            verify_kernel_schedule(ctx, k),
-            ScheduleVerifyErr::ReuseRequiresMultiPass {
-                operand_index: 0,
-                pass_count: 1,
-            },
-        );
-
-        // Valid schedule passes
-        k.set_schedule(
-            ctx,
-            ScheduleAttr::new(
-                vec![AxisTile::new(ax(0), 128), AxisTile::new(ax(1), 128)],
-                vec![AxisTile::new(ax(2), 64)],
-            ),
-        );
-        verify_kernel_schedule(ctx, k).expect_ok(ctx);
-
-        // Zero-extent static dim is rejected
-        let k_zero = build_matmul_kernel(ctx, "B", "0", "4096");
-        k_zero.set_schedule(
-            ctx,
-            ScheduleAttr::new(
-                vec![AxisTile::new(ax(0), 128), AxisTile::new(ax(1), 128)],
-                vec![AxisTile::new(ax(2), 64)],
-            ),
-        );
-        assert_verify_err(
-            verify_kernel_schedule(ctx, k_zero),
-            ScheduleVerifyErr::NonPositiveAxisExtent {
-                axis: ax(2),
-                extent: 0,
-            },
-        );
-
-        // Multi-output kernel yielding `{d0, d1}` and `{d0}` cannot put `d1` in grid
-        let in_vals = parse_values(
-            ctx,
-            &[
-                "mkg.tensor <[B, 4096], f16, gpu:0>",
-                "mkg.tensor <[B], f16, gpu:0>",
-            ],
-        );
-        let out0 = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
-        let out1 = parse_type(ctx, "mkg.tensor <[B], f16, gpu:0>");
-        let k_multi = KernelOp::new(
-            ctx,
-            in_vals,
-            vec![out0, out1],
-            AccessesAttr::new(vec![am(vec![ae(0), ae(1)]), am(vec![ae(0)])]),
-            AccessesAttr::new(vec![am(vec![ae(0), ae(1)]), am(vec![ae(0)])]),
-        )
-        .expect_ok(ctx);
-        let mbody = k_multi.get_body_block(ctx);
-        let [marg0, marg1] = [0, 1].map(|i| mbody.deref(ctx).get_argument(i));
-        let r0 = ReluOp::new(ctx, marg0).expect_ok(ctx);
-        r0.get_operation().insert_at_back(mbody, ctx);
-        let r1 = ReluOp::new(ctx, marg1).expect_ok(ctx);
-        r1.get_operation().insert_at_back(mbody, ctx);
-        k_multi
-            .set_yield(ctx, vec![r0.get_result_res(ctx), r1.get_result_res(ctx)])
-            .expect_ok(ctx);
-        k_multi
-            .get_operation()
-            .deref(ctx)
-            .verify(ctx)
-            .expect_ok(ctx);
-
-        k_multi.set_schedule(
-            ctx,
-            ScheduleAttr::new(
-                vec![AxisTile::new(ax(0), 128), AxisTile::new(ax(1), 128)],
-                vec![],
-            ),
-        );
-        assert_verify_err(
-            verify_kernel_schedule(ctx, k_multi),
-            ScheduleVerifyErr::GridAxisMissingFromOutput {
-                axis: ax(1),
-                output_index: 1,
-            },
-        );
-    }
-
-    /// Graph-level verifier catches `wait = stream_step` on an ungated graph
-    /// input and on a gated operand whose producer did not grid-tile the
-    /// consumer's stream axis.
-    #[test]
-    fn verify_scheduled_graph_enforces_stream_step_wait_rules() {
-        let ctx = &mut Context::new();
-        let x_ty = parse_type(ctx, "mkg.tensor <[B, 4096], f16, gpu:0>");
-        let w_ty = parse_type(ctx, "mkg.tensor <[4096, 4096], f16, gpu:0>");
-
-        let graph =
-            GraphOp::new(ctx, ident!("stream_step_test"), vec![x_ty, w_ty, w_ty]).expect_ok(ctx);
-        let entry = graph.get_entry_block(ctx);
-        let [x, w1, w2] = [0, 1, 2].map(|i| entry.deref(ctx).get_argument(i));
-
-        let mm_in = || AccessesAttr::new(vec![am(vec![ae(0), ae(2)]), am(vec![ae(2), ae(1)])]);
-        let mm_out = || AccessesAttr::new(vec![am(vec![ae(0), ae(1)])]);
-
-        let k1 = KernelOp::new(ctx, vec![x, w1], vec![x_ty], mm_in(), mm_out()).expect_ok(ctx);
-        k1.get_operation().insert_at_back(entry, ctx);
-        {
-            let b = k1.get_body_block(ctx);
-            let [a0, a1] = [0, 1].map(|i| b.deref(ctx).get_argument(i));
-            let acc =
-                ContractOp::new(ctx, a0, a1, AxisSet::singleton(ax(2)), DType::F32).expect_ok(ctx);
-            acc.get_operation().insert_at_back(b, ctx);
-            let cast = CastOp::new(ctx, acc.get_result_res(ctx), DType::F16).expect_ok(ctx);
-            cast.get_operation().insert_at_back(b, ctx);
-            k1.set_yield(ctx, vec![cast.get_result_res(ctx)])
-                .expect_ok(ctx);
-        }
-
-        let r = k1.get_operation().deref(ctx).get_result(0);
-        let k2 = KernelOp::new(ctx, vec![r, w2], vec![x_ty], mm_in(), mm_out()).expect_ok(ctx);
-        k2.get_operation().insert_at_back(entry, ctx);
-        {
-            let b = k2.get_body_block(ctx);
-            let [a0, a1] = [0, 1].map(|i| b.deref(ctx).get_argument(i));
-            let acc =
-                ContractOp::new(ctx, a0, a1, AxisSet::singleton(ax(2)), DType::F32).expect_ok(ctx);
-            acc.get_operation().insert_at_back(b, ctx);
-            let cast = CastOp::new(ctx, acc.get_result_res(ctx), DType::F16).expect_ok(ctx);
-            cast.get_operation().insert_at_back(b, ctx);
-            k2.set_yield(ctx, vec![cast.get_result_res(ctx)])
-                .expect_ok(ctx);
-        }
-        let y = k2.get_operation().deref(ctx).get_result(0);
-        graph.set_output(ctx, vec![y]).expect_ok(ctx);
-        graph.get_operation().deref(ctx).verify(ctx).expect_ok(ctx);
-
-        // Case 1: `stream_step` on ungated `w1` (`in 1` of k1)
-        k1.set_schedule(
-            ctx,
-            ScheduleAttr::new(
-                vec![AxisTile::new(ax(0), 128), AxisTile::new(ax(1), 128)],
-                vec![AxisTile::new(ax(2), 64)],
-            )
-            .with_wait(1, WaitGranularity::StreamStep),
-        );
-        k2.set_schedule(
-            ctx,
-            ScheduleAttr::new(
-                vec![AxisTile::new(ax(0), 128), AxisTile::new(ax(1), 128)],
-                vec![AxisTile::new(ax(2), 64)],
-            ),
-        );
-        assert_verify_err(
-            verify_scheduled_graph(ctx, graph).map(|_| ()),
-            ScheduleVerifyErr::StreamStepWaitOnUngatedOperand { operand_index: 1 },
-        );
-
-        // Case 2: producer puts `d1` in `stream` (not `grid`), so consumer's
-        // `stream_step` on `in 0` has no matching producer grid axis.
-        k1.set_schedule(
-            ctx,
-            ScheduleAttr::new(
-                vec![AxisTile::new(ax(0), 128)],
-                vec![AxisTile::new(ax(1), 128), AxisTile::new(ax(2), 64)],
-            ),
-        );
-        k2.set_schedule(
-            ctx,
-            ScheduleAttr::new(
-                vec![AxisTile::new(ax(0), 128), AxisTile::new(ax(1), 128)],
-                vec![AxisTile::new(ax(2), 64)],
-            )
-            .with_wait(0, WaitGranularity::StreamStep),
-        );
-        assert_verify_err(
-            verify_scheduled_graph(ctx, graph).map(|_| ()),
-            ScheduleVerifyErr::StreamStepWaitWithoutMatchingProducerGrid { operand_index: 0 },
-        );
+    for child in phases.children() {
+        collect_retained_axes(child, operand_index, retain, retained);
     }
 }

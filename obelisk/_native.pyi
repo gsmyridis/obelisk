@@ -1,6 +1,10 @@
-"""Interface of the compiler, implemented in ``compiler/py/src/lib.rs``.
+"""Interface of the compiler, implemented in ``compiler/py``.
 
-Graphs, values and types are integer handles into the context that made them.
+Graphs, values and types are integer handles into the context that made them. Its functions
+raise the exceptions of :mod:`obelisk.errors`.
+
+Each ``add_*`` function appends one operation to a graph and returns the handle of its result.
+``loc_name`` is what printed IR calls the operation.
 """
 
 from collections.abc import Sequence
@@ -14,21 +18,6 @@ type RawTensorType = tuple[list[RawDim], str, Literal["cpu", "gpu"], int]
 
 type RawBuffer = tuple[list[RawDim], str, Literal["read", "write", "read_write"]]
 """``(dims, dtype, access)`` of a buffer that the megakernel's caller provides."""
-
-class NativeLibraryError(ImportError):
-    """The compiler's extension module cannot be found or loaded."""
-
-class ObeliskError(Exception):
-    """Base class of the errors that the compiler reports."""
-
-class GraphBuildError(ObeliskError):
-    """An operation cannot be added to a graph."""
-
-class VerificationError(ObeliskError):
-    """A graph is not well formed."""
-
-class CompileError(ObeliskError):
-    """A graph cannot be compiled."""
 
 class NativeContext:
     """Owns the IR of a graph and everything compiled from it."""
@@ -152,8 +141,11 @@ class NativeContext:
     ) -> tuple[int, int | None, list[tuple[bool, int]]]:
         """Returns ``(graph, init_graph, main_inputs)``.
 
-        ``main_inputs[i]`` is ``(True, r)`` if input ``i`` of the graph is result ``r``
-        of the init graph, and ``(False, j)`` if it is input ``j`` of the source graph.
+        ``params[i]`` says whether input ``i`` of the graph is a parameter. ``rewrites`` holds
+        the fields of :class:`~obelisk.compiler.Rewrites`, in order.
+
+        ``main_inputs[i]`` is ``(True, r)`` if input ``i`` of the compiled graph is result
+        ``r`` of the init graph, and ``(False, j)`` if it is input ``j`` of the source graph.
         """
 
     def trace_dir(
@@ -162,7 +154,9 @@ class NativeContext:
         out_dir: str,
         params: Sequence[bool],
         rewrites: tuple[bool, bool, bool],
-    ) -> None: ...
+    ) -> None:
+        """Writes the graph to ``out_dir`` after each stage, as text and as a diagram."""
+
     def emit_hopper_mojo(
         self,
         graph_handle: int,

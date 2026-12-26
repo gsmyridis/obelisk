@@ -5,7 +5,7 @@
 //! ```
 //!
 //! When `g` and `W` are both parameters, `g[k] * W[k,n]` can be computed once,
-//! before the graph first runs (see [`split_init`](super::split_init)). The
+//! before the graph first runs (see [`split_init`](fn@super::split_init)). The
 //! kernel then feeds `x` to the tensor cores exactly as it lies in shared
 //! memory, with no per-element work in the inner loop.
 //!

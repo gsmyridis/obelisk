@@ -1,3 +1,11 @@
+//! Access maps: which axis of the kernel indexes each dimension of a tensor.
+//!
+//! In `C[d0, d1] = sum over d2 of A[d0, d2] * B[d2, d1]` the access map of `B` is `[d2, d1]`.
+//! Every map is a projected permutation: it may leave axes out and reorder them, but it uses
+//! each axis at most once and never adds axes together. A tile of the iteration space therefore
+//! always touches an exact box of each tensor, one interval per dimension, which is what lets
+//! later levels count the Tasks a consumer waits for without approximating.
+
 use std::fmt;
 
 use pliron::{
@@ -14,20 +22,20 @@ use crate::axis::{AxisId, AxisSet};
 // AccessEntry
 // =======================================================================
 
-/// A single dimension entry in a tensor access map: either a kernel [`AxisId`]
-/// (`d0`, `d1`, ...) or `0` pinning a size-1 tensor dimension.
+/// What indexes one tensor dimension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AccessEntry {
+    /// An axis, written `d0`, `d1`, ...
     Axis(AxisId),
+    /// Always position 0 of a size-1 dimension, written `0`. It keeps the dimension out of the
+    /// iteration space, which would otherwise have an axis that never moves.
     PinnedZero,
 }
 
 impl AccessEntry {
-    /// Creates an [`AccessEntry::Axis`] from a raw axis index, returning `None`
-    /// if `id >= AxisId::MAX`.
-    pub fn axis(id: u8) -> Option<Self> {
-        let id = AxisId::new(id)?;
-        Some(Self::Axis(id))
+    /// The entry for the axis at position `index`, or `None` if `index >= AxisId::MAX`.
+    pub fn axis(index: u8) -> Option<Self> {
+        AxisId::new(index).map(Self::Axis)
     }
 }
 
@@ -74,97 +82,74 @@ impl Parsable for AccessEntry {
 // AccessMap
 // =======================================================================
 
-/// Projected-permutation access map for a single tensor operand or result of an
-/// `mkf.kernel` (e.g. `[d0, d2]`, `[0, d1]`, or `[]`).
+/// The access map of one operand or result of a kernel, e.g. `[d0, d2]`, `[0, d1]` or `[]`.
 ///
-/// Order matters: entry `i` indexes tensor dimension `i`, so `[d0, d1]` and
-/// `[d1, d0]` are distinct (swapping entries represents a transpose).
-///
-/// Each entry binds its tensor dimension to either a distinct kernel [`AxisId`]
-/// or [`AccessEntry::PinnedZero`] for a size-1 dimension, keeping every tiled
-/// task's footprint an exact axis-aligned box. Uniqueness of non-pinned
-/// [`AxisId`]s is enforced by construction in both [`AccessMap::new`] and
-/// [`Parsable::parse`].
+/// Entry `i` indexes tensor dimension `i`, so `[d0, d1]` and `[d1, d0]` differ by a transpose.
+/// No axis appears twice, because both ways to make a map ([`AccessMap::new`] and the parser)
+/// reject that. `0` may appear any number of times.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AccessMap {
     entries: Vec<AccessEntry>,
 }
 
 impl AccessMap {
-    /// Creates an [`AccessMap`] from its per-dimension entries.
+    /// Creates a map from one entry per tensor dimension.
     ///
     /// # Errors
     ///
-    /// Returns an error if the same [`AxisId`] appears more than once in
-    /// `entries` (multiple [`AccessEntry::PinnedZero`]s are allowed).
+    /// Returns an error if an axis appears more than once.
     pub fn new(entries: Vec<AccessEntry>) -> pliron::result::Result<Self> {
-        if let Some(id) = find_duplicate_entry(&entries) {
+        if let Some((_, id)) = find_repeated_axis(&entries) {
             return input_err_noloc!("duplicate axis `{id}` in access map");
         }
         Ok(Self { entries })
     }
 
-    /// Returns the per-dimension entries in tensor-dimension order.
+    /// The entries, in the order of the tensor's dimensions.
     pub fn entries(&self) -> &[AccessEntry] {
         &self.entries
     }
 
-    /// Returns the rank of the accessed tensor.
+    /// The rank of the tensor that this map indexes.
     pub fn rank(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns the unordered set of non-pinned [`AxisId`]s referenced by this
-    /// access map.
-    ///
-    /// These are the axes of the corresponding `mkf.field` inside the kernel
-    /// body (e.g. `[0, d2, d0]` becomes `{d0, d2}`).
-    pub fn axis_set(&self) -> AxisSet {
-        let mut set = AxisSet::EMPTY;
-        for entry in &self.entries {
-            if let AccessEntry::Axis(id) = *entry {
-                set.insert(id);
-            }
-        }
-        set
-    }
-
-    /// Returns the non-pinned [`AxisId`]s in tensor-dimension order (unlike
-    /// [`axis_set`](Self::axis_set), which is unordered; e.g. `[0, d2, d0]`
-    /// becomes `[d2, d0]`).
+    /// The axes in the order of the tensor's dimensions, without pinned zeros: `[0, d2, d0]`
+    /// gives `d2, d0`.
     pub fn axis_ids(&self) -> Vec<AxisId> {
         self.entries
             .iter()
-            .filter_map(|e| match e {
-                AccessEntry::Axis(ax) => Some(*ax),
+            .filter_map(|entry| match entry {
+                AccessEntry::Axis(axis) => Some(*axis),
                 AccessEntry::PinnedZero => None,
             })
             .collect()
     }
+
+    /// The axes as a set, which is what the tensor's `mkf.field` inside the kernel varies over:
+    /// `[0, d2, d0]` gives `{d0, d2}`.
+    pub fn axis_set(&self) -> AxisSet {
+        AxisSet::from_axes(&self.axis_ids())
+    }
 }
 
-fn find_duplicate_entry(entries: &[AccessEntry]) -> Option<AxisId> {
-    let mut seen = AxisSet::new();
-    for entry in entries {
-        if let &AccessEntry::Axis(id) = entry
-            && !seen.insert(id)
-        {
-            return Some(id);
-        }
-    }
-    None
+/// The first axis that repeats an earlier one, and the dimension where it does.
+fn find_repeated_axis(entries: &[AccessEntry]) -> Option<(usize, AxisId)> {
+    let mut seen = AxisSet::EMPTY;
+    entries
+        .iter()
+        .enumerate()
+        .find_map(|(i, entry)| match entry {
+            AccessEntry::Axis(axis) if !seen.insert(*axis) => Some((i, *axis)),
+            _ => None,
+        })
 }
 
 impl fmt::Display for AccessMap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[")?;
-        for (i, entry) in self.entries.iter().enumerate() {
-            if i > 0 {
-                write!(f, ", ")?;
-            }
-            write!(f, "{entry}")?;
-        }
-        write!(f, "]")
+        let entries: Vec<String> = self.entries.iter().map(ToString::to_string).collect();
+        write!(f, "[{}]", entries.join(", "))
     }
 }
 
@@ -179,121 +164,17 @@ impl Parsable for AccessMap {
         delimited_list_parser('[', ']', ',', entry)
             .then(|located: Vec<(Location, AccessEntry)>| {
                 combine::parser(move |_: &mut StateStream<'a>| {
-                    let mut seen = AxisSet::EMPTY;
-                    let mut entries = Vec::with_capacity(located.len());
-                    for (loc, entry) in &located {
-                        if let AccessEntry::Axis(id) = *entry
-                            && !seen.insert(id)
-                        {
-                            return Err(input_error!(
-                                loc.clone(),
-                                "duplicate axis `{id}` in access map"
-                            ))
+                    let entries: Vec<_> = located.iter().map(|(_, entry)| *entry).collect();
+                    if let Some((i, id)) = find_repeated_axis(&entries) {
+                        let loc = located[i].0.clone();
+                        return Err(input_error!(loc, "duplicate axis `{id}` in access map"))
                             .into_parse_result();
-                        }
-                        entries.push(*entry);
                     }
                     Ok(Self { entries }).into_parse_result()
                 })
             })
             .parse_stream(state_stream)
             .into()
-    }
-}
-
-// =======================================================================
-// AxisRemap
-// =======================================================================
-
-/// Stack-allocated positional axis remap (`[Option<AxisId>; AxisId::MAX]`)
-/// translating axes from one kernel's iteration space into another's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AxisRemap([Option<AxisId>; AxisId::MAX as usize]);
-
-impl AxisRemap {
-    /// Identity remap sending every `AxisId` to itself.
-    pub fn identity() -> Self {
-        let mut table = [None; AxisId::MAX as usize];
-        for (i, slot) in table.iter_mut().enumerate() {
-            *slot = AxisId::new(i as u8);
-        }
-        Self(table)
-    }
-
-    /// Computes a bijective axis remap from `c_in` (consumer) to `p_out`
-    /// (producer) along their shared boundary tensor.
-    ///
-    /// Returns `None` if ranks differ or if a `PinnedZero` aligns against a
-    /// real `AxisId` on a size-1 dimension. Duplicate axes within either
-    /// `AccessMap` are impossible by construction.
-    pub fn align(p_out: &AccessMap, c_in: &AccessMap) -> Option<Self> {
-        if p_out.rank() != c_in.rank() {
-            return None;
-        }
-        let mut table = [None; AxisId::MAX as usize];
-        let mut used_targets = AxisSet::EMPTY;
-
-        for (&p_entry, &c_entry) in p_out.entries().iter().zip(c_in.entries()) {
-            match (p_entry, c_entry) {
-                (AccessEntry::PinnedZero, AccessEntry::PinnedZero) => {}
-                (AccessEntry::Axis(p_ax), AccessEntry::Axis(c_ax)) => {
-                    debug_assert!(
-                        table[c_ax.index()].is_none(),
-                        "AccessMap invariant violated: duplicate axis {c_ax}"
-                    );
-                    debug_assert!(
-                        used_targets.insert(p_ax),
-                        "AccessMap invariant violated: duplicate axis {p_ax}"
-                    );
-                    table[c_ax.index()] = Some(p_ax);
-                }
-                _ => return None,
-            }
-        }
-        Some(Self(table))
-    }
-
-    /// Joins two partial remaps. Returns `None` if they send one axis to two
-    /// targets or two axes to one target.
-    pub fn unify(&self, other: &Self) -> Option<Self> {
-        let mut table = self.0;
-        for (slot, target) in table.iter_mut().zip(other.0) {
-            match (*slot, target) {
-                (Some(a), Some(b)) if a != b => return None,
-                (None, Some(b)) => *slot = Some(b),
-                _ => {}
-            }
-        }
-        let mut used = AxisSet::new();
-        let injective = table.iter().flatten().all(|&target| used.insert(target));
-        injective.then_some(Self(table))
-    }
-
-    /// Translates a single [`AxisId`], returning `None` if unmapped.
-    pub fn map_axis(&self, axis: AxisId) -> Option<AxisId> {
-        self.0[axis.index()]
-    }
-
-    /// Translates every axis in `axes`, returning `None` if any axis is unmapped.
-    pub fn apply_set(&self, axes: AxisSet) -> Option<AxisSet> {
-        let mut out = AxisSet::EMPTY;
-        for axis in axes {
-            out.insert(self.map_axis(axis)?);
-        }
-        Some(out)
-    }
-
-    /// Translates every axis entry in `map`, preserving `PinnedZero`s and
-    /// returning `None` if any axis is unmapped.
-    pub fn apply_to(&self, map: &AccessMap) -> Option<AccessMap> {
-        let mut entries = Vec::with_capacity(map.rank());
-        for &entry in map.entries() {
-            match entry {
-                AccessEntry::PinnedZero => entries.push(AccessEntry::PinnedZero),
-                AccessEntry::Axis(ax) => entries.push(AccessEntry::Axis(self.map_axis(ax)?)),
-            }
-        }
-        Some(AccessMap::new(entries).expect("bijective axis remap preserves axis uniqueness"))
     }
 }
 
@@ -307,54 +188,33 @@ mod tests {
     use common::parse::parse_from_str;
     use pliron::{context::Context, printable::Printable, result::ExpectOk};
 
+    /// `[0, d1]` pins a dimension to position 0. Nothing downstream can pin it elsewhere, so
+    /// `[1, d1]` must not parse.
     #[test]
-    fn access_entry_rejects_non_zero_pinned_literals() {
-        let mut ctx = Context::new();
+    fn only_a_literal_zero_pins_a_dimension() {
+        let ctx = &mut Context::new();
         for input in ["1", "-1", "-0", "01"] {
             assert!(
-                parse_from_str::<AccessEntry>(&mut ctx, input).is_err(),
-                "should reject pinned literal: {input}"
+                parse_from_str::<AccessEntry>(ctx, input).is_err(),
+                "should reject: {input}"
             );
         }
     }
 
+    /// The duplicate check must look at axes only: two size-1 dimensions are legal. It must also
+    /// run on both ways to make a map.
     #[test]
-    fn access_map_axis_set_drops_pinned_zeros() {
-        let d0 = AxisId::new(0).unwrap();
-        let d2 = AxisId::new(2).unwrap();
-        let map = AccessMap::new(vec![
-            AccessEntry::PinnedZero,
-            AccessEntry::Axis(d2),
-            AccessEntry::PinnedZero,
-            AccessEntry::Axis(d0),
-        ])
-        .unwrap();
-        assert_eq!(map.axis_set(), AxisSet::from_axes(&[d0, d2]));
-    }
+    fn repeated_axis_is_rejected_but_repeated_zero_is_not() {
+        let ctx = &mut Context::new();
+        let (d0, zero) = (AccessEntry::Axis(AxisId::id(0)), AccessEntry::PinnedZero);
 
-    #[test]
-    fn access_map_rejects_duplicate_axis_and_allows_multiple_pinned_zeros() {
-        let mut ctx = Context::new();
-        let valid = AccessMap::new(vec![
-            AccessEntry::PinnedZero,
-            AccessEntry::axis(0).unwrap(),
-            AccessEntry::PinnedZero,
-        ])
-        .unwrap();
-        let printed = valid.disp(&ctx).to_string();
-        assert_eq!(
-            parse_from_str::<AccessMap>(&mut ctx, &printed).expect_ok(&ctx),
-            valid
-        );
+        let map = AccessMap::new(vec![zero, d0, zero]).expect_ok(ctx);
+        assert_eq!(map.axis_set(), AxisSet::singleton(AxisId::id(0)));
+        let printed = map.disp(ctx).to_string();
+        let parsed = parse_from_str::<AccessMap>(ctx, &printed).expect_ok(ctx);
+        assert_eq!(parsed, map);
 
-        assert!(
-            AccessMap::new(vec![
-                AccessEntry::axis(0).unwrap(),
-                AccessEntry::axis(1).unwrap(),
-                AccessEntry::axis(0).unwrap(),
-            ])
-            .is_err()
-        );
-        assert!(parse_from_str::<AccessMap>(&mut ctx, "[d0, d1, d0]").is_err());
+        assert!(AccessMap::new(vec![d0, zero, d0]).is_err());
+        assert!(parse_from_str::<AccessMap>(ctx, "[d0, 0, d0]").is_err());
     }
 }

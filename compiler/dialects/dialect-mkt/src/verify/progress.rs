@@ -1,18 +1,16 @@
-//! **T3:** the roles of one Task always finish, and leave every channel empty.
+//! **T3:** the roles of a Task always finish, and leave every channel empty.
 //!
-//! Roles only ever block on their channels, and each channel has one producer and
-//! one consumer. Such a program is a Kahn process network with bounded buffers:
-//! whether it finishes does not depend on how the roles are interleaved. So it is
-//! enough to exhibit **one** complete schedule, and we find it by running the
-//! channel operations of all roles greedily.
+//! Roles only block on their channels, and each channel has one producer and one consumer. Such a
+//! program is a Kahn process network with bounded buffers: whether it finishes does not depend on
+//! how the roles are interleaved. So it is enough to find **one** order in which all of them
+//! finish. The check runs the channel ops of all roles greedily.
 //!
-//! Loops are handled by induction instead of unrolling, which also covers symbolic
-//! trip counts. Loops that exchange pages run in lock-step: they must have equal
-//! trip counts, and one iteration must leave every channel exactly as it found it.
-//! Then any number of iterations does.
+//! Loops are not unrolled, because a trip count may be symbolic. Loops that exchange pages run in
+//! lock-step: they must have equal trip counts, and one step must leave every channel exactly as it
+//! found it. By induction, any number of steps does the same.
 //!
-//! Event waits are ignored here. T4 makes every Event depend only on earlier Task
-//! families, which finish without help from this one.
+//! Event waits are ignored here. T4 makes sure that an Event depends only on Tasks that come earlier
+//! in program order, and those finish without help from this one.
 
 use std::collections::HashMap;
 
@@ -27,31 +25,33 @@ use pliron::{
     verify_err,
 };
 
-use super::{MktVerifyErr, RoleView};
+use super::{GraphVerifyErr, RoleEndpoints};
 use crate::{
     attributes::BoundExpr,
-    ops::{ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ForOp},
+    ops::{
+        ChannelAcquireOp, ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp, ChannelReleaseOp, ForOp,
+    },
 };
 
-/// One blocking or freeing action on a channel, or a loop of them.
-enum Step {
+/// What a role does to channel number `c`, or a loop of such actions.
+enum Action {
     Acquire(usize),
     Push(usize),
     Pop(usize),
     Release(usize),
-    Loop { bound: BoundExpr, body: Vec<Step> },
+    Loop { bound: BoundExpr, body: Vec<Action> },
 }
 
-/// Where the `depth` slots of a channel are; the rest are free.
+/// Where the `depth` slots of a channel are. The rest are free.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Slots {
+struct ChannelSlots {
     depth: u32,
     held_by_producer: u32,
     filled: u32,
     held_by_consumer: u32,
 }
 
-impl Slots {
+impl ChannelSlots {
     fn free(self) -> u32 {
         self.depth - self.held_by_producer - self.filled - self.held_by_consumer
     }
@@ -61,21 +61,20 @@ impl Slots {
     }
 }
 
-/// Checks T3 for one warp-specialized Task. `depths` maps each channel (by index)
-/// to its slot count.
+/// Checks T3 for one Stage B Task. `depths[c]` is the number of slots of channel `c`.
 pub(super) fn verify_progress(
     ctx: &Context,
-    roles: &[RoleView],
+    roles: &[RoleEndpoints],
     depths: &[u32],
     loc: Location,
 ) -> Result<()> {
-    let programs: Vec<Vec<Step>> = roles
+    let programs: Vec<Vec<Action>> = roles
         .iter()
-        .map(|r| collect_steps(ctx, r.entry, &r.channels))
+        .map(|r| collect_actions(ctx, r.entry, &r.channels))
         .collect();
-    let mut slots: Vec<Slots> = depths
+    let mut slots: Vec<ChannelSlots> = depths
         .iter()
-        .map(|&depth| Slots {
+        .map(|&depth| ChannelSlots {
             depth,
             held_by_producer: 0,
             filled: 0,
@@ -83,78 +82,79 @@ pub(super) fn verify_progress(
         })
         .collect();
 
-    let programs: Vec<&[Step]> = programs.iter().map(Vec::as_slice).collect();
+    let programs: Vec<&[Action]> = programs.iter().map(Vec::as_slice).collect();
     if let Err(stuck) = run(&programs, &mut slots) {
         let blocked = stuck
             .iter()
-            .map(|(role, step)| format!("@{} at {step}", roles[*role].name))
+            .map(|(role, action)| format!("@{} at {action}", roles[*role].name))
             .collect::<Vec<_>>()
             .join(", ");
-        return verify_err!(loc, MktVerifyErr::ChannelDeadlock { blocked });
+        return verify_err!(loc, GraphVerifyErr::ChannelDeadlock { blocked });
     }
     if let Some(channel) = slots.iter().position(|s| !s.is_empty()) {
-        return verify_err!(loc, MktVerifyErr::ChannelNotDrained { channel });
+        return verify_err!(loc, GraphVerifyErr::ChannelNotDrained { channel });
     }
     Ok(())
 }
 
-fn collect_steps(
+/// The channel actions of a role in program order. Loops without any are left out.
+fn collect_actions(
     ctx: &Context,
     block: Ptr<BasicBlock>,
     channels: &HashMap<Value, usize>,
-) -> Vec<Step> {
-    let mut steps = Vec::new();
+) -> Vec<Action> {
+    let mut actions = Vec::new();
     for op in block.deref(ctx).iter(ctx) {
-        if let Some(o) = Operation::get_op::<ChAcquireOp>(op, ctx) {
-            steps.push(Step::Acquire(channels[&o.get_operand_tx(ctx)]));
-        } else if let Some(o) = Operation::get_op::<ChPushOp>(op, ctx) {
-            steps.push(Step::Push(channels[&o.get_operand_tx(ctx)]));
-        } else if let Some(o) = Operation::get_op::<ChPushAsyncOp>(op, ctx) {
-            steps.push(Step::Push(channels[&o.get_operand_tx(ctx)]));
-        } else if let Some(o) = Operation::get_op::<ChPopOp>(op, ctx) {
-            steps.push(Step::Pop(channels[&o.get_operand_rx(ctx)]));
-        } else if let Some(o) = Operation::get_op::<ChReleaseOp>(op, ctx) {
-            steps.push(Step::Release(channels[&o.get_operand_rx(ctx)]));
+        if let Some(o) = Operation::get_op::<ChannelAcquireOp>(op, ctx) {
+            actions.push(Action::Acquire(channels[&o.get_operand_tx(ctx)]));
+        } else if let Some(o) = Operation::get_op::<ChannelPushOp>(op, ctx) {
+            actions.push(Action::Push(channels[&o.get_operand_tx(ctx)]));
+        } else if let Some(o) = Operation::get_op::<ChannelPushAsyncOp>(op, ctx) {
+            actions.push(Action::Push(channels[&o.get_operand_tx(ctx)]));
+        } else if let Some(o) = Operation::get_op::<ChannelPopOp>(op, ctx) {
+            actions.push(Action::Pop(channels[&o.get_operand_rx(ctx)]));
+        } else if let Some(o) = Operation::get_op::<ChannelReleaseOp>(op, ctx) {
+            actions.push(Action::Release(channels[&o.get_operand_rx(ctx)]));
         } else if let Some(f) = Operation::get_op::<ForOp>(op, ctx) {
-            let body = collect_steps(ctx, f.get_body_block(ctx), channels);
+            let body = collect_actions(ctx, f.get_body_block(ctx), channels);
             if !body.is_empty() {
                 let bound = f
                     .get_attr_bound(ctx)
                     .expect("verified ForOp has bound")
                     .bound()
                     .clone();
-                steps.push(Step::Loop { bound, body });
+                actions.push(Action::Loop { bound, body });
             }
         }
     }
-    steps
+    actions
 }
 
-/// The roles that could not finish, each with the step it stopped at.
+/// The roles that could not finish, each with the action where it stopped.
 type Stuck = Vec<(usize, String)>;
 
 /// Runs one program per role until all are done, or reports where they stopped.
-fn run(programs: &[&[Step]], slots: &mut Vec<Slots>) -> std::result::Result<(), Stuck> {
+fn run(programs: &[&[Action]], slots: &mut Vec<ChannelSlots>) -> std::result::Result<(), Stuck> {
     let mut pc = vec![0usize; programs.len()];
     loop {
         let mut progressed = false;
         for (role, program) in programs.iter().enumerate() {
-            while program.get(pc[role]).is_some_and(|s| fire(s, slots)) {
+            while program.get(pc[role]).is_some_and(|a| perform(a, slots)) {
                 pc[role] += 1;
                 progressed = true;
             }
         }
-        let at: Vec<Option<&Step>> = programs.iter().zip(&pc).map(|(p, &i)| p.get(i)).collect();
+        let at: Vec<Option<&Action>> = programs.iter().zip(&pc).map(|(p, &i)| p.get(i)).collect();
         if at.iter().all(Option::is_none) {
             return Ok(());
         }
         // Every role is done, blocked, or in front of a loop.
         if let Some(group) = (0..at.len()).find_map(|seed| lockstep_group(&at, seed)) {
-            let bodies: Vec<&[Step]> = at
+            let bodies: Vec<&[Action]> = at
                 .iter()
                 .enumerate()
-                .map(|(role, step)| match step {
-                    Some(Step::Loop { body, .. }) if group.contains(&role) => body.as_slice(),
+                .map(|(role, action)| match action {
+                    Some(Action::Loop { body, .. }) if group.contains(&role) => body.as_slice(),
                     _ => &[],
                 })
                 .collect();
@@ -175,40 +175,40 @@ fn run(programs: &[&[Step]], slots: &mut Vec<Slots>) -> std::result::Result<(), 
             return Err(at
                 .iter()
                 .enumerate()
-                .filter_map(|(role, step)| step.map(|s| (role, describe(s))))
+                .filter_map(|(role, action)| action.map(|a| (role, describe(a))))
                 .collect());
         }
     }
 }
 
-/// Performs `step` if it does not block. Loops are left to [`lockstep_group`].
-fn fire(step: &Step, slots: &mut [Slots]) -> bool {
-    match *step {
-        Step::Acquire(c) if slots[c].free() > 0 => slots[c].held_by_producer += 1,
-        Step::Push(c) => {
+/// Performs `action` if it does not block. Loops are left to [`lockstep_group`].
+fn perform(action: &Action, slots: &mut [ChannelSlots]) -> bool {
+    match *action {
+        Action::Acquire(c) if slots[c].free() > 0 => slots[c].held_by_producer += 1,
+        Action::Push(c) => {
             slots[c].held_by_producer -= 1;
             slots[c].filled += 1;
         }
-        Step::Pop(c) if slots[c].filled > 0 => {
+        Action::Pop(c) if slots[c].filled > 0 => {
             slots[c].filled -= 1;
             slots[c].held_by_consumer += 1;
         }
-        Step::Release(c) => slots[c].held_by_consumer -= 1,
-        Step::Acquire(_) | Step::Pop(_) | Step::Loop { .. } => return false,
+        Action::Release(c) => slots[c].held_by_consumer -= 1,
+        Action::Acquire(_) | Action::Pop(_) | Action::Loop { .. } => return false,
     }
     true
 }
 
-/// Starting from `seed`, gathers every role whose current loop shares a channel
-/// with one already in the group. `None` if some partner is not at such a loop.
-fn lockstep_group(at: &[Option<&Step>], seed: usize) -> Option<Vec<usize>> {
-    let Some(Step::Loop { bound, .. }) = at[seed] else {
+/// The roles that have to run their current loops together: `seed`, every role whose loop shares a
+/// channel with that of `seed`, and so on. `None` if one of them is not in front of such a loop.
+fn lockstep_group(at: &[Option<&Action>], seed: usize) -> Option<Vec<usize>> {
+    let Some(Action::Loop { bound, .. }) = at[seed] else {
         return None;
     };
     let channels_of: Vec<Vec<usize>> = at
         .iter()
         .map(|s| match s {
-            Some(Step::Loop { bound: b, body }) if b == bound => touched(body),
+            Some(Action::Loop { bound: b, body }) if b == bound => touched(body),
             _ => Vec::new(),
         })
         .collect();
@@ -227,22 +227,22 @@ fn lockstep_group(at: &[Option<&Step>], seed: usize) -> Option<Vec<usize>> {
     Some(group)
 }
 
-fn touched(body: &[Step]) -> Vec<usize> {
+fn touched(body: &[Action]) -> Vec<usize> {
     body.iter()
         .flat_map(|s| match s {
-            Step::Acquire(c) | Step::Push(c) | Step::Pop(c) | Step::Release(c) => vec![*c],
-            Step::Loop { body, .. } => touched(body),
+            Action::Acquire(c) | Action::Push(c) | Action::Pop(c) | Action::Release(c) => vec![*c],
+            Action::Loop { body, .. } => touched(body),
         })
         .collect()
 }
 
-fn describe(step: &Step) -> String {
-    match step {
-        Step::Acquire(c) => format!("ch_acquire (channel {c} full)"),
-        Step::Pop(c) => format!("ch_pop (channel {c} empty)"),
-        Step::Push(c) => format!("ch_push (channel {c})"),
-        Step::Release(c) => format!("ch_release (channel {c})"),
-        Step::Loop { bound, .. } => {
+fn describe(action: &Action) -> String {
+    match action {
+        Action::Acquire(c) => format!("ch_acquire (channel {c} full)"),
+        Action::Pop(c) => format!("ch_pop (channel {c} empty)"),
+        Action::Push(c) => format!("ch_push (channel {c})"),
+        Action::Release(c) => format!("ch_release (channel {c})"),
+        Action::Loop { bound, .. } => {
             format!("mkt.for {bound} (no partner loop with the same trip count)")
         }
     }

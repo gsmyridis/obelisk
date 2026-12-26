@@ -1,0 +1,350 @@
+//! Reads a warp-specialized GEMM Task: its channels, its `@loader` and its `@storer`.
+//! [`consumer`](super::consumer) reads the third role.
+//!
+//! The consumer says what each channel is for; the loader says what fills it. Joining the two
+//! gives every channel its place in [`GemmTask`].
+
+use std::collections::HashMap;
+
+use common::TypeExt;
+use dialect_mkt::{
+    BoundExpr, ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelReleaseOp,
+    ChannelTxType, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, PadFill, RoleBudget, RoleEndOp,
+    RoleKind, RoleOp, StoreAsyncOp, TasksOp, WaitOp, YieldOp,
+};
+use pliron::{
+    context::{Context, Ptr},
+    operation::Operation,
+};
+
+use super::{
+    bindings::{Binding, Bindings},
+    consumer::read_consumer,
+    set_once, unexpected_op,
+};
+use crate::{
+    CodegenErr,
+    plan::{Channel, EventRef, GemmTask, TaskCoord, TaskFamily, TaskKind, TileInput, TileTransfer},
+};
+
+pub fn read_task(
+    ctx: &Context,
+    index: usize,
+    name: String,
+    task: TasksOp,
+    grid: &[BoundExpr],
+    bindings: Bindings,
+) -> Result<TaskFamily, CodegenErr> {
+    let unsupported = |detail: &str| CodegenErr::unsupported(format!("task `@{name}` {detail}"));
+    let [grid_m, grid_n] = grid else {
+        return Err(unsupported("must have a 2D grid"));
+    };
+    let shell = read_shell(ctx, &name, task, bindings)?;
+    let consumer = read_consumer(ctx, &name, shell.consumer.op, &shell.bindings)?;
+    let mut loader = read_loader(ctx, &name, shell.loader.op, &shell.bindings)?;
+    let storer = read_storer(ctx, &name, shell.storer.op, &shell.bindings, consumer.out)?;
+
+    let mut take_input = |channel: usize, per_step: bool| {
+        let load = loader
+            .loads
+            .remove(&channel)
+            .ok_or_else(|| unsupported("pops a channel that @loader never fills"))?;
+        if load.per_step != per_step {
+            return Err(unsupported(
+                "loads a channel at a different rate than it pops it",
+            ));
+        }
+        Ok(TileInput {
+            channel: shell.channels[channel].clone(),
+            load: load.transfer,
+        })
+    };
+    let a = take_input(consumer.stream.a, true)?;
+    let b = consumer
+        .stream
+        .b
+        .iter()
+        .map(|&channel| take_input(channel, true))
+        .collect::<Result<Vec<_>, _>>()?;
+    let side = consumer
+        .side
+        .iter()
+        .map(|&channel| take_input(channel, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !loader.loads.is_empty() {
+        return Err(unsupported("fills a channel that @consumer never pops"));
+    }
+
+    let out = shell.channels[consumer.out].clone();
+    let [bm, bk] = a.channel.shape;
+    let bn = b[0].channel.shape[1];
+    let is_rhs = |b: &TileInput| b.channel.shape == [bk, bn] && b.channel.dtype == a.channel.dtype;
+    let is_side = |s: &TileInput| s.channel.shape == [bm, bn];
+    if !b.iter().all(is_rhs) || !side.iter().all(is_side) || out.shape != [bm, bn] {
+        return Err(unsupported("mixes tile shapes or product dtypes"));
+    }
+
+    let kind = TaskKind::Gemm(Box::new(GemmTask {
+        grid: [grid_m.clone(), grid_n.clone()],
+        num_steps: consumer.stream.num_steps,
+        bm,
+        bn,
+        bk,
+        accum_dtype: consumer.stream.accum_dtype,
+        a,
+        b,
+        side,
+        out,
+        row_sums: consumer.stream.row_sums,
+        epilogue: consumer.epilogue,
+        step_waits: loader.step_waits,
+        store: storer.store,
+        loader: shell.loader.budget,
+        consumer: shell.consumer.budget,
+        storer: shell.storer.budget,
+    }));
+    Ok(TaskFamily {
+        index,
+        name,
+        task_waits: loader.task_waits,
+        signals: storer.signals,
+        kind,
+    })
+}
+
+// =======================================================================
+// Channels and Roles
+// =======================================================================
+
+/// What the body of a warp-specialized Task declares.
+struct TaskShell {
+    channels: Vec<Channel>,
+    loader: Role,
+    consumer: Role,
+    storer: Role,
+    /// The Task's scope, with the ends of its channels.
+    bindings: Bindings,
+}
+
+#[derive(Clone, Copy)]
+struct Role {
+    op: RoleOp,
+    budget: RoleBudget,
+}
+
+fn read_shell(
+    ctx: &Context,
+    name: &str,
+    task: TasksOp,
+    mut bindings: Bindings,
+) -> Result<TaskShell, CodegenErr> {
+    let mut channels = Vec::new();
+    let (mut loader, mut consumer, mut storer) = (None, None, None);
+    for op in task.get_body_block(ctx).iter(ctx) {
+        if let Some(channel) = Operation::get_op::<ChannelOp>(op, ctx) {
+            let tx = channel.get_result_tx(ctx);
+            bindings.bind(tx, Binding::ChannelTx(channels.len()));
+            bindings.bind(
+                channel.get_result_rx(ctx),
+                Binding::ChannelRx(channels.len()),
+            );
+            let ty = ChannelTxType::of_value(ctx, tx)
+                .map_err(|_| CodegenErr::unsupported("invalid channel tx type"))?;
+            let &[rows, cols] = ty.shape() else {
+                return Err(CodegenErr::unsupported(format!(
+                    "task `@{name}` channel must be 2D, got rank {}",
+                    ty.shape().len()
+                )));
+            };
+            channels.push(Channel {
+                depth: ty.depth(),
+                shape: [rows, cols],
+                dtype: ty.dtype(),
+            });
+        } else if let Some(role) = Operation::get_op::<RoleOp>(op, ctx) {
+            let config = role
+                .get_attr_cfg(ctx)
+                .ok_or_else(|| CodegenErr::unsupported("role missing cfg"))?;
+            let slot = match config.kind() {
+                RoleKind::Loader => &mut loader,
+                RoleKind::Consumer => &mut consumer,
+                RoleKind::Storer => &mut storer,
+            };
+            let role = Role {
+                op: role,
+                budget: RoleBudget::new(config.warps(), config.regs()),
+            };
+            set_once(slot, role, "role of each kind", name)?;
+        } else if !Operation::is_op::<YieldOp>(op, ctx) {
+            let place = format!("warp-specialized task `@{name}`");
+            return Err(unexpected_op(ctx, op, &place));
+        }
+    }
+    let present = |role: Option<Role>, kind: &str| {
+        role.ok_or_else(|| CodegenErr::unsupported(format!("task `@{name}` missing @{kind} role")))
+    };
+    Ok(TaskShell {
+        channels,
+        loader: present(loader, "loader")?,
+        consumer: present(consumer, "consumer")?,
+        storer: present(storer, "storer")?,
+        bindings,
+    })
+}
+
+// =======================================================================
+// Loader
+// =======================================================================
+
+/// What `@loader` does, in the order of its template: everything outside the stream loop comes
+/// before it.
+#[derive(Default)]
+struct Loader {
+    task_waits: Vec<EventRef>,
+    step_waits: Vec<EventRef>,
+    /// The one load that fills each channel.
+    loads: HashMap<usize, Load>,
+}
+
+struct Load {
+    /// Whether it runs on every stream step, or once per Task.
+    per_step: bool,
+    transfer: TileTransfer,
+}
+
+fn read_loader(
+    ctx: &Context,
+    task_name: &str,
+    role: RoleOp,
+    task_bindings: &Bindings,
+) -> Result<Loader, CodegenErr> {
+    let mut bindings = task_bindings.enter_role(ctx, role);
+    let mut loader = Loader::default();
+    let mut stream: Option<ForOp> = None;
+    for op in role.get_entry_block(ctx).iter(ctx) {
+        if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {
+            set_once(&mut stream, for_op, "mkt.for in @loader", task_name)?;
+        } else if !Operation::is_op::<RoleEndOp>(op, ctx) {
+            if stream.is_some() {
+                return Err(CodegenErr::unsupported(format!(
+                    "@loader of `@{task_name}` does work after its mkt.for"
+                )));
+            }
+            loader.read_op(ctx, task_name, op, &bindings, false)?;
+        }
+    }
+    let stream = stream.ok_or_else(|| {
+        CodegenErr::unsupported(format!("@loader of `@{task_name}` missing mkt.for"))
+    })?;
+    bindings.bind(
+        stream.step_coord(ctx),
+        Binding::Coord(TaskCoord::StreamStep),
+    );
+    for op in stream.get_body_block(ctx).iter(ctx) {
+        if !Operation::is_op::<YieldOp>(op, ctx) {
+            loader.read_op(ctx, task_name, op, &bindings, true)?;
+        }
+    }
+    Ok(loader)
+}
+
+impl Loader {
+    fn read_op(
+        &mut self,
+        ctx: &Context,
+        task_name: &str,
+        op: Ptr<Operation>,
+        bindings: &Bindings,
+        per_step: bool,
+    ) -> Result<(), CodegenErr> {
+        let unsupported =
+            |detail: &str| CodegenErr::unsupported(format!("@loader of `@{task_name}`: {detail}"));
+        if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
+            let event = bindings.awaited_event(ctx, wait)?;
+            if per_step {
+                self.step_waits.push(event);
+            } else {
+                self.task_waits.push(event);
+            }
+        } else if let Some(load) = Operation::get_op::<LoadAsyncOp>(op, ctx) {
+            let channel = load
+                .page(ctx)
+                .defining_op()
+                .and_then(|def| Operation::get_op::<ChannelAcquireOp>(def, ctx))
+                .and_then(|acquire| bindings.written_channel(acquire.get_operand_tx(ctx)))
+                .ok_or_else(|| unsupported("load_async uses unknown page"))?;
+            // TMA always fills what lies outside the tensor with zeros.
+            if load.get_attr_pad(ctx).map(|a| a.fill()) != Some(PadFill::Zero) {
+                return Err(unsupported("load_async must fill with zero"));
+            }
+            let transfer = bindings.transfer(
+                load.buffer(ctx),
+                &load.coord_operands(ctx),
+                load.get_attr_offset(ctx),
+            )?;
+            let load = Load { per_step, transfer };
+            if self.loads.insert(channel, load).is_some() {
+                return Err(unsupported("more than one load_async per channel"));
+            }
+        } else if !(Operation::is_op::<ChannelAcquireOp>(op, ctx)
+            || Operation::is_op::<ChannelPushAsyncOp>(op, ctx))
+        {
+            return Err(unexpected_op(
+                ctx,
+                op,
+                &format!("@loader of `@{task_name}`"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// =======================================================================
+// Storer
+// =======================================================================
+
+struct Storer {
+    store: TileTransfer,
+    signals: Vec<EventRef>,
+}
+
+fn read_storer(
+    ctx: &Context,
+    task_name: &str,
+    role: RoleOp,
+    task_bindings: &Bindings,
+    out_channel: usize,
+) -> Result<Storer, CodegenErr> {
+    let unsupported =
+        |detail: &str| CodegenErr::unsupported(format!("@storer of `@{task_name}` {detail}"));
+    let bindings = task_bindings.enter_role(ctx, role);
+    let mut store: Option<TileTransfer> = None;
+    let mut signals = Vec::new();
+    for op in role.get_entry_block(ctx).iter(ctx) {
+        if let Some(pop) = Operation::get_op::<ChannelPopOp>(op, ctx) {
+            let channel = bindings.read_channel(pop.get_operand_rx(ctx));
+            if channel.is_some_and(|c| c != out_channel) {
+                return Err(unsupported("pops unexpected channel"));
+            }
+        } else if let Some(op) = Operation::get_op::<StoreAsyncOp>(op, ctx) {
+            let transfer = bindings.transfer(
+                op.buffer(ctx),
+                &op.coord_operands(ctx),
+                op.get_attr_offset(ctx),
+            )?;
+            set_once(&mut store, transfer, "store_async", task_name)?;
+        } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
+            signals.push(bindings.signalled_event(ctx, signal)?);
+        } else if !(Operation::is_op::<WaitOp>(op, ctx)
+            || Operation::is_op::<ChannelReleaseOp>(op, ctx)
+            || Operation::is_op::<RoleEndOp>(op, ctx))
+        {
+            let place = format!("@storer of `@{task_name}`");
+            return Err(unexpected_op(ctx, op, &place));
+        }
+    }
+    Ok(Storer {
+        store: store.ok_or_else(|| unsupported("missing store_async"))?,
+        signals,
+    })
+}

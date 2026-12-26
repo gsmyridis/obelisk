@@ -20,20 +20,16 @@ call.
 
 ---
 
-## 1. Why Algebraic Rewrites Live in `mkg` (and Stay Toggleable)
+## 1. Why these rewrites live in `mkg`
 
-By **Criterion 2 (semantics separate from schedule)**, `mkf` fusion and `mks` scheduling may only
-reassociate floating-point reductions—they must **never** silently change the algebra of a program.
+Some optimisations rely on identities that hold for real numbers but change rounding or the range of
+intermediate values. Pulling `inv_rms` past a matmul, so that both run in one pass over the data, is one.
+By Criterion 2 of [`CLAUDE.md`](../../../../CLAUDE.md), fusion in `mkf` and scheduling in `mks` may only
+reassociate reductions and must never do this silently. So these rewrites are passes on `mkg.graph`, each
+with a switch, and the graph before and after can be compared.
 
-Some high-impact GPU optimizations rely on identities that are exact over $\mathbb{R}$ but change
-floating-point rounding or intermediate dynamic range (for example, pulling `inv_rms` past `MatMul`
-so `RMSNorm → MatMul` runs in 1 pass instead of 2). Keeping those rewrites in `dialect-mkg` as
-**explicit, opt-in passes**:
-
-1. Keeps `mkf` structural fusion (`SF1–SF3`) 100% semantics-preserving.
-2. Makes numerical tradeoffs visible, verifiable, and toggleable per model or dtype (`bf16` vs. `f16`).
-3. Matches structural op properties (linearity, broadcast invariance) rather than brittle hardcoded
-   pattern names like `"RMSNormMatMul"`.
+They look for a structure, such as a factor that does not vary along the reduced dimension, and not for a
+named pattern such as "RMSNorm followed by a matmul".
 
 ---
 
@@ -48,7 +44,7 @@ $$\sum_k \big(s \cdot f(k)\big) \;=\; s \cdot \sum_k f(k) \qquad \text{whenever 
 
 When $s$ is itself produced by an earlier reduction over $k$ (such as `inv_rms[m]` from
 `sum_k(x^2)`), multiplying `x * s` before the second reduction creates a sequential dependency chain
-across $k$ (`r_depth = 2` in `mks`, forcing 2 passes over $k$). Hoisting $s$ past the linear op
+across $k$ (reduction depth 2 in `mks`, which means 2 passes over $k$). Hoisting $s$ past the linear op
 breaks that dependency:
 
 ```text
@@ -62,8 +58,8 @@ After (r_depth = 1 => 1 pass over K + epilogue scale):
 ```
 
 With both `K`-reductions independent, `mkf` `SF2` + `SF3` fuse them into a single kernel, and `mks`
-[`derive_phases`](../../dialect-mks/src/analysis/phases.rs) automatically derives **1 pass** over
-`d2` with `inv_rms` and the final multiply in the epilogue—no special-case logic in `mkf` or `mks`.
+[`derive_phases`](../../dialect-mks/src/analysis/phases.rs) derives **1 pass** over
+`d2`, with `inv_rms` and the final multiply in the epilogue. Neither needs a special case.
 
 ### Pattern & preconditions
 
@@ -77,7 +73,7 @@ In general the rule applies to any linear consumer $L$ contracting/reducing dime
 - **RHS of `mkg.matmul`:** `matmul(a, mul(b, s))` → `mul(matmul(a, b), s')`
 - **Additive reduction:** `reduce<add>(mul(a, s), dim=K)` → `mul(reduce<add>(a, dim=K), s')`
 
-(where `mul` is commutative, so `mul(s, a)` matches identically, and `s'` has the broadcast
+(`mul` is commutative, so `mul(s, a)` matches too, and `s'` has the broadcast
 dimension corresponding to $K$ dropped or matched to the output shape of $L$).
 
 **Preconditions (all must hold):**
@@ -103,46 +99,39 @@ dimension corresponding to $K$ dropped or matched to the output shape of $L$).
    projection.
 5. **Explicitly enabled:** controlled by a pass flag in the `mkg` rewrite pipeline (Criterion 2).
 
-### Concrete `mkg` IR example: `RMSNorm → MatMul`
+### Example: `RMSNorm → MatMul`
 
-The listing is abbreviated: `mkg.reduce` drops the reduced dimension, so in real IR `ss` and
-`inv_rms` have shape `[B]` and an explicit `mkg.broadcast (inv_rms) dims [0]` gives them the shape of
-`x`. [`testdata/swiglu.mkg`](../testdata/swiglu.mkg) is a complete graph that parses.
+Types are shortened to shape and dtype. [`testdata/swiglu.mkg`](../testdata/swiglu.mkg) is a complete graph
+that parses.
 
-**Before AR1** (uncommuted; lowers to 2 passes over `K`):
+**Before AR1**, two passes over `K`:
 
 ```text
 // x: [B, 4096] bf16, gamma: [4096] bf16, w: [4096, 4096] bf16
-xf      = mkg.cast (x)                         : [B, 4096] f32
-sq      = mkg.mul (xf, xf)                     : [B, 4096] f32
-ss      = mkg.reduce <add> (sq) dim = 1        : [B, 1] f32
-inv_rms = mkg.rsqrt (ss * (1/4096) + 1e-5)     : [B, 1] f32       // size 1 along K!
-
-x_norm  = mkg.mul (xf, inv_rms)                : [B, 4096] f32
-x_bf16  = mkg.cast (x_norm)                    : [B, 4096] bf16
-xg      = mkg.mul (x_bf16, gamma)              : [B, 4096] bf16   // gamma varies along K
-acc     = mkg.matmul (xg, w)                   : [B, 4096] f32
-y       = mkg.cast (acc)                       : [B, 4096] bf16
+xf  = mkg.cast (x)                          // [B, 4096] f32
+sq  = mkg.mul (xf, xf)                      // [B, 4096] f32
+ss  = mkg.reduce <add> (sq) dims [1]        // [B] f32
+inv = ...                                   // [B] f32, rsqrt (ss / 4096 + eps)
+s   = mkg.broadcast (inv) dims [0]          // [B, 4096] f32, the same along K
+xn  = mkg.mul (xf, s)                       // [B, 4096] f32
+xb  = mkg.cast (xn)                         // [B, 4096] bf16
+g   = mkg.broadcast (gamma) dims [1]        // [B, 4096] bf16, varies along K
+xg  = mkg.mul (xb, g)                       // [B, 4096] bf16
+y   = mkg.matmul (xg, w)                    // [B, 4096] bf16
 ```
 
-**After AR1** (`inv_rms` hoisted past `mul(_, gamma)` and `matmul`; lowers to 1 pass over `K`):
+**After AR1**, one pass over `K`. The ops up to `inv` stay as they are:
 
 ```text
-xf      = mkg.cast (x)                         : [B, 4096] f32
-sq      = mkg.mul (xf, xf)                     : [B, 4096] f32
-ss      = mkg.reduce <add> (sq) dim = 1        : [B, 1] f32
-inv_rms = mkg.rsqrt (ss * (1/4096) + 1e-5)     : [B, 1] f32
-
-xg      = mkg.mul (x, gamma)                   : [B, 4096] bf16   // independent of inv_rms!
-acc     = mkg.matmul (xg, w)                   : [B, 4096] f32    // r_depth = 1
-sc      = mkg.mul (acc, inv_rms)               : [B, 4096] f32    // runs in epilogue!
-y       = mkg.cast (sc)                        : [B, 4096] bf16
+xg  = mkg.mul (x, g)                        // [B, 4096] bf16, does not need inv
+acc = mkg.matmul (xg, w)                    // [B, 4096] f32
+s   = mkg.broadcast (inv) dims [0]          // [B, 4096] f32, now along N
+sc  = mkg.mul (acc, s)                      // [B, 4096] f32, once per output element
+y   = mkg.cast (sc)                         // [B, 4096] bf16
 ```
 
-_(Note the narrowing cast `x_bf16 = cast(x_norm)` in the uncommuted IR: because `inv_rms` is hoisted
-out to `f32` after `matmul`, `x` enters `xg = mul(x, gamma)` directly in `bf16`—avoiding a
-round-trip cast and keeping both `bf16` Tensor Core inputs intact. That change in intermediate
-rounding is exactly why this rewrite is explicit and toggleable in `mkg`.)_
+The casts of `x` to `f32` and back cancel, so `x` enters `xg` as it was stored. `x * inv` is no longer
+rounded to `bf16`, which is the change in rounding that makes this rewrite a choice.
 
 ---
 

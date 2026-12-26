@@ -9,8 +9,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .._native import NativeContext
-from ..compiler import BufferRole, CompiledGraph, EmittedMojo, Rewrites, Stage
+from ..artifact import BufferRole, EmittedMojo
+from ..compiler import LoweredGraph, Rewrites, Stage
 from ..errors import GraphBuildError
 from .type import TensorType
 from .value import StrongTensorValueLike, TensorValue
@@ -60,7 +60,7 @@ class Graph:
         parameters: The type of each parameter by name. A parameter is an input that is
             fixed before the graph first runs, such as a weight, so the compiler may
             derive new weights from it. See
-            :attr:`~obelisk.compiler.CompiledGraph.init`.
+            :attr:`~obelisk.compiler.LoweredGraph.init`.
     """
 
     current = _CurrentGraph()
@@ -86,6 +86,9 @@ class Graph:
         *,
         parameters: Mapping[str, TensorType] = MappingProxyType({}),
     ) -> None:
+        # Loads the compiler, which not every machine that imports this module has.
+        from .._native import NativeContext
+
         self.name = name
         self.outputs = None
         self._native = NativeContext()
@@ -173,7 +176,7 @@ class Graph:
 
     def compile(
         self, stage: Stage | str = Stage.MKT_STAGE_B, *, rewrites: Rewrites = Rewrites()
-    ) -> CompiledGraph:
+    ) -> LoweredGraph:
         """Lowers a copy of the graph to ``stage``, verifying it after every pass.
 
         Args:
@@ -187,12 +190,13 @@ class Graph:
             CompileError: If a pass does not support the graph.
         """
         stage = Stage.parse(stage)
+        is_parameter = self._parameter_flags()
         handle, init_handle, sources = self._native.compile_graph(
-            self._handle, int(stage), self._parameter_flags(), rewrites._as_tuple()
+            self._handle, int(stage), is_parameter, rewrites._as_tuple()
         )
         init = None
         if init_handle is not None:
-            init = CompiledGraph(
+            init = LoweredGraph(
                 self._native,
                 init_handle,
                 name=f"{self.name}_init",
@@ -202,12 +206,12 @@ class Graph:
                 ],
             )
         arguments = [
-            (name or f"input_{i}", BufferRole.WEIGHT if is_param else BufferRole.INPUT)
-            for i, (name, is_param) in enumerate(
-                zip(self._argument_names, self._parameter_flags(), strict=True)
+            (name or f"input_{i}", BufferRole.WEIGHT if fixed else BufferRole.INPUT)
+            for i, (name, fixed) in enumerate(
+                zip(self._argument_names, is_parameter, strict=True)
             )
         ]
-        return CompiledGraph(
+        return LoweredGraph(
             self._native,
             handle,
             stage=stage,
@@ -232,11 +236,25 @@ class Graph:
     ) -> EmittedMojo:
         """Compiles the graph and generates Mojo source for NVIDIA Hopper.
 
+        .. code-block:: python
+
+            from obelisk.graph import TensorType
+            from obelisk.nn import SwiGLUBlock
+
+            block = SwiGLUBlock(2048, 6144)
+            graph = block.trace(TensorType(block.dtype, ["B", 2048], block.device))
+            emitted = graph.emit_mojo(emit_baseline=False)
+            assert emitted.buffers[0].name == "x"
+
         Args:
-            num_sms: As :meth:`obelisk.compiler.CompiledGraph.emit_mojo`.
-            group_m: As :meth:`obelisk.compiler.CompiledGraph.emit_mojo`.
-            emit_baseline: As :meth:`obelisk.compiler.CompiledGraph.emit_mojo`.
-            emit_checks: As :meth:`obelisk.compiler.CompiledGraph.emit_mojo`.
+            num_sms: The number of SMs to run on. It must not exceed what the GPU has.
+                Defaults to the 132 of an H100.
+            group_m: The height, in tiles, of the groups in which tiles are handed to
+                SMs.
+            emit_baseline: Whether to also generate the same math as separate kernels,
+                for comparison.
+            emit_checks: Whether to also generate a CPU reference and a check of the
+                kernels' PTX, for tests.
             rewrites: The algebraic rewrites to apply.
 
         Returns:
@@ -285,7 +303,7 @@ class Graph:
 
         Args:
             name: What to call the operation in printed IR.
-            build: The compiler function that creates it.
+            build: The function of the compiler that creates it.
             *args: The arguments of ``build`` between the graph and the name. Tensors
                 are replaced by their handles.
         """
@@ -293,7 +311,7 @@ class Graph:
         lowered = [
             a._handle_in(self) if isinstance(a, TensorValue) else a for a in args
         ]
-        handle = build(self._native, self._handle, *lowered, self._unique_name(name))
+        handle = build(self._handle, *lowered, self._unique_name(name))
         return TensorValue._from_handle(self, handle)
 
     def _unique_name(self, op: str) -> str:

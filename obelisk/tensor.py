@@ -208,6 +208,11 @@ class Tensor:
         """The number of dimensions."""
         return self._type.rank
 
+    @property
+    def T(self) -> Tensor:
+        """The transpose of a matrix. See :func:`obelisk.functional.transpose`."""
+        return F.transpose(self)
+
     def cast(self, dtype: DType) -> Tensor:
         """Converts every element to ``dtype``. See :func:`obelisk.functional.cast`."""
         return F.cast(self, dtype)

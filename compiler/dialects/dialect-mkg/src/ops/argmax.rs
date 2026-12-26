@@ -16,7 +16,7 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    interfaces::{DimRead, GridAxis, SingleDeviceInterface, StructuredOpInterface},
+    interfaces::{DimRead, GridTile, SingleDeviceInterface, StructuredOpInterface},
     types::TensorType,
 };
 
@@ -24,6 +24,7 @@ use crate::{
 // Errors
 // =======================================================================
 
+/// Errors from building or verifying an `mkg.argmax`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ArgmaxErr {
     #[error("mkg.argmax expects a 2D tensor [B, V], got rank {rank}")]
@@ -38,7 +39,7 @@ pub enum ArgmaxErr {
 // ArgmaxOp (`mkg.argmax`)
 // =======================================================================
 
-/// Returns the index of the maximum element in each row of a 2D tensor as `si32`.
+/// The index of the largest element of each row of a 2D tensor, as `si32`.
 ///
 /// ```text
 /// tok = mkg.argmax (logits)
@@ -58,8 +59,8 @@ impl_no_side_effects!(ArgmaxOp);
 
 #[op_interface_impl]
 impl StructuredOpInterface for ArgmaxOp {
-    fn grid_axes(&self, _ctx: &Context) -> Vec<GridAxis> {
-        vec![GridAxis::Rows]
+    fn grid_tiles(&self, _ctx: &Context) -> Vec<GridTile> {
+        vec![GridTile::Any]
     }
 
     fn operand_reads(&self, _ctx: &Context, _operand: usize) -> Vec<DimRead> {
@@ -68,11 +69,16 @@ impl StructuredOpInterface for ArgmaxOp {
 }
 
 impl ArgmaxOp {
-    /// Creates `argmax(input)` along the last dimension. The new op is not inserted into any block.
+    /// Creates `argmax(input)` along the last dimension. The new op is not inserted into any
+    /// block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `input` is not a 2D floating-point tensor.
     pub fn new(ctx: &mut Context, input: Value) -> Result<Self> {
         let res_ty = {
             let t = TensorType::of_value(ctx, input)?;
-            let shape = check(t.shape(), t.dtype()).map_err(|e| input_error_noloc!(e))?;
+            let shape = result_shape(t.shape(), t.dtype()).map_err(|e| input_error_noloc!(e))?;
             TensorType::get(ctx, shape, DType::SI32, t.device())
         };
         let info = Self::get_concrete_op_info();
@@ -81,7 +87,8 @@ impl ArgmaxOp {
     }
 }
 
-fn check(shape: &[Dim], dtype: DType) -> std::result::Result<Vec<Dim>, ArgmaxErr> {
+/// The shape of the result, if the operand is legal.
+fn result_shape(shape: &[Dim], dtype: DType) -> std::result::Result<Vec<Dim>, ArgmaxErr> {
     if shape.len() != 2 {
         return Err(ArgmaxErr::InputRank { rank: shape.len() });
     }
@@ -96,8 +103,8 @@ impl Verify for ArgmaxOp {
         let loc = self.loc(ctx);
         let input = TensorType::of_value(ctx, self.get_operand_input(ctx))?;
         let res = TensorType::of_value(ctx, self.get_result_res(ctx))?;
-        let expected =
-            check(input.shape(), input.dtype()).map_err(|e| verify_error!(loc.clone(), e))?;
+        let expected = result_shape(input.shape(), input.dtype())
+            .map_err(|e| verify_error!(loc.clone(), e))?;
         if res.shape() != expected.as_slice() || res.dtype() != DType::SI32 {
             return verify_err!(
                 loc,

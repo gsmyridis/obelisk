@@ -16,7 +16,7 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    interfaces::{DimRead, GridAxis, SingleDeviceInterface, StructuredOpInterface},
+    interfaces::{DimRead, GridTile, SingleDeviceInterface, StructuredOpInterface},
     types::TensorType,
 };
 
@@ -24,6 +24,7 @@ use crate::{
 // Errors
 // =======================================================================
 
+/// Errors from building or verifying an `mkg.gather`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GatherErr {
     #[error("mkg.gather expects a 2D table [V, D], got rank {rank}")]
@@ -41,7 +42,7 @@ pub enum GatherErr {
 // =======================================================================
 
 /// Gathers rows from a 2D embedding table by integer index:
-/// `res[b, d] = table[indices[b], d]`.
+/// `res[b, d] = table[indices[b], d]`. An index outside the table is not checked.
 ///
 /// ```text
 /// x = mkg.gather (embed_tokens, token_ids)
@@ -62,8 +63,8 @@ impl_no_side_effects!(GatherOp);
 
 #[op_interface_impl]
 impl StructuredOpInterface for GatherOp {
-    fn grid_axes(&self, _ctx: &Context) -> Vec<GridAxis> {
-        vec![GridAxis::Rows, GridAxis::Whole]
+    fn grid_tiles(&self, _ctx: &Context) -> Vec<GridTile> {
+        vec![GridTile::Any, GridTile::Whole]
     }
 
     fn operand_reads(&self, _ctx: &Context, operand: usize) -> Vec<DimRead> {
@@ -76,12 +77,17 @@ impl StructuredOpInterface for GatherOp {
 
 impl GatherOp {
     /// Creates `gather(table, indices)`. The new op is not inserted into any block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `table` is not 2D, or `indices` is not a 1D tensor of 32- or 64-bit
+    /// integers.
     pub fn new(ctx: &mut Context, table: Value, indices: Value) -> Result<Self> {
         let res_ty = {
             let t = TensorType::of_value(ctx, table)?;
             let idx = TensorType::of_value(ctx, indices)?;
-            let shape =
-                check(t.shape(), idx.shape(), idx.dtype()).map_err(|e| input_error_noloc!(e))?;
+            let shape = result_shape(t.shape(), idx.shape(), idx.dtype())
+                .map_err(|e| input_error_noloc!(e))?;
             TensorType::get(ctx, shape, t.dtype(), t.device())
         };
         let info = Self::get_concrete_op_info();
@@ -97,7 +103,8 @@ impl GatherOp {
     }
 }
 
-fn check(
+/// The shape of the result, if the operands are legal.
+fn result_shape(
     table: &[Dim],
     indices: &[Dim],
     indices_dtype: DType,
@@ -127,7 +134,7 @@ impl Verify for GatherOp {
         let table = TensorType::of_value(ctx, self.get_operand_table(ctx))?;
         let indices = TensorType::of_value(ctx, self.get_operand_indices(ctx))?;
         let res = TensorType::of_value(ctx, self.get_result_res(ctx))?;
-        let expected = check(table.shape(), indices.shape(), indices.dtype())
+        let expected = result_shape(table.shape(), indices.shape(), indices.dtype())
             .map_err(|e| verify_error!(loc.clone(), e))?;
         if res.shape() != expected.as_slice() || res.dtype() != table.dtype() {
             return verify_err!(

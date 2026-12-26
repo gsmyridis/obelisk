@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from ..._native import NativeContext
 from ...dtype import DType
 from ..graph import Graph
 from ..value import StrongTensorValueLike, TensorValue
@@ -42,9 +41,10 @@ def matmul(
     Raises:
         GraphBuildError: If the operands' dtypes, devices or ``K`` differ.
     """
-    return Graph.current._add_op(
+    graph = Graph.current
+    return graph._add_op(
         "matmul",
-        NativeContext.add_matmul,
+        graph._native.add_matmul,
         TensorValue(lhs),
         TensorValue(rhs),
         None if out_dtype is None else DType(out_dtype).value,

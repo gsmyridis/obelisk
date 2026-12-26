@@ -41,6 +41,7 @@ __all__ = [
     "matmul",
     "mul",
     "relu",
+    "rms_norm",
     "rsqrt",
     "silu",
     "sum",
@@ -86,6 +87,7 @@ gather = functional(ops.gather)
 matmul = functional(ops.matmul)
 mul = functional(ops.mul)
 relu = functional(ops.relu)
+rms_norm = functional(ops.rms_norm)
 rsqrt = functional(ops.rsqrt)
 silu = functional(ops.silu)
 sum = functional(ops.sum)

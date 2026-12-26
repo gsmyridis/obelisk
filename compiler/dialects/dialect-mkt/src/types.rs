@@ -1,6 +1,9 @@
-//! MKT (`mktgraph`) dialect types: logical HBM buffers, Event families,
-//! static on-chip tiles, linear SMEM pages, linear async tokens, directional
-//! channel endpoints, and parametric coordinates.
+//! The `mkt` types.
+//!
+//! Whole tensors live in HBM and may have symbolic sizes ([`HbmBufferType`]). Everything on the
+//! chip has a static shape: a [`TileType`] is a value that ops compute with, a [`PageType`] is the
+//! right to use one SMEM slot. Pages and [`TokenType`]s are *linear*: each SSA value of these types
+//! is used exactly once (rule T2), so a slot has one owner at any time.
 
 use common::{DType, Device, Dim, TypeExt};
 use pliron::{
@@ -19,9 +22,9 @@ use crate::attributes::BoundExpr;
 // Errors
 // =======================================================================
 
-/// Errors returned by `dialect-mkt` type verifiers.
+/// Rule T5 violations in the parameters of an `mkt` type.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum MktTypeVerifyErr {
+pub enum TypeErr {
     #[error("{type_name} dimension {dim} must be > 0, got {value}")]
     NonPositiveDim {
         type_name: &'static str,
@@ -34,43 +37,50 @@ pub enum MktTypeVerifyErr {
     ZeroChannelDepth { type_name: &'static str },
 }
 
-fn verify_static_shape(type_name: &'static str, shape: &[i64]) -> Result<()> {
-    let mut elems: i64 = 1;
-    for (dim, &d) in shape.iter().enumerate() {
-        if d <= 0 {
-            return verify_err_noloc!(MktTypeVerifyErr::NonPositiveDim {
+/// Checks that the static sizes in `shape` are positive and that their product fits an `i64`.
+/// `None` stands for a symbolic size.
+fn verify_sizes(
+    type_name: &'static str,
+    shape: impl IntoIterator<Item = Option<i64>>,
+) -> Result<()> {
+    let mut elements: i64 = 1;
+    for (dim, size) in shape.into_iter().enumerate() {
+        let Some(value) = size else { continue };
+        if value <= 0 {
+            return verify_err_noloc!(TypeErr::NonPositiveDim {
                 type_name,
                 dim,
-                value: d,
+                value,
             });
         }
-        elems = elems.checked_mul(d).ok_or_else(|| {
-            verify_error_noloc!(MktTypeVerifyErr::ElementCountOverflow { type_name })
-        })?;
+        elements = elements
+            .checked_mul(value)
+            .ok_or_else(|| verify_error_noloc!(TypeErr::ElementCountOverflow { type_name }))?;
     }
     Ok(())
 }
 
 // =======================================================================
-// Logical HBM Buffer (`mkt.gbuffer`)
+// Between SMs: HbmBufferType (`mkt.gbuffer`) and EventsType (`mkt.events`)
 // =======================================================================
 
-/// Logical HBM buffer handle (`mkt.gbuffer <[B, 4096], f16, gpu:0>`).
+/// A buffer in HBM that holds one whole tensor: `mkt.gbuffer <[B, 4096], f16, gpu:0>`.
 ///
-/// May carry symbolic dimensions; Stage 1 allocates one logical buffer per
-/// crossing tensor and Stage 2 maps non-interfering buffers onto an arena.
+/// Buffers are logical. Each tensor of the graph gets its own, and nothing says where in memory it
+/// is.
 #[pliron_type(
     name = "mkt.gbuffer",
     format = "`<` `[` vec($shape, CharSpace(`,`)) `]` `, ` $dtype `, ` $device `>`"
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct GBufferType {
+pub struct HbmBufferType {
     shape: Vec<Dim>,
     dtype: DType,
     device: Device,
 }
 
-impl GBufferType {
+impl HbmBufferType {
+    /// Returns the type of a buffer for a tensor of this shape and dtype on `device`.
     pub fn get(ctx: &Context, shape: Vec<Dim>, dtype: DType, device: Device) -> TypedHandle<Self> {
         Self::instantiate(
             Self {
@@ -82,54 +92,35 @@ impl GBufferType {
         )
     }
 
+    /// The tensor's shape.
     pub fn shape(&self) -> &[Dim] {
         &self.shape
     }
 
-    pub fn rank(&self) -> usize {
-        self.shape.len()
-    }
-
+    /// The tensor's element type.
     pub const fn dtype(&self) -> DType {
         self.dtype
     }
 
+    /// The GPU whose HBM holds the buffer.
     pub const fn device(&self) -> Device {
         self.device
     }
 }
 
-impl TypeExt for GBufferType {}
+impl TypeExt for HbmBufferType {}
 
-impl Verify for GBufferType {
+impl Verify for HbmBufferType {
     fn verify(&self, _ctx: &Context) -> Result<()> {
-        let mut elems: i64 = 1;
-        for (dim, d) in self.shape.iter().enumerate() {
-            if let Dim::Static(v) = *d {
-                if v <= 0 {
-                    return verify_err_noloc!(MktTypeVerifyErr::NonPositiveDim {
-                        type_name: "mkt.gbuffer",
-                        dim,
-                        value: v,
-                    });
-                }
-                elems = elems.checked_mul(v).ok_or_else(|| {
-                    verify_error_noloc!(MktTypeVerifyErr::ElementCountOverflow {
-                        type_name: "mkt.gbuffer",
-                    })
-                })?;
-            }
-        }
-        Ok(())
+        let sizes = self.shape.iter().map(|dim| match dim {
+            Dim::Static(n) => Some(*n),
+            Dim::Symbolic(_) => None,
+        });
+        verify_sizes("mkt.gbuffer", sizes)
     }
 }
 
-// =======================================================================
-// Cross-SM Events Handle (`mkt.events`)
-// =======================================================================
-
-/// Handle to a parametric cross-SM Event grid
-/// (`mkt.events <[cdiv(B, 128), 32]>`).
+/// A grid of Events, one counter per grid point: `mkt.events <[cdiv(B, 128), 32]>`.
 #[pliron_type(
     name = "mkt.events",
     format = "`<` `[` vec($bounds, CharSpace(`,`)) `]` `>`"
@@ -140,16 +131,14 @@ pub struct EventsType {
 }
 
 impl EventsType {
+    /// Returns the type of a grid with `bounds[i]` Events along dimension `i`.
     pub fn get(ctx: &Context, bounds: Vec<BoundExpr>) -> TypedHandle<Self> {
         Self::instantiate(Self { bounds }, ctx)
     }
 
+    /// The number of Events along each grid dimension.
     pub fn bounds(&self) -> &[BoundExpr] {
         &self.bounds
-    }
-
-    pub fn rank(&self) -> usize {
-        self.bounds.len()
     }
 }
 
@@ -157,20 +146,48 @@ impl TypeExt for EventsType {}
 
 impl Verify for EventsType {
     fn verify(&self, _ctx: &Context) -> Result<()> {
-        for b in &self.bounds {
-            b.verify_bound()?;
-        }
-        Ok(())
+        self.bounds.iter().try_for_each(BoundExpr::verify_bound)
     }
 }
 
 // =======================================================================
-// Static On-Chip Tile (`mkt.tile`)
+// On the chip: TileType (`mkt.tile`) and PageType (`mkt.page`)
 // =======================================================================
 
-/// Value-semantic static on-chip compute/accumulator tile
-/// (`mkt.tile <[128, 128], f32>`). Lowers to registers (Hopper/Ampere) or
-/// registers/TMEM (Blackwell).
+/// Implements everything that a type with a static shape and a dtype needs.
+macro_rules! impl_static_shape_type {
+    ($ty:ident, $name:literal) => {
+        impl $ty {
+            /// Returns the type with this shape and dtype.
+            pub fn get(ctx: &Context, shape: Vec<i64>, dtype: DType) -> TypedHandle<Self> {
+                Self::instantiate(Self { shape, dtype }, ctx)
+            }
+
+            /// The number of elements along each dimension.
+            pub fn shape(&self) -> &[i64] {
+                &self.shape
+            }
+
+            /// The element type.
+            pub const fn dtype(&self) -> DType {
+                self.dtype
+            }
+        }
+
+        impl TypeExt for $ty {}
+
+        impl Verify for $ty {
+            fn verify(&self, _ctx: &Context) -> Result<()> {
+                verify_sizes($name, self.shape.iter().copied().map(Some))
+            }
+        }
+    };
+}
+
+/// A tile as a value: `mkt.tile <[128, 128], f32>`.
+///
+/// It says nothing about where the elements are. A target keeps them in registers, or in TMEM
+/// where the GPU has it.
 #[pliron_type(
     name = "mkt.tile",
     format = "`<` `[` vec($shape, CharSpace(`,`)) `]` `, ` $dtype `>`"
@@ -181,35 +198,9 @@ pub struct TileType {
     dtype: DType,
 }
 
-impl TileType {
-    pub fn get(ctx: &Context, shape: Vec<i64>, dtype: DType) -> TypedHandle<Self> {
-        Self::instantiate(Self { shape, dtype }, ctx)
-    }
+impl_static_shape_type!(TileType, "mkt.tile");
 
-    pub fn shape(&self) -> &[i64] {
-        &self.shape
-    }
-
-    pub const fn dtype(&self) -> DType {
-        self.dtype
-    }
-}
-
-impl TypeExt for TileType {}
-
-impl Verify for TileType {
-    fn verify(&self, _ctx: &Context) -> Result<()> {
-        verify_static_shape("mkt.tile", &self.shape)
-    }
-}
-
-// =======================================================================
-// Linear SMEM Page (`mkt.page`)
-// =======================================================================
-
-/// Linear ownership handle to one static SMEM slot
-/// (`mkt.page <[128, 64], f16>`). Every SSA value of this type must be
-/// consumed **exactly once** (verified by T2).
+/// Ownership of one SMEM slot that holds a tile: `mkt.page <[128, 64], f16>`. Linear.
 #[pliron_type(
     name = "mkt.page",
     format = "`<` `[` vec($shape, CharSpace(`,`)) `]` `, ` $dtype `>`"
@@ -220,66 +211,69 @@ pub struct PageType {
     dtype: DType,
 }
 
-impl PageType {
-    pub fn get(ctx: &Context, shape: Vec<i64>, dtype: DType) -> TypedHandle<Self> {
-        Self::instantiate(Self { shape, dtype }, ctx)
-    }
-
-    pub fn shape(&self) -> &[i64] {
-        &self.shape
-    }
-
-    pub const fn dtype(&self) -> DType {
-        self.dtype
-    }
-}
-
-impl TypeExt for PageType {}
-
-impl Verify for PageType {
-    fn verify(&self, _ctx: &Context) -> Result<()> {
-        verify_static_shape("mkt.page", &self.shape)
-    }
-}
+impl_static_shape_type!(PageType, "mkt.page");
 
 // =======================================================================
-// Linear Async Token (`mkt.token`) & Coordinate (`mkt.coord`)
+// On the chip: ChannelTxType (`mkt.tx`) and ChannelRxType (`mkt.rx`)
 // =======================================================================
 
-/// Linear receipt for an in-flight asynchronous operation (`load_async`,
-/// `store_async`, `mma_async`). Must be consumed **exactly once** by `mkt.wait`
-/// or `mkt.ch_push_async` (verified by T2).
-#[pliron_type(name = "mkt.token", format = "", verifier = "succ")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TokenType;
+/// Implements everything that both ends of a channel need.
+macro_rules! impl_channel_endpoint_type {
+    ($ty:ident, $name:literal) => {
+        impl $ty {
+            /// Returns the type of this end of a channel with `depth` slots for pages of this shape
+            /// and dtype.
+            pub fn get(
+                ctx: &Context,
+                depth: u32,
+                shape: Vec<i64>,
+                dtype: DType,
+            ) -> TypedHandle<Self> {
+                Self::instantiate(
+                    Self {
+                        depth,
+                        shape,
+                        dtype,
+                    },
+                    ctx,
+                )
+            }
 
-impl TokenType {
-    pub fn get(ctx: &Context) -> TypedHandle<Self> {
-        Self::instantiate(Self, ctx)
-    }
+            /// How many pages the channel has.
+            pub const fn depth(&self) -> u32 {
+                self.depth
+            }
+
+            /// The shape of the pages.
+            pub fn shape(&self) -> &[i64] {
+                &self.shape
+            }
+
+            /// The element type of the pages.
+            pub const fn dtype(&self) -> DType {
+                self.dtype
+            }
+
+            /// The type of the pages.
+            pub fn page_type(&self, ctx: &Context) -> TypedHandle<PageType> {
+                PageType::get(ctx, self.shape.clone(), self.dtype)
+            }
+        }
+
+        impl TypeExt for $ty {}
+
+        impl Verify for $ty {
+            fn verify(&self, _ctx: &Context) -> Result<()> {
+                if self.depth == 0 {
+                    return verify_err_noloc!(TypeErr::ZeroChannelDepth { type_name: $name });
+                }
+                verify_sizes($name, self.shape.iter().copied().map(Some))
+            }
+        }
+    };
 }
 
-impl TypeExt for TokenType {}
-
-/// Parametric integer coordinate (Task grid coordinate or `mkt.for` step index).
-#[pliron_type(name = "mkt.coord", format = "", verifier = "succ")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CoordType;
-
-impl CoordType {
-    pub fn get(ctx: &Context) -> TypedHandle<Self> {
-        Self::instantiate(Self, ctx)
-    }
-}
-
-impl TypeExt for CoordType {}
-
-// =======================================================================
-// Directional Channel Endpoints (`mkt.tx` / `mkt.rx`)
-// =======================================================================
-
-/// Producer endpoint of a bounded FIFO SMEM channel
-/// (`mkt.tx <4, [128, 64], f16>`).
+/// The end of a channel that its producer role holds: `mkt.tx <4, [128, 64], f16>`.
 #[pliron_type(
     name = "mkt.tx",
     format = "`<` $depth `, ` `[` vec($shape, CharSpace(`,`)) `]` `, ` $dtype `>`"
@@ -291,51 +285,9 @@ pub struct ChannelTxType {
     dtype: DType,
 }
 
-impl ChannelTxType {
-    pub fn get(ctx: &Context, depth: u32, shape: Vec<i64>, dtype: DType) -> TypedHandle<Self> {
-        Self::instantiate(
-            Self {
-                depth,
-                shape,
-                dtype,
-            },
-            ctx,
-        )
-    }
+impl_channel_endpoint_type!(ChannelTxType, "mkt.tx");
 
-    pub const fn depth(&self) -> u32 {
-        self.depth
-    }
-
-    pub fn shape(&self) -> &[i64] {
-        &self.shape
-    }
-
-    pub const fn dtype(&self) -> DType {
-        self.dtype
-    }
-
-    /// Returns the matching [`PageType`] carried by this channel.
-    pub fn page_type(&self, ctx: &Context) -> TypedHandle<PageType> {
-        PageType::get(ctx, self.shape.clone(), self.dtype)
-    }
-}
-
-impl TypeExt for ChannelTxType {}
-
-impl Verify for ChannelTxType {
-    fn verify(&self, _ctx: &Context) -> Result<()> {
-        if self.depth == 0 {
-            return verify_err_noloc!(MktTypeVerifyErr::ZeroChannelDepth {
-                type_name: "mkt.tx",
-            });
-        }
-        verify_static_shape("mkt.tx", &self.shape)
-    }
-}
-
-/// Consumer endpoint of a bounded FIFO SMEM channel
-/// (`mkt.rx <4, [128, 64], f16>`).
+/// The end of a channel that its consumer role holds: `mkt.rx <4, [128, 64], f16>`.
 #[pliron_type(
     name = "mkt.rx",
     format = "`<` $depth `, ` `[` vec($shape, CharSpace(`,`)) `]` `, ` $dtype `>`"
@@ -347,54 +299,50 @@ pub struct ChannelRxType {
     dtype: DType,
 }
 
-impl ChannelRxType {
-    pub fn get(ctx: &Context, depth: u32, shape: Vec<i64>, dtype: DType) -> TypedHandle<Self> {
-        Self::instantiate(
-            Self {
-                depth,
-                shape,
-                dtype,
-            },
-            ctx,
-        )
-    }
+impl_channel_endpoint_type!(ChannelRxType, "mkt.rx");
 
-    pub const fn depth(&self) -> u32 {
-        self.depth
-    }
+// =======================================================================
+// TokenType (`mkt.token`) and CoordType (`mkt.coord`)
+// =======================================================================
 
-    pub fn shape(&self) -> &[i64] {
-        &self.shape
-    }
+/// Receipt for a transfer or a matrix product that is still running. Linear: `mkt.wait` redeems
+/// it, or `mkt.ch_push_async` hands it to the role that pops the page.
+#[pliron_type(name = "mkt.token", format = "", verifier = "succ")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TokenType;
 
-    pub const fn dtype(&self) -> DType {
-        self.dtype
-    }
-
-    /// Returns the matching [`PageType`] carried by this channel.
-    pub fn page_type(&self, ctx: &Context) -> TypedHandle<PageType> {
-        PageType::get(ctx, self.shape.clone(), self.dtype)
+impl TokenType {
+    /// Returns the type.
+    pub fn get(ctx: &Context) -> TypedHandle<Self> {
+        Self::instantiate(Self, ctx)
     }
 }
 
-impl TypeExt for ChannelRxType {}
+impl TypeExt for TokenType {}
 
-impl Verify for ChannelRxType {
-    fn verify(&self, _ctx: &Context) -> Result<()> {
-        if self.depth == 0 {
-            return verify_err_noloc!(MktTypeVerifyErr::ZeroChannelDepth {
-                type_name: "mkt.rx",
-            });
-        }
-        verify_static_shape("mkt.rx", &self.shape)
+/// An index that is known when a Task runs: its position along one grid axis, or the current
+/// stream step.
+#[pliron_type(name = "mkt.coord", format = "", verifier = "succ")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CoordType;
+
+impl CoordType {
+    /// Returns the type.
+    pub fn get(ctx: &Context) -> TypedHandle<Self> {
+        Self::instantiate(Self, ctx)
     }
 }
 
-/// Returns `true` if `ty` is a linear `mkt` type (`mkt.page` or `mkt.token`)
-/// whose SSA values must be consumed exactly once.
+impl TypeExt for CoordType {}
+
+// =======================================================================
+// Linearity
+// =======================================================================
+
+/// Whether values of `ty` must be used exactly once: `mkt.page` and `mkt.token`.
 pub fn is_linear_type(ctx: &Context, ty: TypeHandle) -> bool {
-    let ty_ref = ty.deref(ctx);
-    ty_ref.downcast_ref::<PageType>().is_some() || ty_ref.downcast_ref::<TokenType>().is_some()
+    let ty = ty.deref(ctx);
+    ty.is::<PageType>() || ty.is::<TokenType>()
 }
 
 // =======================================================================
@@ -404,74 +352,38 @@ pub fn is_linear_type(ctx: &Context, ty: TypeHandle) -> bool {
 #[cfg(test)]
 mod tests {
     use common::test::parse_type;
-    use pliron::{
-        common_traits::Verify, context::Context, printable::Printable, result::ExpectOk,
-        r#type::TypeHandle,
-    };
+    use pliron::{printable::Printable, result::ExpectOk};
+    use rstest::rstest;
 
     use super::*;
 
-    /// Round-trips every `mkt` type through print -> parse -> verify.
-    #[test]
-    fn mkt_types_roundtrip_and_verify() {
+    #[rstest]
+    #[case("mkt.gbuffer <[B, 4096], f16, gpu:0>")]
+    #[case("mkt.events <[cdiv(B, 128), 32]>")]
+    #[case("mkt.tile <[128, 128], f32>")]
+    #[case("mkt.page <[128, 64], f16>")]
+    #[case("mkt.token ")]
+    #[case("mkt.coord ")]
+    #[case("mkt.tx <4, [128, 64], f16>")]
+    #[case("mkt.rx <4, [128, 64], f16>")]
+    fn types_roundtrip(#[case] text: &str) {
         let ctx = &mut Context::new();
-        let types: Vec<TypeHandle> = vec![
-            GBufferType::get(
-                ctx,
-                vec![Dim::sym("B"), Dim::Static(4096)],
-                DType::F16,
-                Device::Gpu(0),
-            )
-            .into(),
-            EventsType::get(
-                ctx,
-                vec![BoundExpr::cdiv_sym("B", 128), BoundExpr::Static(32)],
-            )
-            .into(),
-            TileType::get(ctx, vec![128, 128], DType::F32).into(),
-            PageType::get(ctx, vec![128, 64], DType::F16).into(),
-            TokenType::get(ctx).into(),
-            CoordType::get(ctx).into(),
-            ChannelTxType::get(ctx, 4, vec![128, 64], DType::F16).into(),
-            ChannelRxType::get(ctx, 4, vec![128, 64], DType::F16).into(),
-        ];
-
-        for ty in types {
-            let printed = ty.disp(ctx).to_string();
-            let parsed = parse_type(ctx, &printed);
-            parsed.verify(ctx).expect_ok(ctx);
-            assert_eq!(ty, parsed);
-        }
+        let ty = parse_type(ctx, text);
+        ty.verify(ctx).expect_ok(ctx);
+        let printed = ty.disp(ctx).to_string();
+        assert_eq!(ty, parse_type(ctx, &printed));
     }
 
-    /// Catches non-positive dimensions, element-count overflow, and zero channel depth.
-    #[test]
-    fn mkt_types_reject_invalid_shapes_and_zero_depth() {
-        let ctx = Context::new();
-        assert!(
-            GBufferType::get(&ctx, vec![Dim::Static(0)], DType::F16, Device::Gpu(0))
-                .verify(&ctx)
-                .is_err()
-        );
-        assert!(
-            TileType::get(&ctx, vec![128, -4], DType::F32)
-                .verify(&ctx)
-                .is_err()
-        );
-        assert!(
-            PageType::get(&ctx, vec![i64::MAX, 2], DType::F16)
-                .verify(&ctx)
-                .is_err()
-        );
-        assert!(
-            ChannelTxType::get(&ctx, 0, vec![128, 64], DType::F16)
-                .verify(&ctx)
-                .is_err()
-        );
-        assert!(
-            ChannelRxType::get(&ctx, 0, vec![128, 64], DType::F16)
-                .verify(&ctx)
-                .is_err()
-        );
+    #[rstest]
+    #[case::empty_buffer("mkt.gbuffer <[0], f16, gpu:0>")]
+    #[case::overflow_around_a_symbol("mkt.gbuffer <[9223372036854775807, B, 2], f16, gpu:0>")]
+    #[case::empty_event_grid("mkt.events <[0]>")]
+    #[case::negative_tile("mkt.tile <[128, -4], f32>")]
+    #[case::page_too_large("mkt.page <[9223372036854775807, 2], f16>")]
+    #[case::channel_without_pages("mkt.tx <0, [128, 64], f16>")]
+    #[case::channel_of_empty_pages("mkt.rx <4, [0], f16>")]
+    fn types_reject_bad_sizes(#[case] text: &str) {
+        let ctx = &mut Context::new();
+        assert!(parse_type(ctx, text).verify(ctx).is_err());
     }
 }

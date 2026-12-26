@@ -81,6 +81,10 @@ same_type_binary!(AddOp);
 // =======================================================================
 
 /// Elementwise product of two tensors of the same type.
+///
+/// ```text
+/// v2 = mkg.mul (v0, v1) : mkg.tensor <[B, 2048], bf16, gpu:0>
+/// ```
 #[pliron_op(
     name = "mkg.mul",
     format = "`(` $0 `, ` $1 `) : ` type($0)",

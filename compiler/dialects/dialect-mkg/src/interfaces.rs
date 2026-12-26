@@ -1,13 +1,28 @@
-use pliron::{context::Context, op::Op, result::Result, verify_err, verify_err_noloc};
-use pliron_derive::op_interface;
-use thiserror::Error;
+//! What passes and verifiers ask of an op without knowing which op it is.
+//!
+//! - [`SingleDeviceInterface`]: all tensors of the op live on one device.
+//! - [`StructuredOpInterface`]: how an op that is not an `mkf.kernel` splits into Tasks.
 
 use common::Device;
+use pliron::{
+    context::Context,
+    derive::op_interface,
+    op::{Op, op_cast},
+    result::Result,
+    verify_err, verify_err_noloc,
+};
+use thiserror::Error;
 
 use crate::types::TensorType;
 
-/// All operands and results of the an operation have a device
-/// must be on the same device.
+// =======================================================================
+// SingleDeviceInterface
+// =======================================================================
+
+/// An op whose operands and results all live on one device.
+///
+/// The interface has no methods. Listing it on an op is what makes the verifier check the rule.
+/// Values that are not `mkg.tensor`s have no device and are skipped.
 #[op_interface]
 pub trait SingleDeviceInterface {
     fn verify(op: &dyn Op, ctx: &Context) -> Result<()>
@@ -16,21 +31,17 @@ pub trait SingleDeviceInterface {
     {
         let operation = op.get_operation().deref(ctx);
         let mut expected: Option<Device> = None;
-
-        let all_types = operation.operand_types(ctx).chain(operation.result_types());
-        for ty in all_types {
-            if let Some(tensor) = ty.deref(ctx).downcast_ref::<TensorType>() {
-                match expected {
-                    None => expected = Some(tensor.device()),
-                    Some(device) if device != tensor.device() => {
-                        return verify_err_noloc!(
-                            "SingleDeviceInterface violation: expected device {}, found {}",
-                            device,
-                            tensor.device()
-                        );
-                    }
-                    _ => {}
-                }
+        for ty in operation.operand_types(ctx).chain(operation.result_types()) {
+            let ty = ty.deref(ctx);
+            let Some(tensor) = ty.downcast_ref::<TensorType>() else {
+                continue;
+            };
+            let found = tensor.device();
+            let expected = *expected.get_or_insert(found);
+            if found != expected {
+                return verify_err_noloc!(
+                    "SingleDeviceInterface violation: expected device {expected}, found {found}"
+                );
             }
         }
         Ok(())
@@ -41,6 +52,7 @@ pub trait SingleDeviceInterface {
 // StructuredOpInterface
 // =======================================================================
 
+/// Errors from an op that updates an operand in place where the change could be observed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StructuredOpErr {
     #[error("operand {operand} is updated in place, so it must be an input of the graph")]
@@ -51,14 +63,14 @@ pub enum StructuredOpErr {
     UpdatedValueIsShared { operand: usize, uses: usize },
 }
 
-/// How a structured op may be split along one dimension of its result.
+/// How much of one result dimension a Task of a structured op may compute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GridAxis {
-    /// Independent rows: the schedule picks how many one Task computes.
-    Rows,
-    /// Every Task computes exactly this many consecutive elements.
+pub enum GridTile {
+    /// Any number of elements, because they are independent. The schedule picks it.
+    Any,
+    /// Exactly this many consecutive elements.
     Fixed(i64),
-    /// Not split: one Task computes the whole dimension.
+    /// All of them: the dimension is not split.
     Whole,
 }
 
@@ -67,21 +79,26 @@ pub enum GridAxis {
 pub enum DimRead {
     /// All of it, or a part that is only known at run time.
     Whole,
-    /// The tile that the Task has along this grid axis.
+    /// The tile that the Task has along this grid axis, which is also the number of a result
+    /// dimension.
     Axis(usize),
 }
 
 /// An op that no `mkf.kernel` can express, such as a lookup by a runtime index.
 ///
-/// It passes through `mkf` unchanged and becomes one Task family. The interface says how the op
-/// splits into Tasks and what each of them touches, which is all that scheduling, Event
-/// analysis and bufferization need to know. It names no tile sizes and no hardware.
+/// It passes through `mkf` unchanged and becomes one Task family, with one grid axis per
+/// dimension of its only result. The interface says how the op splits into Tasks and what each
+/// of them touches, which is all that scheduling, Event analysis and bufferization need to know.
+/// It names no tile sizes that depend on hardware.
+///
+/// For `mkg.argmax`, `[B, V] -> [B]`: `grid_tiles` is `[Any]`, because the rows are independent,
+/// and `operand_reads(0)` is `[Axis(0), Whole]`, because a Task reads its own rows entirely.
 #[op_interface]
 pub trait StructuredOpInterface {
-    /// One entry per dimension of the op's only result, in order.
-    fn grid_axes(&self, ctx: &Context) -> Vec<GridAxis>;
+    /// One entry per dimension of the result, in order.
+    fn grid_tiles(&self, ctx: &Context) -> Vec<GridTile>;
 
-    /// One entry per dimension of operand `operand`.
+    /// One entry per dimension of operand `operand`, in order.
     fn operand_reads(&self, ctx: &Context, operand: usize) -> Vec<DimRead>;
 
     /// Operands whose buffer the op also writes.
@@ -96,7 +113,7 @@ pub trait StructuredOpInterface {
     where
         Self: Sized,
     {
-        let Some(this) = pliron::op::op_cast::<dyn StructuredOpInterface>(op) else {
+        let Some(this) = op_cast::<dyn StructuredOpInterface>(op) else {
             return Ok(());
         };
         for operand in this.updated_operands() {

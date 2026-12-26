@@ -1,14 +1,19 @@
-"""CPU references, which share no tiling with the kernels, and how to compare with them."""
+"""The kernels as plain loops on the CPU.
 
-from std.math import cos, exp, isfinite, max as math_max, rsqrt, sin, sqrt
+They share no tiling with the kernels, so a mistake in a tile, a slice or a warp's share cannot
+be in both. They round to the kernel's dtype where the kernel does (`round_to`), which keeps the
+tolerance of a comparison small. All tensors are lists of `Float32`, integers included.
+"""
+
+from std.math import cos, exp, max as math_max, rsqrt, sin
 from max.gpu.host import DeviceBuffer
 
 from ..scalar import round_to
 
 
 def fill_rope_tables(
-    cos_table: DeviceBuffer[DType.float32],
-    sin_table: DeviceBuffer[DType.float32],
+    cos_table: DeviceBuffer[.float32],
+    sin_table: DeviceBuffer[.float32],
     positions: Int,
     half_dim: Int,
 ) raises:
@@ -19,18 +24,6 @@ def fill_rope_tables(
                 var angle = Float64(p) / 1e6 ** (Float64(i) / Float64(half_dim))
                 c[p * half_dim + i] = Float32(cos(angle))
                 s[p * half_dim + i] = Float32(sin(angle))
-
-
-def sample_rows(num_rows: Int, max_samples: Int) -> List[Int]:
-    """Evenly spaced row indices that always include the first and last row."""
-    var rows = List[Int]()
-    if num_rows <= max_samples:
-        for i in range(num_rows):
-            rows.append(i)
-        return rows^
-    for i in range(max_samples):
-        rows.append(i * (num_rows - 1) // (max_samples - 1))
-    return rows^
 
 
 def reference_matmul_row(
@@ -48,6 +41,7 @@ def reference_matmul_row(
 def reference_gather_rows(
     table: List[Float32], indices: List[Float32], num_rows: Int, cols: Int
 ) -> List[Float32]:
+    """Row `indices[r]` of `table`, for each `r`."""
     var out = List[Float32](length=num_rows * cols, fill=0.0)
     for r in range(num_rows):
         var src = Int(indices[r])
@@ -76,81 +70,91 @@ def reference_decode_attn[
     scale: Float32,
     eps: Float32,
 ) -> List[Float32]:
-    var half = head_dim // 2
+    """One decoding step of attention: `[num_rows, num_heads, head_dim]`.
+
+    Like the kernels, it appends the new token at position `pos[r]` to the caches and attends
+    to tokens `0` to `pos[r]`. The arguments have the shapes that `decode_attention` documents.
+    """
     var group = num_heads // num_kv_heads
     var qkv_stride = (num_heads + 2 * num_kv_heads) * head_dim
     var kv_stride = num_kv_heads * head_dim
-    var out_stride = num_heads * head_dim
-    var out = List[Float32](length=num_rows * out_stride, fill=0.0)
+    var out = List[Float32](capacity=num_rows * num_heads * head_dim)
 
     for r in range(num_rows):
         var p = Int(pos[r])
-        var cache_base = r * s_max
+        var row = r * qkv_stride
         for h_kv in range(num_kv_heads):
-            var k_vec = List[Float32](length=head_dim, fill=0.0)
-            for d in range(head_dim):
-                k_vec[d] = qkv[r * qkv_stride + (num_heads + h_kv) * head_dim + d]
+            # Token `t` of this KV head is at `cache + t * kv_stride`.
+            var cache = r * s_max * kv_stride + h_kv * head_dim
+            var k = _slice(qkv, row + (num_heads + h_kv) * head_dim, head_dim)
             if has_qk_norm:
-                var sq = Float32(0.0)
-                for d in range(head_dim):
-                    sq += k_vec[d] * k_vec[d]
-                var inv_rms = rsqrt(sq / Float32(head_dim) + eps)
-                for d in range(head_dim):
-                    k_vec[d] = round_to[dtype, 1](k_vec[d] * inv_rms) * k_norm[d]
-            var k_rot = List[Float32](length=head_dim, fill=0.0)
-            for d in range(half):
-                var c = cos[p * half + d]
-                var s = sin[p * half + d]
-                k_rot[d] = round_to[dtype, 1](k_vec[d] * c - k_vec[d + half] * s)
-                k_rot[d + half] = round_to[dtype, 1](k_vec[d + half] * c + k_vec[d] * s)
+                k = _rms_norm[dtype](k, k_norm, eps)
+            k = _rope[dtype](k, cos, sin, p)
+            var v = _slice(qkv, row + (num_heads + num_kv_heads + h_kv) * head_dim, head_dim)
             for d in range(head_dim):
-                var idx = (cache_base + p) * kv_stride + h_kv * head_dim + d
-                k_cache[idx] = k_rot[d]
-                v_cache[idx] = qkv[r * qkv_stride + (num_heads + num_kv_heads + h_kv) * head_dim + d]
+                k_cache[cache + p * kv_stride + d] = k[d]
+                v_cache[cache + p * kv_stride + d] = v[d]
 
-            for g in range(group):
-                var h_q = h_kv * group + g
-                var q_vec = List[Float32](length=head_dim, fill=0.0)
-                for d in range(head_dim):
-                    q_vec[d] = qkv[r * qkv_stride + h_q * head_dim + d]
+            for h in range(h_kv * group, (h_kv + 1) * group):
+                var q = _slice(qkv, row + h * head_dim, head_dim)
                 if has_qk_norm:
-                    var sq = Float32(0.0)
-                    for d in range(head_dim):
-                        sq += q_vec[d] * q_vec[d]
-                    var inv_rms = rsqrt(sq / Float32(head_dim) + eps)
-                    for d in range(head_dim):
-                        q_vec[d] = round_to[dtype, 1](q_vec[d] * inv_rms) * q_norm[d]
-                var q_rot = List[Float32](length=head_dim, fill=0.0)
-                for d in range(half):
-                    var c = cos[p * half + d]
-                    var s = sin[p * half + d]
-                    q_rot[d] = round_to[dtype, 1](q_vec[d] * c - q_vec[d + half] * s)
-                    q_rot[d + half] = round_to[dtype, 1](q_vec[d + half] * c + q_vec[d] * s)
+                    q = _rms_norm[dtype](q, q_norm, eps)
+                q = _rope[dtype](q, cos, sin, p)
 
-                var m_val = Float32(-1e30)
-                var l_val = Float32(0.0)
-                var o_vec = List[Float32](length=head_dim, fill=0.0)
+                var peak = Float32(-1e30)
+                var total = Float32(0.0)
+                var weighted_sum = List[Float32](length=head_dim, fill=0.0)
                 for t in range(p + 1):
+                    var at = cache + t * kv_stride
                     var dot = Float32(0.0)
                     for d in range(head_dim):
-                        dot += q_rot[d] * k_cache[(cache_base + t) * kv_stride + h_kv * head_dim + d]
+                        dot += q[d] * k_cache[at + d]
                     var score = dot * scale
-                    var m_new = math_max(m_val, score)
-                    var alpha = exp(m_val - m_new)
-                    var prob = exp(score - m_new)
-                    l_val = l_val * alpha + prob
+                    var new_peak = math_max(peak, score)
+                    var decay = exp(peak - new_peak)
+                    var weight = exp(score - new_peak)
+                    total = total * decay + weight
                     for d in range(head_dim):
-                        var vt = v_cache[(cache_base + t) * kv_stride + h_kv * head_dim + d]
-                        o_vec[d] = o_vec[d] * alpha + prob * vt
-                    m_val = m_new
+                        weighted_sum[d] = weighted_sum[d] * decay + weight * v_cache[at + d]
+                    peak = new_peak
+                # Query heads come in order, so the result can be appended.
                 for d in range(head_dim):
-                    out[r * out_stride + h_q * head_dim + d] = round_to[dtype, 1](o_vec[d] / l_val)
+                    out.append(round_to[dtype, 1](weighted_sum[d] / total))
+    return out^
+
+
+def _slice(x: List[Float32], start: Int, len: Int) -> List[Float32]:
+    return [x[start + d] for d in range(len)]
+
+
+def _rms_norm[
+    dtype: DType
+](x: List[Float32], weight: List[Float32], eps: Float32) -> List[Float32]:
+    var sq = Float32(0.0)
+    for value in x:
+        sq += value * value
+    var inv_rms = rsqrt(sq / Float32(len(x)) + eps)
+    return [round_to[dtype, 1](x[d] * inv_rms) * weight[d] for d in range(len(x))]
+
+
+def _rope[
+    dtype: DType
+](x: List[Float32], cos: List[Float32], sin: List[Float32], position: Int) -> List[Float32]:
+    """Rotates each pair `(x[d], x[d + half])` by the angle in row `position` of the tables."""
+    var half = len(x) // 2
+    var out = List[Float32](length=len(x), fill=0.0)
+    for d in range(half):
+        var c = cos[position * half + d]
+        var s = sin[position * half + d]
+        out[d] = round_to[dtype, 1](x[d] * c - x[d + half] * s)
+        out[d + half] = round_to[dtype, 1](x[d + half] * c + x[d] * s)
     return out^
 
 
 def reference_argmax_rows(
     logits: List[Float32], num_rows: Int, cols: Int
 ) -> List[Float32]:
+    """The column of the largest element of each row, the first one if there are several."""
     var out = List[Float32](length=num_rows, fill=0.0)
     for r in range(num_rows):
         var best_val = Float32(-1e30)
@@ -162,27 +166,3 @@ def reference_argmax_rows(
                 best_idx = c
         out[r] = Float32(best_idx)
     return out^
-
-
-def assert_rows_close(
-    what: String, got: List[Float32], expected: List[Float32], n: Int, rows: List[Int], tol: Float32
-) raises:
-    """Fails on the first non-finite or out-of-tolerance element of the listed rows.
-
-    The tolerance scales with the row's RMS: dot products cancel, so a purely
-    relative bound would reject correct results near zero.
-    """
-    for r in rows:
-        var sq = Float32(0.0)
-        for j in range(n):
-            sq += expected[r * n + j] * expected[r * n + j]
-        var bound = tol * sqrt(sq / Float32(n)) + Float32(1e-6)
-        for j in range(n):
-            var g = got[r * n + j]
-            var e = expected[r * n + j]
-            # Written so that NaN fails: every comparison with NaN is false.
-            if not (isfinite(g) and abs(g - e) <= bound):
-                raise Error(
-                    what + " mismatch at [" + String(r) + ", " + String(j) + "]: got "
-                    + String(g) + ", expected " + String(e)
-                )

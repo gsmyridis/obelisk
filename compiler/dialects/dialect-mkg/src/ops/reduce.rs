@@ -25,6 +25,7 @@ use crate::{
 // Errors
 // =======================================================================
 
+/// Errors from building or verifying an `mkg.reduce`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ReduceErr {
     #[error("mkg.reduce is missing its combiner")]
@@ -111,13 +112,13 @@ impl ReduceOp {
     pub fn dims(&self, ctx: &Context) -> Vec<usize> {
         self.get_attr_reduce_dims(ctx)
             .expect("mkg.reduce has dims")
-            .dims
-            .clone()
+            .dims()
+            .to_vec()
     }
 }
 
 fn reduced_shape(shape: &[Dim], dims: &DimsAttr) -> std::result::Result<Vec<Dim>, ReduceErr> {
-    if dims.dims.is_empty() {
+    if dims.dims().is_empty() {
         return Err(ReduceErr::NoDims);
     }
     if let Some(dim) = dims.first_invalid(shape.len()) {
@@ -126,7 +127,7 @@ fn reduced_shape(shape: &[Dim], dims: &DimsAttr) -> std::result::Result<Vec<Dim>
     Ok(shape
         .iter()
         .enumerate()
-        .filter(|(i, _)| !dims.dims.contains(i))
+        .filter(|(i, _)| !dims.dims().contains(i))
         .map(|(_, d)| d.clone())
         .collect())
 }

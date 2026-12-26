@@ -1,38 +1,137 @@
-//! MKT (`mktgraph`) dialect: target-neutral megakernel execution IR.
+//! MKT (`mktgraph`): the program that the SMs run, as Tasks and Events on an abstract machine.
 //!
-//! Combines two progressive levels inside one dialect:
-//! - **Stage A (Inter-SM tGraph):** logical HBM buffers (`mkt.gbuffer`),
-//!   parametric Event grids (`mkt.events`), and parametric Task
-//!   grids (`mkt.tasks`) with sequential tiled bodies.
-//! - **Stage B (Intra-SM Warp Specialization):** isolated `mkt.role` blocks
-//!   (`loader`, `consumer`, `storer`) communicating through bounded FIFO
-//!   `mkt.channel`s of linear SMEM `mkt.page`s and explicit async `mkt.token`s.
+//! `mks` decides how each kernel is cut into Tasks. This crate writes those Tasks down: what each
+//! one loads, computes and stores, and which Events it waits for and signals. Tensors have
+//! become HBM buffers, and nothing here names an instruction of a particular GPU. A
+//! verifier proves the program free of races and deadlocks before `mkgen` emits code for it.
+//!
+//! # Two stages
+//!
+//! The same dialect holds a graph in two forms:
+//!
+//! - **Stage A:** the body of a Task is sequential: wait, load, compute, store, signal.
+//! - **Stage B:** the body is split into **roles** that run at the same time on different warps. The
+//!   loader fills SMEM pages, the consumer computes and the storer writes results back. They
+//!   exchange pages through channels.
+//!
+//! ```text
+//! mkt.graph @g {
+//!   ^graph(x: mkt.gbuffer <[B, 512], f16, gpu:0>, ...):
+//!     h  = mkt.alloca : mkt.gbuffer <[B, 512], f16, gpu:0>;
+//!     ev = mkt.events <trigger = [uniform(1), uniform(1)]> : mkt.events <[cdiv(B, 128), 4]>;
+//!     mkt.tasks @first (x, w1, h, ev) <grid = [cdiv(B, 128), 4]> { ... };
+//!     mkt.tasks @second (h, ev, w2, y) <grid = [cdiv(B, 128), 4]> {
+//!       ^second(i: mkt.coord, j: mkt.coord, h_: ..., ev_: ..., w2_: ..., y_: ...):
+//!         zero = mkt.tile_zero : mkt.tile <[128, 128], f32>;
+//!         sum = mkt.for (zero) <bound = 8> : ... {
+//!           ^loop(k: mkt.coord, acc: mkt.tile <[128, 128], f32>):
+//!             mkt.event_wait (ev_, i, k) <coord = [c0 / 1, c1 / 2]>;
+//!             a = mkt.load_tile (h_, i, k) <offset = [c0 * 128, c1 * 64], pad = zero> : ...;
+//!             b = mkt.load_tile (w2_, k, j) <offset = [c0 * 64, c1 * 128], pad = zero> : ...;
+//!             next = mkt.mma (a, b, acc) : mkt.tile <[128, 128], f32>;
+//!             mkt.yield (next)
+//!         };
+//!         out = mkt.tile_cast (sum) : mkt.tile <[128, 128], f16>;
+//!         mkt.store_tile (out, y_, i, j) <offset = [c0 * 128, c1 * 128]>;
+//!         mkt.yield ()
+//!     }
+//! }
+//! ```
+//!
+//! `@second` is a grid of Tasks in Stage A. `i` and `j` are the coordinates of a Task, and `c0`,
+//! `c1` in an offset or Event coordinate are the coordinate operands of the op. `cdiv(B, 128)` is
+//! `B / 128`, rounded up. `src/verify/testdata/two_layer.mkt` has the whole graph with `@first`
+//! in Stage B.
+//!
+//! # Ops
+//!
+//! | Ops | Stage | Meaning |
+//! | --- | --- | --- |
+//! | `mkt.graph`, `mkt.alloca`, `mkt.events`, `mkt.tasks` | both | The graph, its HBM buffers, grids of Events, and grids of Tasks |
+//! | `mkt.for`, `mkt.yield` | both | A loop over stream steps that carries tiles |
+//! | `mkt.event_wait`, `mkt.event_signal` | both | Wait for an Event, or advance it |
+//! | `mkt.tile_*` | both | Math on tiles ([`TileMathOpInterface`]), and `mkt.tile_zero` |
+//! | `mkt.load_tile`, `mkt.mma`, `mkt.store_tile` | A | Load, multiply and store, one after the other |
+//! | `mkt.gather_rows`, `mkt.decode_attn`, `mkt.argmax_rows` | A | A whole Task in one op ([`StructuredTaskOpInterface`]). They are not specialized |
+//! | `mkt.channel`, `mkt.role`, `mkt.role_end` | B | A FIFO of pages, and the roles it connects |
+//! | `mkt.ch_acquire`, `ch_push`, `ch_push_async`, `ch_pop`, `ch_release` | B | Take a page from an end of a channel, and give it back |
+//! | `mkt.load_async`, `mkt.mma_async`, `mkt.store_async`, `mkt.wait` | B | Start a transfer or MMA, and wait for its token |
+//! | `mkt.read_page`, `mkt.write_page` | B | Copy between a page and a tile |
+//!
+//! # Types and attributes
+//!
+//! | Type | A value is |
+//! | --- | --- |
+//! | `mkt.gbuffer` ([`HbmBufferType`]) | A logical HBM buffer. Its shape may have symbols |
+//! | `mkt.events` ([`EventsType`]) | A grid of Events. Its shape may have symbols |
+//! | `mkt.coord` ([`CoordType`]) | A coordinate of a Task in its grid, or a stream step |
+//! | `mkt.tile` ([`TileType`]) | A tile in registers, or wherever the target keeps accumulators |
+//! | `mkt.page` ([`PageType`]) | The right to use one SMEM page. Linear: used exactly once |
+//! | `mkt.token` ([`TokenType`]) | The receipt of an asynchronous op. Linear |
+//! | `mkt.tx`, `mkt.rx` ([`ChannelTxType`], [`ChannelRxType`]) | An end of a channel, with depth and page shape |
+//!
+//! Offsets, Event coordinates, bounds and trigger counts are [`attributes`], not arithmetic ops, so
+//! the verifier and `mkgen` read them directly.
+//!
+//! # Passes, in order
+//!
+//! 1. [`lower_mks_to_mkt`] turns a scheduled `mkg.graph` into Stage A.
+//! 2. [`WarpSpecialize`] turns Stage A into Stage B.
+//!
+//! Both finish with [`verify_mkt_graph`]. It guarantees, for every value of the symbolic sizes:
+//!
+//! | Rule | Guarantee |
+//! | --- | --- |
+//! | T1 | Roles share values only through channels, and each end of a channel has one owner |
+//! | T2 | Pages and tokens are used once, in order, and never while something else uses them |
+//! | T3 | The roles of a Task finish and leave their channels empty |
+//! | T4 | Every load from HBM sees finished data, and every Event fires |
+//! | T5 | Sizes, counts, strides and budgets are positive |
+//!
+//! # Where things are
+//!
+//! | Module | Holds |
+//! | --- | --- |
+//! | [`types`], [`attributes`] | The tables above |
+//! | [`ops`] | One file per group of ops |
+//! | [`passes::lower_mks`] | Buffers, Events, and one file each for the Tasks of kernels and of structured ops |
+//! | [`passes::warp_specialize`] | Taking a Stage A body apart, choosing channels, writing roles |
+//! | [`verify`] | T1 to T4, with one file for each of T2, T3 and T4. T5 is checked by types, attributes and ops |
+//!
+//! `docs/Design.md` is the specification, with the contract that `mkgen` lowers each op by.
 
 pub mod attributes;
-pub mod ops;
-pub mod passes;
-pub mod types;
-pub mod verify;
-
 pub use attributes::{
-    AttnConfigAttr, BoundAttr, BoundExpr, BoundsAttr, CombinerAttr, DimTriggerCount, DimsAttr,
-    EventCoordAttr, EventCoordEntry, EventTriggerAttr, MktAttrVerifyErr, PadFill, PadFillAttr,
-    RoleConfigAttr, RoleKind, TileOffsetAttr, TileOffsetEntry, TileSizeAttr,
+    AttentionConfigAttr, AttrErr, BoundExpr, CombinerAttr, DimEventCoord, DimTileOffset,
+    DimTriggerCount, DimsAttr, EventCoordAttr, GridBoundsAttr, PadFill, PadFillAttr, RoleBudget,
+    RoleConfigAttr, RoleKind, TileOffsetAttr, TileSizeAttr, TriggerCountsAttr, TripCountAttr,
 };
+
+pub mod ops;
 pub use ops::{
-    AllocaOp, ArgmaxRowsOp, ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp,
-    DecodeAttnOp, EventSignalOp, EventWaitOp, EventsOp, ForOp, GatherRowsOp, GraphOp, HbmAccess,
-    HbmAccessKind, LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, ReadPageOp, RoleEndOp, RoleOp,
-    StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TaskDim, TasksOp, TileAddOp,
-    TileBroadcastOp, TileCastOp, TileConstOp, TileMathOpInterface, TileMulOp, TileReduceOp,
-    TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
+    AllocBufferOp, ArgmaxRowsOp, ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp,
+    ChannelPushOp, ChannelReleaseOp, DecodeAttentionOp, DimFootprint, EventSignalOp, EventWaitOp,
+    EventsOp, ForOp, GatherRowsOp, GraphOp, HbmAccess, HbmAccessKind, LoadAsyncOp, LoadTileOp,
+    MmaAsyncOp, MmaOp, ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp,
+    StructuredTaskOpInterface, TasksOp, TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp,
+    TileMathOpInterface, TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp,
+    WaitOp, WritePageOp, YieldOp, is_tile_math,
 };
+
+pub mod passes;
 pub use passes::{
-    LowerMksErr, RoleBudget, WarpSpecConfig, WarpSpecErr, WarpSpecialize, lower_mks_to_mkt,
+    LowerMksErr, WarpSpecialize, WarpSpecializeConfig, WarpSpecializeErr, lower_mks_to_mkt,
     warp_specialize_graph,
 };
+
+#[cfg(test)]
+mod test_util;
+
+pub mod types;
 pub use types::{
-    ChannelRxType, ChannelTxType, CoordType, EventsType, GBufferType, MktTypeVerifyErr, PageType,
-    TileType, TokenType, is_linear_type,
+    ChannelRxType, ChannelTxType, CoordType, EventsType, HbmBufferType, PageType, TileType,
+    TokenType, TypeErr, is_linear_type,
 };
-pub use verify::{MktVerifyErr, is_task_structured, is_task_warp_specialized, verify_mkt_graph};
+
+pub mod verify;
+pub use verify::{GraphVerifyErr, is_task_structured, is_task_warp_specialized, verify_mkt_graph};

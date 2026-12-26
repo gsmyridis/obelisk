@@ -1,11 +1,71 @@
-//! Shared Pliron IR traversal helpers used across Obelisk dialects.
+//! Def-use questions that Pliron does not answer directly, and macros for the boilerplate of
+//! simple ops.
+
+use std::cell::Ref;
 
 use pliron::{
     basic_block::BasicBlock,
     context::{Context, Ptr},
     operation::Operation,
+    result::Result,
     value::Value,
+    verify_err, verify_error,
 };
+
+use crate::TypeExt;
+
+// =======================================================================
+// Def-use helpers
+// =======================================================================
+
+/// The op directly inside `block` that defines `val`, and which of its results `val` is.
+///
+/// Returns `None` for block arguments and for values defined in another block.
+pub fn find_producer_in_block(
+    ctx: &Context,
+    val: Value,
+    block: Ptr<BasicBlock>,
+) -> Option<(Ptr<Operation>, usize)> {
+    let producer = val.defining_op()?;
+    if producer.deref(ctx).get_parent_block() != Some(block) {
+        return None;
+    }
+    Some((producer, val.find_index(ctx)))
+}
+
+/// Whether `value` is defined inside `ancestor`: by an op nested in it at any depth, or as an
+/// argument of a block nested in it.
+///
+/// Verifiers use it to keep a body closed over its own values.
+pub fn is_defined_inside(ctx: &Context, value: Value, ancestor: Ptr<Operation>) -> bool {
+    let mut region = value.get_parent_region(ctx);
+    while let Some(r) = region {
+        let parent = r.deref(ctx).get_parent_op();
+        if parent == ancestor {
+            return true;
+        }
+        region = parent.deref(ctx).get_parent_region(ctx);
+    }
+    false
+}
+
+/// The type of the only result of `op`.
+///
+/// # Errors
+///
+/// Returns a verifier error if `op` does not have exactly one result, or if the result is not
+/// of type `T`.
+pub fn single_result_type<'a, T: TypeExt>(ctx: &'a Context, op: &Operation) -> Result<Ref<'a, T>> {
+    let n_results = op.get_num_results();
+    if n_results != 1 {
+        return verify_err!(op.loc().clone(), "op must have 1 result; found {n_results}");
+    }
+    T::of_value(ctx, op.get_result(0)).map_err(|e| verify_error!(op.loc().clone(), e))
+}
+
+// =======================================================================
+// Macros
+// =======================================================================
 
 /// Declares that an op does nothing but compute its results, so dead-code elimination may
 /// remove it when they are unused.
@@ -39,7 +99,7 @@ macro_rules! impl_no_side_effects {
 /// #[pliron_op(name = "mkg.silu", ...)]
 /// pub struct SiluOp;
 ///
-/// impl_same_type_unary!(SiluOp, TensorType);
+/// impl_same_type_unary_op!(SiluOp, TensorType);
 /// ```
 ///
 /// The op still has to declare `SameOperandsAndResultType` or check its types itself, because
@@ -73,23 +133,4 @@ macro_rules! impl_same_type_unary_op {
             }
         }
     };
-}
-
-/// Finds the producing operations of a value in a basic block.
-///
-/// If `val` is an `OpResult` of an operation directly inside `block`,
-/// returns `(defining_op, result_index)`. Block arguments and results
-/// defined outside `block` return `None`.
-pub fn find_producer_in_block(
-    ctx: &Context,
-    val: Value,
-    block: Ptr<BasicBlock>,
-) -> Option<(Ptr<Operation>, usize)> {
-    let prod_op = val.defining_op()?;
-    let prod_ref = prod_op.deref(ctx);
-    if prod_ref.get_parent_block() != Some(block) {
-        return None;
-    }
-    let res_idx = (0..prod_ref.get_num_results()).find(|&r| prod_ref.get_result(r) == val)?;
-    Some((prod_op, res_idx))
 }

@@ -1,238 +1,167 @@
 # Tile Selection & Scheduling Policy (`mks`)
 
-This document explains **how schedule parameters (tile sizes and wait granularity) are chosen**
-for `mks.schedule`, why both hardware specs and runtime architecture constrain those numbers, and
-how that policy stays cleanly separated from `dialect-mks`'s target-neutral IR and verifiers.
+This document explains how to choose the numbers in an `mks.schedule`: tile sizes and wait granularity.
+Hardware limits and the design of the runtime both constrain them.
 
-Shared terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md). The `mks` IR specification,
-phase derivation, box-footprint / event math, and verifier rules live in [`Design.md`](Design.md).
+Terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md), and "Criterion N" refers to
+[`CLAUDE.md`](../../../../CLAUDE.md). [`Design.md`](Design.md) specifies the schedule attribute and its rules.
 
-Status: design note. `dialect-mks` exposes a tunable `ScheduleConfig` (Criterion 8); the
-`TargetSpec`-driven analytical filter and autotuner plug into the same config once `mkt` and
-`mkgen` execute on hardware.
-
----
-
-## 1. Policy vs. Mechanism: Target-Informed Numbers in Target-Neutral IR
-
-Obelisk separates **who chooses the numbers** from **who verifies and analyzes them** (following
-IREE's `#iree_codegen.lowering_config` and Halide/TVM schedules):
-
-- **Mechanism (`dialect-mks`, target-neutral):** defines `mks.schedule` (`grid`, `stream`, `wait`,
-  `reuse`), checks rules S1–S5, derives Task phases, extracts axis-aligned box footprints, and
-  proves compile-time constant Event trigger counts for every symbolic size. It knows nothing about
-  SMEM bytes, page sizes, MMA instructions, warp counts, or SM counts.
-- **Policy (`TargetSpec` heuristic / autotuner, target-informed):** chooses concrete numeric tile
-  sizes `(BM, BN, BK)` and wait/reuse policies using **both hardware limits and runtime design**
-  (warp specialization, register budgets, SMEM page size, pipeline depth).
-
-### Two levels of tiling (top-down IR, bottom-up constraints)
-
-```text
-  IR lowers top-down:               Constraints flow bottom-up:
-  mks.schedule (Task tile)          ▲  SMEM pages, pipeline depth, cross-SM alignment
-        │                           │
-        ▼                           │
-  mkt.role / mkt.page               ▲  Warp-specialized role counts, register budgets
-        │                           │
-        ▼                           │
-  mkgen (GPU instructions)          ▲  MMA atoms (WGMMA / tcgen05), TMA swizzle width
-```
-
-1. **Task tile (owned by `mks.schedule`):** `[BM, BN]` in `grid` and `BK` in `stream` — the tile
-   one SM computes per Task and the stream step it loads per stage. This level governs HBM traffic,
-   L2 reuse, cross-SM Event trigger counts, and SMEM page sizing.
-2. **Intra-SM / warp tile (owned by `mkt` and `mkgen`):** how consumer warps/warpgroups inside one
-   SM subdivide `[BM, BN]` in registers (or TMEM) using hardware MMA atoms and thread coarsening.
-
-Because the hard compiler machinery (phase derivation, footprint overlap, static trigger-count
-proofs, and downstream WAR reuse / deadlock verification in `mkt`) depends **only** on the Task
-tile numbers, keeping `mks` and `mkt` target-neutral lets us write and prove that machinery once
-across every GPU architecture.
+**What exists today:** `ScheduleKernels` takes the tile sizes in a `ScheduleConfig` and uses them for every
+kernel. The Python bindings (`hopper_configs` in `compiler/py/src/lib.rs`) pick one of two fixed
+configurations: `64 × 64 × 128` with `wait = task` for a small static batch, and `128 × 128 × 64` with
+`wait = stream_step` otherwise. The analytical filter and the autotuner of §5 are not written yet.
 
 ---
 
-## 2. Structural Prerequisites: Why Rules S2 and S3 Constrain `grid` vs. `stream`
+## 1. Policy and Mechanism
 
-Before picking numeric tile sizes, `mks` requires every kernel axis to be classified into `grid`
-(parallel across Tasks) or `stream` (sequential inside one Task) under two disjoint-write
-invariants:
+- **Mechanism** (`dialect-mks`): represents a schedule, checks the rules S1 to S5, derives phases, and
+  computes constant trigger counts. It knows nothing about SMEM, instructions, warps or SM counts.
+- **Policy** (a heuristic or an autotuner): picks the numbers `(BM, BN, BK)` and the wait granularity. It
+  needs both the limits of the hardware and those of the runtime, such as register budgets and page size.
 
-- **S2 — Every reduction axis must be in `stream`:**
-  Placing a reduction axis (e.g. `d2` of MatMul) in `grid` would make multiple SMs write partial
-  sums into the same output tile—requiring cross-SM atomics (nondeterministic FP rounding,
-  violating Criterion 2) and breaking fused epilogues (since $\text{relu}(s_0 + s_1) \neq
-  \text{relu}(s_0) + \text{relu}(s_1)$). Keeping reduction axes in `stream` gives one SM full
-  ownership of each accumulator. When small-`B` decode needs parallelism along a reduction axis, an
-  explicit **Split-Reduction pass** (see [`Design.md` §2](Design.md#2-declarative-schedule--split-k))
-  materializes a 3D partial tensor whose split axis is a **free axis** (legally in `grid`),
-  followed by a separate merge kernel.
-- **S3 — Every `grid` axis must appear in _every_ yielded output:**
-  In a multi-output kernel (e.g. yielding both `y: {d0, d1}` and `row_sum: {d0}`), `d1` is a free
-  axis (passes S2), yet tiling `d1` across `grid` would make every `(ti, tj)` Task write to the
-  exact same slice of `row_sum[ti]`. S3 prevents that write-write race and guarantees every Task
-  owns a unique, disjoint slice of every output buffer.
+There are two levels of tiling. This document is about the first:
+
+1. **The tile of a Task**, in `mks.schedule`: `[BM, BN]` in `grid` and `BK` in `stream`. It determines HBM
+   traffic, reuse in L2, trigger counts and the size of SMEM pages.
+2. **The tile of a warp**, in `mkgen`: how the consumer warps split `[BM, BN]` between them, in multiples of
+   the MMA instruction's shape.
+
+The IR is lowered from the first to the second, but limits flow the other way: MMA shapes, registers and
+SMEM bound the tile of a Task.
+
+---
+
+## 2. What the Rules Already Fix
+
+Two rules decide where an axis may go before any size is picked:
+
+- **S2: every reduction axis is in `stream`.** With `d2` of a matrix product in `grid`, several SMs would add
+  partial sums to one output tile. That needs atomics between SMs, whose order is not deterministic, and it
+  breaks a fused epilogue, because $\text{relu}(s_0 + s_1) \neq \text{relu}(s_0) + \text{relu}(s_1)$. For more
+  parallelism than the free axes give, [`Design.md` §2](Design.md#2-declarative-schedule--axis-partition) plans
+  to split the reduction into two kernels.
+- **S3: every grid axis is in every output.** If a kernel yields `y {d0, d1}` and `row_sum {d0}`, then `d1` in
+  `grid` would let all Tasks `(ti, *)` write the same `row_sum[ti]`.
 
 ---
 
 ## 3. Computing MatMul Tiles `(BM, BN, BK)`
 
-For a MatMul $C[M, N] = A[M, K] \cdot B[K, N]$ (e.g. `f16` inputs, `f32` accumulators,
-`N = K = 4096`), valid Task tiles `(BM, BN, BK)` are governed by five constraints. Numeric
-examples below assume a Hopper H100-class warp-specialized runtime (`2` consumer warpgroups + `1`
-loader/storer warpgroup, `228 KB` SMEM carved into uniform `16 KB` pages).
+For a matrix product $C[M, N] = A[M, K] \cdot B[K, N]$ (e.g. `f16` inputs, `f32` accumulators,
+`N = K = 4096`), five constraints bound the tile `(BM, BN, BK)`. The numbers below assume a Hopper GPU
+such as the H100 with 2 consumer warpgroups, one warpgroup for loader and storer, and `228 KB` of SMEM in
+pages of `16 KB`.
 
-### 3.1 Arithmetic intensity (drives `BM` and `BN` up)
+### 3.1 Arithmetic intensity: a reason for large `BM` and `BN`
 
-Each stream step performs $2 \cdot BM \cdot BN \cdot BK$ FLOPs while loading $(BM + BN) \cdot BK
-\cdot \text{sizeof}$ bytes of inputs. For `f16` (`sizeof = 2` bytes):
+Each stream step does $2 \cdot BM \cdot BN \cdot BK$ floating-point operations and loads
+$(BM + BN) \cdot BK$ elements. For `f16`, with 2 bytes per element:
 
-$$\text{Arithmetic Intensity} = \frac{2 \cdot BM \cdot BN \cdot BK}{(BM + BN) \cdot BK \cdot 2} = \frac{BM \cdot BN}{BM + BN}\;\text{FLOPs/byte}$$
+$$\text{Arithmetic intensity} = \frac{2 \cdot BM \cdot BN \cdot BK}{(BM + BN) \cdot BK \cdot 2} = \frac{BM \cdot BN}{BM + BN}\;\text{FLOPs/byte}$$
 
-- Larger `BM` and `BN` directly reduce HBM traffic (`64×64` → `32`, `128×128` → `64`, `128×256` →
-  `85.3` FLOPs/byte, further multiplied by L2 reuse across SMs).
-- **`BK` cancels out of HBM arithmetic intensity.** `BK` is chosen instead for TMA/SMEM transfer
-  efficiency, bank-conflict-free swizzling, SMEM pipeline depth, and cross-kernel alignment.
+- Larger `BM` and `BN` mean less HBM traffic: `64×64` gives 32 FLOPs/byte, `128×128` gives 64 and `128×256`
+  gives 85.3. Reuse in L2 between SMs comes on top.
+- `BK` cancels out. It is chosen for efficient transfers, SMEM layout, pipeline depth and alignment with
+  other kernels.
 
-### 3.2 MMA atom & consumer warpgroup divisibility (lower bound / step size)
+### 3.2 MMA shape and warpgroups: the step size
 
-Each tile dimension must be a clean multiple of the hardware MMA shape times the number of
-consumer warps/warpgroups $W_c$:
+Each tile dimension must be a multiple of the MMA shape times the number of consumer warpgroups $W_c$ that
+split it. On Hopper, one warpgroup of 128 threads runs WGMMA on `64 × mma_N × 16` elements for `f16 → f32`:
 
-- On Hopper WGMMA (`f16 → f32`), one warpgroup (128 threads) executes `64 × mma_N × 16`.
-  - With $W_c = 2$ consumer warpgroups splitting `M`: `BM` is a multiple of $2 \times 64 = 128$.
-  - `BN` is a multiple of `mma_N` (typically `64`, `128`, or `256`).
-  - `BK` is a multiple of `16`, and ideally **`64`** for `f16` (`64 × 2B = 128 bytes`), matching
-    Hopper's 128B TMA swizzle atom with zero SMEM bank conflicts.
-- On Ampere (`mma.sync`), individual warps (32 threads) own sub-tiles coarsened over `16×8×16`
-  atoms; on other GPUs, substitute that target's MMA atom and subgroup count.
+- `BM` is a multiple of $W_c \cdot 64$, so of 128 with two warpgroups that split `M`.
+- `BN` is a multiple of `mma_N`, typically 64, 128 or 256.
+- `BK` is a multiple of 16, and ideally of 64 for `f16`: 64 elements are 128 bytes, the width of Hopper's TMA
+  swizzle, which avoids SMEM bank conflicts.
 
-### 3.3 Register file budget (upper bound on `BM × BN`)
+Other GPUs have other shapes. On Ampere, for example, single warps run `mma.sync` on `16 × 8 × 16`.
 
-When accumulators live in `f32` registers across $W_c$ consumer warpgroups (128 threads each):
+### 3.3 Registers: an upper bound on `BM × BN`
 
-$$\text{accum regs / thread} = \frac{(BM / W_c) \times BN}{128}$$
+On Hopper the `f32` accumulators live in registers, spread over the 128 threads of each consumer warpgroup:
 
-Under warp specialization, the loader/storer warpgroup sheds registers (e.g. ~40 regs/thread) so
-each consumer warpgroup can use up to ~232 regs/thread (hardware hard cap: 255 regs/thread):
+$$\text{accumulator registers per thread} = \frac{(BM / W_c) \times BN}{128}$$
 
-| `(BM, BN)` ($W_c = 2$) | `f32` accum regs / thread | Feasibility                                            |
-| ---------------------- | ------------------------- | ------------------------------------------------------ |
-| `(128, 128)`           | `64`                      | Fits with ample headroom for epilogue (`cast`, `relu`) |
-| `(128, 256)`           | `128`                     | Fits cleanly                                           |
-| `(256, 256)`           | `256`                     | **Exceeds 255 — register spills (rejected)**           |
+A thread can have at most 255 registers. With warp specialization the loader and storer need only about 40,
+which leaves about 232 for each consumer thread:
 
-_(On Blackwell `tcgen05`, accumulators move into dedicated TMEM, lifting this register ceiling and
-making `256×256` feasible.)_
+| `(BM, BN)`, $W_c = 2$ | Accumulator registers per thread | |
+| --- | --- | --- |
+| `(128, 128)` | 64 | Fits, with room for the epilogue |
+| `(128, 256)` | 128 | Fits |
+| `(256, 256)` | 256 | Exceeds 255 |
 
-### 3.4 SMEM capacity, uniform page size, & pipeline depth `D` (upper bound on `(BM + BN) × BK`)
+On Blackwell, accumulators live in TMEM instead, which lifts this limit.
 
-To hide HBM latency (~400–600 cycles) behind Tensor Core compute, the loader → consumer ring
-buffer needs $D \ge 3$ (ideally `4`) pipeline stages:
+### 3.4 SMEM and pipeline depth: an upper bound on `(BM + BN) × BK`
 
-$$D \cdot (BM \cdot BK + BN \cdot BK) \cdot \text{sizeof}(f16) + \text{epilogue\_smem} \le \text{SMEM}_{\max}$$
+To hide the latency of HBM, roughly 400 to 600 cycles, the loader works several steps ahead of the consumer.
+A pipeline depth `D` of at least 3, better 4, needs
 
-In a paged-SMEM megakernel (such as HazyResearch `mk-v2` / Obelisk's `!mkt.page`), SMEM is divided
-into uniform fixed-size pages (e.g. `16 KB`, giving ~13 usable pages on H100's `228 KB` SMEM) so
-different kernels share one page pool without fragmentation. Each tile's byte size should match a
-small integer number of pages:
+$$D \cdot (BM \cdot BK + BN \cdot BK) \cdot \text{sizeof}(f16) + \text{epilogue SMEM} \le \text{SMEM}_{\max}$$
 
-| `(BM, BN, BK)` (`f16`) | `A` tile          | `B` tile          | Stage size        | Pipeline fit (`228 KB` / `16 KB` pages)            |
-| ---------------------- | ----------------- | ----------------- | ----------------- | -------------------------------------------------- |
-| `(128, 128, 64)`       | `16 KB` (1 page)  | `16 KB` (1 page)  | `32 KB` (2 pages) | **`D = 4` stages = 8 pages (`128 KB`)** + epilogue |
-| `(128, 256, 64)`       | `16 KB` (1 page)  | `32 KB` (2 pages) | `48 KB` (3 pages) | **`D = 3` stages = 9 pages (`144 KB`)** + epilogue |
-| `(128, 128, 128)`      | `32 KB` (2 pages) | `32 KB` (2 pages) | `64 KB` (4 pages) | Only `D = 2–3` stages (less latency hiding)        |
+SMEM is divided into pages of one size, so that different kernels can share them. A tile should fill a small
+whole number of pages. With pages of `16 KB`:
 
-### 3.5 SM utilization (wave quantization) & megakernel cross-kernel alignment
+| `(BM, BN, BK)` in `f16` | Left tile | Right tile | One step | Depth that fits |
+| --- | --- | --- | --- | --- |
+| `(128, 128, 64)` | 1 page | 1 page | 2 pages | `D = 4` takes 8 pages |
+| `(128, 256, 64)` | 1 page | 2 pages | 3 pages | `D = 3` takes 9 pages |
+| `(128, 128, 128)` | 2 pages | 2 pages | 4 pages | `D = 2` or `3` |
 
-- **SM utilization:** Total Tasks = $\lceil M / BM \rceil \cdot \lceil N / BN \rceil$. Tiles that
-  are too large leave SMs idle or create costly tail waves (e.g. for small `B` decode, smaller
-  `BM` and/or Split-K is needed). When `B` is symbolic at compile time, the host can optionally
-  dispatch between a small-`B` and large-`B` schedule outside the megakernel (keeping dynamic
-  branches off the static GPU fast path, Criterion 6).
-- **Megakernel cross-kernel coupling (`Design.md` §5):** Unlike standalone GEMM libraries that
-  tile every MatMul independently, in a megakernel a producer's output tile feeds the consumer's
-  input tile. For `MatMul1 → MatMul2` to achieve `trigger_count = 1` over symbolic `B` and L2-hot
-  `wait = { in 0: stream_step }`:
-  - Along symbolic `d0` (`B`): `MatMul1.BM` must be an integer multiple of `MatMul2.BM` (typically
-    `128 == 128`).
-  - Along the connecting `4096` dimension (`MatMul1.d1 → MatMul2.d2`): `MatMul1.BN` must be an
-    integer multiple of `MatMul2.BK` ($T_p = m \cdot T_c$, $m \ge 1$).
-  - **Key optimization:** setting `MatMul1` to `grid = [d0: 128, d1: 128], stream = [d2: 64]`
-    and `MatMul2` to `grid = [d0: 128, d1: 128], stream = [d2: 64], wait = { in 0: stream_step }`
-    gives $T_p = 128 = 2 \cdot 64 = 2 \cdot T_c$:
-    - Still **`trigger_count = 1`** (each pair of `MatMul2` stream steps `2*tj`, `2*tj + 1` maps
-      to `MatMul1` Event `E_r(ti, tj)`).
-    - Keeps **both** `MatMul1` and `MatMul2` on uniform **`16 KB` (`128×64`) single-page SMEM
-      tiles**, allowing deeper pipelining (`D = 4`) than `MatMul2` with `d2: 128`.
+### 3.5 SM utilization and alignment between kernels
+
+- **Enough Tasks for all SMs.** A kernel has $\lceil M / BM \rceil \cdot \lceil N / BN \rceil$ Tasks. If the tiles are
+  too large, SMs stay idle. A small batch needs a smaller `BM`. If the batch size is symbolic, the host could
+  choose between two compiled schedules, which keeps the branch off the GPU (Criterion 6).
+- **Alignment.** The output tile of one kernel feeds the input tile of the next, so their sizes cannot be
+  chosen separately. To get a trigger count of 1 on `MatMul1 → MatMul2` ([`Design.md`](Design.md) §5):
+  - along `B`, `BM` of `MatMul1` must be a multiple of `BM` of `MatMul2`,
+  - along the shared dimension, `BN` of `MatMul1` must be a multiple of `BK` of `MatMul2`.
+
+  `128 × 128 × 64` for both kernels satisfies this: two stream steps of `MatMul2` read one tile of `MatMul1`. All
+  input tiles are `128 × 64` elements, which is one page.
 
 ---
 
 ## 4. Choosing Wait Granularity (`task` vs. `stream_step`)
 
-Only **gated operands** (kernel inputs written by an earlier kernel in the graph) require an Event
-wait. **Ungated operands** (graph inputs already resident in HBM, such as `C` in `Z = Y @ C`) are
-never awaited.
+Only a **gated operand** needs a wait. Say `MatMul1` computes `Y = relu(A @ B)` and `MatMul2` computes
+`Z = Y @ C`. With one kernel launch per op, `MatMul2` would start after all of `Y` is done. In a megakernel
+there are two finer choices:
 
-For a gated operand `Y` produced by `MatMul1` (`Y = relu(A @ B)`) and read by `MatMul2`
-(`Z = Y @ C`), synchronization can happen at three levels:
+- **`wait = task`**, the default of the attribute: Task `(m, n)` of `MatMul2` waits once, before its stream, for
+  row `m` of tiles of `Y`.
+- **`wait = stream_step`**: it waits before each step `k` for the tile `Y[m, k]`, and starts computing while other
+  SMs still produce `Y[m, 1..]`.
 
-1. **Whole-kernel launch boundary (baseline, outside Obelisk):** every Task of `MatMul1` finishes
-   and writes the entire `Y` tensor before any Task of `MatMul2` starts.
-2. **`wait = task` (default in `mks.schedule`):** Task `(m, n)` of `MatMul2` waits **once** before
-   its stream begins for its entire Task footprint on `Y` — i.e., all tiles in tile-row
-   `Y[m, 0..K_tiles]`, without waiting for other rows `m' != m`.
-3. **`wait = stream_step`:** inside its stream, Task `(m, n)` waits **per stream step `k`** (or
-   once per `m` steps when producer tile size $T_p = m \cdot T_c$) only for the Event covering that
-   step's footprint `Y[m, k]`, starting compute as soon as `Y[m, 0]` lands while other SMs are
-   still producing `Y[m, 1..]`.
+For `Y` with `4096 × 4096` elements in `f16` and tiles of `128 × 128`:
 
-### Hardware tradeoffs (`4096 × 4096` `f16` `Y` = `32 MB`, tiled `128 × 128` → `32 × 32` tiles)
+| | `wait = task` | `wait = stream_step` |
+| --- | --- | --- |
+| Number of Events | 32, one per row of tiles | 1,024, one per tile |
+| Signals | 32 Tasks add to the same counter | Each Task has a counter of its own |
+| Waits | One per Task | One per stream step |
 
-| Aspect                           | `wait = task`                                                                                   | `wait = stream_step`                                                                                            |
-| -------------------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Event counter count              | `32` (1 per tile-row `m`)                                                                       | `1,024` (1 per tile `(m, k)`)                                                                                   |
-| Event array size (4 B / counter) | `128 B` (`4 KB` cache-line padded)                                                              | `4 KB` (`128 KB` cache-line padded; ~0.01% of `Y`, fits in L2)                                                  |
-| Producer signaling               | `32` SMs issue `atomicAdd` to the **same** Event (`trigger_count = 32`) → cache-line contention | Each producer writes its **own** slot (`trigger_count = 1`) → plain release store, **zero producer contention** |
-| Consumer waiting                 | **1** wait before the stream starts                                                             | **1 wait per Event span** along the stream, polled by every consumer Task `(m, n)` sharing row `m`             |
+**For `stream_step`:** `MatMul2` starts earlier, reads `Y` while it is likely still in L2, and producers do not
+contend for a counter.
 
-- **When `stream_step` wins:**
-  - **Wavefront overlap:** `MatMul2` starts retiring work as soon as `Y[m, 0]` finishes instead of
-    idling until the whole row `Y[m, :]` completes.
-  - **L2-hot consumption:** `MatMul2` reads `Y[m, k]` shortly after `MatMul1` writes it, keeping
-    the intermediate hot in L2 instead of spilling `32 MB` to HBM and reading it back.
-  - **Zero producer atomic contention:** when $T_p = m \cdot T_c$ gives `trigger_count = 1`, each
-    Event slot has a single writer.
-- **Costs of `stream_step` (and when `task` wins):**
-  - **Per-step consumer polling:** the loader warp checks an Event every step (or every `m` steps),
-    and if consumers arrive early, all `N`-Tasks for row `m` spin-poll `event[m, k]` in L2.
-  - **Cache-line false sharing:** tightly packed 4-byte counters share 128-byte L2 cache lines
-    between neighboring `(m, k)` tiles; padding eliminates false sharing at modest L2 cost.
-  - **Counter reset / epoch tracking:** more Event slots must be reset or advanced between launches.
-  - **No overlap to exploit:** if `MatMul1` saturates all SMs and finishes before `MatMul2` Tasks
-    are dispatched, or if the stream axis has very few steps, `stream_step` pays per-step wait
-    overhead with no overlap gain and `task` is preferable.
+**For `task`:** the loader polls once and not in every step. There are fewer counters to store and to reset
+between launches, and tightly packed counters can share a cache line. If all of `MatMul1` finishes before any
+Task of `MatMul2` runs, or the stream has few steps, waiting per step gains nothing.
 
-Because the winner depends on wave occupancy, L2 pressure, and stream length, `wait` stays a
-**per-operand tunable parameter** in `mks.schedule` (Criterion 8), while `dialect-mks` enforces
-Rule S5 and proves compile-time constant trigger counts for both modes (`Design.md` §5).
+Which one wins depends on the workload, so `wait` is a parameter per operand (Criterion 8). `dialect-mks`
+checks it with rule S5 and computes constant trigger counts for both.
 
 ---
 
-## 5. Two-Stage Selection Architecture
+## 5. Planned: Selecting Tiles Automatically
 
-Rather than baking one magic formula into a compiler pass (violating Criterion 8), tile selection
-works in two stages:
-
-1. **Analytical constraint filter (microseconds, CPU-only):**
-   Given a `TargetSpec` (SMEM capacity, page size, MMA atom, consumer warpgroups, register budget,
-   SM count), enumerate the small discrete grid of legal multiples (`BM, BN ∈ {64, 128, 256}`,
-   `BK ∈ {32, 64, 128}`), discard any candidate violating Constraints 3.2–3.4, and filter
-   cross-kernel pairs through `dialect-mks`'s `verify_scheduled_graph`. This typically leaves only
-   **~4–8 verified candidate schedules**.
-2. **Heuristic ranker + autotuner:**
-   - **Default heuristic (no GPU required at compile time):** rank verified candidates by
-     arithmetic intensity $\frac{BM \cdot BN}{BM + BN}$, preferring $D \ge 3$ pipeline stages,
-     uniform page fit, and `trigger_count = 1` `stream_step` alignment.
-   - **Autotuner (peak performance, Criterion 8):** benchmark the ~4–8 verified candidates on the
-     target GPU and pick the fastest.
+1. **Filter on the CPU.** Given a `TargetSpec` with SMEM capacity, page size, MMA shape, consumer
+   warpgroups, register budget and SM count, list the few candidates `BM, BN ∈ {64, 128, 256}` and
+   `BK ∈ {32, 64, 128}`. Drop those that violate §3.2 to §3.4, and check the rest with
+   `verify_scheduled_graph`.
+2. **Rank or measure.** By default, rank by arithmetic intensity, and prefer a pipeline depth of at least 3,
+   tiles that fill whole pages, and `stream_step` waits with trigger count 1. With a GPU at hand, an autotuner
+   can measure the remaining candidates instead (Criterion 8).

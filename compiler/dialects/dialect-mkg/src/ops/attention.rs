@@ -1,6 +1,9 @@
-//! First-class grouped-query decode attention (`mkg.attention`).
+//! One decode step of grouped-query attention (`mkg.attention`).
+//!
+//! No `mkf.kernel` can express it: it updates the KV cache in place, and it reads only the first
+//! `pos + 1` rows of the cache, which are known at run time. Access maps can say neither.
 
-use common::{AttnConfig, DType, Dim, TypeExt, fmt_shape};
+use common::{AttentionConfig, DType, Device, Dim, TypeExt, fmt_shape};
 use pliron::{
     builtin::op_interfaces::OneResultInterface,
     common_traits::Verify,
@@ -16,8 +19,8 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    attributes::AttnConfigAttr,
-    interfaces::{DimRead, GridAxis, SingleDeviceInterface, StructuredOpInterface},
+    attributes::AttentionConfigAttr,
+    interfaces::{DimRead, GridTile, SingleDeviceInterface, StructuredOpInterface},
     types::TensorType,
 };
 
@@ -25,6 +28,7 @@ use crate::{
 // Errors
 // =======================================================================
 
+/// Errors from building or verifying an `mkg.attention`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AttentionErr {
     #[error("mkg.attention is missing its attn_config attribute")]
@@ -59,29 +63,30 @@ pub enum AttentionErr {
 // AttentionOp (`mkg.attention`)
 // =======================================================================
 
-/// First-class grouped-query decode attention with RoPE, KV-cache append,
-/// and optional per-head QK RMSNorm (Qwen3 when `q_norm`/`k_norm` are given;
-/// Llama-3 when omitted).
+/// One decode step of grouped-query attention: each of the `B` rows is the new token of one
+/// sequence. The op applies the rotary position embedding (RoPE), appends the new key and value
+/// to the KV cache, and attends to all of it. With `q_norm` and `k_norm` it first applies an
+/// RMSNorm to each head of the queries and keys, as Qwen3 does and Llama 3 does not.
 ///
 /// Operands:
-/// - `0`: `qkv`     — `[B, (H_q + 2*H_kv) * D_h]` (`f16` / `bf16` / `f32`)
-/// - `1`: `k_cache` — `[S_max, H_kv * D_h]` (when `B == 1`) or `[B, S_max, H_kv * D_h]`
-/// - `2`: `v_cache` — same shape and dtype as `k_cache`
-/// - `3`: `cos`     — `[S_max, D_h / 2]` (`f32`)
-/// - `4`: `sin`     — `[S_max, D_h / 2]` (`f32`)
-/// - `5`: `pos`     — `[B]` (`si32`), 0-based cache index to write and attend up to (`0..pos+1`)
-/// - `6`: `q_norm`  — optional `[D_h]` (same dtype as `qkv`)
-/// - `7`: `k_norm`  — optional `[D_h]` (same dtype as `qkv`)
+/// - `0`: `qkv`, `[B, (H_q + 2*H_kv) * D_h]` (`f16` / `bf16` / `f32`)
+/// - `1`: `k_cache`, `[S_max, H_kv * D_h]` (when `B == 1`) or `[B, S_max, H_kv * D_h]`
+/// - `2`: `v_cache`, same shape and dtype as `k_cache`
+/// - `3`: `cos`, `[S_max, D_h / 2]` (`f32`)
+/// - `4`: `sin`, `[S_max, D_h / 2]` (`f32`)
+/// - `5`: `pos`, `[B]` (`si32`), 0-based cache index to write and attend up to (`0..pos+1`)
+/// - `6`: `q_norm`, optional `[D_h]` (same dtype as `qkv`)
+/// - `7`: `k_norm`, optional `[D_h]` (same dtype as `qkv`)
 ///
 /// `k_cache` and `v_cache` are updated in place: row `pos` is overwritten. They must be inputs of
 /// the graph that nothing else uses, which [`StructuredOpInterface`] verifies.
 ///
 /// Result:
-/// - `0`: `out`     — `[B, H_q * D_h]` (same dtype and device as `qkv`)
+/// - `0`: `out`, `[B, H_q * D_h]` (same dtype and device as `qkv`)
 #[pliron_op(
     name = "mkg.attention",
     format = "`(` operands(CharSpace(`,`)) `) ` attr_dict ` : ` typesig",
-    attributes = (attn_config: AttnConfigAttr),
+    attributes = (attn_config: AttentionConfigAttr),
     results = (res: TensorType),
     interfaces = [OneResultInterface, SingleDeviceInterface],
 )]
@@ -91,11 +96,11 @@ pub struct AttentionOp;
 #[op_interface_impl]
 impl StructuredOpInterface for AttentionOp {
     /// `[B, H_q * D_h]`: one Task per KV head, for all the query heads that share it.
-    fn grid_axes(&self, ctx: &Context) -> Vec<GridAxis> {
+    fn grid_tiles(&self, ctx: &Context) -> Vec<GridTile> {
         let cfg = self.config(ctx);
         vec![
-            GridAxis::Rows,
-            GridAxis::Fixed(cfg.group_size() * cfg.head_dim),
+            GridTile::Any,
+            GridTile::Fixed(cfg.group_size() * cfg.head_dim),
         ]
     }
 
@@ -104,8 +109,8 @@ impl StructuredOpInterface for AttentionOp {
             0 => vec![DimRead::Axis(0), DimRead::Whole],
             5 => vec![DimRead::Axis(0)],
             _ => {
-                let value = self.get_operation().deref(ctx).get_operand(operand);
-                let rank = TensorType::of_value(ctx, value).map_or(0, |t| t.rank());
+                let rank =
+                    TensorType::of_value(ctx, self.operand(ctx, operand)).map_or(0, |t| t.rank());
                 vec![DimRead::Whole; rank]
             }
         }
@@ -117,7 +122,13 @@ impl StructuredOpInterface for AttentionOp {
 }
 
 impl AttentionOp {
-    /// Creates an `mkg.attention` op. The new op is not inserted into any block.
+    /// Creates an `mkg.attention`, with the operands that the op's documentation lists. The new
+    /// op is not inserted into any block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `config` is invalid or an operand does not have the shape and dtype
+    /// that it implies.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: &mut Context,
@@ -128,7 +139,7 @@ impl AttentionOp {
         sin: Value,
         pos: Value,
         qk_norm: Option<(Value, Value)>,
-        config: AttnConfig,
+        config: AttentionConfig,
     ) -> Result<Self> {
         let mut operands = vec![qkv, k_cache, v_cache, cos, sin, pos];
         if let Some((qn, kn)) = qk_norm {
@@ -143,61 +154,78 @@ impl AttentionOp {
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![res_ty.into()], operands, vec![], 0);
         let this = Self { op };
-        this.set_attr_attn_config(ctx, AttnConfigAttr::new(config));
+        this.set_attr_attn_config(ctx, AttentionConfigAttr::new(config));
         Ok(this)
     }
 
-    /// Static attention configuration.
-    pub fn config(&self, ctx: &Context) -> AttnConfig {
+    /// The hyperparameters.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the attribute is missing (the verifier rejects that).
+    pub fn config(&self, ctx: &Context) -> AttentionConfig {
         self.get_attr_attn_config(ctx)
             .expect("mkg.attention has attn_config")
             .config()
     }
 
+    /// Whether queries and keys are normalised.
     pub fn has_qk_norm(&self, ctx: &Context) -> bool {
         self.get_operation().deref(ctx).get_num_operands() == 8
     }
 
+    /// The queries, keys and values of every row, side by side.
     pub fn qkv(&self, ctx: &Context) -> Value {
-        self.get_operation().deref(ctx).get_operand(0)
+        self.operand(ctx, 0)
     }
 
+    /// The cached keys, which the op updates.
     pub fn k_cache(&self, ctx: &Context) -> Value {
-        self.get_operation().deref(ctx).get_operand(1)
+        self.operand(ctx, 1)
     }
 
+    /// The cached values, which the op updates.
     pub fn v_cache(&self, ctx: &Context) -> Value {
-        self.get_operation().deref(ctx).get_operand(2)
+        self.operand(ctx, 2)
     }
 
+    /// The cosine table of the rotary embedding.
     pub fn cos(&self, ctx: &Context) -> Value {
-        self.get_operation().deref(ctx).get_operand(3)
+        self.operand(ctx, 3)
     }
 
+    /// The sine table of the rotary embedding.
     pub fn sin(&self, ctx: &Context) -> Value {
-        self.get_operation().deref(ctx).get_operand(4)
+        self.operand(ctx, 4)
     }
 
+    /// The position that each row writes in the caches.
     pub fn pos(&self, ctx: &Context) -> Value {
-        self.get_operation().deref(ctx).get_operand(5)
+        self.operand(ctx, 5)
     }
 
+    /// The gain of the query norm, if there is one.
     pub fn q_norm(&self, ctx: &Context) -> Option<Value> {
-        self.has_qk_norm(ctx)
-            .then(|| self.get_operation().deref(ctx).get_operand(6))
+        self.has_qk_norm(ctx).then(|| self.operand(ctx, 6))
     }
 
+    /// The gain of the key norm, if there is one.
     pub fn k_norm(&self, ctx: &Context) -> Option<Value> {
-        self.has_qk_norm(ctx)
-            .then(|| self.get_operation().deref(ctx).get_operand(7))
+        self.has_qk_norm(ctx).then(|| self.operand(ctx, 7))
+    }
+
+    fn operand(&self, ctx: &Context, index: usize) -> Value {
+        self.get_operation().deref(ctx).get_operand(index)
     }
 }
 
+/// Checks the operands against each other and `cfg`. Returns the shape, dtype and device of the
+/// result.
 fn validate_operands(
     ctx: &Context,
     operands: &[Value],
-    cfg: AttnConfig,
-) -> std::result::Result<(Vec<Dim>, DType, common::Device), AttentionErr> {
+    cfg: AttentionConfig,
+) -> std::result::Result<(Vec<Dim>, DType, Device), AttentionErr> {
     cfg.validate()
         .map_err(|reason| AttentionErr::InvalidConfig { reason })?;
     if !matches!(operands.len(), 6 | 8) {

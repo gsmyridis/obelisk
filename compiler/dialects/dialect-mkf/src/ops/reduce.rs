@@ -1,6 +1,6 @@
-//! Unary reductions inside an `mkf.kernel` (`mkf.reduce`).
+//! `mkf.reduce`: reductions of one field.
 
-use common::{Combiner, TypeExt, impl_no_side_effects};
+use common::{Combiner, DType, TypeExt, impl_no_side_effects};
 use pliron::{
     builtin::op_interfaces::{OneOpdInterface, OneResultInterface},
     common_traits::Verify,
@@ -12,6 +12,7 @@ use pliron::{
     value::Value,
     verify_err,
 };
+use thiserror::Error;
 
 use crate::{
     attributes::{AxisSetAttr, CombinerAttr},
@@ -19,6 +20,19 @@ use crate::{
     interfaces::ReduceOpInterface,
     types::FieldType,
 };
+
+// =======================================================================
+// Errors
+// =======================================================================
+
+/// Errors from verifying an `mkf.reduce`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ReduceErr {
+    #[error("mkf.reduce is missing its combiner")]
+    MissingCombiner,
+    #[error("mkf.reduce accumulates in its operand's dtype ({input}), got {result}")]
+    DTypeMismatch { input: DType, result: DType },
+}
 
 // =======================================================================
 // ReduceOp (`mkf.reduce`)
@@ -31,8 +45,9 @@ use crate::{
 /// v1 = mkf.reduce <add> (v0) reduce {d2} : mkf.field <{d0}, f32>
 /// ```
 ///
-/// The result is accumulated in the operand's dtype. A schedule may split the
-/// reduction into tiles and combine the partial results in any order.
+/// The accumulation dtype is the operand's dtype, so summing `f16` in `f32` needs an `mkf.cast`
+/// in front. A schedule may split the reduction into tiles and combine the partial results in
+/// any order.
 #[pliron_op(
     name = "mkf.reduce",
     format = "`<` attr($mkf_reduce_combiner, $CombinerAttr) `> (` $0 `) reduce ` attr($reduce_axes, $AxisSetAttr) ` : ` type($0)",
@@ -64,7 +79,7 @@ impl ReduceOp {
         let op = Operation::new(ctx, info, vec![ty], vec![input], vec![], 0);
         let this = Self { op };
         this.set_attr_mkf_reduce_combiner(ctx, CombinerAttr::new(combiner));
-        this.set_reduced_axes(ctx, AxisSetAttr::new(axes));
+        this.set_reduced_axes(ctx, axes);
         Ok(this)
     }
 
@@ -83,15 +98,12 @@ impl ReduceOp {
 impl Verify for ReduceOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         if self.get_attr_mkf_reduce_combiner(ctx).is_none() {
-            return verify_err!(self.loc(ctx), "mkf.reduce is missing its combiner");
+            return verify_err!(self.loc(ctx), ReduceErr::MissingCombiner);
         }
         let input = FieldType::of_value(ctx, self.get_operand_input(ctx))?.dtype();
-        let res = FieldType::of_value(ctx, self.get_result_res(ctx))?.dtype();
-        if input != res {
-            return verify_err!(
-                self.loc(ctx),
-                "mkf.reduce accumulates in its operand's dtype ({input}), got {res}"
-            );
+        let result = FieldType::of_value(ctx, self.get_result_res(ctx))?.dtype();
+        if input != result {
+            return verify_err!(self.loc(ctx), ReduceErr::DTypeMismatch { input, result });
         }
         Ok(())
     }

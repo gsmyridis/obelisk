@@ -1,0 +1,374 @@
+//! Reads the `@consumer` role of a GEMM Task, which must have the shape that
+//! [`GemmTask`](crate::plan::GemmTask) documents: a stream loop that accumulates products and
+//! row sums, then an elementwise epilogue.
+
+use std::collections::HashMap;
+
+use common::{Combiner, DType, TypeExt};
+use dialect_mkt::{
+    BoundExpr, ChannelAcquireOp, ChannelPopOp, ChannelPushOp, ChannelReleaseOp, ForOp, MmaAsyncOp,
+    ReadPageOp, RoleEndOp, RoleOp, TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMulOp,
+    TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileType, TileZeroOp, WaitOp, WritePageOp,
+    YieldOp, is_tile_math,
+};
+use pliron::{
+    context::{Context, Ptr},
+    operation::Operation,
+    value::Value,
+};
+
+use super::{bindings::Bindings, set_once};
+use crate::{
+    CodegenErr,
+    elementwise::{ElementwiseFn, ElementwiseOp, ElementwiseScope},
+};
+
+/// The consumer's math and the channels it uses, by index in the Task.
+pub struct Consumer {
+    pub stream: StreamLoop,
+    /// Channels popped once, after the stream loop.
+    pub side: Vec<usize>,
+    pub out: usize,
+    /// Inputs: the products, then the row sums, then the side tiles.
+    pub epilogue: ElementwiseFn,
+}
+
+/// The consumer's stream loop. Every carried tile is `acc += pop(A) @ pop(B_i)` or
+/// `acc += sum over a row of f(pop(A))`.
+pub struct StreamLoop {
+    pub num_steps: BoundExpr,
+    /// Channel of the left operand, which all products share.
+    pub a: usize,
+    /// Channels of the right operands, one per product.
+    pub b: Vec<usize>,
+    pub row_sums: Vec<ElementwiseFn>,
+    pub accum_dtype: DType,
+    /// One entry per loop result.
+    carried: Vec<Carried>,
+}
+
+/// What a loop-carried tile accumulates.
+#[derive(Clone, Copy)]
+enum Carried {
+    Product(usize),
+    RowSum(usize),
+}
+
+pub fn read_consumer(
+    ctx: &Context,
+    task_name: &str,
+    role: RoleOp,
+    task_bindings: &Bindings,
+) -> Result<Consumer, CodegenErr> {
+    let bindings = task_bindings.enter_role(ctx, role);
+    let unsupported =
+        |detail: &str| CodegenErr::unsupported(format!("@consumer of `@{task_name}`: {detail}"));
+
+    let mut zeros: Vec<Value> = Vec::new();
+    let mut stream: Option<StreamLoop> = None;
+    let mut pages = PageOrigins::default();
+    let mut side: Vec<usize> = Vec::new();
+    let mut scope = ElementwiseScope::default();
+    let mut epilogue: Option<ElementwiseFn> = None;
+    let mut out: Option<usize> = None;
+
+    for op in role.get_entry_block(ctx).iter(ctx) {
+        if let Some(zero) = Operation::get_op::<TileZeroOp>(op, ctx) {
+            zeros.push(zero.get_result_res(ctx));
+        } else if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {
+            let read = read_stream_loop(ctx, task_name, for_op, &bindings)?;
+            let for_ref = op.deref(ctx);
+            if for_ref.operands().any(|init| !zeros.contains(&init)) {
+                return Err(unsupported("accumulators must start from mkt.tile_zero"));
+            }
+            for (result, carried) in for_ref.results().zip(&read.carried) {
+                let input = match *carried {
+                    Carried::Product(i) => i,
+                    Carried::RowSum(i) => read.b.len() + i,
+                };
+                scope.define(result, ElementwiseOp::Input(input), read.accum_dtype);
+            }
+            set_once(&mut stream, read, "mkt.for", task_name)?;
+        } else if let Some(read) = Operation::get_op::<ReadPageOp>(op, ctx) {
+            let stream = stream
+                .as_ref()
+                .ok_or_else(|| unsupported("mkt.read_page before the stream loop"))?;
+            let channel = pages
+                .channel(read.get_operand_page(ctx))
+                .ok_or_else(|| unsupported("mkt.read_page of an unknown page"))?;
+            let position = side.iter().position(|&c| c == channel).unwrap_or_else(|| {
+                side.push(channel);
+                side.len() - 1
+            });
+            let input = stream.b.len() + stream.row_sums.len() + position;
+            define_page_tile(ctx, &mut scope, read, input)
+                .ok_or_else(|| unsupported("mkt.read_page result is not mkt.tile"))?;
+            pages.visit(ctx, op, &bindings);
+        } else if let Some(write) = Operation::get_op::<WritePageOp>(op, ctx) {
+            let f = scope
+                .function(write.get_operand_tile(ctx))
+                .ok_or_else(|| unsupported("mkt.write_page stores an unknown tile"))?;
+            set_once(&mut epilogue, f, "mkt.write_page", task_name)?;
+        } else if let Some(push) = Operation::get_op::<ChannelPushOp>(op, ctx) {
+            if let Some(channel) = bindings.written_channel(push.get_operand_tx(ctx)) {
+                set_once(&mut out, channel, "output mkt.ch_push", task_name)?;
+            }
+        } else if is_tile_math(ctx, op) {
+            define_tile_math(ctx, &mut scope, op).ok_or_else(|| {
+                let opid = Operation::get_opid(op, ctx);
+                unsupported(&format!("`{opid}` is not elementwise in the output tile"))
+            })?;
+        } else if !(pages.visit(ctx, op, &bindings)
+            || Operation::is_op::<ChannelAcquireOp>(op, ctx)
+            || Operation::is_op::<RoleEndOp>(op, ctx))
+        {
+            let opid = Operation::get_opid(op, ctx);
+            return Err(unsupported(&format!("unsupported op `{opid}`")));
+        }
+    }
+
+    Ok(Consumer {
+        stream: stream.ok_or_else(|| unsupported("missing mkt.for"))?,
+        side,
+        out: out.ok_or_else(|| unsupported("missing output mkt.ch_push"))?,
+        epilogue: epilogue.ok_or_else(|| unsupported("missing mkt.write_page"))?,
+    })
+}
+
+fn read_stream_loop(
+    ctx: &Context,
+    task_name: &str,
+    for_op: ForOp,
+    bindings: &Bindings,
+) -> Result<StreamLoop, CodegenErr> {
+    let unsupported = |detail: &str| {
+        CodegenErr::unsupported(format!("@consumer loop of `@{task_name}`: {detail}"))
+    };
+    let body = for_op.get_body_block(ctx);
+    // Argument 0 is the step.
+    let accums: Vec<Value> = body.deref(ctx).arguments().skip(1).collect();
+    let position = |v: Value| accums.iter().position(|&a| a == v);
+
+    let mut pages = PageOrigins::default();
+    let mut popped: Vec<usize> = Vec::new();
+    let mut scope = ElementwiseScope::default();
+    let mut lhs: Option<usize> = None;
+    let mut rhs: Vec<usize> = Vec::new();
+    let mut read_channels: Vec<usize> = Vec::new();
+    let mut row_sums: Vec<ElementwiseFn> = Vec::new();
+    // For a value that holds an accumulator plus this step's share: the position of that
+    // accumulator, and what it accumulates. A product is in flight until its `mkt.wait`.
+    let mut in_flight: HashMap<Value, (usize, Carried)> = HashMap::new();
+    let mut done: HashMap<Value, (usize, Carried)> = HashMap::new();
+    let mut yielded: Vec<Value> = Vec::new();
+
+    for op in body.iter(ctx) {
+        if let Some(mma) = Operation::get_op::<MmaAsyncOp>(op, ctx) {
+            let channel = |page| {
+                pages
+                    .channel(page)
+                    .ok_or_else(|| unsupported("MMA operands must be popped in the same iteration"))
+            };
+            let a = channel(mma.get_operand_lhs(ctx))?;
+            let b = channel(mma.get_operand_rhs(ctx))?;
+            if *lhs.get_or_insert(a) != a {
+                return Err(unsupported("all products must share their left operand"));
+            }
+            let at = position(mma.get_operand_accum(ctx))
+                .ok_or_else(|| unsupported("a product must add to a carried accumulator"))?;
+            in_flight.insert(
+                mma.get_result_out_accum(ctx),
+                (at, Carried::Product(rhs.len())),
+            );
+            rhs.push(b);
+            // The first two operands, both pages, come back as the first two results.
+            let op_ref = op.deref(ctx);
+            for (page, returned) in op_ref.operands().zip(op_ref.results()).take(2) {
+                pages.pass_on(page, returned);
+            }
+        } else if let Some(read) = Operation::get_op::<ReadPageOp>(op, ctx) {
+            let channel = pages
+                .channel(read.get_operand_page(ctx))
+                .ok_or_else(|| unsupported("mkt.read_page of an unknown page"))?;
+            read_channels.push(channel);
+            define_page_tile(ctx, &mut scope, read, 0)
+                .ok_or_else(|| unsupported("mkt.read_page result is not mkt.tile"))?;
+            pages.visit(ctx, op, bindings);
+        } else if let Some(sum) = Operation::get_op::<TileReduceOp>(op, ctx) {
+            let Combiner::Add = sum.combiner(ctx);
+            let at = position(sum.get_operand_accum(ctx))
+                .ok_or_else(|| unsupported("a row sum must add to a carried accumulator"))?;
+            let f = scope
+                .function(sum.get_operand_input(ctx))
+                .ok_or_else(|| unsupported("a row sum must be elementwise in the left operand"))?;
+            if sum.dims(ctx) != [1] || f.result_dtype() != DType::F32 {
+                return Err(unsupported("only f32 sums along a row are supported"));
+            }
+            done.insert(
+                sum.get_result_res(ctx),
+                (at, Carried::RowSum(row_sums.len())),
+            );
+            row_sums.push(f);
+        } else if is_tile_math(ctx, op) {
+            define_tile_math(ctx, &mut scope, op).ok_or_else(|| {
+                let opid = Operation::get_opid(op, ctx);
+                unsupported(&format!("`{opid}` is not elementwise in the left operand"))
+            })?;
+        } else if Operation::is_op::<YieldOp>(op, ctx) {
+            yielded = op.deref(ctx).operands().collect();
+        } else if pages.visit(ctx, op, bindings) {
+            if Operation::is_op::<WaitOp>(op, ctx) {
+                for (awaited, ready) in waited_values(ctx, op) {
+                    if let Some(&accum) = in_flight.get(&awaited) {
+                        done.insert(ready, accum);
+                    }
+                }
+            } else if let Some(pop) = Operation::get_op::<ChannelPopOp>(op, ctx)
+                && let Some(channel) = pages.channel(pop.get_result_page(ctx))
+            {
+                if popped.contains(&channel) {
+                    return Err(unsupported("a channel is popped twice per step"));
+                }
+                popped.push(channel);
+            }
+        } else {
+            let opid = Operation::get_opid(op, ctx);
+            return Err(unsupported(&format!("unsupported op `{opid}`")));
+        }
+    }
+
+    let lhs = lhs.ok_or_else(|| unsupported("missing mkt.mma_async"))?;
+    if read_channels.iter().any(|&channel| channel != lhs) {
+        return Err(unsupported("only the left operand can be read as a tile"));
+    }
+    // A step that is computed but not carried on would silently disappear.
+    let mut carried = Vec::with_capacity(accums.len());
+    for (i, value) in yielded.iter().enumerate() {
+        match done.get(value) {
+            Some(&(at, what)) if at == i => carried.push(what),
+            _ => return Err(unsupported("must add each step to its carried accumulator")),
+        }
+    }
+    if carried.len() != rhs.len() + row_sums.len() {
+        return Err(unsupported("a product or row sum is not carried"));
+    }
+
+    let mut accum_dtype = None;
+    for &accum in &accums {
+        let dtype = TileType::of_value(ctx, accum)
+            .map_err(|_| unsupported("accumulator is not mkt.tile"))?
+            .dtype();
+        if *accum_dtype.get_or_insert(dtype) != dtype {
+            return Err(unsupported("accumulators have different dtypes"));
+        }
+    }
+    Ok(StreamLoop {
+        num_steps: for_op
+            .get_attr_bound(ctx)
+            .ok_or_else(|| unsupported("missing bound"))?
+            .bound()
+            .clone(),
+        a: lhs,
+        b: rhs,
+        row_sums,
+        accum_dtype: accum_dtype.ok_or_else(|| unsupported("carries no accumulator"))?,
+        carried,
+    })
+}
+
+// =======================================================================
+// Pages
+// =======================================================================
+
+/// The channel each page came from. Ops take a page and hand it on as a new SSA value, because
+/// pages are linear, so a page is followed through every op that returns it.
+#[derive(Default)]
+struct PageOrigins(HashMap<Value, usize>);
+
+impl PageOrigins {
+    /// Notes `op`'s effect if it pops, reads, waits for or releases pages. Returns whether
+    /// it was such an op.
+    fn visit(&mut self, ctx: &Context, op: Ptr<Operation>, bindings: &Bindings) -> bool {
+        if let Some(pop) = Operation::get_op::<ChannelPopOp>(op, ctx) {
+            if let Some(channel) = bindings.read_channel(pop.get_operand_rx(ctx)) {
+                self.0.insert(pop.get_result_page(ctx), channel);
+            }
+        } else if let Some(read) = Operation::get_op::<ReadPageOp>(op, ctx) {
+            self.pass_on(read.get_operand_page(ctx), read.get_result_out_page(ctx));
+        } else if Operation::is_op::<WaitOp>(op, ctx) {
+            for (awaited, ready) in waited_values(ctx, op) {
+                self.pass_on(awaited, ready);
+            }
+        } else {
+            return Operation::is_op::<ChannelReleaseOp>(op, ctx);
+        }
+        true
+    }
+
+    fn pass_on(&mut self, from: Value, to: Value) {
+        if let Some(&channel) = self.0.get(&from) {
+            self.0.insert(to, channel);
+        }
+    }
+
+    fn channel(&self, page: Value) -> Option<usize> {
+        self.0.get(&page).copied()
+    }
+}
+
+/// Pairs each value that a `mkt.wait` awaits with the result that replaces it. Operand 0 is the
+/// token.
+fn waited_values(ctx: &Context, wait: Ptr<Operation>) -> Vec<(Value, Value)> {
+    let op = wait.deref(ctx);
+    op.operands().skip(1).zip(op.results()).collect()
+}
+
+// =======================================================================
+// Elementwise Tile Math
+// =======================================================================
+
+/// Defines the tile that `read` returns as input `input`.
+fn define_page_tile(
+    ctx: &Context,
+    scope: &mut ElementwiseScope,
+    read: ReadPageOp,
+    input: usize,
+) -> Option<()> {
+    let tile = read.get_result_tile(ctx);
+    let dtype = TileType::of_value(ctx, tile).ok()?.dtype();
+    scope.define(tile, ElementwiseOp::Input(input), dtype);
+    Some(())
+}
+
+/// Adds an elementwise tile op to `scope`. Returns `None` if the op or one of its operands
+/// has no elementwise meaning there.
+fn define_tile_math(ctx: &Context, scope: &mut ElementwiseScope, op: Ptr<Operation>) -> Option<()> {
+    let res = op.deref(ctx).get_result(0);
+    if let Some(b) = Operation::get_op::<TileBroadcastOp>(op, ctx) {
+        // `[m] -> [m, n]`: one value per row, which every column of the row reads. A value per
+        // column has no such form.
+        let keeps_leading_dims = b.dims(ctx).iter().enumerate().all(|(i, &d)| i == d);
+        return keeps_leading_dims.then(|| scope.alias(res, b.get_operand_input(ctx)))?;
+    }
+    let arg = |i| scope.get(op.deref(ctx).get_operand(i));
+    let math = if let Some(c) = Operation::get_op::<TileConstOp>(op, ctx) {
+        ElementwiseOp::Const(c.value(ctx))
+    } else if Operation::is_op::<TileCastOp>(op, ctx) {
+        ElementwiseOp::Cast(arg(0)?)
+    } else if Operation::is_op::<TileReluOp>(op, ctx) {
+        ElementwiseOp::Relu(arg(0)?)
+    } else if Operation::is_op::<TileSiluOp>(op, ctx) {
+        ElementwiseOp::Silu(arg(0)?)
+    } else if Operation::is_op::<TileRsqrtOp>(op, ctx) {
+        ElementwiseOp::Rsqrt(arg(0)?)
+    } else if Operation::is_op::<TileAddOp>(op, ctx) {
+        ElementwiseOp::Add(arg(0)?, arg(1)?)
+    } else if Operation::is_op::<TileMulOp>(op, ctx) {
+        ElementwiseOp::Mul(arg(0)?, arg(1)?)
+    } else {
+        return None;
+    };
+    let dtype = TileType::of_value(ctx, res).ok()?.dtype();
+    scope.define(res, math, dtype);
+    Some(())
+}

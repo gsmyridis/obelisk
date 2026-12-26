@@ -1,29 +1,49 @@
-//! MKT (`mktgraph`) dialect operations for Stage A (inter-SM tGraph) and
-//! Stage B (intra-SM warp-specialized roles, channels, and async transfers).
+//! The `mkt` ops, one file per concern.
+//!
+//! Constructors leave the new op outside of any block. Each op's own verifier checks types and
+//! structure. What needs more than one op to see (rules T1 to T4) is in [`crate::verify`].
 
-pub mod control;
-pub mod graph;
-pub mod math;
-pub mod role;
-pub mod structured;
-pub mod tile;
+mod channel;
+pub use channel::{
+    ChannelAcquireOp, ChannelErr, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp,
+    ChannelReleaseOp,
+};
 
-pliron::dict_key!(ATTR_KEY_COORD, "coord");
-pliron::dict_key!(ATTR_KEY_OFFSET, "offset");
-pliron::dict_key!(ATTR_KEY_PAD, "pad");
+mod control;
+pub use control::{ForErr, ForOp, YieldOp};
 
-pub use control::{ForOp, YieldOp};
-pub use graph::{AllocaOp, EventSignalOp, EventWaitOp, EventsOp, GraphOp, TasksOp};
+mod coords;
+pub use coords::CoordErr;
+
+mod events;
+pub use events::{EventOpErr, EventSignalOp, EventWaitOp, EventsOp};
+
+mod graph;
+pub use graph::{AllocBufferOp, GraphOp, GraphOpErr, TasksOp};
+
+mod isolation;
+pub use isolation::IsolationErr;
+
+mod math;
 pub use math::{
-    TileAddOp, TileBroadcastOp, TileConstOp, TileMathOpInterface, TileMulOp, TileReduceOp,
-    TileRsqrtOp, TileSiluOp, is_tile_math,
+    TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMathErr, TileMathOpInterface,
+    TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp, is_tile_math,
 };
-pub use role::{
-    ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp, LoadAsyncOp, MmaAsyncOp,
-    ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, WaitOp, WritePageOp,
-};
+
+mod mma;
+pub use mma::{MmaAsyncOp, MmaErr, MmaOp};
+
+mod page;
+pub use page::{PageOpErr, ReadPageOp, WaitOp, WritePageOp};
+
+mod role;
+pub use role::{RoleEndOp, RoleErr, RoleOp};
+
+mod structured;
 pub use structured::{
-    ArgmaxRowsOp, DecodeAttnOp, GatherRowsOp, HbmAccess, HbmAccessKind, StructuredTaskOpInterface,
-    TaskDim,
+    ArgmaxRowsOp, DecodeAttentionOp, DimFootprint, GatherRowsOp, HbmAccess, HbmAccessKind,
+    StructuredTaskOpInterface,
 };
-pub use tile::{LoadTileOp, MmaOp, StoreTileOp, TileCastOp, TileReluOp, TileZeroOp};
+
+mod transfer;
+pub use transfer::{LoadAsyncOp, LoadTileOp, StoreAsyncOp, StoreTileOp, TransferErr};

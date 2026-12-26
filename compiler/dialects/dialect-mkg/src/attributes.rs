@@ -1,6 +1,10 @@
-//! MKG dialect attributes.
+//! The attributes of `mkg` ops.
+//!
+//! [`CombinerAttr`] and [`AttentionConfigAttr`] only put a value from `common` into the IR. Other
+//! dialects have attributes of their own for the same values, because the printed name of an
+//! attribute starts with its dialect.
 
-use common::{AttnConfig, Combiner};
+use common::{AttentionConfig, Combiner};
 use pliron::derive::pliron_attr;
 
 // =======================================================================
@@ -10,8 +14,8 @@ use pliron::derive::pliron_attr;
 /// An ordered list of tensor dimension numbers, e.g. `mkg.dims [0, 2]`.
 ///
 /// The op that carries it decides what they mean: the dimensions that
-/// `mkg.reduce` removes, or the result dimensions that the operand of
-/// `mkg.broadcast` maps to.
+/// `mkg.reduce` removes, the result dimensions that the operand of
+/// `mkg.broadcast` maps to, or the permutation of `mkg.transpose`.
 #[pliron_attr(
     name = "mkg.dims",
     format = "`[` vec($dims, CharSpace(`,`)) `]`",
@@ -19,12 +23,18 @@ use pliron::derive::pliron_attr;
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DimsAttr {
-    pub dims: Vec<usize>,
+    dims: Vec<usize>,
 }
 
 impl DimsAttr {
+    /// The list `dims`, in this order.
     pub fn new(dims: Vec<usize>) -> Self {
         Self { dims }
+    }
+
+    /// The dimension numbers, in order.
+    pub fn dims(&self) -> &[usize] {
+        &self.dims
     }
 
     /// The first entry that is out of range for `rank` or repeats an earlier one.
@@ -49,33 +59,37 @@ pub struct CombinerAttr {
 }
 
 impl CombinerAttr {
+    /// The attribute for `combiner`.
     pub const fn new(combiner: Combiner) -> Self {
         Self { combiner }
     }
 
+    /// The combiner it holds.
     pub const fn combiner(self) -> Combiner {
         self.combiner
     }
 }
 
 // =======================================================================
-// AttnConfigAttr
+// AttentionConfigAttr
 // =======================================================================
 
-/// Static grouped-query attention hyperparameters, e.g.
+/// The hyperparameters of an `mkg.attention`, e.g.
 /// `mkg.attn_config <heads = 16, kv_heads = 8, head_dim = 128, scale = 0.08838834764831845, eps = 1e-6>`.
 #[pliron_attr(name = "mkg.attn_config", format = "$config", verifier = "succ")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AttnConfigAttr {
-    config: AttnConfig,
+pub struct AttentionConfigAttr {
+    config: AttentionConfig,
 }
 
-impl AttnConfigAttr {
-    pub const fn new(config: AttnConfig) -> Self {
+impl AttentionConfigAttr {
+    /// The attribute for `config`.
+    pub const fn new(config: AttentionConfig) -> Self {
         Self { config }
     }
 
-    pub const fn config(self) -> AttnConfig {
+    /// The configuration it holds.
+    pub const fn config(self) -> AttentionConfig {
         self.config
     }
 }

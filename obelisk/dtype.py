@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 
 
-class DType(str, Enum):
+class DType(StrEnum):
     """The element type of a tensor.
 
     Each value is the keyword that the compiler's IR prints for the type, so
@@ -27,9 +27,6 @@ class DType(str, Enum):
     float64 = "f64"
     float8_e4m3fn = "f8E4M3FN"
     float8_e5m2 = "f8E5M2"
-
-    def __str__(self) -> str:
-        return self.value
 
     def __repr__(self) -> str:
         return f"DType.{self.name}"

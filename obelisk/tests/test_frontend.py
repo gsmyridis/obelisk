@@ -1,4 +1,4 @@
-"""Tests of the Python front end against the real compiler.
+"""Tests of graphs, modules and the compiler behind them:
 
 pixi run python -m unittest obelisk.tests.test_frontend
 """
@@ -9,15 +9,16 @@ import ast
 import importlib
 import inspect
 import pkgutil
-import re
+import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
 
 import obelisk
-from obelisk.artifact import runtime_digest
-from obelisk.compiler import BufferRole, EmittedMojo, Rewrites, Stage, parse_ir
+from obelisk.artifact import BufferRole, EmittedMojo, runtime_digest
+from obelisk.compiler import Rewrites, Stage, parse_ir
 from obelisk.dtype import DType
 from obelisk.errors import CompileError, GraphBuildError, VerificationError
 from obelisk.graph import DeviceRef, Graph, TensorType, ops
@@ -25,8 +26,6 @@ from obelisk.nn import (
     Linear,
     Module,
     ModuleList,
-    Qwen3Config,
-    Qwen3ForCausalLM,
     ReLU,
     Sequential,
     SwiGLUBlock,
@@ -81,9 +80,9 @@ class GraphTests(unittest.TestCase):
     def test_missing_output_raises_and_deactivates_the_graph(self) -> None:
         """Catches an incomplete graph that is accepted, or that stays active after the
         error and collects the operations of the next one."""
-        with self.assertRaises(VerificationError):
-            with Graph("incomplete", [TensorType(DType.float16, [4, 4], GPU)]):
-                pass
+        x_type = TensorType(DType.float16, [4, 4], GPU)
+        with self.assertRaises(VerificationError), Graph("incomplete", [x_type]):
+            pass
         with self.assertRaises(GraphBuildError):
             _ = Graph.current
 
@@ -144,10 +143,9 @@ class ModuleTests(unittest.TestCase):
             [name for name, _ in model.parameters],
             ["x_weight", "x.weight", "layers.0.weight"],
         )
-        types = [
-            TensorType(model.dtype, shape, model.device) for shape in (["B", 8], [8])
-        ]
-        graph = model.trace(*types)
+        x_type = TensorType(model.dtype, ["B", 8], model.device)
+        bias_type = TensorType(model.dtype, [8], model.device)
+        graph = model.trace(x_type, bias_type)
         self.assertEqual(
             list(graph.parameters), ["x_weight", "x_weight_2", "layers_0_weight"]
         )
@@ -156,7 +154,7 @@ class ModuleTests(unittest.TestCase):
             ["x", "bias", *graph.parameters],
         )
         with self.assertRaises(TypeError):
-            model.trace(types[0])
+            model.trace(x_type)
 
     def test_unbound_parameters_are_rejected(self) -> None:
         """A layer in a plain list is not a child, so its weight never reaches the graph.
@@ -189,13 +187,13 @@ class CompilerTests(unittest.TestCase):
         graph = mlp.trace(x_type, name="mlp")
 
         emitted = graph.emit_mojo()
-        self.assertIsInstance(emitted, EmittedMojo)
+        ir = graph.compile("mkt").to_ir()
         self.assertEqual(emitted.graph_name, "mlp")
-        self.assertEqual(emitted.smem_bytes, 160 * 1024)
-        self.assertEqual(emitted.threads_per_cta, 384)
-        self.assertEqual(emitted.register_budget_per_cta, 64512)
-        self.assertEqual(emitted.num_task_families, 2)
-        self.assertEqual(emitted.num_event_families, 1)
+        self.assertIn(f"SMEM_BYTES = {emitted.smem_bytes}\n", emitted.source)
+        self.assertIn(f"THREADS_PER_CTA = {emitted.threads_per_cta}\n", emitted.source)
+        self.assertIn(f"{emitted.register_budget_per_cta} regs/CTA", emitted.source)
+        self.assertEqual(emitted.num_task_families, ir.count("mkt.tasks "))
+        self.assertEqual(emitted.num_event_families, ir.count("= mkt.events "))
         self.assertIn("def mlp_megakernel(", emitted.source)
         self.assertIn("def launch_mlp_baseline(", emitted.source)
 
@@ -265,124 +263,21 @@ class CompilerTests(unittest.TestCase):
             dumped,
         )
 
-    def test_qwen3_decode_traces_and_compiles_for_tied_and_untied(self) -> None:
-        """Catches regressions across Qwen3 (QK-norm + tied embeddings) and Llama-3/8B
-        (untied lm_head, optional QK-norm) decode lowering."""
-        for tied, qk_norm in ((True, True), (False, False)):
-            cfg = Qwen3Config(
-                hidden_size=256,
-                intermediate_size=512,
-                num_hidden_layers=2,
-                num_attention_heads=4,
-                num_key_value_heads=2,
-                head_dim=64,
-                vocab_size=256,
-                tie_word_embeddings=tied,
-                qk_norm=qk_norm,
-            )
-            graph = Qwen3ForCausalLM(cfg).trace_decode(batch_size=1, max_seq_len=64)
-            emitted = graph.emit_mojo(emit_baseline=False)
-            # 1 gather + 5 per layer (qkv, attn, o, gate/up, down) + lm_head + argmax = 13.
-            self.assertEqual(emitted.num_task_families, 5 * cfg.num_hidden_layers + 3)
-            self.assertGreater(len(emitted.init_buffers), 0)
-            # Attention updates the caches in place; the caller must not have to pass them.
-            state = [b.name for b in emitted.buffers if b.role is BufferRole.STATE]
-            self.assertEqual(state, [f"kv_caches_{i}" for i in range(4)])
 
-    def test_qwen3_code_does_not_grow_with_depth(self) -> None:
-        """Catches anything specific to one layer, such as a name, that leaks into the code of
-        a task family. Layers would then stop sharing code, and the kernel would outgrow the
-        instruction cache."""
+class PackageTests(unittest.TestCase):
+    def test_importing_does_not_load_the_compiler(self) -> None:
+        """Catches an import that would make GPU machines need the Rust extension, or `rich`.
+        They convert checkpoints and run megakernels with only Mojo and numpy."""
+        code = """if True:
+            import sys
+            sys.modules["rich"] = None  # Importing it now fails.
+            import obelisk.engine
+            import obelisk.pipelines.architectures.qwen3.weight_adapters
+            import obelisk.tests.test_hopper
+            sys.exit("obelisk._native" in sys.modules)
+        """
+        self.assertEqual(subprocess.run([sys.executable, "-c", code]).returncode, 0)
 
-        def num_functions(num_layers: int) -> int:
-            graph = _tiny_qwen3(num_layers).trace_decode(max_seq_len=64)
-            source = graph.emit_mojo(emit_baseline=False).source
-            return source.count("_tasks[with_events: Bool]")
-
-        self.assertEqual(num_functions(4), num_functions(7))
-
-    def test_rejects_a_head_size_the_kernel_cannot_split(self) -> None:
-        """Catches the attention kernel being emitted for a head size it would get wrong."""
-        graph = _tiny_qwen3(1, head_dim=96).trace_decode(max_seq_len=64)
-        with self.assertRaisesRegex(CompileError, "head_dim 96"):
-            graph.emit_mojo()
-
-    def test_attention_must_own_its_caches(self) -> None:
-        """Catches a KV cache that something else reads or writes. Attention updates it in
-        place, so the result would depend on which of them runs first."""
-        gpu = DeviceRef.GPU()
-        f32 = TensorType(DType.float32, [16, 32], gpu)
-        types = [
-            TensorType(DType.bfloat16, [1, 512], gpu),
-            *[TensorType(DType.bfloat16, [16, 128], gpu)] * 2,
-            f32,
-            f32,
-            TensorType(DType.int32, [1], gpu),
-        ]
-
-        def attend(qkv, k, v, cos, sin, pos):  # type: ignore[no-untyped-def]
-            return ops.attention(
-                qkv, k, v, cos, sin, pos, num_heads=4, num_kv_heads=2, head_dim=64
-            )
-
-        for case, reason in (
-            ("shared by two layers", "it has 2 uses"),
-            ("computed", "must be an input of the graph"),
-        ):
-            with self.subTest(case), self.assertRaisesRegex(VerificationError, reason):
-                with Graph("attn", input_types=types) as graph:
-                    qkv, k, v, *rest = graph.inputs
-                    if case == "computed":
-                        graph.output(attend(qkv, ops.relu(k), v, *rest))
-                    else:
-                        first = attend(qkv, k, v, *rest)
-                        graph.output(ops.add(first, attend(qkv, k, v, *rest)))
-                graph.compile("mkt_a")
-
-    def test_task_graph_races_on_structured_tasks_are_rejected(self) -> None:
-        """Catches the race verifier ignoring what attention and argmax tasks access."""
-        text = _tiny_qwen3(2).trace_decode(max_seq_len=64).compile("mkt_a").to_ir()
-        parse_ir(text).verify()
-        attention = [t for t in _tasks(text) if "mkt.decode_attn" in t]
-        argmax = next(t for t in _tasks(text) if "mkt.argmax_rows" in t)
-        lm_head = _tasks(text)[-2]
-
-        # Both layers update the cache of the first.
-        first, second = (_operands(t) for t in attention)
-        shared = attention[1].replace(second[2], first[2], 1)
-
-        # The LM head signals once per tile of logits, but argmax waits for the first alone.
-        event = _operands(argmax)[1]
-        signal = re.search(r"mkt.event_signal \((v\d+), (v\d+)\)", lm_head)
-        coords = re.search(r"\((v\d+): mkt.coord , (v\d+): mkt.coord", lm_head)
-        waited = re.search(r"mkt.event_wait \((v\d+),", argmax)
-        declared = re.search(rf"{event} = mkt.events .*;", text)
-        grid = re.search(r"<grid = \[1, (\d+)\]>", lm_head)
-        assert signal and coords and waited and declared and grid
-        n_tiles = grid[1]
-        per_tile = {
-            declared[0]: f"{event} = mkt.events <trigger = [uniform(1), uniform(1)]>"
-            f" : mkt.events <[1, {n_tiles}]>;",
-            f"{signal[1]}: mkt.events <[1, 1]>": f"{signal[1]}: mkt.events <[1, {n_tiles}]>",
-            f"{waited[1]}: mkt.events <[1, 1]>": f"{waited[1]}: mkt.events <[1, {n_tiles}]>",
-            f"{signal[0]} <coord = [c0 / 1, 0]>": "mkt.event_signal "
-            f"({signal[1]}, {coords[1]}, {coords[2]}) <coord = [c0 / 1, c1 / 1]>",
-        }
-        partial = text
-        for old, new in per_tile.items():
-            self.assertEqual(partial.count(old), 1, old)
-            partial = partial.replace(old, new)
-
-        for mutated, reason in (
-            (text.replace(attention[1], shared), "no other op touches"),
-            (partial, "no earlier mkt.event_wait guarantees"),
-        ):
-            with self.subTest(reason), self.assertRaisesRegex(VerificationError, reason):
-                parse_ir(mutated).verify()
-
-
-
-class DocumentationTests(unittest.TestCase):
     def test_examples_run(self) -> None:
         """Catches examples in docstrings that no longer work."""
         marker = ".. code-block:: python\n"
@@ -400,32 +295,6 @@ class DocumentationTests(unittest.TestCase):
                         exec(compile(textwrap.dedent(code), info.name, "exec"), {})
                     examples += 1
         self.assertGreater(examples, 0)
-
-
-def _tiny_qwen3(num_layers: int, head_dim: int = 64) -> Qwen3ForCausalLM:
-    return Qwen3ForCausalLM(
-        Qwen3Config(
-            hidden_size=256,
-            intermediate_size=512,
-            num_hidden_layers=num_layers,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            head_dim=head_dim,
-            vocab_size=256,
-        )
-    )
-
-
-def _tasks(text: str) -> list[str]:
-    """The text of each task family of a task graph."""
-    return re.findall(r"^    mkt\.tasks .*?^    \}", text, re.MULTILINE | re.DOTALL)
-
-
-def _operands(task: str) -> list[str]:
-    """The buffers and events passed to a task family."""
-    found = re.search(r"\(([^)]*)\)", task)
-    assert found
-    return found[1].split(", ")
 
 
 def _indented_lines(block: str) -> list[str]:

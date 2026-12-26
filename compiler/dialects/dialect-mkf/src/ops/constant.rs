@@ -1,4 +1,4 @@
-//! Scalar constants inside an `mkf.kernel` (`mkf.const`).
+//! `mkf.const`: scalar constants.
 
 use common::{DType, TypeExt, impl_no_side_effects};
 use pliron::{
@@ -35,8 +35,7 @@ pub enum ConstErr {
 // ConstOp (`mkf.const`)
 // =======================================================================
 
-/// A scalar known at compile time. It has no axes, so it broadcasts to
-/// anything.
+/// A scalar known at compile time. It has no axes, so it broadcasts to any field.
 ///
 /// ```text
 /// eps = mkf.const <1e-6> : mkf.field <{}, f32>

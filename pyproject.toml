@@ -14,3 +14,58 @@ manifest-path = "compiler/py/Cargo.toml"
 module-name = "obelisk._obelisk"
 python-source = "."
 features = ["extension-module"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+include = ["obelisk/**/*.py", "obelisk/**/*.pyi"]
+
+[tool.ruff.lint]
+select = [
+    "ANN",  # Annotations on every function.
+    "B",    # Likely bugs.
+    "C4",   # Comprehensions.
+    "D",    # Docstrings, in Google style.
+    "E", "W", "F",
+    "I",    # Import order.
+    "PERF",
+    "PIE",
+    "RET",
+    "RUF",
+    "SIM",
+    "UP",   # Syntax of the oldest supported Python.
+]
+ignore = [
+    "ANN401",  # `Any` marks what the type checker cannot know, such as a checkpoint's config.
+    "D105",    # Magic methods do what their name says.
+    "D107",    # The docstring of the class documents the constructor.
+    "D205",    # A summary may take two lines.
+    "D209",    # A multi-line docstring may end on its last line of text.
+]
+
+[tool.ruff.lint.flake8-bugbear]
+# Immutable, so they can be shared between calls.
+extend-immutable-calls = [
+    "obelisk.compiler.Rewrites",
+    "obelisk.graph.DeviceRef.GPU",
+    "types.MappingProxyType",
+]
+
+[tool.ruff.lint.pycodestyle]
+# Prose, which the formatter does not wrap, may be as wide as in the Rust and Mojo sources.
+max-line-length = 100
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"obelisk/tests/*" = ["D10", "D4", "ANN"]
+
+[tool.mypy]
+python_version = "3.12"
+packages = ["obelisk"]
+
+[[tool.mypy.overrides]]
+# Installed with Mojo, without type information.
+module = "mojo.*"
+ignore_missing_imports = true

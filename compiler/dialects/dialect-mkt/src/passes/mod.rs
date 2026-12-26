@@ -1,18 +1,25 @@
-//! Lowering and specialization passes in `dialect-mkt`:
+//! The passes of this crate, in the order in which they run:
 //!
-//! - [`lower_mks`] (`lower_mks_to_mkt`): Stage A lowering from a scheduled
-//!   `mkg.graph` (of `mkf.kernel` ops with `#mks.schedule`) to an unspecialized
-//!   `mkt.graph` (Stage-1 logical HBM buffers, exact cross-SM Event families,
-//!   and sequential tiled `mkt.tasks` bodies).
-//! - [`warp_spec`] (`WarpSpecialize` / `warp_specialize_graph`): Stage B
-//!   intra-SM warp specialization rewriting Stage-A `mkt.tasks` bodies
-//!   into bounded FIFO `mkt.channel`s and isolated `@loader` / `@consumer` /
-//!   `@storer` `mkt.role`s using linear SMEM pages and explicit async tokens.
+//! 1. [`lower_mks`]: a scheduled `mkg.graph` becomes an `mkt.graph` in Stage A.
+//! 2. [`warp_specialize`]: Stage A becomes Stage B.
+
+use pliron::value::Value;
 
 pub mod lower_mks;
-pub mod warp_spec;
-
 pub use lower_mks::{LowerMksErr, lower_mks_to_mkt};
-pub use warp_spec::{
-    RoleBudget, WarpSpecConfig, WarpSpecErr, WarpSpecialize, warp_specialize_graph,
+
+pub mod warp_specialize;
+pub use warp_specialize::{
+    WarpSpecialize, WarpSpecializeConfig, WarpSpecializeErr, warp_specialize_graph,
 };
+
+/// The operands of an op whose body uses `values`: each value once, in order of first use.
+fn without_repeats(values: Vec<Value>) -> Vec<Value> {
+    let mut unique = Vec::with_capacity(values.len());
+    for value in values {
+        if !unique.contains(&value) {
+            unique.push(value);
+        }
+    }
+    unique
+}

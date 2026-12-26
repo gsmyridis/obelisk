@@ -1,14 +1,19 @@
+//! Element types.
+
 use std::fmt;
 
 use pliron::{
-    combine::{self, Parser, many1, parser::char::alpha_num},
-    impl_printable_for_display, input_error,
-    irfmt::parsers::location,
-    location::Location,
-    parsable::{IntoParseResult, Parsable, ParseResult, StateStream},
+    impl_printable_for_display,
+    parsable::{Parsable, ParseResult, StateStream},
 };
 
-/// Element type of a tensor.
+use crate::parse::parse_keyword;
+
+/// Element type of a tensor, field or tile. In the IR it is a keyword such as `bf16`.
+///
+/// `SI` and `UI` are signed and unsigned integers. `F8E4M3FN` and `F8E5M2` are the two 8-bit
+/// floats, named after their exponent and mantissa widths; the `FN` of the first says that it is
+/// finite-only, with NaN but no infinities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
     Bool,
@@ -70,7 +75,7 @@ impl DType {
         }
     }
 
-    /// Inverse of [DType::keyword].
+    /// Inverse of [`DType::keyword`].
     pub fn from_keyword(word: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|d| d.keyword() == word)
     }
@@ -104,21 +109,7 @@ impl Parsable for DType {
     type Arg = ();
     type Parsed = Self;
 
-    // Lex a whole alphanumeric word, then look it up. Matching keywords one by
-    // one with `string(..)` would need `attempt` everywhere, because e.g.
-    // `f8E4M3FN` and `f8E5M2` share a prefix and combine commits on the first
-    // consumed character.
     fn parse<'a>(state_stream: &mut StateStream<'a>, _arg: ()) -> ParseResult<'a, Self> {
-        location()
-            .and(many1::<String, _, _>(alpha_num()))
-            .then(|(loc, word): (Location, String)| {
-                combine::parser(move |_: &mut StateStream<'a>| {
-                    DType::from_keyword(&word)
-                        .ok_or_else(|| input_error!(loc.clone(), "unknown dtype `{}`", word))
-                        .into_parse_result()
-                })
-            })
-            .parse_stream(state_stream)
-            .into()
+        parse_keyword(state_stream, "dtype", Self::from_keyword)
     }
 }

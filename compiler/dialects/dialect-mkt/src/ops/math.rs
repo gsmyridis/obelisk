@@ -1,8 +1,8 @@
-//! Tile math beyond the MMA: elementwise ops, constants, broadcasts and reductions.
+//! Math on tiles, except for the MMA: constants, elementwise ops, broadcasts and reductions.
 //!
-//! These ops are pure functions of tile values and mean the same thing in both
-//! stages, so `WarpSpecialize` moves them into the consumer role unchanged.
-//! They all implement [`TileMathOpInterface`].
+//! These ops are pure functions of tile values and mean the same in Stage A and Stage B. All but
+//! `mkt.tile_zero` implement [`TileMathOpInterface`], and warp specialization copies those into
+//! the consumer role unchanged.
 
 use common::{Combiner, DType, TypeExt, impl_same_type_unary_op};
 use pliron::{
@@ -15,11 +15,11 @@ use pliron::{
     },
     common_traits::Verify,
     context::{Context, Ptr},
-    derive::{op_interface, op_interface_impl, pliron_op},
+    derive::{op_interface, pliron_op},
     op::{Op, op_cast},
     operation::Operation,
     result::Result,
-    r#type::Typed,
+    r#type::{Typed, TypedHandle},
     value::Value,
     verify_err, verify_error,
 };
@@ -27,7 +27,6 @@ use thiserror::Error;
 
 use crate::{
     attributes::{CombinerAttr, DimsAttr},
-    ops::tile::{TileCastOp, TileReluOp},
     types::TileType,
 };
 
@@ -35,6 +34,7 @@ use crate::{
 // Errors
 // =======================================================================
 
+/// Structural errors of tile math.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TileMathErr {
     #[error("tile math ops have exactly one result")]
@@ -54,6 +54,8 @@ pub enum TileMathErr {
     },
     #[error("{op_name} must not change the dtype")]
     DTypeChanged { op_name: &'static str },
+    #[error("mkt.tile_cast must not change the shape, got {from:?} to {to:?}")]
+    ShapeChanged { from: Vec<i64>, to: Vec<i64> },
 }
 
 // =======================================================================
@@ -62,9 +64,8 @@ pub enum TileMathErr {
 
 /// A pure op from tiles to one tile.
 ///
-/// The verifier checks that every operand and the only result are
-/// [`TileType`]s. Passes use this interface to move or replay tile math
-/// without knowing the individual ops.
+/// The verifier checks that every operand and the only result are [`TileType`]s. Passes use this
+/// interface to copy tile math without knowing the individual ops.
 #[op_interface]
 pub trait TileMathOpInterface {
     fn verify(op: &dyn Op, ctx: &Context) -> Result<()>
@@ -88,20 +89,19 @@ pub fn is_tile_math(ctx: &Context, op: Ptr<Operation>) -> bool {
     op_cast::<dyn TileMathOpInterface>(&*Operation::get_op_dyn(op, ctx)).is_some()
 }
 
-#[op_interface_impl]
-impl TileMathOpInterface for TileCastOp {}
-#[op_interface_impl]
-impl TileMathOpInterface for TileReluOp {}
-
 // =======================================================================
-// Elementwise Ops (`tile_silu`, `tile_rsqrt`, `tile_add`, `tile_mul`)
+// Elementwise Ops That Keep the Type: ReLU, SiLU, rsqrt, Add and Mul
 // =======================================================================
 
-macro_rules! same_type_binary {
+/// Implements `new(ctx, lhs, rhs)` for an op with two operands and one result of the same type.
+macro_rules! impl_same_type_binary_op {
     ($op:ident) => {
         impl $op {
-            /// Creates the op. The result has the operands' type; the op's interfaces
-            /// check that both operands share it.
+            /// Creates the op. The result has the type of the operands.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error if the operands are not tiles of one type.
             pub fn new(ctx: &mut Context, lhs: Value, rhs: Value) -> Result<Self> {
                 let ty = lhs.get_type(ctx);
                 let info = Self::get_concrete_op_info();
@@ -112,6 +112,23 @@ macro_rules! same_type_binary {
         }
     };
 }
+
+/// `relu(x) = max(x, 0)` on every element.
+#[pliron_op(
+    name = "mkt.tile_relu",
+    format = "`(` $0 `) : ` type($0)",
+    operands = (input: TileType),
+    results = (res: TileType),
+    interfaces = [
+        OneOpdInterface, OneResultInterface, SameOperandsType, SameResultsType,
+        SameOperandsAndResultType, TileMathOpInterface,
+    ],
+    verifier = "succ",
+)]
+#[derive(Debug)]
+pub struct TileReluOp;
+
+impl_same_type_unary_op!(TileReluOp, TileType);
 
 /// `silu(x) = x / (1 + exp(-x))` on every element.
 #[pliron_op(
@@ -162,7 +179,7 @@ impl_same_type_unary_op!(TileRsqrtOp, TileType);
 #[derive(Debug)]
 pub struct TileAddOp;
 
-same_type_binary!(TileAddOp);
+impl_same_type_binary_op!(TileAddOp);
 
 /// Elementwise product of two tiles of one type.
 #[pliron_op(
@@ -179,11 +196,72 @@ same_type_binary!(TileAddOp);
 #[derive(Debug)]
 pub struct TileMulOp;
 
-same_type_binary!(TileMulOp);
+impl_same_type_binary_op!(TileMulOp);
 
 // =======================================================================
-// TileConstOp (`mkt.tile_const`)
+// TileCastOp (`mkt.tile_cast`)
 // =======================================================================
+
+/// Converts every element to the dtype of the result.
+#[pliron_op(
+    name = "mkt.tile_cast",
+    format = "`(` $0 `) : ` type($0)",
+    operands = (input: TileType),
+    results = (res: TileType),
+    interfaces = [OneOpdInterface, OneResultInterface, TileMathOpInterface],
+)]
+#[derive(Debug)]
+pub struct TileCastOp;
+
+impl TileCastOp {
+    /// Creates the op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `input` is not a tile.
+    pub fn new(ctx: &mut Context, input: Value, dtype: DType) -> Result<Self> {
+        let shape = shape_and_dtype(ctx, input)?.0;
+        let ty = TileType::get(ctx, shape, dtype).into();
+        let info = Self::get_concrete_op_info();
+        let op = Operation::new(ctx, info, vec![ty], vec![input], vec![], 0);
+        Ok(Self { op })
+    }
+}
+
+impl Verify for TileCastOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let from = shape_and_dtype(ctx, self.get_operand_input(ctx))?.0;
+        let to = shape_and_dtype(ctx, self.get_result_res(ctx))?.0;
+        if from != to {
+            return verify_err!(self.loc(ctx), TileMathErr::ShapeChanged { from, to });
+        }
+        Ok(())
+    }
+}
+
+// =======================================================================
+// TileZeroOp (`mkt.tile_zero`) and TileConstOp (`mkt.tile_const`)
+// =======================================================================
+
+/// A tile of zeros: the first accumulator of a stream loop.
+#[pliron_op(
+    name = "mkt.tile_zero",
+    format = "`: ` type($0)",
+    results = (res: TileType),
+    interfaces = [NOpdsInterface<0>, OneResultInterface],
+    verifier = "succ",
+)]
+#[derive(Debug)]
+pub struct TileZeroOp;
+
+impl TileZeroOp {
+    /// Creates the op.
+    pub fn new(ctx: &mut Context, tile_ty: TypedHandle<TileType>) -> Self {
+        let info = Self::get_concrete_op_info();
+        let op = Operation::new(ctx, info, vec![tile_ty.into()], vec![], vec![], 0);
+        Self { op }
+    }
+}
 
 /// A tile filled with one compile-time constant.
 ///
@@ -201,6 +279,11 @@ same_type_binary!(TileMulOp);
 pub struct TileConstOp;
 
 impl TileConstOp {
+    /// Creates a tile of this shape and dtype.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `dtype` is not a floating-point type.
     pub fn new(ctx: &mut Context, value: f64, shape: Vec<i64>, dtype: DType) -> Result<Self> {
         let ty = TileType::get(ctx, shape, dtype).into();
         let info = Self::get_concrete_op_info();
@@ -240,8 +323,8 @@ impl Verify for TileConstOp {
 // TileBroadcastOp (`mkt.tile_broadcast`)
 // =======================================================================
 
-/// Repeats a tile along the result dimensions not listed in `dims`; operand
-/// dimension `i` becomes result dimension `dims[i]`.
+/// Repeats a tile along the result dimensions that are not in `dims`. Dimension `i` of the
+/// operand becomes dimension `dims[i]` of the result.
 ///
 /// ```text
 /// // one scale per row:  res[m, n] = s[m]
@@ -249,8 +332,7 @@ impl Verify for TileConstOp {
 ///        : (mkt.tile <[128], f32>) -> (mkt.tile <[128, 128], f32>)
 /// ```
 ///
-/// It says how a tile is indexed, not that a copy exists: a target reads the
-/// operand directly.
+/// It says how a tile is indexed, not that a copy exists: a target reads the operand directly.
 #[pliron_op(
     name = "mkt.tile_broadcast",
     format = "`(` $0 `) <dims = ` attr($tile_broadcast_dims, $DimsAttr) `> : ` typesig",
@@ -263,6 +345,11 @@ impl Verify for TileConstOp {
 pub struct TileBroadcastOp;
 
 impl TileBroadcastOp {
+    /// Creates the op. The result has this shape and the dtype of `input`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `dims` does not map `input` to `shape`.
     pub fn new(ctx: &mut Context, input: Value, shape: Vec<i64>, dims: Vec<usize>) -> Result<Self> {
         let dtype = shape_and_dtype(ctx, input)?.1;
         let ty = TileType::get(ctx, shape, dtype).into();
@@ -274,8 +361,8 @@ impl TileBroadcastOp {
         Ok(this)
     }
 
-    /// The result dimension each operand dimension maps to (empty if missing,
-    /// which the verifier rejects for any tile that has dimensions).
+    /// The result dimension of each operand dimension. Empty if the attribute is missing, which
+    /// the verifier rejects for every tile that has dimensions.
     pub fn dims(&self, ctx: &Context) -> Vec<usize> {
         self.get_attr_tile_broadcast_dims(ctx)
             .map(|d| d.dims().to_vec())
@@ -314,8 +401,8 @@ impl Verify for TileBroadcastOp {
 // TileReduceOp (`mkt.tile_reduce`)
 // =======================================================================
 
-/// Combines `input` over `dims`, then combines that with `accum`: one step of a
-/// streamed reduction. With `add`, `res = accum + sum of input over dims`.
+/// One step of a reduction over the stream: combines `input` over `dims` and combines the outcome
+/// with `accum`. With `add`, `res = accum + sum of input over dims`.
 ///
 /// ```text
 /// next = mkt.tile_reduce (sq, acc) <op = add, dims = [1]>
@@ -333,6 +420,11 @@ impl Verify for TileBroadcastOp {
 pub struct TileReduceOp;
 
 impl TileReduceOp {
+    /// Creates the op. The result has the type of `accum`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if removing `dims` from the shape of `input` does not give that of `accum`.
     pub fn new(
         ctx: &mut Context,
         combiner: Combiner,
@@ -361,8 +453,8 @@ impl TileReduceOp {
             .combiner()
     }
 
-    /// The input dimensions that are reduced away (empty if missing, which the
-    /// verifier rejects).
+    /// The dimensions of the input that are reduced away. Empty if the attribute is missing, which
+    /// the verifier rejects.
     pub fn dims(&self, ctx: &Context) -> Vec<usize> {
         self.get_attr_tile_reduce_dims(ctx)
             .map(|d| d.dims().to_vec())

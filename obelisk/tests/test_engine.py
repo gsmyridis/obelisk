@@ -3,29 +3,27 @@
     pixi run python -m unittest obelisk.tests.test_engine
 
 The engine runs a small graph written by hand (`toy.mojo`), on whatever GPU this machine has.
-Emitted megakernels need an H100: see `test_hopper.py`.
+Whole megakernels need an H100: see `test_hopper.py`.
 """
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
 
 import numpy as np
 
-from obelisk.artifact import RUNTIME_DIR, BufferRole, BufferSpec, EmittedMojo
+from obelisk.artifact import BufferRole, BufferSpec, EmittedMojo
 from obelisk.dtype import DType
 from obelisk.engine import BuildError, CompiledModel, InferenceSession
-
-MOJO = shutil.which("mojo")
-HERE = Path(__file__).parent
+from obelisk.tests.mojo_host import MOJO, TESTS_DIR, run_mojo
 
 
 def toy(source: str) -> EmittedMojo:
+    """Describes the graph that `toy.mojo` runs, with ``source`` in its place."""
+
     def spec(name: str, role: BufferRole) -> BufferSpec:
         return BufferSpec(name, DType.float32, ("N",), role)
 
@@ -58,7 +56,11 @@ class EngineTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         done = subprocess.run(
-            [sys.executable, "-c", "from max.driver import accelerator_count as n; print(n())"],
+            [
+                sys.executable,
+                "-c",
+                "from max.driver import accelerator_count as n; print(n())",
+            ],
             capture_output=True,
             text=True,
         )
@@ -67,7 +69,9 @@ class EngineTests(unittest.TestCase):
         cache = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cache.cleanup)
         cls.session = InferenceSession(cache_dir=cache.name)
-        cls.compiled = cls.session.compile(toy((HERE / "toy.mojo").read_text("utf-8")))
+        cls.compiled = cls.session.compile(
+            toy((TESTS_DIR / "toy.mojo").read_text("utf-8"))
+        )
 
     def setUp(self) -> None:
         self.x = np.arange(4, dtype=np.float32)
@@ -125,11 +129,6 @@ class EngineTests(unittest.TestCase):
                 dim_sizes={"N": 4},
             )
 
-    def test_does_not_need_the_compiler(self) -> None:
-        """Catches an import that would make GPU machines need the Rust extension."""
-        code = "import sys, obelisk.engine; sys.exit('obelisk._native' in sys.modules)"
-        self.assertEqual(subprocess.run([sys.executable, "-c", code]).returncode, 0)
-
     def test_reports_mojo_errors(self) -> None:
         """Catches a failed build that is cached, or whose reason is lost."""
         for _ in range(2):
@@ -141,14 +140,7 @@ class EngineTests(unittest.TestCase):
 class RuntimeTests(unittest.TestCase):
     def test_primitives(self) -> None:
         """Runs `runtime_primitives.mojo`, whose tests say what they catch."""
-        assert MOJO is not None
-        done = subprocess.run(
-            [MOJO, "run", "-I", str(RUNTIME_DIR), str(HERE / "runtime_primitives.mojo")],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        run_mojo(TESTS_DIR / "runtime_primitives.mojo")
 
 
 if __name__ == "__main__":
