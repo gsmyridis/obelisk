@@ -59,14 +59,10 @@ struct DeferredError(Movable):
             self.record(Error(t"{name}: every dimension must be positive"))
         self.check_length(name, num_bytes, rows * cols, elem_bytes)
         if (cols * elem_bytes) % 16 != 0:
-            self.record(
-                Error(t"{name}: TMA needs a row pitch that is a multiple of 16 bytes")
-            )
+            self.record(Error(t"{name}: TMA needs a row pitch that is a multiple of 16 bytes"))
 
     @inline(.never)
-    def check_length(
-        mut self, name: StaticString, num_bytes: Int, num_elems: Int, elem_bytes: Int
-    ):
+    def check_length(mut self, name: StaticString, num_bytes: Int, num_elems: Int, elem_bytes: Int):
         """Rejects a buffer whose length does not match its tensor shape."""
         if num_bytes != num_elems * elem_bytes:
             self.record(

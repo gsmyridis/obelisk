@@ -127,8 +127,20 @@ def decode_attention[
             var state = State()
             if w == 0:
                 _add_new_token[num_heads, num_kv_heads, has_qk_norm](
-                    state, q, row, k_cache, v_cache, cache_at,
-                    k_norm, cos, sin, h_kv, p, lane, eps, scale_log2,
+                    state,
+                    q,
+                    row,
+                    k_cache,
+                    v_cache,
+                    cache_at,
+                    k_norm,
+                    cos,
+                    sin,
+                    h_kv,
+                    p,
+                    lane,
+                    eps,
+                    scale_log2,
                 )
             _add_cached_tokens[kv_stride, num_warps, tokens_per_step](
                 state, q, k_cache, v_cache, cache_at, w, p, scale_log2
@@ -208,8 +220,20 @@ def decode_attention_split[
         var state = State()
         if split_idx == 0 and w == 0:
             _add_new_token[num_heads, num_kv_heads, has_qk_norm](
-                state, q, row, k_cache, v_cache, cache_at,
-                k_norm, cos, sin, h_kv, p, lane, eps, scale_log2,
+                state,
+                q,
+                row,
+                k_cache,
+                v_cache,
+                cache_at,
+                k_norm,
+                cos,
+                sin,
+                h_kv,
+                p,
+                lane,
+                eps,
+                scale_log2,
             )
         # Rounded up, so the last slices can be shorter or empty. `ceildiv` would also handle a
         # negative `p`, and costs more instructions for it.
@@ -478,9 +502,9 @@ def _load_rotated[
 @inline(.always)
 def _warp_rms_norm[
     dtype: DType, E: Int, //
-](
-    x: SIMD[.float32, E], weight: MutPointer[Scalar[dtype], _], lane: Int, eps: Float32
-) -> SIMD[.float32, E]:
+](x: SIMD[.float32, E], weight: MutPointer[Scalar[dtype], _], lane: Int, eps: Float32) -> SIMD[
+    .float32, E
+]:
     """RMSNorm of a vector that a warp holds, `E` consecutive elements per lane."""
     var sq = warp.sum((x * x).reduce_add())
     var inv_rms = rsqrt(sq / Float32(E * WARP_SIZE) + eps)
@@ -518,13 +542,7 @@ def _warp_rope[
 @inline(.always)
 def _store_result[
     dtype: DType, E: Int, //, num_heads: Int, head_dim: Int
-](
-    dst: MutPointer[Scalar[dtype], _],
-    r: Int,
-    head: Int,
-    lane: Int,
-    softmax: _RunningSoftmax[E, 1],
-):
+](dst: MutPointer[Scalar[dtype], _], r: Int, head: Int, lane: Int, softmax: _RunningSoftmax[E, 1],):
     """Writes this lane's elements of the attention of query head `head` in row `r`."""
     var at = r * num_heads * head_dim + head * head_dim + lane * E
     store_aligned(dst, at, (softmax.weighted_sum[0] / softmax.total[0]).cast[dtype]())

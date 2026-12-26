@@ -127,9 +127,7 @@ def _slice(x: List[Float32], start: Int, len: Int) -> List[Float32]:
     return [x[start + d] for d in range(len)]
 
 
-def _rms_norm[
-    dtype: DType
-](x: List[Float32], weight: List[Float32], eps: Float32) -> List[Float32]:
+def _rms_norm[dtype: DType](x: List[Float32], weight: List[Float32], eps: Float32) -> List[Float32]:
     var sq = Float32(0.0)
     for value in x:
         sq += value * value
@@ -151,9 +149,7 @@ def _rope[
     return out^
 
 
-def reference_argmax_rows(
-    logits: List[Float32], num_rows: Int, cols: Int
-) -> List[Float32]:
+def reference_argmax_rows(logits: List[Float32], num_rows: Int, cols: Int) -> List[Float32]:
     """The column of the largest element of each row, the first one if there are several."""
     var out = List[Float32](length=num_rows, fill=0.0)
     for r in range(num_rows):

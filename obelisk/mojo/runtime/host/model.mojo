@@ -130,9 +130,7 @@ struct LoadedGraph[Graph: GraphProgram](Movable, Writable):
         """Derives weights and builds the launch tables. Call once, when the weights are in."""
         Self.Graph.init(self_ptr[].params, self_ptr[].bufs, self_ptr[].dims)
         self_ptr[].params.clear()
-        self_ptr[].prepared = Self.Graph.prepare(
-            self_ptr[].ctx, self_ptr[].bufs, self_ptr[].dims
-        )
+        self_ptr[].prepared = Self.Graph.prepare(self_ptr[].ctx, self_ptr[].bufs, self_ptr[].dims)
         self_ptr[].ctx.synchronize()
 
     @staticmethod

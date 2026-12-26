@@ -114,15 +114,11 @@ struct LaunchState(Movable):
         )
 
     @inline(.never)
-    def add_tensor[
-        dtype: DType
-    ](mut self, mut tensors: List[DeviceBuffer[dtype]], len: Int):
+    def add_tensor[dtype: DType](mut self, mut tensors: List[DeviceBuffer[dtype]], len: Int):
         """Reserves an intermediate tensor of `len` elements and appends it to `tensors`."""
         var start = self._take_arena(len, size_of[dtype]())
         try:
-            tensors.append(
-                self.arena.create_sub_buffer[dtype](start // size_of[dtype](), len)
-            )
+            tensors.append(self.arena.create_sub_buffer[dtype](start // size_of[dtype](), len))
         except e:
             abort(String(t"intermediate tensor outside the arena: {e}"))
 

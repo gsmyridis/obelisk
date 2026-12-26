@@ -16,9 +16,7 @@ from max.gpu.primitives import warp
 
 
 @inline(.always)
-def grouped_task_coord[
-    group_m: Int
-](task_idx: Int, grid_m: Int, grid_n: Int) -> Tuple[Int, Int]:
+def grouped_task_coord[group_m: Int](task_idx: Int, grid_m: Int, grid_n: Int) -> Tuple[Int, Int]:
     """The tile `(ti, tj)` of Task `task_idx`, for a grid of `grid_m` by `grid_n` tiles.
 
     SMs take Tasks by number, so nearby numbers run at the same time. Tiles are numbered in
@@ -79,9 +77,7 @@ def summed_row(m_iter: Int, num_wgs: Int, wg_idx: Int, tid_in_wg: Int) -> Int:
 
 
 @inline(.always)
-def half_row_offset[
-    BM: Int, panel_elems: Int, vec: Int
-](row: Int, tid_in_wg: Int) -> Int:
+def half_row_offset[BM: Int, panel_elems: Int, vec: Int](row: Int, tid_in_wg: Int) -> Int:
     """The element offset of the `vec`-th 16-byte vector of this thread's half of `row`.
 
     A K-major page is a stack of 128-byte wide panels of `BM` rows. `SWIZZLE_128B` only

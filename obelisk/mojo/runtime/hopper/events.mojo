@@ -84,9 +84,7 @@ def wait_store_visible():
 
 
 @inline(.always)
-def dim_trigger_count[
-    interior: UInt32, tail: UInt32
-](coord: Int, bound: Int) -> UInt32:
+def dim_trigger_count[interior: UInt32, tail: UInt32](coord: Int, bound: Int) -> UInt32:
     """One dimension's factor of a trigger count, where the last Event of the dimension covers
     fewer producer Tasks than the others.
 
