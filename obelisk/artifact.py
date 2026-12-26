@@ -18,7 +18,7 @@ from .dtype import DType
 __all__ = ["RUNTIME_DIR", "BufferRole", "BufferSpec", "EmittedMojo", "runtime_digest"]
 
 RUNTIME_DIR = Path(__file__).resolve().parent / "mojo"
-"""The directory of the Mojo package ``obelisk_rt``, which emitted source imports."""
+"""The directory of the Mojo package ``runtime``, which emitted source imports."""
 
 _MANIFEST = "manifest.json"
 
@@ -128,7 +128,7 @@ class EmittedMojo:
         manifest: dict[str, Any] = json.loads((path / _MANIFEST).read_text("utf-8"))
         if manifest.pop("runtime") != runtime_digest():
             raise ValueError(
-                f"{path} was emitted for another version of `obelisk_rt`: emit it again"
+                f"{path} was emitted for another version of `runtime`: emit it again"
             )
         for name in ("buffers", "init_buffers"):
             manifest[name] = tuple(
@@ -146,7 +146,7 @@ class EmittedMojo:
 
 
 def runtime_digest() -> str:
-    """Identifies the version of ``obelisk_rt``, which emitted source has to match.
+    """Identifies the version of ``runtime``, which emitted source has to match.
 
     Returns:
         The first 16 hexadecimal digits of a hash of its source files.

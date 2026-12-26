@@ -1,4 +1,4 @@
-//! The Python module of the graph: a `Program` that tells `obelisk_rt.host` how to prepare and
+//! The Python module of the graph: a `Program` that tells `runtime.host` how to prepare and
 //! launch it, and the entry point that Python calls.
 
 use super::emit_title;

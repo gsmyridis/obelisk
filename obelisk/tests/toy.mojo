@@ -1,4 +1,4 @@
-"""A graph written by hand against `obelisk_rt`, which runs on any GPU.
+"""A graph written by hand against `runtime`, which runs on any GPU.
 
 `y = total * w * scale`, where `total` is state that `x` is added to on every run, and `scale`
 is `gain + w`, which the init step computes. Run as `separate` kernels, `y` is negated, so that a
@@ -8,7 +8,7 @@ test can tell which of the two was launched.
 from std.python import PythonObject
 from max.gpu import global_idx
 from max.gpu.host import DeviceContext
-from obelisk_rt.host import (
+from runtime.host import (
     Buffers,
     GraphProgram,
     buffer_as,

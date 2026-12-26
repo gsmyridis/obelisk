@@ -1,5 +1,5 @@
 //! `audit_<graph>`, for tests: cross-compiles every kernel to `sm_90a` PTX, on any host, and has
-//! `obelisk_rt.testing` check it, for example for spills.
+//! `runtime.testing` check it, for example for spills.
 
 use super::{Emission, bool_literal, family::LoweredFamily, split::is_split};
 use crate::source::{SourceWriter, emit};

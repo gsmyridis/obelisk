@@ -54,7 +54,7 @@ None of this is measured. The first group is about SMs or bandwidth, and is wher
 
 ## Structure
 
-- Much of the emitted source is the same for every graph: the head of a kernel, the setup of channels, the loops of the roles, the merge of Split-K, the launch functions and the reference loops. It could move to `obelisk_rt`. This changes the emitted source, so it needs its own comparison of the PTX.
+- Much of the emitted source is the same for every graph: the head of a kernel, the setup of channels, the loops of the roles, the merge of Split-K, the launch functions and the reference loops. It could move to `runtime`. This changes the emitted source, so it needs its own comparison of the PTX.
 - The choice of schedule for small batches lives in `mkgen`. It belongs with the scheduler.
 - A purely elementwise kernel lowers to Stage A but cannot be specialized for warps.
 - `mks` accepts clusters and several stream axes, which `mkt` cannot lower yet.

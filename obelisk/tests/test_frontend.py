@@ -202,7 +202,7 @@ class CompilerTests(unittest.TestCase):
             manifest = Path(tmp) / "manifest.json"
             text = manifest.read_text("utf-8").replace(runtime_digest(), "other")
             manifest.write_text(text, "utf-8")
-            with self.assertRaisesRegex(ValueError, "obelisk_rt"):
+            with self.assertRaisesRegex(ValueError, "runtime"):
                 EmittedMojo.load(tmp)
 
         for stage in (Stage.MKS, Stage.MKT_STAGE_A):

@@ -211,7 +211,7 @@ leave it out.
   `pipelines/architectures/` (whole models), `compiler.py`, `artifact.py` and `engine.py`.
 - `CONTEXT.md` is the vocabulary. Name types after its terms. Errors are `<Subject>Err`.
 - `docs/` explains ideas and algorithms, and `compiler/dialects/*/docs/` specifies the IRs.
-- **Emit code only if it depends on the graph.** Everything else is the Mojo package `obelisk_rt`
+- **Emit code only if it depends on the graph.** Everything else is the Mojo package `runtime`
   in `obelisk/mojo/`, which emitted source imports: `hopper/` (what kernels are made of),
   `host/` (buffers and the Python module of a graph) and `testing/` (CPU references, PTX audit).
 - Megakernels run from Python through `obelisk.engine.InferenceSession`. `obelisk.engine` and

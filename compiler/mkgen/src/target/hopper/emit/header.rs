@@ -65,7 +65,7 @@ fn emit_imports(w: &mut SourceWriter, with_checks: bool) {
             tile_layout_k_major_typed,
             tile_layout_mn_major_typed,
         )
-        from obelisk_rt.hopper import (
+        from runtime.hopper import (
             DESCRIPTOR_BYTES,
             LaunchState,
             device_address,
@@ -87,7 +87,7 @@ fn emit_imports(w: &mut SourceWriter, with_checks: bool) {
             wait_store_visible,
             wgmma_fragment_coord,
         )
-        from obelisk_rt.host import (
+        from runtime.host import (
             Buffers,
             DeferredError,
             GraphProgram,
@@ -96,7 +96,7 @@ fn emit_imports(w: &mut SourceWriter, with_checks: bool) {
             try_read_as_f32,
             try_write_from_f32,
         )
-        from obelisk_rt.scalar import relu, round_to, silu
+        from runtime.scalar import relu, round_to, silu
         "#,
     );
     if with_checks {
@@ -104,7 +104,7 @@ fn emit_imports(w: &mut SourceWriter, with_checks: bool) {
             r#"
             from std.compile import compile_info
             from max.gpu.host import get_gpu_target
-            from obelisk_rt.testing import (
+            from runtime.testing import (
                 audit_ptx,
                 reference_argmax_rows,
                 reference_decode_attn,

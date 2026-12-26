@@ -40,7 +40,7 @@
 //! ```
 //!
 //! The megakernel calls every family in turn. Only code that depends on the graph is emitted.
-//! The rest is the Mojo package `obelisk_rt`, in `obelisk/mojo`, which the source imports.
+//! The rest is the Mojo package `runtime`, in `obelisk/mojo`, which the source imports.
 //!
 //! # Where things are
 //!
@@ -65,7 +65,7 @@
 //! 2. a [`pipeline::ChooseConfigs`] function that picks tile sizes and register budgets,
 //! 3. a function that calls [`extract::extract_plan`] and writes an [`EmittedMojo`], as
 //!    [`target::hopper::emit_hopper_mojo`] does,
-//! 4. the kernels that structured Tasks call, in `obelisk/mojo/obelisk_rt`.
+//! 4. the kernels that structured Tasks call, in `obelisk/mojo/runtime`.
 
 mod artifact;
 pub use artifact::{BufferAccess, BufferSpec, EmittedMojo};

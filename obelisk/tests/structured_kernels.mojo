@@ -11,15 +11,15 @@ from std.testing import assert_equal
 from max.gpu import block_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.memory import AddressSpace, external_memory
-from obelisk_rt.hopper import (
+from runtime.hopper import (
     argmax_rows,
     decode_attention,
     decode_attention_merge,
     decode_attention_split,
     gather_rows,
 )
-from obelisk_rt.host import read_as_f32
-from obelisk_rt.testing import (
+from runtime.host import read_as_f32
+from runtime.testing import (
     assert_rows_close,
     fill_rope_tables,
     reference_argmax_rows,

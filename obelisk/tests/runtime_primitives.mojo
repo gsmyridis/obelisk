@@ -1,10 +1,10 @@
-"""Tests of the parts of `obelisk_rt` that run on any host.
+"""Tests of the parts of `runtime` that run on any host.
 
 Each says which mistake it catches. `test_engine.py` runs this file.
 """
 
 from std.testing import assert_equal, assert_raises, assert_true, TestSuite
-from obelisk_rt.hopper import (
+from runtime.hopper import (
     dim_trigger_count,
     half_row_offset,
     row_sum_lane,
@@ -12,7 +12,7 @@ from obelisk_rt.hopper import (
     grouped_task_coord,
     wgmma_fragment_coord,
 )
-from obelisk_rt.testing import (
+from runtime.testing import (
     assert_rows_close,
     reference_matmul_row,
     sample_rows,

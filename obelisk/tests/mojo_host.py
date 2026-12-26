@@ -41,7 +41,7 @@ def run_mojo(program: Path) -> str:
 def audit_ptx(emitted: EmittedMojo, directory: Path) -> None:
     """Compiles every kernel to `sm_90a` PTX and checks what it consists of.
 
-    `obelisk_rt/testing/ptx.mojo` has the checks, such as that no accumulator is spilled.
+    `runtime/testing/ptx.mojo` has the checks, such as that no accumulator is spilled.
     """
     name = emitted.graph_name
     program = emitted.save(directory) / "audit.mojo"
