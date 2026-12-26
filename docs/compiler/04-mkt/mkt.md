@@ -9,7 +9,7 @@
 
 Rather than jumping directly from value-semantic `mks` into warp-specialized SMEM pipelines in a single monolithic pass, `dialect-mkt` splits lowering into progressive, independently verifiable passes over the same dialect. Both stages of `mkt` stay **target-neutral** (GPU-specific instructions like TMA, `mbarrier`, and WGMMA/`tcgen05` only appear later in `mkgen`):
 
-### Pass 1: `LowerMksToMkt`
+### Pass 1: `lower_mks_to_mkt`
 
 In the first stage, we lower scheduled `mkf.kernel` ops into an inter-SM task graph.
 At this boundary, we perform the first stage of bufferization: every `mkg.tensor` that lives in HBM gets its own logical `mkt.gbuffer`, with no memory sharing yet.

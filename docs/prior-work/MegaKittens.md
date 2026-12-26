@@ -20,11 +20,11 @@ This DAG is then cleaned up (different passes) to, remove dead nodes, fold view 
 ## 1. Decomposition
 
 An `IType` has two halves.
-A `Python` hasf declares its tile shape, how an operator splits into instructions, and which tensor region each instruction reads and writes (footprints).
+A `Python` half declares its tile shape, how an operator splits into instructions, and which tensor region each instruction reads and writes (footprints).
 The `CUDA` half is a `ThunderKittens` struct that implements one hook per warp role (controller, loader, launcher, consumer, storer).
 
 Because the tile shape belongs to the `IType`, the compiler never chooses how finely to split an operator.
-Chaning it means writing or configuring a different `IType`.
+Changing it means writing or configuring a different `IType`.
 
 ## 2. Dependency Tracking
 
@@ -51,8 +51,8 @@ The flat list of instructions is padded with no-op instructions so that each ope
 Then, the schedule can be either static or dynamic:
 
 - **Static**: Instruction `i` goes to SM `i mod N`, in wave `i // N`. Each SM's list is in increasing instruction order.
-- **Dynami (Global work queue)**: The kernel is launched with one block per instruction.
-  Each resident block starts at is own index, then uses Blackwell's Cluster Launch Control to cancel a block that hasn't started yet and take its index.
+- **Dynamic (Global work queue)**: The kernel is launched with one block per instruction.
+  Each resident block starts at its own index, then uses Blackwell's Cluster Launch Control to cancel a block that hasn't started yet and take its index.
   This is first-come work stealing done by hardware, with no SMs set aside for scheduling.
 
 ## 4. Execution
@@ -76,7 +76,7 @@ As soon as instruction `i` frees a page, instruction `i+1`'s loader can fill it,
 The loader for instruction `i+1` starts as soon as instruction `i` releases pages, so the memory pipe stays busy across instruction boundaries.
 
 This overlap is the heart of the design.
-It comes from the runtim contract, so it applies to every `IType`, generic or fused, without any compiler planning.
+It comes from the runtime contract, so it applies to every `IType`, generic or fused, without any compiler planning.
 
 In `MegaKittens`, each `IType` is an opaque `C++` (`ThunderKittens`) struct.
 The compiler only sees a coarse `Python` wrapper (tile shape + HBM footprint); it never sees the inner loop, tile liveness, or when a tile is last read.
@@ -89,25 +89,25 @@ An `IType` declares a tile shape, a function that numbers its tiles, and a fixed
 
 ### Every tensor is a 4D box
 
-`ThunderKittens` addresses global memory as 4D tensor: (batch, depth, rows, cols).
+`ThunderKittens` addresses global memory as a 4D tensor: (batch, depth, rows, cols).
 `MegaKittens` adopts the same convention.
 A 2D weight of shape `[4096, 12288]` is treated as `[1, 1, 4096, 12288]`: missing leading dimensions are padded with size 1.
 
 What a `Node` reads or writes is a `TensorRange`: one half-open interval `[start, stop)` per dimension,
 in absolute coordinates of the backing tensor.
 Slices and selects folded away by the graph cleanup end up here.
-A node reading `x[:, 1024:2048]` simply caries the range `[1014, 2048)` on the columns of `x`; no copy exists.
+A node reading `x[:, 1024:2048]` simply carries the range `[1024, 2048)` on the columns of `x`; no copy exists.
 
-#### Granularity: the shapes of `IType` accepts
+#### Granularity: the shapes an `IType` accepts
 
 Each `IType` lists a `TensorSpec` for every input and output.
-A spec has a `dtype` a granularity, and the shared-memory tile shapes the TMA will move.
+A spec has a `dtype`, a granularity, and the shared-memory tile shapes the TMA will move.
 The granularity says which multiples each trailing dimension must be.
 `validate` rejects the node if any shape, range start or range length isn't a multiple;
 it does not fall back to anything else.
 
-`MegaKittens` hardcode the granularities in the `IType`, but they do not provide the reasoning behind these choices.
-However, almost all of them matche a limit of Blackwell's tensor cores, TMA or tensor memory, or of the interpreter's fixed layout:
+`MegaKittens` hardcodes the granularities in the `IType`, but they do not provide the reasoning behind these choices.
+However, almost all of them match a limit of Blackwell's tensor cores, TMA or tensor memory, or of the interpreter's fixed layout:
 a 2-SM pair, two 128-thread consumer warpgroups and 32KB pages.
 
 | `IType`             | Granularity                | Work per instruction                                                                   |

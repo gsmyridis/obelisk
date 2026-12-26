@@ -1,0 +1,300 @@
+# mkgen
+
+`mkgen` is the last step of the compiler.
+It takes a verified task graph and writes the source code of one GPU program, the **megakernel**, in Mojo.
+It is the only part of Obelisk that knows a specific GPU, which today is NVIDIA Hopper (H100, H200).
+
+The chapter assumes the hardware terms of [GPUArchitecture](../../preliminaries/GPUArchitecture.md) and the task graph of [mkt](../04-mkt/mkt.md).
+
+## What is left to decide
+
+By the time a graph reaches `mkgen`, it is known which Tasks exist, what each one loads and stores, which Events order them, and how the work inside a Task is divided among roles.
+Five questions remain, and all of them depend on the GPU:
+
+1. Which SM runs which Task?
+2. What if there are fewer Tasks than SMs?
+3. How do the roles of all Tasks fit into one CTA, whose shape cannot change after the launch?
+4. Which instructions implement channels, tokens and Events?
+5. How does a program with hundreds of tensors find them all?
+
+## Why emit source?
+
+One could generate machine code, or an IR one step above it.
+We emit Mojo source instead, for three reasons.
+
+- **The last mile is already solved.** Register allocation, instruction selection and scheduling within a warp are done well by the compiler below us. What it cannot do is decide what runs on which SM. We do that part and leave the rest.
+- **The result can be read.** When a kernel is wrong or slow, a person can open it, see the loop over the stream steps, and change a line to test an idea.
+- **Tests run without a GPU.** The elementwise math of a kernel is an ordinary function, which also runs on the CPU. The kernel itself can be compiled for an H100 on a laptop, and the PTX inspected.
+
+The price is a loss of control: we ask for a register budget, but the compiler below decides how many registers the code needs.
+So a budget is a request until the final binary has been inspected.
+Today the tests inspect PTX, the assembly language *before* registers are assigned, which catches values that were placed in memory on purpose but not a spill by the last compiler.
+Checking the final register count after the build is planned.
+
+Only code that depends on the graph is emitted.
+Everything else, such as how to signal an Event or how to run attention over a cache, is a library that the emitted source imports.
+
+## 1. Mapping Tasks to SMs
+
+The compiler could compute a list of Tasks for each SM, or let the SMs fetch Tasks from a queue at run time.
+A list needs concrete shapes and must be read from memory.
+A queue needs an atomic operation per Task, and its order cannot be checked in advance.
+
+Obelisk uses a rule instead.
+One CTA is launched per SM.
+The Task families run in program order, and within a family SM `s` of `S` runs the Tasks
+
+```text
+s,  s + S,  s + 2S,  ...
+```
+
+The rule is two integer operations, it works for any batch size, and it needs no memory.
+
+```text
+        SM 0       SM 1       SM 2       SM 3
+k0    [0] [4]    [1] [5]    [2] [6]    [3] [7]
+k1    [0] [4]    [1] [5]    [2] [6]    [3] [7]     each starts when its Events allow
+```
+
+There is no barrier between `k0` and `k1`.
+An SM that has finished its share of `k0` goes on to `k1`, and stops only when an Event that it needs has not fired.
+
+**Why this cannot deadlock.**
+All SMs go through the families in the same order, and a family only waits for earlier ones.
+Look at the earliest family that still has an unfinished Task.
+Everything it waits for belongs to earlier families, which are done, so it can proceed.
+The argument needs every SM's program to be running.
+A CTA that is not resident never signals anything, so the launcher never starts more CTAs than the device has SMs.
+
+### Which tile is Task `i`?
+
+The rule above numbers the Tasks, but a grid has two dimensions.
+Numbering it row by row would make SMs that run together share their row of `x`, but read up to 132 different columns of the weights.
+Obelisk numbers the tiles in groups of 8 rows, and goes down the rows of a group before moving to the next column:
+
+```text
+         tj=0  tj=1  tj=2
+ti=0      0     8    16
+ti=1      1     9    17
+...      ...   ...   ...
+ti=7      7    15    23
+```
+
+Now eight SMs read the same weight tile at about the same time.
+HBM delivers it once, and the L2 cache serves the other seven.
+The size of the group can be tuned.
+
+## 2. When there are too few Tasks
+
+Generating text produces one token at a time, so `x` has one row per sequence.
+Take a product of `x: [1, 6144]` with `w: [6144, 2048]`.
+With tiles 64 columns wide, the grid is `1 x 32`: 32 Tasks for 132 SMs, and 100 SMs have nothing to do.
+Each of the 32 walks through 48 stream steps while the rest look on.
+
+Smaller tiles would create more Tasks, but 64 columns is already the narrowest tile that `mkgen` supports.
+So we divide the other axis, the one that is summed.
+
+### Split-K
+
+A sum can be cut into parts that are added up at the end:
+
+```text
+sum over 48 steps  =  (steps 0..11) + (steps 12..23) + (steps 24..35) + (steps 36..47)
+```
+
+With a **Split-K** factor of 4, each output tile is computed by four SMs, each of which walks a quarter of the steps.
+The work has two phases:
+
+1. **Partial sums.** 128 SMs compute 32 x 4 partial tiles. Each writes its accumulators, still in `f32`, to a scratch buffer and signals a counter.
+2. **Merge.** 32 SMs wait until all four parts of their tile are there, add them, apply the epilogue and store the result.
+
+What does it cost?
+The bytes of the weights stay the same: every element of `w` is still read once.
+Added are the scratch buffer, `4 x 1 x 2048` numbers of 4 bytes, or 32 KB written and read next to 25 MB of weights, and one more synchronization.
+In return, 128 SMs instead of 32 pull weights from memory.
+
+Two details make the result trustworthy.
+
+- **The parts are added in a fixed order.** The usual alternative is to let each SM add its part to the output atomically. This needs no scratch buffer, but the order then depends on who comes first. Floating-point addition is not associative, so the same input could give different outputs on two runs.
+- **The epilogue runs after the merge.** `relu(a + b)` is not `relu(a) + relu(b)`, so a fused nonlinearity cannot be applied to a partial sum.
+
+The compiler splits a product only if its Tasks do not fill the GPU.
+The factor is the largest one, up to 8, for which the parts still fit on the SMs, the steps divide evenly, and each part keeps at least two steps.
+
+### Split-KV
+
+Attention has the same problem.
+To produce a token, a query `q` is compared with the keys of all previous tokens, and the values are averaged with the resulting weights:
+
+```text
+out = sum over t of exp(q . k_t) v_t  /  sum over t of exp(q . k_t)
+```
+
+(A constant factor in the exponent is left out.)
+Qwen3-1.7B has 8 key-value heads, and each is a Task, so one sequence gives 8 Tasks.
+Each reads its own part of the cache, which grows with every token.
+
+This too is a sum over an axis, the tokens, so it can be split.
+But an exponential overflows easily, so nobody computes the formula as written.
+Each SM keeps three things for its slice of the tokens:
+
+- `peak`, the largest score so far,
+- `total`, the sum of the weights relative to it, `exp(score - peak)`,
+- `acc`, the sum of the values with these weights.
+
+Two such states can be merged without knowing how they came about.
+Take the larger peak, scale each side by `exp(its peak - larger peak)`, and add.
+At the end, `out = acc / total`.
+In the language of algebra, the state is a monoid, just as the partial sum of Split-K is.
+That is all a split needs.
+
+For one sequence, 8 Tasks are split 16 ways, which gives 128.
+For 4 sequences there are 32 Tasks and the factor is 4.
+For 16 sequences there are 128 Tasks already, and nothing is split.
+
+### Where the splits belong
+
+Today `mkgen` chooses and generates both splits itself.
+This has a cost: the scratch buffers and the counters between the two phases do not appear in the task graph, so its verifier does not see them.
+A split changes the iteration space, not the instructions, so it belongs with the schedule.
+Moving Split-K into `mks` as a transformation of the kernel is planned.
+Both splits also require a batch size that is known at compile time.
+
+## 3. One CTA for the whole program
+
+The threads of a CTA are fixed when the program is launched, and the program contains every Task family.
+So all families must live in the same CTA, with the same number of threads and the same SMEM.
+
+A CTA has one **service warpgroup** and one or two **consumer warpgroups**:
+
+```text
+warp 0        loader    asks the TMA for tiles, waits for Events
+warp 1        storer    asks the TMA to store results, signals Events
+warp 2, 3     idle in a matrix product
+warps 4..     consumer  drives the tensor cores, computes the epilogue
+```
+
+Why spend a whole warpgroup on two warps?
+Registers can only be moved between whole warpgroups.
+
+### Moving registers
+
+The loader needs a handful of registers, for coordinates and addresses.
+The consumer needs as many as it can get, because the accumulator lives in them.
+But a launch gives every thread the same number.
+With 384 threads and 65,536 registers, that is at most 168 each (170, rounded down to a multiple of 8).
+
+So the first thing the program does is to move registers.
+The service warpgroup gives back all but 40 per thread, and the consumers grow to 232:
+
+```text
+at launch      128 x 168  +  256 x 168  =  64,512
+afterwards     128 x  40  +  256 x 232  =  64,512
+```
+
+This happens once, not once per Task, since the consumers would otherwise have to wait for registers again and again.
+
+For decoding with small batches the numbers are different: one consumer warpgroup with 232 registers, and a service warpgroup that keeps 168.
+Attention and the final search for the best token do not use the tensor cores, and there the service warps should help with the arithmetic.
+With only 40 registers they would spill.
+
+### SMEM as a pool
+
+Task families do not run at the same time on one SM, so they can use the same SMEM one after the other.
+The program reserves one pool, as large as the largest family needs, and every family lays out its own slots in it.
+In the two-layer example of [Pipeline](../Pipeline.md):
+
+```text
+0 KB             64 KB            128 KB       160 KB
+│ x   4 x 16 KB  │ w   4 x 16 KB  │ out 1 x 32 │
+```
+
+## 4. From abstract operations to instructions
+
+| In the task graph                   | On Hopper                                                         |
+| ----------------------------------- | ----------------------------------------------------------------- |
+| channel with `D` slots              | `D` pieces of SMEM, each with a "full" and an "empty" mbarrier    |
+| take a free slot                    | wait on "empty"                                                   |
+| start a load, hand the slot on      | tell "full" how many bytes to expect, start the TMA copy          |
+| take a filled slot                  | wait on "full"                                                    |
+| start a multiplication, wait for it | WGMMA, commit, wait                                               |
+| give the slot back                  | every consumer thread arrives on "empty"                          |
+| store a tile, wait for it           | TMA store, commit, wait until the *writes* are done, proxy fence  |
+| signal an Event                     | atomic add with release semantics                                 |
+| wait for an Event                   | load with acquire semantics, repeated until the count is reached  |
+
+The structure of a Task's code follows its roles one to one, so the emitted source can be compared with the IR by eye.
+
+### Events
+
+An Event family is an array of counters, and a Task computes the index of its counter from its coordinates.
+There is no table to look up.
+
+Three small measures keep the waiting cheap:
+
+- **Skip repeated waits.** If a producer's tile covers two stream steps, only the first of them waits. If an SM runs several Tasks of the same row, only the first Task waits, since an Event that has fired stays fired.
+- **Back off.** A loader that finds its Event not ready sleeps for a moment before it looks again. Otherwise 131 idle SMs would flood the L2 with reads while one of them does the work that they are waiting for.
+- **Separate cache lines.** Each family's counters start on a cache line of their own.
+
+All counters are set to zero before each launch.
+
+## 5. Finding hundreds of tensors
+
+A decode step of Qwen3-1.7B has 143 Task families, 259 buffers that the caller provides, and 198 Event families.
+Its TMA copies need 283 descriptors of 128 bytes.
+That is more than the parameters of a kernel can hold.
+
+So the host writes two tables into GPU memory once, before the first run: one with descriptors, and one with the addresses of buffers and Events.
+The entries are in the order in which the program uses them.
+Each Task family takes the next few entries, and a cursor moves on.
+
+This has a second benefit.
+The layers of a model are identical apart from their tensors.
+Once the tensors come from a table, the code of two layers is identical too, so it is emitted once and called in a loop:
+
+```mojo
+k0_tasks(...)                 # embedding
+k1_tasks(...)                 # queries, keys, values of the first layer
+k2_tasks(...)                 # attention
+k3_tasks(...)                 # output projection of the first layer
+for _ in range(27):
+    k4_tasks(...)             # gate and up projections
+    k5_tasks(...)             # down projection
+    k6_tasks(...)             # queries, keys, values of the next layer
+    k2_tasks(...)             # attention
+    k8_tasks(...)             # output projection
+...
+```
+
+The first layer has functions of its own where it reads the embedding, which is cut into other Tasks than the result of a layer.
+In total, the 143 families share 11 functions.
+The size of the program does not grow with the depth of the model.
+
+## Checks before anything is emitted
+
+`mkgen` refuses to emit a program that the hardware cannot run as planned:
+
+- the slots of all channels and their mbarriers fit into 227 KB,
+- the CTA has at most 1024 threads and 65,536 registers,
+- register budgets are multiples of 8 between 24 and 256,
+- tiles have a shape that the tensor cores and the TMA accept,
+- the accumulators of a thread fit into its register budget.
+
+A failed check is an error that names the Task family.
+The alternative would be a kernel that spills, hangs or does not start.
+
+## The same work as separate kernels
+
+`mkgen` can also emit every Task family as a kernel of its own, launched one after the other.
+The tiles, the instructions and the schedule are the same.
+What differs is that a kernel starts only when the previous one has finished on all SMs, and that no Events are needed between them.
+
+This is the baseline for the question whether a megakernel is worth the trouble.
+The difference between the two is the gain from running everything in one program, and nothing else.
+[Benchmarking](../../benchmarking/Benchmarking.md) explains how it is measured.
+
+## What is planned
+
+- **Blackwell.** Its tensor cores accumulate into a memory of their own instead of registers, and pairs of SMs can cooperate on one tile. The task graph should not change, only its translation.
+- **Buffer reuse.** The emitted program allocates every intermediate tensor separately. Sharing them needs release Events, which `mkt` will insert.
+- **Splits in the schedule**, as described above.

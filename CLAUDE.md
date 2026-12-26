@@ -202,14 +202,23 @@ leave it out.
 
 ## Repo notes
 
-- Rust crates live under `compiler/` (`dialects/common`, `dialects/dialect-mkg`,
-  `dialects/dialect-mkf`, `dialects/dialect-mks` when scheduling is added,
-  `dialects/dialect-mkt` when task-graph execution is added, `mkgen`). The Python front-end goes
-  in `obelisk/`.
+- Rust crates live under `compiler/`: `dialects/common`, `dialects/dialect-{mkg,mkf,mks,mkt}`,
+  `mkgen` and `py` (the Python bindings). The `lib.rs` of each starts with a map of the crate:
+  what it is for, an example, its passes and rules, and which file holds what. Read it first.
+- `compiler/mkgen/src/plan.rs` is the vocabulary between `mkt` and a target: `extract/` fills a
+  `MegakernelPlan`, and only `target/hopper/` turns it into Mojo.
+- The Python front-end is `obelisk/`: `graph/` (values and ops), `functional.py`, `nn/` (modules),
+  `pipelines/architectures/` (whole models), `compiler.py`, `artifact.py` and `engine.py`.
+- `CONTEXT.md` is the vocabulary. Name types after its terms. Errors are `<Subject>Err`.
+- `docs/` explains ideas and algorithms, and `compiler/dialects/*/docs/` specifies the IRs.
 - **Emit code only if it depends on the graph.** Everything else is the Mojo package `obelisk_rt`
   in `obelisk/mojo/`, which emitted source imports: `hopper/` (what kernels are made of),
   `host/` (buffers and the Python module of a graph) and `testing/` (CPU references, PTX audit).
 - Megakernels run from Python through `obelisk.engine.InferenceSession`. `obelisk.engine` and
   `obelisk.artifact` must not import the compiler, because GPU machines do not have it.
+- `bench/cli.py` sets up a GPU machine, benchmarks on it and fetches the results. What it installs,
+  runs and measures is declared in `bench/configs/`; `bench/METRICS.md` defines the metrics.
+- A refactoring must leave the emitted kernels as they are. `obelisk/tests/test_hopper.py --emit`
+  writes them, so compare the PTX before and after.
 - The Rust toolchain is pinned in `rust-toolchain.toml`. Mojo/MAX nightly is installed through
   pixi: use `pixi run mojo …`.

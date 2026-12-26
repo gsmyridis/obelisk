@@ -28,7 +28,7 @@ On the other hand, when an axis is collapsed / accumulated by a reduction, and d
 
 **Loop-free** means that the IR declares the iteration space and what math happens across its axes, without writing explicit `for` loops, loop nesting orders, step sizes, or mutable loop-carried accumulators.
 
-To understand the difference, let's look the same matmul in loop-based IR versus a loop-free iteration space IR.
+To understand the difference, let's look at the same matmul in loop-based IR versus a loop-free iteration space IR.
 
 The loop based IR
 

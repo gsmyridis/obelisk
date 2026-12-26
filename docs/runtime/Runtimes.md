@@ -3,8 +3,8 @@
 ## Talking between SMs
 
 SMs generally share only global memory. (This is not true for later capabilities where clusters of SMs can communicate with a different type of memory.)
-For this reason, a producer task on SM:3 tells a consumer talk on SM:40 that data is ready by writing a value the consumer can read.
-The usual tool is a **counter**: each producer atomically addsd 1 when it is done, and the consumer **polls** (reads it in a loop, often with a short `__nanosleep`) until it reaches the expected count.
+For this reason, a producer task on SM:3 tells a consumer task on SM:40 that data is ready by writing a value the consumer can read.
+The usual tool is a **counter**: each producer atomically adds 1 when it is done, and the consumer **polls** (reads it in a loop, often with a short `__nanosleep`) until it reaches the expected count.
 
 This only works if the data writes are visible before the counter changes.
 
@@ -13,7 +13,7 @@ This only works if the data writes are visible before the counter changes.
 GPUs, like CPUs, can reorder memory operations, so the signal must use **memory-ordering semantics**:
 
 - a **release** store or atomic guarantees that all earlier writes by that thread are visible before the signal;
-- an **achquire** load guarantees that later reads see everything the releasing thread wrote before the signal;
+- an **acquire** load guarantees that later reads see everything the releasing thread wrote before the signal;
 - **relaxed** operations give no such guarantee, which makes them cheaper but correct only in special cases.
 
 ### Scopes

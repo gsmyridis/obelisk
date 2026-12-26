@@ -44,7 +44,7 @@ In the example, each task sweeps `d2` (`K = 4096`) in `64`-element **stream step
 A gated operand is a kernel input that is produced (written) by an earlier mkf.kernel in the same graph, so the consuming kernel cannot safely read it until an Event signals that the producer’s writes have completed.
 Its opposite is an ungated operand: a graph input already sitting in HBM before the megakernel starts, which any Task can read immediately with no Event wait.
 
-`wait` (optional, default `task`): for a gated operand (`in 0`), whether the consumer Task waits once befor its stream starts (`task`), or waits per stream-step (`stream_step`) so it can read tiles of `%r` while they are still hot in L2.
+`wait` (optional, default `task`): for a gated operand (`in 0`), whether the consumer Task waits once before its stream starts (`task`), or waits per stream-step (`stream_step`) so it can read tiles of `%r` while they are still hot in L2.
 
 ### `reuse`
 
@@ -53,7 +53,7 @@ Its opposite is an ungated operand: a graph input already sitting in HBM before 
 ## Footprints
 
 Before `mks.schedule` is attached, an unscheduled `mkf.kernel` spans the whole iteration space (and whole tensors).
-Once scheduled, each `grid` tile becomes a Task, and because every `mkf.kernel` access map binds each tensor dimension to at most one distinct axis (or `pinned 0`), every Task's footprint is an **exact axis-aligned box** -- on independend `[lo, hi)` interval per tensor dimension:
+Once scheduled, each `grid` tile becomes a Task, and because every `mkf.kernel` access map binds each tensor dimension to at most one distinct axis (or `pinned 0`), every Task's footprint is an **exact axis-aligned box** -- one independent `[lo, hi)` interval per tensor dimension:
 
 - `grid` axis `a` with tile size $T_a$: $[g_a \cdot T_a, \min((g_a + 1) \cdot T_a, E_a))$.
 - `stream` axis `a` with tile size $T_a$: $[0, E_a)$ for `wait = task`, or $[s \cdot T_a, \min((s + 1) \cdot T_a, E_a))$ when `wait = stream_step`.
@@ -70,7 +70,7 @@ with $I_d^{(P)}(t_1)$ being the 1D interval `[lo, hi)` of indices along dimensio
 
 ### Overlap Condition
 
-A consumer (synchronisation) point $t_2$ depends on a producer Task $t_1$ if an only if their footprints intersect:
+A consumer (synchronisation) point $t_2$ depends on a producer Task $t_1$ if and only if their footprints intersect:
 
 $$\text{WriteBox}(t_1) \cap \text{ReadBox}(t_2) \neq \emptyset \iff \forall d \in {0,\dots,r-1},; I^{(P)}_d(t_1) \cap I^{(C)}_d(t_2) \neq \emptyset$$
 
@@ -80,18 +80,18 @@ To enforce every such dependency without a whole-GPU barrier, Obelisk introduces
 
 ### How MPK builds and fuses Events (explicit pair enumeration)
 
-For two operators sharing a tensor, MPK enumerates every concrete task pair $(t_1, t_2)$ whose regions overlap and create a pairwise Event $e$ width edges $(t_1, e)$ and $(e, t_2)$.
-Because pairwise enumeration explides to $O(|T_1| \times |T_2|)$ events, MPK then runs two complementary event fusion passes to collapse redundant synchronization points.
+For two operators sharing a tensor, MPK enumerates every concrete task pair $(t_1, t_2)$ whose regions overlap and create a pairwise Event $e$ with edges $(t_1, e)$ and $(e, t_2)$.
+Because pairwise enumeration explodes to $O(|T_1| \times |T_2|)$ events, MPK then runs two complementary event fusion passes to collapse redundant synchronization points.
 
 It is not just to shrink the compiler graph; every unfused Event and edge costs real L2 traffic and latency on the GPU.
 
 Taking an example of matmul with 32 producer tiles `P0`...`P31` and 32 consumer tiles `C0`...`C31` under `wait = task`, without event fusion we have `32 x 32 = 1024` events per tile-row.
 The cost is:
 
-- Producer cost: Every producer `P_p` must execute 32 separate `release` atomix signals (32 L2 round trips!) instead of 1.
+- Producer cost: Every producer `P_p` must execute 32 separate `release` atomic signals (32 L2 round trips!) instead of 1.
 - Consumer cost: Every consumer `C_c` must poll 32 separate counters before it can start.
 - Memory & reset cost: 1024 x more counters per tile-row occupying L2 and needing reset between launches.
-- Runtim Limit: MPK's scheduler also limits how many Events a single Task can wait on or signal, so raw pariwise fan-in / fan-out won't even fit in a Task descriptor.
+- Runtime Limit: MPK's scheduler also limits how many Events a single Task can wait on or signal, so raw pairwise fan-in / fan-out won't even fit in a Task descriptor.
 
 To reduce the costs, MPK runs two complementary event fusion passes to collapse redundant synchronization points:
 
@@ -166,7 +166,7 @@ For all dividing / power-of-2 GPU tile pairs, Obelisk produces the exact same pe
 
 - **Why MPK slows down at scale:** Take a single MLP edge at prefill `B = 8192`, `K = N = 4096` (`64` tile-rows × `32` col tiles = `2,048` producers and `2,048` consumers).
   - MPK Step 1 enumerates `64 × (32 × 32) = 65,536` pairwise event objects for that **one** edge, then runs two set-equality fusion passes over them. Across a 32-layer LLM (~10 edges/layer), that is millions of pairwise edges — expensive to rebuild for every candidate schedule during autotuning.
-- **How Obelisk does it:** `analyze_producer_consumer_edge` loops over `0 .. rank(r)` — literally **2 calls** to `align_dim` (~10 integer operations total), completely independent of `B`, `K`, and `N`. Testing dozens of candidate schedules in an autotuner takes microseconds.
+- **How Obelisk does it:** `align_edge` loops over `0 .. rank(r)` — literally **2 calls** to `align_dim` (~10 integer operations total), completely independent of `B`, `K`, and `N`. Testing dozens of candidate schedules in an autotuner takes microseconds.
 
 ##### 3. Zero HBM Event-table fetches on the GPU
 
@@ -196,7 +196,7 @@ For all dividing / power-of-2 GPU tile pairs, Obelisk produces the exact same pe
     MatMul1 row ti: [ P0 ] [ P1 ] [ P2 ] ...        (each P_j writes its OWN ev[ti, j], zero contention!)
     MatMul2 row ti:        [ k=0,1 ] [ k=2,3 ] ...  (reads P0 while still hot in L2!)
   ```
-- **How Obelisk does it:** Switching `wait` from `task` to `stream_step` simply changes `consumer_dim_access` on `d2` from `Untiled` (`[0, 4096)`) to `Tiled(64)` (`[64k, 64(k+1))`). The exact same `align_dim` function automatically produces `ev[cdiv(B, 128), 32]` with `Uniform(1)`, and `LowerMksToMkt` places `mkt.event_wait` inside the `k` loop before each tile load.
+- **How Obelisk does it:** Switching `wait` from `task` to `stream_step` simply changes the consumer's access pattern on `d2` from `Untiled` (`[0, 4096)`) to `Tiled(64)` (`[64k, 64(k+1))`). The exact same `align_dim` function automatically produces `ev[cdiv(B, 128), 32]` with `Uniform(1)`, and `lower_mks_to_mkt` places `mkt.event_wait` inside the `k` loop before each tile load.
 
 ##### 5. Parametric static deadlock-freedom proofs
 

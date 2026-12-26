@@ -33,7 +33,7 @@ In compiler technologies, a **cost model** is a heuristic, quantitative scoring 
 
 Compilers use cost models because:
 
-- Undecidability and NP-hardness: Finding the true optimal instruction schedule, register allocation, sequence of optimisations is generally itractable or undecidable for arbitrary programs. For this reason, some tensor compilers give up Turing completeness which subjects them to Rice's theorem.
+- Undecidability and NP-hardness: Finding the true optimal instruction schedule, register allocation, sequence of optimisations is generally intractable or undecidable for arbitrary programs. For this reason, some tensor compilers give up Turing completeness which subjects them to Rice's theorem.
 
 There are different types of cost models, like:
 
@@ -47,7 +47,7 @@ Autotuning is the automated process of searching over a space of candidate confi
 
 While a cost model estimates performance without running every candidate, autotuning actually compiles and benchmarks candidate variants on real hardware (often guided by a cost model and search strategy) to find what runs fastest in practice.
 
-Cost models does not require compiling and running the code for every candidate, which makes it faster, but it is only an approximation and can have blind spots.
+Cost models do not require compiling and running the code for every candidate, which makes it faster, but it is only an approximation and can have blind spots.
 On the other hand, autotuning is grounded in real hardware measurements but takes a lot of time and compute given the enormous search space and runtime overhead.
 
 ## Data Hazards

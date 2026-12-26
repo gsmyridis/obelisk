@@ -34,7 +34,7 @@ mkg.graph @<name>: builtin.function <(<in_ty_0>, ...) -> (<out_ty_0>, ...)> [att
 }
 ```
 
-`mkg.graph` is a Directed Acyclic Graph (DAG), with every SSA value must be defined before it's used (topological order).
+`mkg.graph` is a Directed Acyclic Graph (DAG), where every SSA value must be defined before it's used (topological order).
 This allows every pass to simply walk the graph from top-to-bottom without running cycle checks or topological sorts.
 
 ### Caller contract

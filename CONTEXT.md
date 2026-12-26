@@ -24,6 +24,9 @@ The single persistent GPU program that runs every Task of a graph, instead of on
 It is the only thing launched on the GPU.
 _Avoid_: persistent kernel, kernel (for the launched program)
 
+**Warpgroup**:
+Four warps, 128 threads, that issue one matrix multiplication together.
+
 ### The math
 
 **Dimension**:
@@ -139,6 +142,23 @@ An axis whose size is not a multiple of its tile size, so the last tile is partl
 The unit of work that runs on one SM: one tile of a kernel's grid.
 _Avoid_: instruction, job, block
 
+**Task family**:
+All Tasks of one kernel: one Task per tile of its grid.
+_Avoid_: task type, task group
+
+**Structured Task**:
+A Task that is one whole operation, such as attention, instead of a stream of tiles. It has no Roles.
+
+**Partial Task**:
+A Task that computes only part of a result, because the stream axis was cut into pieces to occupy
+more SMs. A merging Task combines the parts.
+
+**Split-K**:
+Cutting the reduction axis of a matrix multiplication into Partial Tasks.
+
+**Split-KV**:
+Cutting the cached tokens of one attention Task into Partial Tasks.
+
 **Footprint**:
 The region of each tensor that one Task reads or writes (before scheduling, an unscheduled kernel
 spans the whole tensor). Under projected-permutation access maps, every Task's footprint is an
@@ -150,6 +170,9 @@ _Avoid_: access region, coordinate relation
 A counter that Tasks advance when they finish and that other Tasks wait on. Covers both data
 dependencies (RAW: producer → consumer) and buffer-reuse releases (WAR: reader → next writer).
 _Avoid_: barrier, readiness counter, semaphore
+
+**Event family**:
+All Events between a producer kernel and the kernels that read its result, indexed like a grid.
 
 **Trigger count**:
 The number of Task completions an event needs before the Tasks waiting on it may start.
@@ -195,3 +218,31 @@ A linear receipt (`mkt.token`) returned by an asynchronous operation (`load_asyn
 `mma_async`). Must be redeemed exactly once by `mkt.wait` or transferred across a Channel via
 `mkt.ch_push_async`.
 _Avoid_: future, handle, barrier
+
+### Running a graph
+
+**Launch table**:
+One of the two lists in HBM that a megakernel reads its TMA descriptors and its addresses from.
+
+**State**:
+A buffer that a graph both reads and updates, and that lives from one run to the next, such as a KV
+cache.
+
+**Derived weight**:
+A weight that is computed from the model's own weights once, before the first run.
+_Avoid_: folded constant
+
+**Init graph**:
+The part of a graph that computes the derived weights. It runs once, on the host.
+
+### Measuring
+
+**TTFT**:
+Time to first token: from sending a request until its first output token arrives.
+
+**TPOT**:
+Time per output token, without the first one.
+
+**Bandwidth limit**:
+The shortest time a decode step can take if HBM is read at full speed and all else is free.
+_Avoid_: roofline (without saying which limit)
