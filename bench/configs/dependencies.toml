@@ -1,0 +1,88 @@
+# What a GPU machine needs, checked and installed in this order by `check` and `setup`.
+#
+#   needed   ">= V", "<= V", "== V", or "any" for "it exists". {name}, {min_driver}, {min_cuda},
+#            {disk_gb} and {ram_gb} come from the GPU's profile in gpus.toml.
+#   check    shell command that changes nothing and prints what is there. No output means missing.
+#   install  shell command that installs it. Without one, `hint` says what to do instead.
+#   kinds    the engine kinds that need it, default all
+#
+# Commands run in bash in the benchmark's directory on the machine, $BENCH_DIR. HF_HOME,
+# UV_CACHE_DIR and SUDO ("" for root) are set, see machine/remote.py.
+# The venvs, checkpoints and reference tokens are added by machine/components.py, because they
+# follow from the engines and models of a run.
+
+[gpu]
+needed = "== {name}"
+check = "nvidia-smi -i 0 --query-gpu=name --format=csv,noheader"
+hint = "use a machine with this GPU, or pass its profile with --gpu"
+
+[gpu-memory-in-use-mib]
+needed = "<= 1024"       # not tuned: well above an idle GPU, well below any loaded model
+check = "nvidia-smi -i 0 --query-gpu=memory.used --format=csv,noheader,nounits"
+hint = "another process uses the GPU, which would make the timings wrong: stop it"
+
+[nvidia-driver]
+needed = ">= {min_driver}"
+check = "nvidia-smi -i 0 --query-gpu=driver_version --format=csv,noheader"
+hint = "the driver belongs to the host: use another machine"
+
+[driver-cuda]
+needed = ">= {min_cuda}"
+check = "nvidia-smi | grep -oE 'CUDA Version: *[0-9.]+' | grep -oE '[0-9.]+$'"
+hint = "the driver belongs to the host: use another machine"
+
+[ram-gb]
+needed = ">= {ram_gb}"
+# The smaller of the host's memory and the container's limit.
+check = '''
+{ awk '/^MemTotal/ {print $2 * 1024}' /proc/meminfo
+  cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null | grep -E '^[0-9]+$'
+} | sort -g | head -1 | awk '{print int($1 / 2^30)}'
+'''
+hint = "use a machine with more memory"
+kinds = ["obelisk"]
+
+[disk-gb]
+needed = ">= {disk_gb}"
+# Free space plus what the benchmark already uses, so that a set-up machine still passes.
+check = '''
+free=$(df -Pk "$HOME" | awk 'NR == 2 {print $4}')
+used=$(du -sk "$BENCH_DIR" "$HF_HOME" "$UV_CACHE_DIR" 2>/dev/null | awk '{s += $1} END {print s + 0}')
+echo $(( (free + used) / 1048576 ))
+'''
+hint = "free some space or use a machine with a larger disk"
+
+[curl]
+needed = "any"
+check = "curl --version | awk 'NR == 1 {print $2}'"
+install = "$SUDO apt-get update && $SUDO apt-get install -y curl"
+
+[uv]
+# Images ship old versions, whose --torch-backend=auto does not know recent CUDA versions and
+# silently installs the CPU build of torch. 0.14.0 is the oldest one known to work.
+needed = ">= 0.14.0"
+check = "uv --version | awk '{print $2}'"
+install = "curl -LsSf https://astral.sh/uv/install.sh | sh"
+
+[harness-python]
+needed = ">= 3.12"
+check = "envs/harness/bin/python --version | awk '{print $2}'"
+install = "uv venv --clear --python 3.12 envs/harness"
+
+[c-compiler]
+needed = "any"
+check = "c++ -dumpversion"
+install = "$SUDO apt-get update && $SUDO apt-get install -y build-essential"
+kinds = ["obelisk", "mpk"]
+
+[git]
+needed = "any"
+check = "git --version | awk '{print $3}'"
+install = "$SUDO apt-get update && $SUDO apt-get install -y git"
+kinds = ["mpk"]
+
+[nvcc]
+needed = ">= 12.8"       # that of the image in runpod.toml, the only one MPK was built with
+check = "/usr/local/cuda/bin/nvcc --version | grep -oE 'release [0-9.]+' | awk '{print $2}'"
+hint = "install the CUDA toolkit in /usr/local/cuda, or use the image in runpod.toml"
+kinds = ["mpk"]

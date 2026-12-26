@@ -1,0 +1,99 @@
+"""Compiles models with Obelisk and writes what the GPU machine needs to run them.
+
+    pixi run python bench/machine/compile_megakernels.py --models MODEL...
+        --batches 1 4 16 --max-seq-len 4096 --out bench/artifacts
+
+`cli.py` calls it. A megakernel is compiled for one batch size, so each has its own directory:
+
+    <out>/<model>/manifest.json   the hyperparameters and options it was compiled with
+    <out>/<model>/b<B>/           the megakernel, as `EmittedMojo.save` writes it
+    <out>/tests/<graph>/          the small graphs that `obelisk.tests.test_hopper` runs
+
+Compiling here keeps Rust off the GPU machine: that only runs `mojo build`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+
+from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM  # noqa: E402
+from obelisk.tests import test_hopper  # noqa: E402
+
+MODELS = {
+    "Qwen/Qwen3-1.7B": Qwen3Config.qwen3_1_7b,
+    "Qwen/Qwen3-8B": Qwen3Config.qwen3_8b,
+}
+
+
+def compile_model(model: str, batches: list[int], max_seq_len: int, out: Path) -> None:
+    """Compiles one model for every batch size into `out`."""
+    config = MODELS[model]()
+    kernels = {}
+    for batch in batches:
+        graph = Qwen3ForCausalLM(config).trace_decode(
+            batch_size=batch, max_seq_len=max_seq_len, name="qwen3"
+        )
+        emitted = graph.emit_mojo()
+        emitted.save(out / f"b{batch}")
+        kernels[str(batch)] = {
+            "task_families": emitted.num_task_families,
+            "event_families": emitted.num_event_families,
+            "smem_bytes": emitted.smem_bytes,
+            "register_budget_per_cta": emitted.register_budget_per_cta,
+        }
+        print(
+            f"compiled {model} B={batch}: {len(emitted.source) / 1e3:.0f} KB of Mojo",
+            flush=True,
+        )
+    manifest = {
+        "model": model,
+        "max_seq_len": max_seq_len,
+        "config": dataclasses.asdict(config),
+        "kernels": kernels,
+        "compiler_revision": compiler_revision(),
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+
+def compiler_revision() -> str:
+    """The commit of the working tree, marked if the compiler or front end differs from it."""
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(REPO), *args], capture_output=True, text=True, check=True
+        ).stdout
+
+    dirty = git("status", "--porcelain", "--", "compiler", "obelisk").strip()
+    return git("rev-parse", "--short", "HEAD").strip() + ("-dirty" if dirty else "")
+
+
+def main() -> None:
+    """Compiles what the command line names, and the small test graphs."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--models", nargs="+", required=True)
+    parser.add_argument("--batches", nargs="+", type=int, required=True)
+    parser.add_argument("--max-seq-len", type=int, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    if unknown := [m for m in args.models if m not in MODELS]:
+        raise SystemExit(
+            f"Obelisk has no config for {unknown}; add it to MODELS in {__file__}"
+        )
+    for graph in test_hopper.GRAPHS:
+        test_hopper.emit(graph).save(args.out / "tests" / graph)
+    for model in args.models:
+        compile_model(
+            model, args.batches, args.max_seq_len, args.out / model.replace("/", "--")
+        )
+
+
+if __name__ == "__main__":
+    main()

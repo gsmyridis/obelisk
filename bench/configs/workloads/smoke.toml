@@ -1,0 +1,11 @@
+# The shortest run that still takes every code path. Its numbers mean nothing.
+models = ["Qwen/Qwen3-1.7B"]
+batch_sizes = [1, 4]
+prompt_len = 16
+decode_len = 32
+max_model_len = 4096     # as in decode.toml, so that both can use the same megakernels
+seed = 0
+warmup = 1
+repeats = 2
+latency_repeats = 2
+engine_timeout_s = 3600

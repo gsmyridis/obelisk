@@ -1,0 +1,152 @@
+"""Obelisk: a megakernel per batch size.
+
+`machine/compile_megakernels.py` writes the Mojo on the laptop. Here it is built, given the
+checkpoint's weights, checked against HuggingFace's tokens, and only then timed.
+
+The graph decodes one position per run and there is no prefill graph yet, so a prompt is fed token
+by token. That makes T(1) and the time to first token long. It cancels in the differential TPOT.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from obelisk.artifact import EmittedMojo
+from obelisk.engine import InferenceSession
+
+from ..config import BENCH_DIR, ObeliskOptions, Workload, slug
+from ..driver_process import DriverProcess
+from ..measure import BatchTiming, RequestTrace
+from ..roofline import find_snapshot
+from . import obelisk_weights
+from .checked import CheckedEngine
+
+
+class ObeliskDriver(DriverProcess):
+    """A running `obelisk_driver.py`."""
+
+    def decode(self, prompts: list[list[int]], new_tokens: int) -> list[list[int]]:
+        if len({len(p) for p in prompts}) != 1:
+            raise RuntimeError(
+                "the sequences of a batch share one position, so prompts must be equally long"
+            )
+        words = [new_tokens, *(t for p in prompts for t in p)]
+        tokens = [int(t) for t in self.ask(" ".join(map(str, words)), "tokens").split()]
+        if len(tokens) != new_tokens * len(prompts):
+            raise RuntimeError(
+                f"asked for {new_tokens} tokens x {len(prompts)}, got {len(tokens)}"
+            )
+        return [tokens[i : i + new_tokens] for i in range(0, len(tokens), new_tokens)]
+
+    def token_times(self) -> list[float]:
+        """When each token of the last request was ready, in seconds after the driver read it."""
+        return [float(t) for t in self.ask("times", "times").split()]
+
+
+class ObeliskEngine(CheckedEngine[ObeliskDriver]):
+    """Obelisk's megakernels, with a driver process per batch size."""
+
+    prompt_processing = "token_by_token"
+
+    def __init__(
+        self, options: ObeliskOptions, model: str, workload: Workload, log_path: Path
+    ) -> None:
+        super().__init__(model, options.check_margin)
+        self._options = options
+        self._batches = workload.batch_sizes
+        self._artifacts = BENCH_DIR / "artifacts" / slug(model)
+        self._weights = BENCH_DIR / "weights" / slug(model)
+        self._log_path = log_path
+        self._build_s: float | None = None
+        self._manifest = json.loads((self._artifacts / "manifest.json").read_text())
+        self.vocab_size = self._manifest["config"]["vocab_size"]
+        if self._manifest["max_seq_len"] < workload.max_model_len:
+            raise RuntimeError(
+                "the megakernel was compiled for a shorter context than max_model_len"
+            )
+
+    def describe(self) -> dict:
+        return {
+            **super().describe(),
+            "launch": self._options.launch,
+            "compiler_revision": self._manifest["compiler_revision"],
+            "kernels": self._manifest["kernels"],
+            "mojo_build_s": self._build_s,
+        }
+
+    def start(self) -> None:
+        self._test_small_graphs()
+        snapshot = find_snapshot(self.model)
+        if snapshot is None:
+            raise RuntimeError(f"no checkpoint of {self.model}")
+        obelisk_weights.convert(self._manifest, snapshot, self._weights)
+        started = time.monotonic()
+        with ThreadPoolExecutor() as pool:
+            list(pool.map(self._build, self._batches))
+        self._build_s = time.monotonic() - started
+
+    def _test_small_graphs(self) -> None:
+        """Runs small graphs first: they show in seconds which part of a megakernel is broken."""
+        done = subprocess.run(
+            [sys.executable, "-m", "unittest", "obelisk.tests.test_hopper"],
+            cwd=BENCH_DIR,
+            env={
+                **os.environ,
+                "OBELISK_ARTIFACTS": str(self._artifacts.parent / "tests"),
+            },
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=self._options.request_timeout_s,
+        )
+        print(done.stderr[-4000:], flush=True)
+        if done.returncode != 0:
+            raise RuntimeError("the megakernel tests failed")
+
+    def _build(self, batch: int) -> None:
+        """Fills the session's cache, from which the driver loads the megakernel."""
+        InferenceSession().compile(EmittedMojo.load(self._artifacts / f"b{batch}"))
+
+    def launch_driver(self, batch: int) -> ObeliskDriver:
+        module, artifact = (
+            "harness.engines.obelisk_driver",
+            self._artifacts / f"b{batch}",
+        )
+        return ObeliskDriver(
+            [
+                sys.executable,
+                "-m",
+                module,
+                str(artifact),
+                str(self._weights),
+                self._options.launch,
+            ],
+            self._log_path,
+            self._options.request_timeout_s,
+            cwd=BENCH_DIR,
+        )
+
+    def decode(
+        self, driver: ObeliskDriver, prompts: list[list[int]], new_tokens: int
+    ) -> list[list[int]]:
+        return driver.decode(prompts, new_tokens)
+
+    def generate(self, prompts: list[list[int]], new_tokens: int) -> BatchTiming:
+        driver = self.driver(len(prompts))
+        started = time.perf_counter()
+        driver.decode(prompts, new_tokens)
+        return BatchTiming(time.perf_counter() - started, [len(p) for p in prompts])
+
+    def stream(self, prompts: list[list[int]], new_tokens: int) -> list[RequestTrace]:
+        driver = self.driver(len(prompts))
+        driver.decode(prompts, new_tokens)
+        times = driver.token_times()
+        return [
+            RequestTrace(0.0, times, times[-1], len(p), new_tokens) for p in prompts
+        ]

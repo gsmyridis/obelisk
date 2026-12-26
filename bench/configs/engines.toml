@@ -1,0 +1,96 @@
+# The engines under test.
+#
+# kind = "openai_server": `command` is launched, then driven over /v1/completions.
+#   Placeholders: {model} {port} {max_batch} {max_model_len}
+# kind = "huggingface": transformers in-process, eager or torch.compile.
+# kind = "obelisk": a generated megakernel run by `obelisk.engine`.
+# kind = "mpk": MPK's own Qwen3 demo for Hopper, built from source.
+# kind = "fake": simulated engine, for running the harness without a GPU.
+#
+# Keys of every engine; the others are options of its kind (see harness/config.py):
+#   packages, uv_args   what goes in its venv
+#   env                 name of the venv, default the engine's. Engines that share one must list
+#                       the same packages.
+#   install_script      finishes the venv, for engines built from source
+#   report_versions     packages whose versions are recorded with each result
+#   architecture        the only GPU architecture it runs on
+#   enabled             whether it runs when no engine is named, default true
+
+python = "3.12"          # interpreter of every venv on the GPU machine
+
+[engines.vllm]
+kind = "openai_server"
+packages = ["vllm==0.35.0"]
+report_versions = ["vllm", "torch", "flashinfer-python"]
+command = "vllm serve {model} --port {port} --dtype bfloat16 --max-num-seqs {max_batch} --max-model-len {max_model_len} --generation-config vllm"
+
+[engines.sglang]
+kind = "openai_server"
+packages = ["sglang==1.0.1"]
+report_versions = ["sglang", "torch", "flashinfer-python", "sgl-kernel"]
+command = "python -m sglang.launch_server --model-path {model} --port {port} --dtype bfloat16 --max-running-requests {max_batch} --context-length {max_model_len}"
+
+[engines.max]
+kind = "openai_server"
+packages = ["modular==26.7.0", "transformers"]
+report_versions = ["modular", "max"]
+# ignore_eos is honoured natively (combining --enable-min-tokens with ignore_eos triggers a (0,) vs (*, 2) shape bug).
+command = "max serve --model {model} --port {port} --max-batch-size {max_batch} --max-length {max_model_len} --allow-extra-request-fields"
+
+[engines.torch-compile]
+kind = "huggingface"
+env = "torch"
+packages = ["torch==2.16.0", "transformers==5.27.1", "accelerate"]
+report_versions = ["torch", "transformers", "triton"]
+compile = true           # static KV cache + torch.compile(mode="reduce-overhead") (CUDA graphs)
+
+[engines.torch-eager]
+kind = "huggingface"
+env = "torch"
+packages = ["torch==2.16.0", "transformers==5.27.1", "accelerate"]
+report_versions = ["torch", "transformers"]
+compile = false          # dynamic KV cache, no compile: the floor every compiler should beat
+
+# The laptop compiles a megakernel per (model, batch size), the GPU machine runs `mojo build`.
+# The versions must be those in pixi.lock, which the compiler is developed against; the tool
+# checks. Each batch size must reproduce HuggingFace's greedy tokens before it is timed.
+[engines.obelisk]
+kind = "obelisk"
+architecture = "sm_90a"
+launch = "megakernel"
+packages = ["mojo==1.3.0.dev2026120317", "max==26.8.0.dev2026120317", "numpy"]
+uv_args = ["--index", "https://whl.modular.com/nightly/simple/"]
+report_versions = ["mojo", "max"]
+check_margin = 0.5       # logits closer than this count as a tie (bf16 steps are 0.125 at 16-32)
+request_timeout_s = 600  # a kernel that deadlocks never returns; the first request also JITs the PTX
+
+# The same tiles launched as one kernel per task family: what fusing into a megakernel buys.
+[engines.obelisk-separate]
+kind = "obelisk"
+architecture = "sm_90a"
+launch = "separate"
+env = "obelisk"
+packages = ["mojo==1.3.0.dev2026120317", "max==26.8.0.dev2026120317", "numpy"]
+uv_args = ["--index", "https://whl.modular.com/nightly/simple/"]
+report_versions = ["mojo", "max"]
+check_margin = 0.5
+request_timeout_s = 600
+
+# MPK, the closest prior work. `install_script` pins the revision, patches it and builds it.
+[engines.mpk]
+kind = "mpk"
+architecture = "sm_90a"
+install_script = "harness/engines/build_mpk.sh"
+report_versions = ["torch", "transformers"]
+demo = "demo/qwen3/demo_hopper.py"
+batched_tokens = { 1 = 1, 4 = 4, 16 = 16 }  # one per sequence; the demo's default of 8 is 1-2% slower
+max_seq_length = 4096    # no effect on speed: 1088 gives the same TPOT
+check_margin = 0.5
+request_timeout_s = 1200 # the first answer includes nvcc compiling the megakernel
+
+[engines.fake]
+kind = "fake"
+enabled = false          # select it by name: run --local --engines fake
+step_ms = 2.0            # simulated decode step at batch 1
+per_sequence_ms = 0.05   # extra step time per sequence in the batch
+prefill_ms = 8.0

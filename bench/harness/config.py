@@ -1,152 +1,256 @@
-"""Load and validate the benchmark config (TOML)."""
+"""The workloads and engines declared in configs/, loaded and validated.
+
+A workload says what is decoded and how often it is timed; an engine says what decodes it.
+They are separate files, so that a new workload runs on every engine and the other way round.
+"""
 
 from __future__ import annotations
 
 import tomllib
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-KINDS = ("openai_server", "hf_torch", "obelisk", "mpk", "fake")
-CHECKED_KINDS = ("obelisk", "mpk")  # compared with HuggingFace's tokens before they are timed
+BENCH_DIR = Path(__file__).resolve().parent.parent
+CONFIGS = BENCH_DIR / "configs"
 
-# Keys common to every backend table; everything else is a kind-specific option.
-_COMMON_KEYS = {"kind", "env", "packages", "uv_args", "setup", "report_versions", "enabled"}
+
+def slug(model: str) -> str:
+    """The name of a HuggingFace model as one path component."""
+    return model.replace("/", "--")
+
+
+# =======================================================================
+# WORKLOAD
+# =======================================================================
 
 
 @dataclass(frozen=True)
 class Workload:
+    """What is decoded: batches of random prompts, always to the same length."""
+
     models: list[str]
     batch_sizes: list[int]
     prompt_len: int
     decode_len: int
-    warmup: int
-    repeats: int
     max_model_len: int
     seed: int
-    worker_timeout_s: int
+    warmup: int
+    repeats: int
+    latency_repeats: int
+    engine_timeout_s: int
+
+    def __post_init__(self) -> None:
+        _check(
+            self.decode_len >= 2,
+            "decode_len must be >= 2: the differential TPOT subtracts a 1-token run",
+        )
+        _check(self.repeats >= 1, "repeats must be >= 1")
+        _check(
+            min(self.warmup, self.latency_repeats) >= 0,
+            "warmup and latency_repeats must not be negative",
+        )
+        _check(all(b >= 1 for b in self.batch_sizes), "batch sizes must be positive")
+        _check(
+            self.prompt_len + self.decode_len <= self.max_model_len,
+            "prompt_len + decode_len > max_model_len",
+        )
+
+    @classmethod
+    def load(cls, path: Path) -> Workload:
+        if not path.exists():
+            known = sorted(p.stem for p in (CONFIGS / "workloads").glob("*.toml"))
+            raise SystemExit(f"no workload {path}; known: {known}")
+        return _build(cls, tomllib.loads(path.read_text()), f"workload {path.stem!r}")
+
+
+# =======================================================================
+# ENGINES
+# =======================================================================
 
 
 @dataclass(frozen=True)
-class Backend:
+class ServerOptions:
+    """An engine behind an OpenAI-compatible server."""
+
+    command: str
+    request_extra: dict[str, Any] = field(default_factory=dict)
+    startup_timeout_s: int = 1800
+
+
+@dataclass(frozen=True)
+class HuggingFaceOptions:
+    """Transformers in-process, eager or with `torch.compile`."""
+
+    compile: bool
+
+
+@dataclass(frozen=True)
+class ObeliskOptions:
+    """A megakernel that Obelisk generated."""
+
+    launch: str
+    check_margin: float
+    request_timeout_s: float
+
+    def __post_init__(self) -> None:
+        _check(
+            self.launch in ("megakernel", "separate"),
+            'obelisk: `launch` must be "megakernel" or "separate"',
+        )
+
+
+@dataclass(frozen=True)
+class MpkOptions:
+    """MPK's own Qwen3 demo."""
+
+    demo: str
+    batched_tokens: dict[str, int]
+    max_seq_length: int
+    check_margin: float
+    request_timeout_s: float
+    demo_flags: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class FakeOptions:
+    """The timing model of the simulated engine."""
+
+    step_ms: float
+    per_sequence_ms: float
+    prefill_ms: float
+
+
+EngineOptions = (
+    ServerOptions | HuggingFaceOptions | ObeliskOptions | MpkOptions | FakeOptions
+)
+
+_OPTIONS: dict[str, type[EngineOptions]] = {
+    "openai_server": ServerOptions,
+    "huggingface": HuggingFaceOptions,
+    "obelisk": ObeliskOptions,
+    "mpk": MpkOptions,
+    "fake": FakeOptions,
+}
+
+
+@dataclass(frozen=True)
+class EngineConfig:
+    """One engine under test and how to install it."""
+
     name: str
     kind: str
-    env: str  # venv name under envs/; several backends may share one
-    packages: list[str]
-    uv_args: list[str]  # extra `uv pip install` arguments, such as an index
-    setup: str | None  # script that finishes the venv, for engines built from source
-    report_versions: list[str]
-    options: dict[str, Any]  # kind-specific keys (command, compile, step_ms, ...)
-    enabled: bool
+    options: EngineOptions
+    env: str
+    """Its venv under envs/. Several engines may share one."""
+    packages: list[str] = field(default_factory=list)
+    uv_args: list[str] = field(default_factory=list)
+    install_script: str | None = None
+    report_versions: list[str] = field(default_factory=list)
+    architecture: str | None = None
+    enabled: bool = True
 
-    def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+    @property
+    def is_checked(self) -> bool:
+        """Whether it must reproduce HuggingFace's tokens before it is timed."""
+        return isinstance(self.options, (ObeliskOptions, MpkOptions))
+
+    def check_workload(self, workload: Workload) -> None:
+        """Fails if the engine cannot run the workload, before anything is installed or billed."""
+        if isinstance(self.options, MpkOptions):
+            budget = self.options.batched_tokens
+            _check(
+                all(budget.get(str(b), 0) >= b for b in workload.batch_sizes),
+                f"engine {self.name!r}: `batched_tokens` needs a token per sequence "
+                "for every batch size",
+            )
+            _check(
+                self.options.max_seq_length
+                >= workload.prompt_len + workload.decode_len,
+                f"engine {self.name!r}: prompt_len + decode_len exceeds `max_seq_length`",
+            )
 
 
 @dataclass(frozen=True)
-class Config:
-    path: Path
-    workload: Workload
-    backends: list[Backend]
-    pod: dict[str, Any]
+class EngineCatalog:
+    """The declared engines, and the Python version of their venvs."""
 
-    def select(self, names: list[str] | None) -> list[Backend]:
-        """Backends to run: the named ones (even if disabled), else every enabled one."""
-        if not names:
-            return [b for b in self.backends if b.enabled]
-        by_name = {b.name: b for b in self.backends}
-        unknown = [n for n in names if n not in by_name]
-        if unknown:
-            raise SystemExit(f"unknown backend(s) {unknown}; known: {sorted(by_name)}")
-        return [by_name[n] for n in names]
+    python: str
+    engines: dict[str, EngineConfig]
 
-    def envs(self, backends: list[Backend]) -> dict[str, Backend]:
-        """venv name -> a backend that says what goes in it (fake needs no venv)."""
-        needed = [b for b in backends if b.kind != "fake"]
-        if any(b.kind in CHECKED_KINDS for b in backends):
-            needed.append(self.reference())
-        return {b.env: b for b in needed}
-
-    def reference(self) -> Backend:
-        """The backend whose venv generates the tokens that a compiler is checked against."""
-        found = next((b for b in self.backends if b.kind == "hf_torch"), None)
-        if found is None:
-            raise SystemExit("config error: obelisk and mpk backends need an hf_torch one to be checked against")
-        return found
-
-
-def load(path: str | Path) -> Config:
-    path = Path(path)
-    raw = tomllib.loads(path.read_text())
-
-    w = raw["workload"]
-    workload = Workload(
-        models=list(w["models"]),
-        batch_sizes=sorted(int(b) for b in w["batch_sizes"]),
-        prompt_len=int(w["prompt_len"]),
-        decode_len=int(w["decode_len"]),
-        warmup=int(w.get("warmup", 2)),
-        repeats=int(w.get("repeats", 5)),
-        max_model_len=int(w["max_model_len"]),
-        seed=int(w.get("seed", 0)),
-        worker_timeout_s=int(w.get("worker_timeout_s", 5400)),
-    )
-    _check(workload.decode_len >= 2, "decode_len must be >= 2 (TPOT subtracts a 1-token run)")
-    _check(workload.repeats >= 1, "repeats must be >= 1")
-    _check(all(b >= 1 for b in workload.batch_sizes), "batch sizes must be positive")
-    _check(
-        workload.prompt_len + workload.decode_len <= workload.max_model_len,
-        "prompt_len + decode_len exceeds max_model_len",
-    )
-
-    backends = []
-    for name, b in raw.get("backends", {}).items():
-        kind = b.get("kind")
-        _check(kind in KINDS, f"backend {name!r}: kind must be one of {KINDS}, got {kind!r}")
-        if kind == "openai_server":
-            _check("command" in b, f"backend {name!r}: openai_server needs `command`")
-        if kind == "obelisk":
-            _check(b.get("launch") in ("megakernel", "separate"),
-                   f"backend {name!r}: `launch` must be \"megakernel\" or \"separate\"")
-        if kind == "mpk":
-            for key in ("demo", "batched_tokens", "max_seq_length"):
-                _check(key in b, f"backend {name!r}: mpk needs `{key}`")
-            _check(all(b["batched_tokens"].get(str(n), 0) >= n for n in workload.batch_sizes),
-                   f"backend {name!r}: `batched_tokens` needs at least one token per sequence for every batch size")
-            _check(b["max_seq_length"] >= workload.prompt_len + workload.decode_len,
-                   f"backend {name!r}: prompt_len + decode_len exceeds `max_seq_length`")
-        if kind in CHECKED_KINDS:
-            for key in ("check_margin", "request_timeout_s"):
-                _check(key in b, f"backend {name!r}: {kind} needs `{key}`")
-        backends.append(
-            Backend(
-                name=name,
-                kind=kind,
-                env=b.get("env", name),
-                packages=list(b.get("packages", [])),
-                uv_args=list(b.get("uv_args", [])),
-                setup=b.get("setup"),
-                report_versions=list(b.get("report_versions", [])),
-                options={k: v for k, v in b.items() if k not in _COMMON_KEYS},
-                enabled=bool(b.get("enabled", True)),
+    @classmethod
+    def load(cls, path: Path) -> EngineCatalog:
+        raw = tomllib.loads(path.read_text())
+        engines = {name: _engine(name, table) for name, table in raw["engines"].items()}
+        # A shared venv is installed once, so its engines must agree on what goes in it.
+        first: dict[str, EngineConfig] = {}
+        for engine in engines.values():
+            other = first.setdefault(engine.env, engine)
+            _check(
+                (sorted(other.packages), other.uv_args, other.install_script)
+                == (sorted(engine.packages), engine.uv_args, engine.install_script),
+                f"engines {other.name!r} and {engine.name!r} share env {engine.env!r} "
+                "but list different packages",
             )
+        return cls(raw["python"], engines)
+
+    def select(self, names: list[str] | None) -> list[EngineConfig]:
+        """The named engines, even if disabled, or else every enabled one."""
+        if not names:
+            return [e for e in self.engines.values() if e.enabled]
+        if unknown := [n for n in names if n not in self.engines]:
+            raise SystemExit(
+                f"unknown engine(s) {unknown}; known: {sorted(self.engines)}"
+            )
+        return [self.engines[n] for n in names]
+
+    def reference_engine(self) -> EngineConfig:
+        """The engine whose venv generates the tokens that the checked engines must reproduce."""
+        for engine in self.engines.values():
+            if engine.kind == "huggingface":
+                return engine
+        raise SystemExit(
+            "config error: obelisk and mpk need a huggingface engine to be checked against"
         )
 
-    # A shared venv is installed once, so its backends must agree on what goes in it.
-    seen: dict[str, Backend] = {}
-    for b in backends:
-        if b.kind == "fake":
-            continue
-        other = seen.setdefault(b.env, b)
-        _check(
-            sorted(other.packages) == sorted(b.packages) and other.uv_args == b.uv_args
-            and other.setup == b.setup,
-            f"backends {other.name!r} and {b.name!r} share env {b.env!r} but list different packages",
-        )
 
-    return Config(path=path, workload=workload, backends=backends, pod=raw.get("pod", {}))
+def _engine(name: str, table: dict[str, Any]) -> EngineConfig:
+    what, kind = f"engine {name!r}", table.get("kind")
+    _check(
+        kind in _OPTIONS,
+        f"{what}: kind must be one of {sorted(_OPTIONS)}, got {kind!r}",
+    )
+    common = {f.name for f in fields(EngineConfig)} - {"name", "options"}
+    options = _build(
+        _OPTIONS[kind], {k: v for k, v in table.items() if k not in common}, what
+    )
+    return _build(
+        EngineConfig,
+        {
+            "env": name,
+            **{k: v for k, v in table.items() if k in common},
+            "name": name,
+            "options": options,
+        },
+        what,
+    )
 
 
-def _check(cond: bool, msg: str) -> None:
-    if not cond:
-        raise SystemExit(f"config error: {msg}")
+# =======================================================================
+# HELPERS
+# =======================================================================
+
+
+def _build[T](cls: type[T], table: Mapping[str, Any], what: str) -> T:
+    try:
+        return cls(**table)
+    except TypeError as error:  # a missing or unknown key
+        raise SystemExit(
+            f"config error: {what}: {str(error).partition('() ')[2] or error}"
+        ) from error
+
+
+def _check(condition: bool, message: str) -> None:
+    if not condition:
+        raise SystemExit(f"config error: {message}")

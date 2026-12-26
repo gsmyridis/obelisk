@@ -1,0 +1,7 @@
+# The pod that `--new-pod` creates.
+gpu = "h100"             # a profile in gpus.toml. Keep SXM: the PCIe H100 has 2.0 TB/s vs 3.35.
+image = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
+cloud = "SECURE"
+disk_gb = 200
+max_hours = 3.0          # RunPod `stopAt` safety net if this laptop disappears mid-run
+ssh_key = "~/.ssh/id_ed25519"

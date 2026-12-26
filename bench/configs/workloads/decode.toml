@@ -1,0 +1,11 @@
+# Small-batch LLM decode, the workload that megakernel systems report.
+models = ["Qwen/Qwen3-1.7B", "Qwen/Qwen3-8B"]
+batch_sizes = [1, 4, 16]
+prompt_len = 64          # MPK uses prompt 64 / decode 1024
+decode_len = 1024
+max_model_len = 4096     # context limit passed to every engine
+seed = 0
+warmup = 2               # repetitions discarded per batch size (absorbs compiles, graph capture)
+repeats = 5              # timed repetitions of the differential TPOT, per batch size
+latency_repeats = 5      # timed repetitions of the streaming pass, per batch size
+engine_timeout_s = 5400  # per (engine, model), including engine startup

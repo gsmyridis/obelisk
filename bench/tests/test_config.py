@@ -1,0 +1,50 @@
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from harness.config import CONFIGS, EngineCatalog, Workload
+
+
+class ConfigTests(unittest.TestCase):
+    def test_the_workloads_run_on_every_engine(self) -> None:
+        engines = EngineCatalog.load(CONFIGS / "engines.toml").select(None)
+        for path in (CONFIGS / "workloads").glob("*.toml"):
+            for engine in engines:
+                engine.check_workload(Workload.load(path))
+
+    def test_mpk_needs_room_for_the_workload(self) -> None:
+        workload = Workload.load(CONFIGS / "workloads" / "decode.toml")
+        mpk = EngineCatalog.load(CONFIGS / "engines.toml").engines["mpk"]
+        for changed in (
+            {"batch_sizes": [2]},
+            {"decode_len": 5000, "max_model_len": 8192},
+        ):
+            with self.subTest(changed), self.assertRaisesRegex(SystemExit, "mpk"):
+                mpk.check_workload(replace(workload, **changed))
+
+    def test_mistakes_in_an_engine(self) -> None:
+        for toml, message in (
+            ('[engines.a]\nkind = "vllm"', "kind must be"),
+            ('[engines.a]\nkind = "openai_server"', "command"),
+            (
+                '[engines.a]\nkind = "huggingface"\ncompile = true\nrepeats = 3',
+                "repeats",
+            ),
+            (
+                "".join(
+                    f'[engines.{name}]\nkind = "huggingface"\ncompile = true\n'
+                    f'env = "e"\npackages = ["{name}"]\n'
+                    for name in "ab"
+                ),
+                "different packages",
+            ),
+        ):
+            with (
+                self.subTest(message),
+                tempfile.NamedTemporaryFile("w", suffix=".toml") as f,
+            ):
+                f.write('python = "3.12"\n' + toml)
+                f.flush()
+                with self.assertRaisesRegex(SystemExit, message):
+                    EngineCatalog.load(Path(f.name))

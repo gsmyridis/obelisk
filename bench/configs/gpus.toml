@@ -1,0 +1,71 @@
+# GPU profiles: what a GPU is, and what a machine that has it must offer.
+#
+# `name` is what nvidia-smi prints and also the id of the GPU at RunPod. `hbm_bandwidth` is the
+# datasheet peak in bytes/s, the denominator of the roofline. About 90% of it can be reached, so
+# even a perfect kernel shows less than 100%. `sm_count` is recorded with the results.
+
+# Needs of the installed software rather than of a GPU. A profile may override them.
+[defaults]
+min_driver = "580"       # needed by the `max` package, which runs Obelisk's kernels
+min_cuda = "13.0"        # the CUDA version that driver 580 brings
+disk_gb = 150            # estimate: 6 venvs (~10 GB each), uv cache, checkpoints, converted weights
+ram_gb = 60              # folding the norms into the weights holds Qwen3-8B as f32 on the host
+
+[gpus.h100]              # SXM5
+name = "NVIDIA H100 80GB HBM3"
+architecture = "sm_90a"
+sm_count = 132
+hbm_bandwidth = 3.35e12
+
+[gpus.h100-pcie]
+name = "NVIDIA H100 PCIe"
+architecture = "sm_90a"
+sm_count = 114
+hbm_bandwidth = 2.0e12
+
+[gpus.h100-nvl]
+name = "NVIDIA H100 NVL"
+architecture = "sm_90a"
+sm_count = 132
+hbm_bandwidth = 3.9e12
+
+[gpus.h200]
+name = "NVIDIA H200"
+architecture = "sm_90a"
+sm_count = 132
+hbm_bandwidth = 4.8e12
+
+[gpus.b200]
+name = "NVIDIA B200"
+architecture = "sm_100a"
+hbm_bandwidth = 8.0e12
+
+[gpus.a100-80gb]
+name = "NVIDIA A100-SXM4-80GB"
+architecture = "sm_80"
+sm_count = 108
+hbm_bandwidth = 2.039e12
+
+[gpus.a100-40gb]
+name = "NVIDIA A100-SXM4-40GB"
+architecture = "sm_80"
+sm_count = 108
+hbm_bandwidth = 1.555e12
+
+[gpus.a100-pcie]
+name = "NVIDIA A100 80GB PCIe"
+architecture = "sm_80"
+sm_count = 108
+hbm_bandwidth = 1.935e12
+
+[gpus.l40s]
+name = "NVIDIA L40S"
+architecture = "sm_89"
+sm_count = 142
+hbm_bandwidth = 0.864e12
+
+[gpus.rtx4090]
+name = "NVIDIA GeForce RTX 4090"
+architecture = "sm_89"
+sm_count = 128
+hbm_bandwidth = 1.008e12
