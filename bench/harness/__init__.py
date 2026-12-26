@@ -12,6 +12,7 @@
     results.py           the result files, including those of schema 1
     metrics.py           raw samples -> metrics, as defined in METRICS.md
     report.py            metrics -> tables
+    status.py            marks the lines that the laptop shows while a run goes on
 
 Only the engine adapters and reference_tokens.py need more than the standard library, so the
 harness itself never needs an engine's dependencies.

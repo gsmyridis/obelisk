@@ -19,7 +19,7 @@ hint = "use a machine with this GPU, or pass its profile with --gpu"
 [gpu-memory-in-use-mib]
 needed = "<= 1024"       # not tuned: well above an idle GPU, well below any loaded model
 check = "nvidia-smi -i 0 --query-gpu=memory.used --format=csv,noheader,nounits"
-hint = "another process uses the GPU, which would make the timings wrong: stop it"
+hint = "another process uses the GPU, which would make the timings wrong: stop it. A run of this tool stops with `cli.py stop`"
 
 [nvidia-driver]
 needed = ">= {min_driver}"

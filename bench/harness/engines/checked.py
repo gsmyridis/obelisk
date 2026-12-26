@@ -13,6 +13,7 @@ from abc import abstractmethod
 from .. import reference_tokens
 from ..driver_process import DriverProcess
 from ..measure import Engine
+from ..status import status
 
 
 class CheckedEngine[Driver: DriverProcess](Engine):
@@ -59,6 +60,8 @@ class CheckedEngine[Driver: DriverProcess](Engine):
         )
         self._checked_batch = batch
         print(f"B={batch} matches HuggingFace: {self._checks[str(batch)]}", flush=True)
+        compared = self._checks[str(batch)]["tokens_compared"]
+        status(f"B={batch}: the output matches HuggingFace for {compared} tokens")
 
     def driver(self, batch: int) -> Driver:
         """The running kernel for this batch size, which has passed the check."""

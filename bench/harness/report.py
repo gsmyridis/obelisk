@@ -25,14 +25,12 @@ FAILED = "✗"
 
 
 def write_report(run_dir: Path) -> None:
-    """Writes the report of a run into its directory, and prints the summary."""
+    """Writes the report of a run into its directory."""
     results = load_results(run_dir)
-    summary = summary_markdown(results)
-    (run_dir / "summary.md").write_text(summary)
+    (run_dir / "summary.md").write_text(summary_markdown(results))
     (run_dir / "metrics.json").write_text(
         json.dumps(metrics_json(results), indent=2, allow_nan=False)
     )
-    print(summary, flush=True)
 
 
 def metrics_json(results: list[dict]) -> list[dict]:
@@ -43,7 +41,7 @@ def metrics_json(results: list[dict]) -> list[dict]:
             "model": r["model"],
             "startup_s": r.get("startup_s"),
             "prompt_processing": r["engine"].get("prompt_processing"),
-            "batch_sizes": [asdict(m) for m in _metrics(r).values()],
+            "batch_sizes": [asdict(m) for m in metrics_by_batch(r).values()],
             "error": r["error"],
         }
         for r in results
@@ -99,7 +97,7 @@ def _model_section(model: str, results: list[dict]) -> list[str]:
         ]
     elif info:
         lines += ["MoE: no roofline", ""]
-    metrics = [_metrics(r) for r in results]
+    metrics = [metrics_by_batch(r) for r in results]
     names = [r["engine"]["name"] for r in results]
 
     def by_batch(cell: Callable[[BatchSizeMetrics], str]) -> list[list[str]]:
@@ -119,7 +117,7 @@ def _model_section(model: str, results: list[dict]) -> list[str]:
         return f"{m.differential_tpot_s.p50 * 1e3:.3f}{share}"
 
     header = ["engine", *(f"B={b}" for b in batches)]
-    floors = [_roofline(results[0], b) for b in batches]
+    floors = [roofline_s(results[0], b) for b in batches]
     floor_row = (
         [["*roofline*", *(f"*{f * 1e3:.3f}*" if f else NOT_MEASURED for f in floors)]]
         if any(floors)
@@ -267,7 +265,7 @@ def _failures_section(results: list[dict]) -> list[str]:
             lines.append(
                 f"- {who}: `{r['error'].strip().splitlines()[-1]}` (see logs/)"
             )
-        for b, m in _metrics(r).items():
+        for b, m in metrics_by_batch(r).items():
             if m.failed_requests:
                 lines.append(
                     f"- {who}, B={b}: {m.failed_requests} of {m.requests} streamed "
@@ -282,15 +280,17 @@ def _failures_section(results: list[dict]) -> list[str]:
 # =======================================================================
 
 
-def _metrics(result: dict) -> dict[int, BatchSizeMetrics]:
+def metrics_by_batch(result: dict) -> dict[int, BatchSizeMetrics]:
+    """The metrics of one engine on one model."""
     decode_len = result["workload"]["decode_len"]
     return {
-        p["batch"]: batch_size_metrics(p, decode_len, _roofline(result, p["batch"]))
+        p["batch"]: batch_size_metrics(p, decode_len, roofline_s(result, p["batch"]))
         for p in result["points"]
     }
 
 
-def _roofline(result: dict, batch: int) -> float | None:
+def roofline_s(result: dict, batch: int) -> float | None:
+    """The least time per token that the bandwidth of the HBM allows, if it is known."""
     w, gpu = result["workload"], result["system"].get("gpu")
     peak = gpu and gpu.get("peak_hbm_bw")
     return roofline_tpot_s(

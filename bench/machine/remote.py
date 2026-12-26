@@ -9,13 +9,13 @@ to a log that the laptop follows, and its exit status to a file.
 
 from __future__ import annotations
 
+import codecs
 import io
 import shlex
 import subprocess
-import sys
 import tarfile
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +34,11 @@ if [ -z "${HF_TOKEN:-}" ] && [ -r /proc/1/environ ]; then
 fi
 if [ -d "$BENCH_DIR" ]; then cd "$BENCH_DIR"; fi
 """
+
+
+SOCKETS = Path("~/.ssh").expanduser()
+"""Where ssh keeps the sockets of shared connections. Not in $TMPDIR: the path of a socket may have
+104 characters on macOS, and with ssh's hash of the address that directory exceeds it."""
 
 
 @dataclass(frozen=True)
@@ -79,7 +84,16 @@ class RemoteMachine:
             before, such as a pod. Its host key is then trusted on first use. Without it, the
             key must be known to ssh already.
         """
+        SOCKETS.mkdir(mode=0o700, parents=True, exist_ok=True)
         options = [
+            # Every command is an ssh of its own. Sharing one connection saves the handshake,
+            # which over a few dozen commands is most of the time of a run without installations.
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            f"ControlPath={SOCKETS}/bench-%C",
+            "-o",
+            "ControlPersist=60",
             "-o",
             "BatchMode=yes",
             "-o",
@@ -118,12 +132,21 @@ class RemoteMachine:
 
     # ── jobs ────────────────────────────────────────────────────────────────
 
-    def run_job(self, script: str, log: str) -> int:
-        """Runs a script detached, prints its output as it comes, and returns its exit status.
+    def run_job(
+        self,
+        script: str,
+        log: str,
+        *,
+        on_output: Callable[[str], None],
+        longest_pause_s: float = 15,
+    ) -> int:
+        """Runs a script detached, follows its output, and returns its exit status.
 
         Args:
             script: A bash script.
             log: The file for its output, relative to the benchmark's directory.
+            on_output: Takes the output, in pieces that can end anywhere.
+            longest_pause_s: The pause between two looks at the log grows up to this.
         """
         status, pid = f"{log}.status", f"{log}.pid"
         # `;` before nohup, not `&&`: the shell would put the whole list in the background and
@@ -135,10 +158,19 @@ class RemoteMachine:
         )
         if started.returncode != 0:
             raise SystemExit(f"cannot start a job on {self.name}: {_error(started)}")
-        return self._follow(log, status, pid)
+        return self._follow(log, status, pid, on_output, longest_pause_s)
 
-    def _follow(self, log: str, status: str, pid: str) -> int:
+    def _follow(
+        self,
+        log: str,
+        status: str,
+        pid: str,
+        on_output: Callable[[str], None],
+        longest_pause_s: float,
+    ) -> int:
         offset, failures, pause_s = 0, 0, 0.2
+        # A look at the log can end in the middle of a character.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         while True:
             # In this order: a job that is seen dead has written its status, and one that has
             # written its status has written its whole log.
@@ -160,15 +192,14 @@ class RemoteMachine:
             failures = 0
             state, _, output = done.stdout.partition(b"\n")
             offset += len(output)
-            sys.stdout.write(output.decode(errors="replace"))
-            sys.stdout.flush()
+            on_output(decoder.decode(output))
             alive, _, exit_status = state.decode().partition(" ")
             if exit_status:
                 return int(exit_status)
             if alive == "0":
                 raise SystemExit(f"the job on {self.name} was killed; its log is {log}")
             time.sleep(pause_s)
-            pause_s = min(pause_s * 1.5, 15)
+            pause_s = min(pause_s * 1.5, longest_pause_s)
 
     # ── files ───────────────────────────────────────────────────────────────
 

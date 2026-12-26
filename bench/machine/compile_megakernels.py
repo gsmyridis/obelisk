@@ -19,6 +19,7 @@ import dataclasses
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -38,6 +39,8 @@ def compile_model(model: str, batches: list[int], max_seq_len: int, out: Path) -
     config = MODELS[model]()
     kernels = {}
     for batch in batches:
+        print(f"compiling the graph of {model} B={batch} to Mojo", flush=True)
+        started = time.monotonic()
         graph = Qwen3ForCausalLM(config).trace_decode(
             batch_size=batch, max_seq_len=max_seq_len, name="qwen3"
         )
@@ -50,7 +53,9 @@ def compile_model(model: str, batches: list[int], max_seq_len: int, out: Path) -
             "register_budget_per_cta": emitted.register_budget_per_cta,
         }
         print(
-            f"compiled {model} B={batch}: {len(emitted.source) / 1e3:.0f} KB of Mojo",
+            f"compiled {model} B={batch} in {time.monotonic() - started:.1f} s: "
+            f"{len(emitted.source) / 1e3:.0f} KB of Mojo, "
+            f"{emitted.num_task_families} task families",
             flush=True,
         )
     manifest = {
@@ -88,6 +93,7 @@ def main() -> None:
             f"Obelisk has no config for {unknown}; add it to MODELS in {__file__}"
         )
     for graph in test_hopper.GRAPHS:
+        print(f"compiling the test graph {graph} to Mojo", flush=True)
         test_hopper.emit(graph).save(args.out / "tests" / graph)
     for model in args.models:
         compile_model(

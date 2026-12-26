@@ -58,13 +58,14 @@ class InstallTests(LocalMachineTestCase):
             )
         self.assertEqual(self.files(), before)
         self.assertRegex(
-            shown.getvalue(), r"a +any +missing +install\nb +any +missing +buy one"
+            shown.getvalue(),
+            r"a +any +missing +to install *\n *b +any +missing +blocked: buy one",
         )
 
     def test_installs_only_what_is_missing(self) -> None:
         a = component("a", ">= 2", install="echo 2.1 > a; echo ran >> count")
         self.assertRegex(self.install(a)[1], r"a +>= 2 +2\.1 +installed")
-        self.assertRegex(self.install(a)[1], r"a +>= 2 +2\.1 +none")
+        self.assertRegex(self.install(a)[1], r"a +>= 2 +2\.1 +ready")
         self.assertEqual((self.bench_dir / "count").read_text(), "ran\n")
 
     def test_a_failed_install_does_not_stop_the_others(self) -> None:
@@ -73,7 +74,7 @@ class InstallTests(LocalMachineTestCase):
             component("a", install="exit 7"), component("b", install="echo 1 > b")
         )
         self.assertEqual(ok, [False, True])
-        self.assertIn("failed with status 7", shown)
+        self.assertRegex(shown, r"a +any +missing +failed: exit status 7")
 
     def test_nothing_is_installed_on_an_unusable_machine(self) -> None:
         self.install(
@@ -94,7 +95,7 @@ class InstallTests(LocalMachineTestCase):
         self.assertEqual(self.install(stamped("v1"))[0], [True])
         with contextlib.redirect_stdout(io.StringIO()) as shown:
             check_all(self.machine, [stamped("v2")])
-        self.assertRegex(shown.getvalue(), r"venv +x +outdated +install")
+        self.assertRegex(shown.getvalue(), r"venv +x +outdated +to install")
 
 
 class SelectionTests(LocalMachineTestCase):

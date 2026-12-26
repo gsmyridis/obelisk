@@ -15,12 +15,13 @@ import hashlib
 import re
 import shlex
 import tomllib
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 
 from harness.config import BENCH_DIR, CONFIGS, EngineCatalog, EngineConfig, slug
 from harness.gpu import GpuProfile
 
+from .display import SetupDisplay, Status
 from .remote import RemoteMachine
 
 # =======================================================================
@@ -235,76 +236,73 @@ def check(machine: RemoteMachine, component: Component) -> CheckResult:
 def check_all(
     machine: RemoteMachine, components: Sequence[Component]
 ) -> list[CheckResult]:
-    """Checks every component and prints the table. Changes nothing on the machine."""
-    results = [check(machine, c) for c in components]
-    print(table(results, _planned_action))
-    return results
+    """Checks every component and shows the table. Changes nothing on the machine."""
+    with _display(components) as display:
+        return _check_all(machine, components, display)
 
 
 def install_missing(
     machine: RemoteMachine, components: Sequence[Component]
 ) -> list[CheckResult]:
-    """Checks, installs what is missing, checks again, and returns the last results.
+    """Checks every component, installs what is missing and returns what is there afterwards.
 
     A failed installation does not stop the others: the engines that do not need it can still run.
     """
-    first = check_all(machine, components)
-    if all(r.ok for r in first):
-        return first
-    if blocked := [
-        r.component.name
-        for r in first
-        if not r.ok and not r.component.install and not r.component.engines
-    ]:
-        # Installing takes minutes on a machine that is billed, and would be useless.
-        print(f"cannot be installed: {', '.join(blocked)}")
-        return first
-    for result in first:
-        if not result.ok and result.component.install:
-            print(f"── install {result.component.name}", flush=True)
-            log = f"logs/install-{result.component.name.replace(' ', '-')}.log"
-            status = machine.run_job(result.component.install, log)
-            if status != 0:
-                print(
-                    f"!! failed with status {status}, see {log} on the machine",
-                    flush=True,
-                )
-    was_ok = {r.component.name for r in first if r.ok}
+    with _display(components) as display:
+        results = _check_all(machine, components, display)
+        if any(
+            not r.ok and not r.component.install and not r.component.engines
+            for r in results
+        ):
+            # Installing takes minutes on a machine that is billed, and would be useless.
+            return results
+        if any(not r.ok and r.component.install for r in results):
+            display.checked()
+        return [
+            r if r.ok or not r.component.install else _install(machine, r, display)
+            for r in results
+        ]
 
-    def action(result: CheckResult) -> str:
+
+def _display(components: Sequence[Component]) -> SetupDisplay:
+    return SetupDisplay([(c.name, c.shown_as or c.needed) for c in components])
+
+
+def _check_all(
+    machine: RemoteMachine, components: Sequence[Component], display: SetupDisplay
+) -> list[CheckResult]:
+    results = []
+    for component in components:
+        display.update(component.name, Status.CHECKING)
+        result = check(machine, component)
+        results.append(result)
         if result.ok:
-            return "none" if result.component.name in was_ok else "installed"
-        return "FAILED" if result.component.install else result.component.hint
+            display.update(component.name, Status.READY, found=result.found)
+        elif component.install:
+            display.update(component.name, Status.TO_INSTALL, found=result.found)
+        else:
+            display.update(
+                component.name, Status.BLOCKED, found=result.found, note=component.hint
+            )
+    return results
 
-    last = [check(machine, c) for c in components]
-    print(table(last, action))
-    return last
 
-
-def _planned_action(result: CheckResult) -> str:
+def _install(
+    machine: RemoteMachine, missing: CheckResult, display: SetupDisplay
+) -> CheckResult:
+    component = missing.component
+    assert component.install is not None
+    log = f"logs/install-{component.name.replace(' ', '-')}.log"
+    display.installing(component.name)
+    # Often enough that the lines under the table look alive.
+    status = machine.run_job(
+        component.install, log, on_output=display.output, longest_pause_s=2
+    )
+    # The check decides, not the exit status: an installer may succeed without installing what
+    # was asked for.
+    result = check(machine, component)
     if result.ok:
-        return "none"
-    return "install" if result.component.install else result.component.hint
-
-
-def table(results: Sequence[CheckResult], action: Callable[[CheckResult], str]) -> str:
-    """The results as aligned text, with a last column that `action` fills."""
-    rows = [("component", "needed", "found", "action")]
-    rows += [
-        (
-            r.component.name,
-            r.component.shown_as or r.component.needed,
-            r.found or "missing",
-            action(r),
-        )
-        for r in results
-    ]
-    widths = [max(len(row[i]) for row in rows) for i in range(3)]
-    lines = [
-        "  ".join(
-            [*(cell.ljust(w) for cell, w in zip(row, widths, strict=False)), row[3]]
-        )
-        for row in rows
-    ]
-    lines.insert(1, "  ".join("-" * w for w in [*widths, 6]))
-    return "\n".join(lines)
+        display.update(component.name, Status.INSTALLED, found=result.found)
+    else:
+        display.failed(component.name, log, status, found=result.found)
+    return result

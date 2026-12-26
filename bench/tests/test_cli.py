@@ -4,6 +4,8 @@ whose tools are stand-ins. Only ssh and real installations are missing."""
 import contextlib
 import io
 import json
+import signal
+import subprocess
 import sys
 from pathlib import Path
 from unittest import mock
@@ -14,6 +16,7 @@ from machine.remote import RemoteMachine
 from machine.runpod import RunPod
 
 from .machines import LocalMachineTestCase
+from .test_runpod import FakeRunPod
 
 STUBS = {
     "nvidia-smi": """
@@ -48,9 +51,11 @@ class CliTests(LocalMachineTestCase):
             mock.patch.object(RemoteMachine, "over_ssh", lambda *_: self.machine)
         )
         self.enterContext(mock.patch.object(harness_run, "RESULTS", self.results))
+        self.enterContext(mock.patch.object(cli, "LOGS", self.root / "logs"))
 
     def cli(self, *argv: str) -> str:
-        args = cli.parse_args([*argv, "--workload", "smoke", "--engines", "fake"])
+        selection = ["--workload", "smoke", "--engines", "fake"]
+        args = cli.parse_args([*argv, *(selection if argv[0] != "stop" else [])])
         with contextlib.redirect_stdout(io.StringIO()) as shown:
             args.function(args)
         return shown.getvalue()
@@ -69,7 +74,14 @@ class CliTests(LocalMachineTestCase):
         (run_dir,) = self.results.iterdir()
         files = {p.name for p in run_dir.iterdir()}
         self.assertLessEqual(
-            {"run.log", "summary.md", "metrics.json", "workload.toml", "engines.toml"},
+            {
+                "log.md",
+                "run.log",
+                "summary.md",
+                "metrics.json",
+                "workload.toml",
+                "engines.toml",
+            },
             files,
         )
         self.assertFalse([f for f in files if f.endswith((".status", ".pid"))])
@@ -85,7 +97,8 @@ class CliTests(LocalMachineTestCase):
     def test_a_machine_with_another_gpu_is_refused(self) -> None:
         with self.assertRaisesRegex(SystemExit, "missing: gpu"):
             self.cli("run", "--host", "gpu", "--gpu", "h100")
-        self.assertFalse(self.results.exists())
+        # The full log is kept, but there is no run.
+        self.assertEqual([p.name for p in self.results.glob("*/*")], ["log.md"])
 
     def test_dry_run_needs_no_network(self) -> None:
         with (
@@ -98,5 +111,53 @@ class CliTests(LocalMachineTestCase):
             mock.patch("machine.runpod.PodConfig.key_path", self.root / "key"),
         ):
             Path(self.root / "key.pub").write_text("ssh-ed25519 AAAA")
-            for where in (["--new-pod"], ["--host", "gpu"], ["--local"]):
+            for where in (["--host", "gpu"], ["--local"]):
                 self.assertIn("--workload smoke", self.cli("run", "--dry-run", *where))
+            for where, after in (
+                (["--new-pod"], "terminated"),
+                (["--new-pod", "--keep-pod"], "kept"),
+                (["--pod", "last"], "kept"),
+                (["--pod", "last", "--terminate-pod"], "terminated"),
+            ):
+                with self.subTest(where):
+                    self.assertIn(
+                        f"afterwards the pod is {after}",
+                        self.cli("run", "--dry-run", *where),
+                    )
+
+    def test_a_kept_pod_is_used_again(self) -> None:
+        """No pod is created or terminated, and the one that is used does not stop mid-run."""
+        self.cli("setup", "--host", "gpu")
+        pod = {
+            "id": "p",
+            "name": "obelisk-bench-1",
+            "status": "RUNNING",
+            "ssh": {"direct": {"host": "h", "port": 1}},
+        }
+        api = FakeRunPod({"pods": [pod]}, {"pods": [pod]}, {}, pod)
+        with (
+            mock.patch.object(RunPod, "from_environment", return_value=api),
+            mock.patch("machine.runpod.KNOWN_HOSTS", self.root / "hosts"),
+        ):
+            shown = self.cli("run", "--pod", "last")
+        self.assertEqual(
+            api.calls, ["GET /pods", "GET /pods", "PATCH /pods/p", "GET /pods/p"]
+        )
+        self.assertIn("run --pod p", shown)
+        self.assertRegex(shown, r"\[pod [\d:]{8}\] fake B=1: 2\.\d+ ms per token")
+        # What the harness prints without marking it as a status is only in the full log.
+        hidden = r"\[pod [\d:]{8}\] run \d+-\d+: GPU=NVIDIA H200"
+        self.assertNotRegex(shown, hidden)
+        (log,) = self.results.glob("*/log.md")
+        self.assertRegex(log.read_text(), hidden)
+        self.assertEqual(len(list(self.results.iterdir())), 1)
+
+    def test_stop(self) -> None:
+        """`pkill -f` must find the run, but not the shell that looks for it."""
+        self.assertIn("no run was going on", self.cli("stop", "--host", "gpu"))
+        # Named like the harness for pkill, which looks at the whole command line of every process.
+        with subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", "harness.worker"]
+        ) as worker:
+            self.assertIn("stopped the run", self.cli("stop", "--host", "gpu"))
+            self.assertEqual(worker.wait(5), -signal.SIGTERM)

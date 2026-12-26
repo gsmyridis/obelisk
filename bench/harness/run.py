@@ -23,6 +23,7 @@ from . import report, results
 from .config import BENCH_DIR, CONFIGS, EngineCatalog, EngineConfig, Workload
 from .gpu import describe_system
 from .roofline import bytes_per_step
+from .status import status
 
 RESULTS = BENCH_DIR / "results"
 
@@ -62,7 +63,7 @@ def run(
     for model in models or workload.models:
         for engine in engines:
             name = results.result_name(engine.name, model)
-            print(f"── {name}", flush=True)
+            status(f"{engine.name} starts on {model}")
             failure = _run_worker(engine, model, run_dir, workload.engine_timeout_s)
             result_path = run_dir / f"{name}.json"
             if not result_path.exists():
@@ -72,6 +73,8 @@ def run(
                     run_id, engine, model, workload, system, info
                 )
                 results.write_result(result_path, {**result, "error": failure})
+            if error := json.loads(result_path.read_text())["error"]:
+                status(f"{engine.name} failed: {error.strip().splitlines()[-1]}")
 
     report.write_report(run_dir)
     return run_dir
@@ -107,7 +110,7 @@ def _run_worker(engine: EngineConfig, model: str, run_dir: Path, timeout_s: int)
     ):
 
         def expire() -> None:
-            print(f"!! {engine.name}: stopped after {timeout_s}s", flush=True)
+            status(f"{engine.name} is stopped after {timeout_s} s")
             # First let the worker stop its engine, which would otherwise keep the GPU.
             process.send_signal(signal.SIGTERM)
             try:

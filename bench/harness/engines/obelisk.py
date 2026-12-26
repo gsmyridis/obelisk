@@ -24,6 +24,7 @@ from ..config import BENCH_DIR, ObeliskOptions, Workload, slug
 from ..driver_process import DriverProcess
 from ..measure import BatchTiming, RequestTrace
 from ..roofline import find_snapshot
+from ..status import status
 from . import obelisk_weights
 from .checked import CheckedEngine
 
@@ -81,11 +82,13 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
         }
 
     def start(self) -> None:
+        status("testing small graphs")
         self._test_small_graphs()
         snapshot = find_snapshot(self.model)
         if snapshot is None:
             raise RuntimeError(f"no checkpoint of {self.model}")
         obelisk_weights.convert(self._manifest, snapshot, self._weights)
+        status("building the megakernels with mojo")
         started = time.monotonic()
         with ThreadPoolExecutor() as pool:
             list(pool.map(self._build, self._batches))
@@ -105,7 +108,7 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
             text=True,
             timeout=self._options.request_timeout_s,
         )
-        print(done.stderr[-4000:], flush=True)
+        print(done.stdout + done.stderr, flush=True)
         if done.returncode != 0:
             raise RuntimeError("the megakernel tests failed")
 

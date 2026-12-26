@@ -1,5 +1,3 @@
-import contextlib
-import io
 import threading
 import time
 from pathlib import Path
@@ -11,9 +9,9 @@ from .machines import LocalMachineTestCase
 
 class JobTests(LocalMachineTestCase):
     def job(self, script: str) -> tuple[int, str]:
-        with contextlib.redirect_stdout(io.StringIO()) as shown:
-            status = self.machine.run_job(script, "logs/job.log")
-        return status, shown.getvalue()
+        pieces: list[str] = []
+        status = self.machine.run_job(script, "logs/job.log", on_output=pieces.append)
+        return status, "".join(pieces)
 
     def test_output_and_status(self) -> None:
         """The quoting survives two shells, no output is lost or shown twice, and a second job

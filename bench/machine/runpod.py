@@ -1,9 +1,10 @@
 """Pods at RunPod, which are billed by the hour: https://api.runpod.io/v2.
 
-Two things keep a pod from running for longer than it is used. It is terminated when the block
-that created it ends, however it ends. And it is created with `stopAt`, for the case that the
-laptop disappears. `stopAt` stops a pod but does not terminate it, and a stopped pod can still be
-billed for its disk, so terminate it with `cli.py down`.
+Two things keep a pod from running for longer than it is used. Unless the user keeps it, it is
+terminated when the block that uses it ends, however it ends. And it always has a `stopAt`, for the
+case that the laptop disappears or a kept pod is forgotten. `stopAt` stops a pod but does not
+terminate it. A stopped pod has lost its disk and with it everything installed, so it is of no use
+here: terminate it with `cli.py down`.
 
 Pods are named `obelisk-bench-...`, and the tool refuses to terminate any other.
 """
@@ -25,10 +26,17 @@ from pathlib import Path
 
 from harness.gpu import GpuProfile, load_profiles
 
+from .display import log
 from .remote import SshAddress
 
 API = "https://api.runpod.io/v2"
 POD_PREFIX = "obelisk-bench-"
+LAST = "last"
+"""Stands for the id of the only pod that this tool has running."""
+
+KNOWN_HOSTS = Path("~/.cache/obelisk-bench").expanduser()
+"""A file per pod with its host key. The addresses of pods are used again with other host keys, so
+those keys must not end up in the user's own known_hosts."""
 
 
 @dataclass(frozen=True)
@@ -63,8 +71,12 @@ class PodConfig:
             "disk": self.disk_gb,
             "ports": ["22/tcp"],
             "env": env,
-            "stopAt": f"{now + timedelta(hours=self.max_hours):%Y-%m-%dT%H:%M:%SZ}",
+            "stopAt": self.stop_at(now),
         }
+
+    def stop_at(self, now: datetime) -> str:
+        """When a pod that is used now stops by itself, in the notation of the API."""
+        return f"{now + timedelta(hours=self.max_hours):%Y-%m-%dT%H:%M:%SZ}"
 
 
 def redacted(request: dict) -> dict:
@@ -147,6 +159,40 @@ class RunPod:
         assert isinstance(data, dict)
         return data
 
+    def own_pods(self) -> list[dict]:
+        """The pods that this tool created, newest first. Stopped ones are among them."""
+        data = self._call("GET", "/pods")[2]
+        pods = data if isinstance(data, list) else data.get("pods") or []
+        return [
+            p
+            for p in pods
+            if str(p.get("name")).startswith(POD_PREFIX) and p["status"] != "TERMINATED"
+        ]
+
+    def find_own(self, pod_id: str) -> dict:
+        """One of the pods that this tool created.
+
+        Args:
+            pod_id: Its id, or `last` for the only one there is. With several, `last` would be a
+                guess about which one to bill or terminate.
+        """
+        pods = self.own_pods()
+        found = pods if pod_id == LAST else [p for p in pods if p["id"] == pod_id]
+        if len(found) == 1:
+            return found[0]
+        if len(found) > 1:
+            ids = ", ".join(p["id"] for p in found)
+            raise SystemExit(f"there are several pods, name one of them: {ids}")
+        raise SystemExit(
+            "this tool has no pod at RunPod: create one with --new-pod"
+            if pod_id == LAST
+            else f"this tool did not create a pod {pod_id!r}, or it is gone"
+        )
+
+    def set_stop(self, pod_id: str, stop_at: str) -> None:
+        """Changes when a running pod stops by itself."""
+        self._call("PATCH", f"/pods/{pod_id}", {"stopAt": stop_at})
+
     def terminate(self, pod_id: str) -> None:
         """Terminates a pod, trying for a while: giving up would leave it billing."""
         for attempt in range(6):
@@ -164,20 +210,6 @@ class RunPod:
         raise SystemExit(
             f"POD {pod_id} IS STILL RUNNING AND BILLED: terminate it in RunPod's console"
         )
-
-    def terminate_own(self, pod_id: str) -> None:
-        """Terminates a pod by id, if this tool created it."""
-        try:
-            name = str(self.pod(pod_id).get("name"))
-        except urllib.error.HTTPError as error:
-            raise SystemExit(
-                f"cannot look up pod {pod_id}: HTTP {error.code}"
-            ) from error
-        if not name.startswith(POD_PREFIX):
-            raise SystemExit(
-                f"pod {pod_id} is called {name!r}: this tool did not create it and leaves it alone"
-            )
-        self.terminate(pod_id)
 
     def wait_for_ssh(
         self, pod_id: str, key: Path, timeout_s: float = 1200
@@ -208,35 +240,88 @@ class RunPod:
         raise SystemExit(f"pod {pod_id} has no ssh address after {timeout_s:.0f}s")
 
 
+# =======================================================================
+# A POD FOR THE LENGTH OF A COMMAND
+# =======================================================================
+
+
+def known_hosts(pod_id: str) -> Path:
+    """The file with the host key of a pod, which is trusted on first use."""
+    KNOWN_HOSTS.mkdir(parents=True, exist_ok=True)
+    return KNOWN_HOSTS / f"known_hosts-{pod_id}"
+
+
 @contextmanager
 def new_pod(api: RunPod, request: dict, *, keep: bool) -> Iterator[str]:
-    """Creates a pod for the length of a `with` block. It is terminated however the block ends,
-    unless `keep`."""
+    """Creates a pod for a `with` block, which `_released` ends."""
+    _raise_on_signals()
+    pod_id = api.create(request)
+    with _released(api, pod_id, keep=keep):
+        log(
+            f"created pod {pod_id} ({request['gpu']['id']}), "
+            f"stops by itself at {request['stopAt']}"
+        )
+        yield pod_id
+
+
+@contextmanager
+def existing_pod(
+    api: RunPod, pod_id: str, *, stop_at: str, keep: bool
+) -> Iterator[str]:
+    """Uses a pod that was kept, and moves the time at which it stops by itself to `stop_at`."""
+    pod = api.find_own(pod_id)
+    if pod["status"] != "RUNNING":
+        raise SystemExit(
+            f"pod {pod['id']} is {pod['status']}. A stopped pod has lost its disk, so nothing "
+            f"is gained by starting it. Terminate it with: bench/cli.py down {pod['id']}"
+        )
+    _raise_on_signals()
+    api.set_stop(pod["id"], stop_at)
+    with _released(api, pod["id"], keep=keep):
+        log(f"using pod {pod['id']}{_price(pod)}, stops by itself at {stop_at}")
+        yield pod["id"]
+
+
+@contextmanager
+def _released(api: RunPod, pod_id: str, *, keep: bool) -> Iterator[None]:
+    """Terminates a pod however the block ends, unless `keep`."""
+    try:
+        yield
+    finally:
+        if keep:
+            log(f"pod {pod_id} is kept, and billed until it is terminated")
+            log(f"  use it again: bench/cli.py run --pod {pod_id}")
+            log(f"  terminate it: bench/cli.py down {pod_id}")
+        else:
+            terminate(api, pod_id)
+
+
+def terminate(api: RunPod, pod_id: str) -> None:
+    """Terminates a pod and forgets its host key."""
+    api.terminate(pod_id)
+    known_hosts(pod_id).unlink(missing_ok=True)
+    log(f"terminated pod {pod_id}")
+
+
+def describe(pod: dict) -> str:
+    """One line about a pod for the user."""
+    stop = f", stops by itself at {pod['stopAt']}" if pod.get("stopAt") else ""
+    created = pod.get("createdAt", "?")
+    return f"{pod['id']}  {pod['status']}{_price(pod)}, created {created}{stop}"
+
+
+def _price(pod: dict) -> str:
+    return f" (${pod['cost']:.2f}/h)" if pod.get("cost") else ""
+
+
+def _raise_on_signals() -> None:
+    """By default these signals end Python without running `finally`."""
 
     def interrupt(*_: object) -> None:
         raise SystemExit("interrupted")
 
-    # By default these signals end Python without running `finally`.
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupt)
-
-    pod_id = api.create(request)
-    started = time.monotonic()
-    try:
-        log(
-            f"created pod {pod_id} ({request['gpu']['id']}), stops by itself at {request['stopAt']}"
-        )
-        yield pod_id
-    finally:
-        if keep:
-            log(
-                f"pod {pod_id} is kept and billed. Terminate it with: bench/cli.py down {pod_id}"
-            )
-        else:
-            api.terminate(pod_id)
-            log(
-                f"terminated pod {pod_id} after {(time.monotonic() - started) / 60:.1f} min"
-            )
 
 
 def check_catalog(api: RunPod, profile: GpuProfile) -> None:
@@ -247,8 +332,3 @@ def check_catalog(api: RunPod, profile: GpuProfile) -> None:
         raise SystemExit(
             f"RunPod has no GPU {profile.name!r}. Profiles it has: {known}"
         )
-
-
-def log(message: str) -> None:
-    """Prints a line about what the tool does, as opposed to what the machine prints."""
-    print(f"[bench {time.strftime('%H:%M:%S')}] {message}", flush=True)

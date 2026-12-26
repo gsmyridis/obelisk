@@ -6,7 +6,7 @@
 /target/
 
 # Agents
-skills/
+/skills/
 
 # Python bytecode
 __pycache__/
@@ -17,3 +17,4 @@ __pycache__/
 /bench/results/
 /bench/envs/
 /bench/artifacts/
+/bench/logs/

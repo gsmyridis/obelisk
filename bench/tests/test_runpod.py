@@ -14,7 +14,7 @@ from unittest import mock
 
 from harness.gpu import load_profiles
 from machine import runpod
-from machine.runpod import PodConfig, RunPod, new_pod, redacted
+from machine.runpod import PodConfig, RunPod, existing_pod, new_pod, redacted
 
 
 class FakeRunPod(RunPod):
@@ -37,6 +37,10 @@ def http_error(code: int, body: bytes = b"") -> urllib.error.HTTPError:
     return urllib.error.HTTPError("url", code, "", None, io.BytesIO(body))
 
 
+def pod(pod_id: str, status: str = "RUNNING") -> dict:
+    return {"id": pod_id, "name": f"obelisk-bench-{pod_id}", "status": status}
+
+
 REQUEST = {"gpu": {"id": "g"}, "stopAt": "t", "env": {"HF_TOKEN": "hf_secret"}}
 
 
@@ -45,6 +49,8 @@ class PodTests(unittest.TestCase):
         self.output = io.StringIO()
         self.enterContext(contextlib.redirect_stdout(self.output))
         self.enterContext(mock.patch.object(runpod.time, "sleep"))
+        hosts = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(runpod, "KNOWN_HOSTS", Path(hosts)))
         for sig in (signal.SIGTERM, signal.SIGHUP):
             self.addCleanup(signal.signal, sig, signal.getsignal(sig))
 
@@ -73,11 +79,32 @@ class PodTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "STILL RUNNING"):
             FakeRunPod(*[http_error(500)] * 6).terminate("p")
 
-    def test_only_own_pods_are_terminated(self) -> None:
-        api = FakeRunPod({"name": "training"})
+    def test_only_own_pods_are_found(self) -> None:
+        """What is found may be terminated, and other pods of the account hold other work."""
+        own, other = pod("a"), {**pod("b"), "name": "training"}
+        self.assertEqual(FakeRunPod({"pods": [own, other]}).find_own("last"), own)
         with self.assertRaisesRegex(SystemExit, "did not create"):
-            api.terminate_own("p")
-        self.assertEqual(api.calls, ["GET /pods/p"])
+            FakeRunPod({"pods": [own, other]}).find_own("b")
+        with self.assertRaisesRegex(SystemExit, "several pods.*a, c"):
+            FakeRunPod({"pods": [own, pod("c")]}).find_own("last")
+
+    def test_kept_pod(self) -> None:
+        for keep in (True, False):
+            api = FakeRunPod({"pods": [pod("p")]}, {}, {})
+            with (
+                contextlib.suppress(RuntimeError),
+                existing_pod(api, "p", stop_at="t", keep=keep),
+            ):
+                raise RuntimeError
+            self.assertEqual("DELETE /pods/p" in api.calls, not keep)
+
+    def test_a_stopped_pod_is_not_used(self) -> None:
+        api = FakeRunPod({"pods": [pod("p", "EXITED")]})
+        with (
+            self.assertRaisesRegex(SystemExit, "lost its disk"),
+            existing_pod(api, "p", stop_at="t", keep=False),
+        ):
+            pass
 
     def test_secrets_are_not_shown(self) -> None:
         with (

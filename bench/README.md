@@ -23,13 +23,29 @@ bench/cli.py run --new-pod --dry-run               # the request and every step;
 bench/cli.py run --new-pod --workload smoke        # the shortest real run
 bench/cli.py run --new-pod --engines vllm obelisk --models Qwen/Qwen3-1.7B
 
+# The same pod for many runs. Only the first one installs anything.
+bench/cli.py run --new-pod --keep-pod --workload smoke
+bench/cli.py run --pod last --engines obelisk      # as often as you like
+bench/cli.py run --pod last --terminate-pod        # or: bench/cli.py down last
+
 bench/cli.py report bench/results/RUN_ID           # the tables of a recorded run
 ```
+
+`check`, `setup` and `run` show the components of the machine in a table, whose statuses change in
+place. During an installation the last lines of its output are shown below the table. They go away
+when it is over, and stay if it failed.
+
+Every other line is a log line, `[source HH:MM:SS] message` in yellow. The source is `bench` for the
+tool itself. For output that it passes on it is `cargo`, `compile` or `install`, and for the run
+itself `pod`, `host` (with `--host`) or `run` (with `--local`). A line from a pod or host has the time
+at which it reached the laptop, up to 15 s after it was printed. In a pipe there are no colours, and
+reports are printed as markdown.
 
 `check` exits with 1 if something is missing. `--engines`, `--models` and `--workload` limit what is
 checked and installed to what the run needs. A second `setup` installs only what changed.
 
-ssh must know the host key already: connect once by hand to a new `--host`.
+ssh must know the host key already: connect once by hand to a new `--host`. The commands to one
+machine share a connection, which ssh closes a minute after the last one.
 
 ### RunPod
 
@@ -37,11 +53,14 @@ ssh must know the host key already: connect once by hand to a new `--host`.
 `runpodctl config`. `HF_TOKEN` is optional, for gated models. It reaches the pod as an environment
 variable and is never printed. On any other host, log in to HuggingFace there.
 
-- The pod is terminated when the command ends, also after an error or an interrupt.
-- `run --keep-pod` and `setup --new-pod` leave it running. Use it again with `--host`, and terminate
-  it with `down POD_ID`, which refuses pods that this tool did not create.
-- `stopAt` stops the pod after `max_hours` in case the laptop disappears. A stopped pod can still
-  bill for its disk, so terminate it with `down`.
+- `--terminate-pod` terminates the pod when the run ends, also after an error or an interrupt. It is
+  the default with `--new-pod`. `--keep-pod` leaves the pod running, and is the default with `--pod`
+  and for `setup`.
+- `--pod POD_ID` uses a kept pod again, and `--pod last` the only one there is. `pods` lists them with
+  their price, and `down` terminates one. All of these ignore pods that this tool did not create.
+- **A kept pod is billed until it is terminated.** `stopAt` stops it `max_hours` after the start of
+  the last command that used it. A stopped pod has lost its disk, so terminate it with `down`.
+- An interrupted run on a kept pod goes on there. `stop` ends it, and `fetch` gets its results.
 
 ## What is declared where
 
@@ -51,7 +70,7 @@ configs/engines.toml        engines: pinned packages, launch command, options
 configs/gpus.toml           GPU profiles: architecture, bandwidth, minimum driver, disk, RAM
 configs/dependencies.toml   what a machine needs: check command, version, install command
 configs/runpod.toml         the pod
-machine/                    laptop: ssh, RunPod, check and install, compiling megakernels
+machine/                    laptop: ssh, RunPod, check and install, their display, compiling megakernels
 harness/                    GPU machine: engines, timing, metrics, report
 tests/                      run on the laptop, see tests/__init__.py for the command
 ```
@@ -70,7 +89,17 @@ On the machine everything is in `~/obelisk-bench`, except the caches in `~/hf` (
 
 `results/<run-id>/` holds `summary.md`, `metrics.json` with every statistic, a JSON file per (engine,
 model) with the raw samples and versions, `system.json`, the exact `workload.toml` and `engines.toml`,
-`run.log`, and the logs of each worker and server. `report` derives the tables from the raw samples
+`run.log`, and the logs of each worker and server. `log.md` has everything in one file, for finding
+out what went wrong and for agents: the component tables, the whole output of the compiler, the
+installations and the run, the report, and the logs of the engines (the start and the end of those
+over 200 KB). `check`, `setup` and `compile` write the same kind of file to `logs/`. All of them are
+written as things happen, so they are also there after a crash.
+
+On the screen the best value of each comparison is bold and green, and the others show their distance
+from it. Faint values with a `*` are not comparable (see [METRICS.md](METRICS.md)) and take no part.
+From the machine, only the lines that `harness/status.py` marks are shown.
+
+`report` derives the tables from the raw samples
 again. It also reads the files of older runs (schema 1), which have only the differential pass.
 
 ## Rules that the harness enforces

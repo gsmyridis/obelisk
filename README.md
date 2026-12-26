@@ -84,7 +84,7 @@ Tests that need no GPU:
 cargo test --workspace
 pixi run python -m unittest obelisk.tests.test_frontend obelisk.tests.test_engine \
     obelisk.tests.test_emitted_mojo obelisk.tests.test_qwen3
-uv run --no-project --python 3.12 python -m unittest discover -s bench/tests -t bench
+uv run --no-project --python 3.12 --with rich python -m unittest discover -s bench/tests -t bench
 ```
 
 The kernels themselves are tested on an H100 or H200, and the tests are skipped elsewhere:

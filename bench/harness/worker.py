@@ -22,6 +22,7 @@ from .config import EngineCatalog, Workload
 from .measure import measure_batch_size
 from .metrics import batch_size_metrics
 from .roofline import bytes_per_step
+from .status import status
 
 
 def main(run_dir: Path, engine_name: str, model: str) -> int:
@@ -49,16 +50,15 @@ def main(run_dir: Path, engine_name: str, model: str) -> int:
         started = time.monotonic()
         engine.start()
         result["startup_s"] = time.monotonic() - started
+        status(f"{engine_name} is ready after {result['startup_s']:.0f} s")
         rng = random.Random(workload.seed)
         for batch in workload.batch_sizes:
             point = measure_batch_size(engine, batch, workload, rng)
             result["points"].append(point)
-            tpot = batch_size_metrics(
-                point, workload.decode_len, None
-            ).differential_tpot_s
-            print(
-                f"[{engine_name}] {model} B={batch}: TPOT {tpot.p50 * 1e3:.3f} ms",
-                flush=True,
+            m = batch_size_metrics(point, workload.decode_len, None)
+            status(
+                f"{engine_name} B={batch}: {m.differential_tpot_s.p50 * 1e3:.3f} ms per token, "
+                f"{m.decode_tok_per_s:.0f} tok/s"
             )
     except Exception:
         # An engine can fail in any way. Keep whatever batch sizes finished; the report
