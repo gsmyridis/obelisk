@@ -3,6 +3,10 @@
 //! Constructors leave the new op outside of any block. Each op's own verifier checks types and
 //! structure. What needs more than one op to see (rules T1 to T4) is in [`crate::verify`].
 
+mod attention;
+pub(crate) use attention::partials_shape;
+pub use attention::{AttentionMergeOp, AttentionOpErr, AttentionPartOp, DecodeAttentionOp};
+
 mod channel;
 pub use channel::{
     ChannelAcquireOp, ChannelErr, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp,
@@ -10,7 +14,7 @@ pub use channel::{
 };
 
 mod control;
-pub use control::{ForErr, ForOp, YieldOp};
+pub use control::{ForErr, ForOp, PartStepErr, PartStepOp, YieldOp};
 
 mod coords;
 pub use coords::CoordErr;
@@ -41,7 +45,7 @@ pub use role::{RoleEndOp, RoleErr, RoleOp};
 
 mod structured;
 pub use structured::{
-    ArgmaxRowsOp, DecodeAttentionOp, DimFootprint, GatherRowsOp, HbmAccess, HbmAccessKind,
+    ArgmaxRowsOp, DimFootprint, GatherRowsErr, GatherRowsOp, HbmAccess, HbmAccessKind,
     StructuredTaskOpInterface,
 };
 

@@ -18,6 +18,27 @@ use crate::{ops::GraphOp, verify::verify_mkt_graph};
 /// Two matrix products in a row in Stage A.
 pub const TWO_LAYER: &str = include_str!("verify/testdata/two_layer.mkt");
 
+/// One Task per KV head appends to the caches `k` and `v`. `more` is what else is in the graph.
+pub fn attention(more: &str) -> String {
+    const ROW: &str = "mkt.gbuffer <[1, 16], f16, gpu:0>";
+    const CACHE: &str = "mkt.gbuffer <[32, 16], f16, gpu:0>";
+    const QKV: &str = "mkt.gbuffer <[1, 48], f16, gpu:0>";
+    const ANGLES: &str = "mkt.gbuffer <[32, 4], f32, gpu:0>";
+    const POS: &str = "mkt.gbuffer <[1], si32, gpu:0>";
+    format!(
+        "mkt.graph @attention
+{{
+  ^graph(qkv: {QKV}, k: {CACHE}, v: {CACHE}, cos: {ANGLES}, sin: {ANGLES}, pos: {POS}, out: {ROW}, idx: {POS}, copy: {ROW}):
+    mkt.tasks @attention (qkv, k, v, cos, sin, pos, out) <grid = [1, 2]>
+    {{
+      ^attention(i: mkt.coord , j: mkt.coord , qkv_: {QKV}, k_: {CACHE}, v_: {CACHE}, cos_: {ANGLES}, sin_: {ANGLES}, pos_: {POS}, out_: {ROW}):
+        mkt.decode_attn (qkv_, k_, v_, cos_, sin_, pos_, out_, i, j) <tile_m = 1, config = <heads = 2, kv_heads = 2, head_dim = 8, scale = 0.35, eps = 1e-6>>;
+        mkt.yield ()
+    }}{more}
+}}"
+    )
+}
+
 /// Parses an `mkt.graph` without verifying it.
 pub fn parse_mkt_graph(ctx: &mut Context, text: &str) -> GraphOp {
     let op = parse_from_str(Operation::top_level_parser(), ctx, text).expect_ok(ctx);

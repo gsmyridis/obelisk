@@ -154,11 +154,10 @@ For 16 sequences there are 128 Tasks already, and nothing is split.
 
 ### Where the splits belong
 
-Today `mkgen` chooses and generates both splits itself.
-This has a cost: the scratch buffers and the counters between the two phases do not appear in the task graph, so its verifier does not see them.
-A split changes the iteration space, not the instructions, so it belongs with the schedule.
-Moving Split-K into `mks` as a transformation of the kernel is planned.
-Both splits also require a batch size that is known at compile time.
+A split changes which Tasks there are, not the instructions, so it is a pass on the task graph: `split_reductions` in `mkt`.
+`mkgen` calls it with the number of SMs before it verifies the graph.
+The scratch buffers and the counters between the two phases are therefore ordinary buffers and Events, and the verifier proves that no merge reads a part too early.
+Both splits require a batch size that is known at compile time.
 
 ## 3. One CTA for the whole program
 

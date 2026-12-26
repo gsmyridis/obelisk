@@ -84,14 +84,13 @@ grid ⊔ stream = all_axes    every axis is in exactly one of the two       (S1)
 `mks` accepts and verifies all of these. The lowering to `mkt` currently takes one stream axis with one
 pass, and rejects the rest with an error.
 
-### Planned: splitting a reduction (Split-K)
+### Splitting a reduction (Split-K) happens in `mkt`
 
 With a small batch there may be fewer grid tiles than SMs. The usual answer is to split the reduction
-between Tasks, but a reduction axis never goes into `grid`. A planned rewrite, in the style of `rfactor`
-in Halide and TVM, will instead split the kernel in two: a partial kernel with a new free axis `s`, which
-can go into `grid` and writes `[S, ...]` in the accumulation dtype, and a merge kernel that reduces `s` in
-its stream and hosts the epilogue. The order of additions stays deterministic and `mkt` needs no
-special case.
+between Tasks, but a reduction axis never goes into `grid`. The pass `split_reductions` of `mkt` turns such
+a grid of Tasks into Partial Tasks and Tasks that merge them, in a fixed order
+([Design of `mkt`](../../dialect-mkt/docs/Design.md)). It runs there because attention, which has no
+`mkf.kernel`, is split in the same way.
 
 ### Structured ops
 
@@ -105,7 +104,8 @@ they are and become one `mkt.tasks` each. `StructuredOpInterface` (in `mkg`) tel
 | `operand_reads`    | For each operand dimension: the Task's own tile along a grid axis, or `Whole`                 |
 | `updated_operands` | Operands whose buffer the op also writes                                                      |
 
-- **Schedule:** the grid follows from `grid_tiles`. `stream` is empty and every wait is per Task.
+- **Schedule:** the grid follows from `grid_tiles`. `stream` is empty and every wait is per Task,
+  so `wait` and `reuse` clauses are refused.
   `ScheduleConfig::tile_row` sets the rows per Task, 1 by default, so that a batch spreads over as many
   SMs as it can. A symbolic batch uses `tile_m`, because the next kernel waits for `tile_m` rows at
   once, and with smaller Tasks the trigger count would depend on the symbol (§5).

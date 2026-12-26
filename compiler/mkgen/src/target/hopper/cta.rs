@@ -50,7 +50,7 @@ impl CtaLayout {
     pub fn for_gemm(task: &GemmTask) -> Self {
         Self {
             consumer_wgs: task.consumer.warps / WARPS_PER_WG,
-            service_regs: task.loader.regs.max(task.storer.regs),
+            service_regs: task.loader.regs.max(task.storer.map_or(0, |s| s.regs)),
             consumer_regs: task.consumer.regs,
             smem_bytes: task.page_bytes(),
         }

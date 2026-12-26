@@ -14,9 +14,7 @@
 use std::collections::BTreeMap;
 
 use super::{emit_title, family::LoweredFamily};
-use crate::{
-    CodegenErr, plan::MegakernelPlan, source::SourceWriter, target::hopper::config::HopperConfig,
-};
+use crate::{CodegenErr, plan::MegakernelPlan, source::SourceWriter};
 
 /// Every Task family of a megakernel, with the code they share.
 pub struct FamilySet<'a> {
@@ -29,16 +27,16 @@ pub struct FamilySet<'a> {
 }
 
 impl<'a> FamilySet<'a> {
-    pub fn new(plan: &'a MegakernelPlan, config: &HopperConfig) -> Result<Self, CodegenErr> {
+    pub fn new(plan: &'a MegakernelPlan) -> Result<Self, CodegenErr> {
         // Families are compared by the code they would have under the same id.
         let mut firsts: Vec<(String, usize)> = Vec::new();
         let mut all = Vec::with_capacity(plan.tasks.len());
         let mut code = BTreeMap::new();
         for task in &plan.tasks {
-            let probe = LoweredFamily::new(plan, task, 0, config).code()?;
+            let probe = LoweredFamily::new(plan, task, 0).code()?;
             let known = firsts.iter().find(|(first, _)| *first == probe);
             let id = known.map_or(task.index, |&(_, id)| id);
-            let family = LoweredFamily::new(plan, task, id, config);
+            let family = LoweredFamily::new(plan, task, id);
             if id == task.index {
                 firsts.push((probe, id));
                 code.insert(id, family.code()?);

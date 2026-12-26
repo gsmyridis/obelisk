@@ -8,12 +8,13 @@ use dialect_mkt::{
 use pliron::{
     context::{Context, Ptr},
     operation::Operation,
+    value::Value,
 };
 
 use super::{bindings::Bindings, set_once, unexpected_op};
 use crate::{
     CodegenErr,
-    plan::{ArgmaxTask, AttentionTask, GatherTask, TaskFamily, TaskKind},
+    plan::{ArgmaxTask, AttentionInputs, AttentionTask, GatherTask, TaskFamily, TaskKind},
 };
 
 pub fn read_task(
@@ -53,6 +54,7 @@ pub fn read_task(
         task_waits,
         signals,
         kind,
+        split: None,
     })
 }
 
@@ -74,22 +76,12 @@ fn read_structured_op(
             out: buffer(op.get_operand_out(ctx))?,
         })
     } else if let Some(op) = Operation::get_op::<DecodeAttentionOp>(op, ctx) {
-        let qk_norm = match (op.q_norm(ctx), op.k_norm(ctx)) {
-            (Some(q), Some(k)) => Some((buffer(q)?, buffer(k)?)),
-            _ => None,
-        };
         TaskKind::Attention(AttentionTask {
             grid_m,
             tile_m: op.tile_m(ctx),
             config: op.config(ctx),
-            qkv: buffer(op.qkv(ctx))?,
-            k_cache: buffer(op.k_cache(ctx))?,
-            v_cache: buffer(op.v_cache(ctx))?,
-            cos: buffer(op.cos(ctx))?,
-            sin: buffer(op.sin(ctx))?,
-            pos: buffer(op.pos(ctx))?,
+            inputs: attention_inputs(bindings, &op.inputs(ctx))?,
             out: buffer(op.out(ctx))?,
-            qk_norm,
         })
     } else if let Some(op) = Operation::get_op::<ArgmaxRowsOp>(op, ctx) {
         TaskKind::Argmax(ArgmaxTask {
@@ -102,4 +94,29 @@ fn read_structured_op(
         return Ok(None);
     };
     Ok(Some(kind))
+}
+
+/// Reads the inputs that whole Tasks and parts have in common, in the order of
+/// [`DecodeAttentionOp::inputs`].
+pub fn attention_inputs(
+    bindings: &Bindings,
+    inputs: &[Value],
+) -> Result<AttentionInputs, CodegenErr> {
+    let buffers = inputs.iter().map(|&input| bindings.buffer(input));
+    let buffers = buffers.collect::<Result<Vec<_>, _>>()?;
+    let &[qkv, k_cache, v_cache, cos, sin, pos, ref gains @ ..] = &buffers[..] else {
+        return Err(CodegenErr::unsupported("attention misses an input"));
+    };
+    Ok(AttentionInputs {
+        qkv,
+        k_cache,
+        v_cache,
+        cos,
+        sin,
+        pos,
+        qk_norm: match *gains {
+            [q, k] => Some((q, k)),
+            _ => None,
+        },
+    })
 }

@@ -44,11 +44,8 @@ pub struct PlacedChannel<'a> {
     id: usize,
 }
 
-/// Places the channels of `task` one after another, `out` last.
-///
-/// A split Task has only the channels of its products: its second phase reads the side tiles
-/// and writes the result directly.
-pub fn place_channels(task: &GemmTask, id: usize, split: usize) -> Vec<PlacedChannel<'_>> {
+/// Places the channels of `task` that have pages one after another, `out` last.
+pub fn place_channels(task: &GemmTask, id: usize) -> Vec<PlacedChannel<'_>> {
     let mut channels = vec![(
         "a".to_string(),
         ChannelUse::Lhs,
@@ -58,12 +55,11 @@ pub fn place_channels(task: &GemmTask, id: usize, split: usize) -> Vec<PlacedCha
     for (i, b) in task.b.iter().enumerate() {
         channels.push((format!("b{i}"), ChannelUse::Rhs, &b.channel, &b.load));
     }
-    if split == 1 {
-        for (i, s) in task.side.iter().enumerate() {
-            channels.push((format!("s{i}"), ChannelUse::Side, &s.channel, &s.load));
-        }
-        channels.push(("out".to_string(), ChannelUse::Out, &task.out, &task.store));
+    for (i, s) in task.side.iter().enumerate() {
+        channels.push((format!("s{i}"), ChannelUse::Side, &s.channel, &s.load));
     }
+    channels.push(("out".to_string(), ChannelUse::Out, &task.out, &task.store));
+    channels.retain(|(_, _, channel, _)| channel.depth > 0);
 
     let (mut pool_offset, mut mbarrier) = (0, 0);
     let mut placed = Vec::with_capacity(channels.len());

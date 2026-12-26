@@ -70,7 +70,7 @@ fn emit_launch_baseline(w: &mut SourceWriter, e: &Emission) {
         params = mojo::sym_params(&e.plan.sym_dims),
     );
     w.indented(|w| {
-        // Only the part counters of split Tasks are used here.
+        // Only the Events between the parts of a Task and its merge are used here.
         if e.has_splits() {
             emit!(w, "prepared.events.enqueue_fill(UInt32(0))");
         }
@@ -159,7 +159,7 @@ fn emit_buffer_checks(w: &mut SourceWriter, plan: &MegakernelPlan) {
     emit!(w, "errors.raise_if_any()");
 }
 
-/// Emits `prepared`, whose one arena holds all intermediate tensors and scratch, and whose one
+/// Emits `prepared`, whose one arena holds all intermediate tensors, and whose one
 /// array holds all Event counters. No offset gets a variable of its own, for the reason in
 /// [`InternalBufferLists`].
 fn emit_reservation(w: &mut SourceWriter, e: &Emission) {
@@ -178,17 +178,6 @@ fn emit_reservation(w: &mut SourceWriter, e: &Emission) {
         emit!(w, "num_counters += event_counters({count})");
     }
     let families = &e.families.all;
-    for entry in families.iter().flat_map(|family| &family.addresses) {
-        match entry {
-            Address::Scratch { num_elems } => {
-                emit!(w, "arena_bytes += tensor_bytes({num_elems}, 4)");
-            }
-            Address::PartCounters { num_tasks } => {
-                emit!(w, "num_counters += event_counters({num_tasks})");
-            }
-            Address::Buffer(_) | Address::Events(_) => {}
-        }
-    }
     emit!(
         w,
         "var prepared = LaunchState(ctx, {}, {}, num_counters, arena_bytes, NUM_SMS)",
@@ -222,12 +211,6 @@ fn emit_tables(w: &mut SourceWriter, e: &Emission, lists: &InternalBufferLists) 
             for (i, entry) in family.addresses.iter().enumerate() {
                 let address = match entry {
                     Address::Buffer(id) => format!("device_address({})", lists.place(e.plan, *id)),
-                    Address::Scratch { num_elems } => {
-                        format!("prepared.add_partials({num_elems}, 4)")
-                    }
-                    Address::PartCounters { num_tasks } => {
-                        format!("prepared.add_partial_events({num_tasks})")
-                    }
                     Address::Events(events) => format!("prepared.event_address({events})"),
                 };
                 emit!(w, "addresses[unsafe_offset={}] = {address}", address_at + i);

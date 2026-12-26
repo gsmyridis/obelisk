@@ -14,6 +14,7 @@
 //!       ElementwiseFn      the math of a row sum or of the epilogue
 //!     GatherTask, AttentionTask, ArgmaxTask
 //!                        structured ops: one runtime call per Task
+//!     Split              how several SMs share each Task
 //! ```
 
 use common::{AttentionConfig, DType, Device, Dim};
@@ -85,7 +86,7 @@ pub struct EventFamily {
 }
 
 /// The Event that a Task waits on or signals, as a function of the Task's coordinates.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventRef {
     /// Index in [`MegakernelPlan::events`].
     pub family: usize,
@@ -118,6 +119,28 @@ pub struct TaskFamily {
     /// Events a Task signals after its writes reach memory.
     pub signals: Vec<EventRef>,
     pub kind: TaskKind,
+    /// How several SMs share each Task, or `None` if one SM runs it from start to finish.
+    pub split: Option<Split>,
+}
+
+/// The reduction of each Task is shared by several SMs: the outcome of
+/// [`split_reductions`](mod@dialect_mkt::passes::split_reductions).
+///
+/// Each part first does the `task_waits` of the family, then its share of the reduction. A merge
+/// waits for all parts, finishes the Task and does the `signals`. The IR has a `mkt.tasks` for the
+/// parts and one for the merges; the plan has one family, because they are two halves of the same
+/// kernel template.
+#[derive(Debug, Clone)]
+pub struct Split {
+    /// Number of parts of each Task.
+    pub num_parts: i64,
+    /// Where the parts write their `f32` partial results: `[num_parts, rows, cols]` for each product
+    /// of a GEMM, then `[num_parts, grid[0], grid[1], bm]` for each of its row sums.
+    /// Attention has a single buffer `[rows, kv_heads, num_parts, group, head_dim + 2]`.
+    pub partials: Vec<BufferId>,
+    /// The Event family that counts the finished parts. Its grid is that of the Tasks, with a third
+    /// dimension of size 1.
+    pub finished_parts: usize,
 }
 
 /// What the Tasks of a family compute.
@@ -174,6 +197,9 @@ pub struct GemmTask {
     /// Tiles `[bm, bn]` the epilogue reads, loaded once before the stream starts.
     pub side: Vec<TileInput>,
     /// `consumer -> storer` channel.
+    ///
+    /// If the Tasks are split, `side` and `out` have depth 0: the merge reads and writes those tiles
+    /// in HBM, so they need no SMEM pages.
     pub out: Channel,
     /// Maps applied to each element of A before summing it along its row.
     pub row_sums: Vec<ElementwiseFn>,
@@ -181,11 +207,12 @@ pub struct GemmTask {
     pub epilogue: ElementwiseFn,
     /// Events the loader awaits in its stream loop (`wait = stream_step`).
     pub step_waits: Vec<EventRef>,
-    /// Where the storer writes the pages of `out`.
+    /// Where the tiles of the result go.
     pub store: TileTransfer,
     pub loader: RoleBudget,
     pub consumer: RoleBudget,
-    pub storer: RoleBudget,
+    /// `None` if the Tasks are split: the parts have no storer.
+    pub storer: Option<RoleBudget>,
 }
 
 impl GemmTask {
@@ -205,7 +232,8 @@ impl GemmTask {
     }
 }
 
-/// A FIFO of `depth` SMEM pages between two roles (`mkt.channel`).
+/// A FIFO of `depth` SMEM pages between two roles (`mkt.channel`), or no pages at all: see
+/// [`GemmTask::out`].
 #[derive(Debug, Clone)]
 pub struct Channel {
     pub depth: u32,
@@ -247,13 +275,19 @@ pub struct AttentionTask {
     pub grid_m: BoundExpr,
     pub tile_m: i64,
     pub config: AttentionConfig,
+    pub inputs: AttentionInputs,
+    pub out: BufferId,
+}
+
+/// What attention reads. It also updates both caches.
+#[derive(Debug, Clone)]
+pub struct AttentionInputs {
     pub qkv: BufferId,
     pub k_cache: BufferId,
     pub v_cache: BufferId,
     pub cos: BufferId,
     pub sin: BufferId,
     pub pos: BufferId,
-    pub out: BufferId,
     /// Gains of the query norm and of the key norm.
     pub qk_norm: Option<(BufferId, BufferId)>,
 }

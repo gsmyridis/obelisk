@@ -7,11 +7,12 @@
 //!
 //! This file reads the graph and the shell of every Task family. `gemm.rs` and `consumer.rs`
 //! read the roles of a warp-specialized Task, and `structured.rs` the single op of a structured
-//! one. `bindings.rs` keeps track of what a value inside them stands for.
+//! one. `split.rs` reads a family whose Tasks are shared by several SMs. `bindings.rs` keeps track of what a value inside them stands for.
 
 mod bindings;
 mod consumer;
 mod gemm;
+mod split;
 mod structured;
 
 use std::collections::BTreeSet;
@@ -29,7 +30,10 @@ use pliron::{
     value::Value,
 };
 
-use self::bindings::{Binding, Bindings};
+use self::{
+    bindings::{Binding, Bindings},
+    split::SplitTasks,
+};
 use crate::{
     CodegenErr,
     plan::{Buffer, BufferId, EventFamily, MegakernelPlan, TaskFamily, TaskKind},
@@ -55,7 +59,8 @@ pub fn extract_plan(ctx: &Context, graph: GraphOp) -> Result<MegakernelPlan, Cod
     let mut internal_buffers = Vec::new();
     let mut events = Vec::new();
     let mut tasks = Vec::new();
-    for op in entry.iter(ctx) {
+    let mut ops = entry.iter(ctx);
+    while let Some(op) = ops.next() {
         if let Some(alloca) = Operation::get_op::<AllocBufferOp>(op, ctx) {
             let (id, value) = (internal_buffers.len(), alloca.get_result_buf(ctx));
             internal_buffers.push(read_buffer(ctx, value, format!("alloc_{id}"))?);
@@ -64,7 +69,26 @@ pub fn extract_plan(ctx: &Context, graph: GraphOp) -> Result<MegakernelPlan, Cod
             outer.bind(decl.get_result_events(ctx), Binding::Events(events.len()));
             events.push(read_events(ctx, decl)?);
         } else if let Some(task) = Operation::get_op::<TasksOp>(op, ctx) {
-            tasks.push(read_task(ctx, tasks.len(), task, &outer)?);
+            let rank = task.get_attr_grid(ctx).map_or(0, |g| g.bounds().len());
+            let family = if rank == 3 {
+                let merge = ops.next();
+                let merge = merge.and_then(|op| Operation::get_op::<TasksOp>(op, ctx));
+                let merge = merge.ok_or_else(|| {
+                    CodegenErr::unsupported("the parts of a Task must be followed by its merge")
+                })?;
+                let split = SplitTasks {
+                    parts: task,
+                    merge,
+                    outer: &outer,
+                    external: &external_buffers,
+                    internal: &internal_buffers,
+                    events: &events,
+                };
+                split.read(ctx, tasks.len())?
+            } else {
+                read_task(ctx, tasks.len(), task, &outer)?
+            };
+            tasks.push(family);
         } else {
             return Err(unexpected_op(ctx, op, "mkt.graph"));
         }
@@ -88,11 +112,8 @@ pub fn extract_plan(ctx: &Context, graph: GraphOp) -> Result<MegakernelPlan, Cod
 fn read_buffer(ctx: &Context, value: Value, name: String) -> Result<Buffer, CodegenErr> {
     let ty = HbmBufferType::of_value(ctx, value)
         .map_err(|_| CodegenErr::unsupported(format!("`{name}` is not mkt.gbuffer")))?;
-    let rank = ty.shape().len();
-    if !(1..=3).contains(&rank) {
-        return Err(CodegenErr::unsupported(format!(
-            "`{name}` has rank {rank}; only 1D-3D buffers are supported"
-        )));
+    if ty.shape().is_empty() {
+        return Err(CodegenErr::unsupported(format!("`{name}` has rank 0")));
     }
     Ok(Buffer {
         name,

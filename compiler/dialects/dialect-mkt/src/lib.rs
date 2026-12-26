@@ -49,10 +49,13 @@
 //! | --- | --- | --- |
 //! | `mkt.graph`, `mkt.alloca`, `mkt.events`, `mkt.tasks` | both | The graph, its HBM buffers, grids of Events, and grids of Tasks |
 //! | `mkt.for`, `mkt.yield` | both | A loop over stream steps that carries tiles |
+//! | `mkt.part_step` | both | Which step of a whole Task a step of one of its parts is |
 //! | `mkt.event_wait`, `mkt.event_signal` | both | Wait for an Event, or advance it |
 //! | `mkt.tile_*` | both | Math on tiles ([`TileMathOpInterface`]), and `mkt.tile_zero` |
-//! | `mkt.load_tile`, `mkt.mma`, `mkt.store_tile` | A | Load, multiply and store, one after the other |
+//! | `mkt.load_tile`, `mkt.mma` | A | Load and multiply, one after the other |
+//! | `mkt.store_tile` | both | Store a tile. In Stage B only partial results, which need no SMEM page |
 //! | `mkt.gather_rows`, `mkt.decode_attn`, `mkt.argmax_rows` | A | A whole Task in one op ([`StructuredTaskOpInterface`]). They are not specialized |
+//! | `mkt.decode_attn_part`, `mkt.decode_attn_merge` | A | The same for an `mkt.decode_attn` that several SMs share |
 //! | `mkt.channel`, `mkt.role`, `mkt.role_end` | B | A FIFO of pages, and the roles it connects |
 //! | `mkt.ch_acquire`, `ch_push`, `ch_push_async`, `ch_pop`, `ch_release` | B | Take a page from an end of a channel, and give it back |
 //! | `mkt.load_async`, `mkt.mma_async`, `mkt.store_async`, `mkt.wait` | B | Start a transfer or MMA, and wait for its token |
@@ -77,8 +80,10 @@
 //!
 //! 1. [`lower_mks_to_mkt`] turns a scheduled `mkg.graph` into Stage A.
 //! 2. [`WarpSpecialize`] turns Stage A into Stage B.
+//! 3. [`split_reductions`](mod@passes::split_reductions) lets several SMs share a Task, if there are
+//!    fewer Tasks than SMs. A target runs it, because it needs the number of SMs.
 //!
-//! Both finish with [`verify_mkt_graph`]. It guarantees, for every value of the symbolic sizes:
+//! All finish with [`verify_mkt_graph`]. It guarantees, for every value of the symbolic sizes:
 //!
 //! | Rule | Guarantee |
 //! | --- | --- |
@@ -96,6 +101,7 @@
 //! | [`ops`] | One file per group of ops |
 //! | [`passes::lower_mks`] | Buffers, Events, and one file each for the Tasks of kernels and of structured ops |
 //! | [`passes::warp_specialize`] | Taking a Stage A body apart, choosing channels, writing roles |
+//! | [`mod@passes::split_reductions`] | One file each for matrix products (Split-K) and attention (Split-KV) |
 //! | [`verify`] | T1 to T4, with one file for each of T2, T3 and T4. T5 is checked by types, attributes and ops |
 //!
 //! `docs/Design.md` is the specification, with the contract that `mkgen` lowers each op by.
@@ -109,19 +115,19 @@ pub use attributes::{
 
 pub mod ops;
 pub use ops::{
-    AllocBufferOp, ArgmaxRowsOp, ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp,
-    ChannelPushOp, ChannelReleaseOp, DecodeAttentionOp, DimFootprint, EventSignalOp, EventWaitOp,
-    EventsOp, ForOp, GatherRowsOp, GraphOp, HbmAccess, HbmAccessKind, LoadAsyncOp, LoadTileOp,
-    MmaAsyncOp, MmaOp, ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp,
-    StructuredTaskOpInterface, TasksOp, TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp,
-    TileMathOpInterface, TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp,
-    WaitOp, WritePageOp, YieldOp, is_tile_math,
+    AllocBufferOp, ArgmaxRowsOp, AttentionMergeOp, AttentionPartOp, ChannelAcquireOp, ChannelOp,
+    ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp, ChannelReleaseOp, DecodeAttentionOp,
+    DimFootprint, EventSignalOp, EventWaitOp, EventsOp, ForOp, GatherRowsOp, GraphOp, HbmAccess,
+    HbmAccessKind, LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, PartStepOp, ReadPageOp, RoleEndOp,
+    RoleOp, StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TasksOp, TileAddOp,
+    TileBroadcastOp, TileCastOp, TileConstOp, TileMathOpInterface, TileMulOp, TileReduceOp,
+    TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
 };
 
 pub mod passes;
 pub use passes::{
-    LowerMksErr, WarpSpecialize, WarpSpecializeConfig, WarpSpecializeErr, lower_mks_to_mkt,
-    warp_specialize_graph,
+    LowerMksErr, SplitConfig, SplitReductionsErr, WarpSpecialize, WarpSpecializeConfig,
+    WarpSpecializeErr, lower_mks_to_mkt, split_reductions, warp_specialize_graph,
 };
 
 #[cfg(test)]

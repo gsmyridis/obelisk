@@ -17,7 +17,7 @@ pub struct HopperConfig {
     /// first one. More hide more memory latency and take more registers.
     pub loads_in_flight: u32,
     /// Most SMs that may share the reduction of one GEMM Task (Split-K). `1` disables it. See
-    /// `emit/split.rs` for when a Task is split.
+    /// [`split_reductions`](dialect_mkt::split_reductions()) for when a Task is split.
     pub max_split_k: u32,
     /// Most SMs that may share the cached tokens of one attention Task (Split-KV). `1` disables
     /// it.

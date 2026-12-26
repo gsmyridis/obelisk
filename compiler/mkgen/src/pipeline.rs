@@ -256,9 +256,10 @@ fn compile_with(
     Ok(compiled)
 }
 
-fn clone_graph(ctx: &mut Context, graph: GraphOp) -> GraphOp {
+/// Copies a graph of any dialect. The copy belongs to no block.
+pub(crate) fn clone_graph<G: Op>(ctx: &mut Context, graph: G) -> G {
     let mut rewriter = IRRewriter::<DummyListener>::default();
     let mut mapping = IrMapping::default();
     let clone = clone_operation(graph.get_operation(), ctx, &mut rewriter, &mut mapping);
-    Operation::get_op::<GraphOp>(clone, ctx).expect("the clone of an mkg.graph is one")
+    Operation::get_op::<G>(clone, ctx).expect("a copy is of the same kind")
 }

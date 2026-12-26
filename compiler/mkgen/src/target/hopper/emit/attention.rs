@@ -2,11 +2,9 @@
 //!
 //! The grid is `[batch rows, KV heads]`. A split Task divides the cached tokens among its parts.
 //! Each part writes, for every query head of the group, its peak score, its total weight and
-//! its weighted sum of values; the merge combines them into one softmax. See
-//! [`split`](super::split).
+//! its weighted sum of values; the merge combines them into one softmax.
 
 use common::DType;
-use dialect_mkt::BoundExpr;
 
 use super::{
     bool_literal,
@@ -16,34 +14,22 @@ use super::{
 };
 use crate::{
     mojo,
-    plan::{AttentionTask, MegakernelPlan},
+    plan::{AttentionTask, MegakernelPlan, Split},
     source::{SourceWriter, emit},
 };
 
-/// The addresses of a family before its Events. Split Tasks add their partial results and the part
-/// counters.
-pub fn addresses(a: &AttentionTask, split: usize) -> Vec<Address> {
+/// The addresses of a family before its Events. Split Tasks add their partial results.
+pub fn addresses(a: &AttentionTask, split: Option<&Split>) -> Vec<Address> {
     // `OUT_ENTRY` and `CallArgs` rely on this order.
-    let gains = a.qk_norm.into_iter().flat_map(|(q, k)| [q, k]);
-    let mut addresses: Vec<Address> = [a.qkv, a.k_cache, a.v_cache, a.cos, a.sin, a.pos, a.out]
+    let i = &a.inputs;
+    let gains = i.qk_norm.into_iter().flat_map(|(q, k)| [q, k]);
+    let partials = split.into_iter().flat_map(|split| &split.partials);
+    [i.qkv, i.k_cache, i.v_cache, i.cos, i.sin, i.pos, a.out]
         .into_iter()
         .chain(gains)
+        .chain(partials.copied())
         .map(Address::Buffer)
-        .collect();
-    if split > 1 {
-        let BoundExpr::Static(grid_m) = a.grid_m else {
-            unreachable!("`split_factor` only splits static grids");
-        };
-        let num_tasks = grid_m * a.config.num_kv_heads;
-        let group = a.config.num_heads / a.config.num_kv_heads;
-        // Per query head: the peak, the total and the sum.
-        let num_elems = num_tasks * split as i64 * group * (a.config.head_dim + 2);
-        addresses.push(Address::Scratch {
-            num_elems: num_elems.to_string(),
-        });
-        addresses.push(Address::PartCounters { num_tasks });
-    }
-    addresses
+        .collect()
 }
 
 const OUT_ENTRY: usize = 6;
@@ -51,7 +37,7 @@ const OUT_ENTRY: usize = 6;
 /// The most tokens that the KV caches hold. A cache is `[rows, tokens, ..]`, or `[tokens, ..]`
 /// for a single row.
 pub fn max_tokens(plan: &MegakernelPlan, a: &AttentionTask) -> String {
-    let shape = &plan.buffer(a.k_cache).shape;
+    let shape = &plan.buffer(a.inputs.k_cache).shape;
     mojo::dim(&shape[shape.len() - 2])
 }
 
@@ -74,7 +60,7 @@ struct CallArgs {
 impl CallArgs {
     fn new(family: &LoweredFamily, a: &AttentionTask) -> Self {
         let config = a.config;
-        let dtype = family.plan.buffer(a.qkv).dtype;
+        let dtype = family.plan.buffer(a.inputs.qkv).dtype;
         let pointers = |addresses: &[(DType, usize)]| {
             let each = addresses
                 .iter()
@@ -82,7 +68,11 @@ impl CallArgs {
             each.collect::<Vec<_>>().join(", ")
         };
         // Without QK-norm the kernel never reads the gains, so any address will do.
-        let (q_gain, k_gain) = if a.qk_norm.is_some() { (7, 8) } else { (0, 0) };
+        let (q_gain, k_gain) = if a.inputs.qk_norm.is_some() {
+            (7, 8)
+        } else {
+            (0, 0)
+        };
         Self {
             shape: format!(
                 "{}, {}, {}, {}",
@@ -91,7 +81,7 @@ impl CallArgs {
                 config.num_kv_heads,
                 config.head_dim
             ),
-            has_qk_norm: bool_literal(a.qk_norm.is_some()),
+            has_qk_norm: bool_literal(a.inputs.qk_norm.is_some()),
             qkv_and_caches: pointers(&[(dtype, 0), (dtype, 1), (dtype, 2)]),
             rope: pointers(&[(DType::F32, 3), (DType::F32, 4), (DType::SI32, 5)]),
             gains: pointers(&[(dtype, q_gain), (dtype, k_gain)]),

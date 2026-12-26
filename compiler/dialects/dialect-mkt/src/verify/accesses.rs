@@ -24,7 +24,8 @@ use crate::{
     attributes::{BoundExpr, DimEventCoord, DimTileOffset, EventCoordAttr, TileOffsetAttr},
     ops::{
         DimFootprint, EventSignalOp, EventWaitOp, ForOp, HbmAccess, HbmAccessKind, LoadAsyncOp,
-        LoadTileOp, RoleOp, StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TasksOp, WaitOp,
+        LoadTileOp, PartStepOp, RoleOp, StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface,
+        TasksOp, WaitOp,
     },
 };
 
@@ -38,7 +39,8 @@ use crate::{
 pub(super) enum Coord {
     /// The position along grid axis `dim`, which has `bound` Tasks.
     Grid { dim: usize, bound: BoundExpr },
-    /// The current step of a loop with `bound` steps. `of` is the step argument of the loop.
+    /// One of `bound` steps. `of` is the step argument of a loop, or the result of an
+    /// `mkt.part_step`.
     Step { of: Value, bound: BoundExpr },
 }
 
@@ -64,6 +66,9 @@ pub(super) enum DimBox {
     Whole,
     /// `[c * t, c * t + t)`.
     Tile(Coord, i64),
+    /// Part `c` of slices whose sizes are known at run time. The slices of different `c` are
+    /// disjoint, but need not cover the dimension.
+    Slice(Coord),
 }
 
 /// The part of a buffer that one Task, or one stream step in it, loads, stores or updates.
@@ -173,6 +178,8 @@ impl TaskAccesses {
                 let bound = bound.bound().clone();
                 scope.coords.insert(of, Coord::Step { of, bound });
                 self.walk(ctx, for_op.get_body_block(ctx), scope, progress, true)?;
+            } else if let Some(part_step) = Operation::get_op::<PartStepOp>(op, ctx) {
+                scope.enter_part_step(ctx, part_step)?;
             } else if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
                 let (events, coords) = (wait.event(ctx), wait.coord_operands(ctx));
                 let at = scope.event(events, &coords, wait.get_attr_coord(ctx), loc);
@@ -299,6 +306,32 @@ impl Scope {
         scope
     }
 
+    /// Records what the result of `op` stands for: a step of the loop that the parts share.
+    ///
+    /// The parts run different steps, and together all of them, only if `op` counts the parts by a
+    /// grid axis and each part runs exactly the steps that the op says.
+    fn enter_part_step(&mut self, ctx: &Context, op: PartStepOp) -> Result<()> {
+        let part = self.coords.get(&op.get_operand_part(ctx));
+        let step = self.coords.get(&op.get_operand_step(ctx));
+        let steps = op.steps(ctx);
+        let bound = match (part, step) {
+            (
+                Some(Coord::Grid {
+                    bound: BoundExpr::Static(parts),
+                    ..
+                }),
+                Some(Coord::Step { bound, .. }),
+            ) if *bound == BoundExpr::Static(steps) => parts.checked_mul(steps),
+            _ => None,
+        };
+        let Some(bound) = bound.map(BoundExpr::Static) else {
+            return verify_err!(op.loc(ctx), GraphVerifyErr::PartStepMismatch);
+        };
+        let of = op.get_result_whole_step(ctx);
+        self.coords.insert(of, Coord::Step { of, bound });
+        Ok(())
+    }
+
     fn tile(
         &self,
         buffer: Value,
@@ -309,6 +342,10 @@ impl Scope {
         let offset = offset.expect("verified transfer has an offset");
         let dims = offset.entries().iter().map(|entry| match *entry {
             DimTileOffset::Zero => DimBox::First,
+            DimTileOffset::All => DimBox::Whole,
+            DimTileOffset::Index { arg_idx } => {
+                DimBox::Tile(self.coords[&coords[arg_idx]].clone(), 1)
+            }
             DimTileOffset::Scaled { arg_idx, stride } => {
                 DimBox::Tile(self.coords[&coords[arg_idx]].clone(), stride)
             }
@@ -324,6 +361,7 @@ impl Scope {
         let dims = access.dims.iter().map(|dim| match *dim {
             DimFootprint::Whole => DimBox::Whole,
             DimFootprint::Tile { coord, size } => DimBox::Tile(self.coords[&coord].clone(), size),
+            DimFootprint::Slice { coord } => DimBox::Slice(self.coords[&coord].clone()),
         });
         TileAccess {
             buffer: self.graph_values[&access.buffer],

@@ -24,8 +24,8 @@ pub struct EmittedMojo {
     pub register_budget_per_cta: u32,
     /// Number of Task families in the megakernel.
     pub num_task_families: usize,
-    /// Number of cross-SM Event families of the graph. Events that the target adds to split one
-    /// Task over several SMs are not counted.
+    /// Number of cross-SM Event families, including those between the parts of a Task that several
+    /// SMs share and its merge.
     pub num_event_families: usize,
 }
 

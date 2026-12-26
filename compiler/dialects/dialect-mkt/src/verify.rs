@@ -43,9 +43,9 @@ use crate::{
     ops::{
         AllocBufferOp, ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp,
         ChannelPushOp, ChannelReleaseOp, EventSignalOp, EventWaitOp, EventsOp, ForOp, GraphOp,
-        LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp,
-        StoreTileOp, StructuredTaskOpInterface, TasksOp, TileZeroOp, WaitOp, WritePageOp, YieldOp,
-        is_tile_math,
+        LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, PartStepOp, ReadPageOp, RoleEndOp, RoleOp,
+        StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TasksOp, TileZeroOp, WaitOp,
+        WritePageOp, YieldOp, is_tile_math,
     },
     types::ChannelTxType,
 };
@@ -103,6 +103,8 @@ pub enum GraphVerifyErr {
     MultipleWriters,
     #[error("T4: store tiles do not cover the buffer exactly once")]
     StoreNotAPartition,
+    #[error("T4: mkt.part_step needs a static grid axis and a loop of as many steps as it says")]
+    PartStepMismatch,
     #[error("T4: `{op_name}` inside mkt.for would run once per iteration")]
     RepeatedHbmWrite { op_name: String },
 
@@ -122,6 +124,8 @@ pub enum GraphVerifyErr {
         declared: Vec<DimTriggerCount>,
         computed: Vec<DimTriggerCount>,
     },
+    #[error("T4: more Tasks signal one Event than a trigger count can hold")]
+    TooManySignals,
     #[error("T4: mkt.event_wait must come after the mkt.tasks that signals its Event")]
     WaitBeforeProducer,
     #[error("T4: mkt.event_wait can name an Event past the bounds of its mkt.events")]
@@ -333,12 +337,13 @@ fn is_shared_op(ctx: &Context, op: Ptr<Operation>) -> bool {
         || is_tile_math(ctx, op)
         || Operation::is_op::<EventWaitOp>(op, ctx)
         || Operation::is_op::<EventSignalOp>(op, ctx)
+        || Operation::is_op::<PartStepOp>(op, ctx)
+        || Operation::is_op::<StoreTileOp>(op, ctx)
 }
 
 fn is_stage_a_op(ctx: &Context, op: Ptr<Operation>) -> bool {
     is_shared_op(ctx, op)
         || Operation::is_op::<LoadTileOp>(op, ctx)
-        || Operation::is_op::<StoreTileOp>(op, ctx)
         || Operation::is_op::<MmaOp>(op, ctx)
         || is_structured_task_op(ctx, op)
 }

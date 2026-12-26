@@ -21,6 +21,8 @@ use crate::{
 #[derive(Debug, Clone, Copy)]
 pub enum Binding {
     Coord(TaskCoord),
+    /// Which part of a split Task this is.
+    Part,
     Buffer(BufferId),
     /// The Event family with this index.
     Events(usize),
@@ -48,16 +50,20 @@ impl Bindings {
         grid_rank: usize,
         task_name: &str,
     ) -> Result<Self, CodegenErr> {
-        const COORDS: [TaskCoord; 2] = [TaskCoord::GridRow, TaskCoord::GridColumn];
+        const COORDS: [Binding; 3] = [
+            Binding::Coord(TaskCoord::GridRow),
+            Binding::Coord(TaskCoord::GridColumn),
+            Binding::Part,
+        ];
         if grid_rank > COORDS.len() {
             return Err(CodegenErr::unsupported(format!(
-                "task `@{task_name}` has a {grid_rank}D grid; at most 2D is supported"
+                "task `@{task_name}` has a {grid_rank}D grid; at most 2D is supported, and a third axis for parts"
             )));
         }
         let mut inner = Self::default();
         let body = task.get_body_block(ctx).deref(ctx);
         for (arg, coord) in body.arguments().zip(COORDS).take(grid_rank) {
-            inner.bind(arg, Binding::Coord(coord));
+            inner.bind(arg, coord);
         }
         let operands = task.get_operation().deref(ctx);
         for (i, (operand, arg)) in operands
@@ -174,6 +180,9 @@ impl Bindings {
                 Ok(Some((self.coord(coords[arg_idx])?, stride)))
             }
             DimTileOffset::Zero => Ok(None),
+            DimTileOffset::Index { .. } | DimTileOffset::All => Err(CodegenErr::unsupported(
+                "only a partial result may be addressed by a single index",
+            )),
         };
         Ok(TileTransfer {
             buffer: self.buffer(buffer)?,
@@ -181,7 +190,12 @@ impl Bindings {
         })
     }
 
-    fn coord(&self, value: Value) -> Result<TaskCoord, CodegenErr> {
+    /// Whether `value` says which part of a split Task this is.
+    pub fn is_part(&self, value: Value) -> bool {
+        matches!(self.0.get(&value), Some(Binding::Part))
+    }
+
+    pub fn coord(&self, value: Value) -> Result<TaskCoord, CodegenErr> {
         match self.0.get(&value) {
             Some(&Binding::Coord(coord)) => Ok(coord),
             _ => Err(CodegenErr::unsupported(

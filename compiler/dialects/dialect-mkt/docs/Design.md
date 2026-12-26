@@ -34,10 +34,13 @@ mks: scheduled mkf.kernels, with their phases and EventPlan
      • splits each sequential body into a loader, a consumer and a storer
      • connects them by channels of pages, and makes transfers and MMAs asynchronous
   │
+  ▼  split_reductions, called by mkgen with the target's number of SMs
+     • shares the reduction of a Task among idle SMs: Partial Tasks and a Task that merges them
+  │
   ▼  mkgen: instructions of one GPU, assignment of Tasks to SMs, Mojo source
 ```
 
-`lower_mks_to_mkt` and `WarpSpecialize` both run the verifier (§5) on their result.
+`lower_mks_to_mkt`, `WarpSpecialize` and `split_reductions` all run the verifier (§5) on their result.
 
 **Why two stages, and why in one dialect?**
 
@@ -252,6 +255,26 @@ have no roles, channels or asynchronous loads, and do not overlap with the Task 
 tile of it, so the verifier treats them like any `load_tile` or `store_tile`. An index that is only known at
 run time, such as a cache position, counts as the whole dimension.
 
+### Shared Tasks: `split_reductions`
+
+With a small batch there are fewer Tasks than SMs. `split_reductions` then turns a grid of Tasks into two:
+
+```text
+@k       <grid = [M, N]>       loads, reduces, finishes and signals
+
+@k_parts <grid = [M, N, S]>    part s reduces its share, stores the partial result, signals its Task's Event
+@k_merge <grid = [M, N]>       waits for all S parts, adds them in the order 0..S, finishes and signals
+```
+
+- **Split-K** shares the stream loop of a matrix product. Part `s` runs steps `s * n .. (s + 1) * n`, and
+  `mkt.part_step` computes the step of the whole Task from `s` and the step of the part. Partial results are
+  `f32`, and the epilogue runs in the merge.
+- **Split-KV** shares the cached tokens of `mkt.decode_attn`, as `mkt.decode_attn_part` and
+  `mkt.decode_attn_merge`.
+- The partial results are an ordinary `mkt.alloca` and the counters an ordinary `mkt.events`, so the verifier
+  covers them like everything else.
+- The pass needs the number of SMs, a number of the target. The IR it produces names no hardware.
+
 ---
 
 ## 4. Hardware Lowering Contract (Criterion 7)
@@ -318,6 +341,8 @@ each SM runs its Tasks of one `mkt.tasks` before those of the next, which code g
      enclosing block, on an Event that the storing role signals. If the producer stores tiles of `s` elements and
      signals `p / q`, then a load of a tile of `t` elements at coordinate `c` that waits for `c / r` is covered
      when `r * t == q * s`. A load of a whole dimension needs an Event that counts all of its tiles.
+     The same holds for the partial results of a shared Task: the merge reads the slices of all parts, so its
+     Event has to count all parts.
    - **In-place updates:** a buffer that an op updates must be an argument of the graph that nothing else
      touches, and the Tasks must update disjoint tiles.
 5. **T5: Sizes are positive.** This covers the dimensions of tiles and pages, warps and registers of a role,

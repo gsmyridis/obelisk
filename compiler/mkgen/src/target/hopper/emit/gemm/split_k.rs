@@ -1,13 +1,8 @@
-//! A GEMM Task split over several SMs along `K`. See [`split`](super::super::split).
+//! A GEMM Task that several SMs share along `K`: the [`Split`] of a [`GemmTask`].
 //!
-//! Part `s` runs `num_steps / split` stream steps and writes its products and row sums as `f32`
-//! to scratch memory. The merge adds the parts and runs the epilogue on plain loads and stores,
-//! without TMA or SMEM pages.
-//!
-//! ```text
-//! products   [split, rows, cols] f32, one per product
-//! row sums   [split, Tasks, bm]  f32, one per row sum
-//! ```
+//! Part `s` runs its share of the stream steps and writes its products and row sums as `f32` to
+//! HBM. The merge adds the parts and runs the epilogue on plain loads and stores, without TMA or
+//! SMEM pages.
 
 use common::DType;
 use dialect_mkt::BoundExpr;
@@ -22,37 +17,26 @@ use super::{
 };
 use crate::{
     mojo,
-    plan::{GemmTask, MegakernelPlan},
+    plan::{GemmTask, Split},
     source::{SourceWriter, emit},
 };
 
 /// The addresses that a family of split Tasks uses before its Events: the partial products, the
-/// partial row sums, the side buffers, the result and the part counters. Whole Tasks use none.
-pub fn addresses(plan: &MegakernelPlan, t: &GemmTask, split: usize) -> Vec<Address> {
-    if split == 1 {
+/// partial row sums, the side buffers and the result. Whole Tasks use none.
+pub fn addresses(t: &GemmTask, split: Option<&Split>) -> Vec<Address> {
+    let Some(split) = split else {
         return Vec::new();
-    }
-    let num_tasks = static_bound(&t.grid[0]) * static_bound(&t.grid[1]);
-    let result_elems = mojo::num_elems(plan.buffer(t.store.buffer));
-    let products = t.b.iter().map(|_| Address::Scratch {
-        num_elems: format!("{split} * {result_elems}"),
-    });
-    let row_sums = t.row_sums.iter().map(|_| Address::Scratch {
-        num_elems: (split as i64 * num_tasks * t.bm).to_string(),
-    });
-    let sides = t.side.iter().map(|s| Address::Buffer(s.load.buffer));
-    let result = Address::Buffer(t.store.buffer);
-    products
-        .chain(row_sums)
-        .chain(sides)
-        .chain([result, Address::PartCounters { num_tasks }])
-        .collect()
+    };
+    let sides = t.side.iter().map(|side| side.load.buffer);
+    let buffers = split.partials.iter().copied().chain(sides);
+    let buffers = buffers.chain([t.store.buffer]);
+    buffers.map(Address::Buffer).collect()
 }
 
 fn static_bound(bound: &BoundExpr) -> i64 {
     match bound {
         BoundExpr::Static(n) => *n,
-        BoundExpr::CeilDiv { .. } => unreachable!("`split_factor` only splits static grids"),
+        BoundExpr::CeilDiv { .. } => unreachable!("a split Task has static stream steps"),
     }
 }
 
@@ -60,7 +44,7 @@ fn static_bound(bound: &BoundExpr) -> i64 {
 pub fn emit_loops(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let split = family.split;
     let num_steps = static_bound(&t.num_steps);
-    let steps_per_part = num_steps / split as i64;
+    let steps_per_part = num_steps / split;
     let [grid_m, grid_n] = t.grid.each_ref().map(mojo::bound);
     emit!(
         w,

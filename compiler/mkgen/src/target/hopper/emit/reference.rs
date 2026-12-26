@@ -140,9 +140,13 @@ fn reference_call(
             size(result, 1)
         ),
         TaskKind::Attention(a) => {
-            let inputs = [a.qkv, a.k_cache, a.v_cache, a.cos, a.sin, a.pos].map(name);
+            let inputs = {
+                let i = &a.inputs;
+                [i.qkv, i.k_cache, i.v_cache, i.cos, i.sin, i.pos].map(name)
+            };
             let no_gain = "List[Float32]()";
             let (q_gain, k_gain) = a
+                .inputs
                 .qk_norm
                 .map_or((no_gain, no_gain), |(q, k)| (name(q), name(k)));
             let config = a.config;
@@ -155,7 +159,7 @@ fn reference_call(
                 config.rms_norm_eps,
                 dtype = mojo::dtype(plan.buffer(result).dtype),
                 inputs = inputs.join(", "),
-                has_qk_norm = bool_literal(a.qk_norm.is_some()),
+                has_qk_norm = bool_literal(a.inputs.qk_norm.is_some()),
                 num_rows = size(result, 0),
                 max_tokens = max_tokens(plan, a),
             )
@@ -207,7 +211,7 @@ fn reference_rows(plan: &MegakernelPlan) -> Vec<ReferenceRows> {
             }
             // The check compares the cache rows it writes for every batch row.
             TaskKind::Attention(a) => {
-                need(a.qkv, ReferenceRows::All);
+                need(a.inputs.qkv, ReferenceRows::All);
             }
             TaskKind::Argmax(a) => {
                 need(a.logits, rows);

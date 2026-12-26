@@ -13,6 +13,7 @@ use dialect_mkt::{
 };
 use pliron::{
     context::{Context, Ptr},
+    op::Op,
     operation::Operation,
     value::Value,
 };
@@ -23,7 +24,7 @@ use crate::{
     elementwise::{ElementwiseFn, ElementwiseOp, ElementwiseScope},
 };
 
-/// The consumer's math and the channels it uses, by index in the Task.
+/// The consumer of a whole Task: its math and the channels it uses, by index in the Task.
 pub struct Consumer {
     pub stream: StreamLoop,
     /// Channels popped once, after the stream loop.
@@ -43,17 +44,83 @@ pub struct StreamLoop {
     pub b: Vec<usize>,
     pub row_sums: Vec<ElementwiseFn>,
     pub accum_dtype: DType,
-    /// One entry per loop result.
-    carried: Vec<Carried>,
+    /// What each loop result accumulates.
+    pub carried: Vec<Carried>,
+}
+
+impl StreamLoop {
+    /// The position of an accumulator among the inputs of the epilogue: the products, then the row
+    /// sums.
+    pub fn input(&self, carried: Carried) -> usize {
+        match carried {
+            Carried::Product(i) => i,
+            Carried::RowSum(i) => self.b.len() + i,
+        }
+    }
+
+    /// The number of accumulators. The side tiles follow them among the inputs of the epilogue.
+    pub fn num_accums(&self) -> usize {
+        self.carried.len()
+    }
 }
 
 /// What a loop-carried tile accumulates.
 #[derive(Clone, Copy)]
-enum Carried {
+pub enum Carried {
     Product(usize),
     RowSum(usize),
 }
 
+/// The stream loop of a consumer, and the ops around it.
+pub struct ConsumerBody {
+    pub stream: StreamLoop,
+    /// The loop itself. Its results are the accumulators.
+    pub for_op: ForOp,
+    /// Every other op, except for the zeros that the accumulators start from.
+    pub around_loop: Vec<Ptr<Operation>>,
+}
+
+/// Reads the stream loop of a consumer. Before it, there may only be tile math.
+pub fn read_consumer_loop(
+    ctx: &Context,
+    task_name: &str,
+    role: RoleOp,
+    bindings: &Bindings,
+) -> Result<ConsumerBody, CodegenErr> {
+    let unsupported =
+        |detail: &str| CodegenErr::unsupported(format!("@consumer of `@{task_name}`: {detail}"));
+    let mut zeros: Vec<Value> = Vec::new();
+    let mut around_loop = Vec::new();
+    let mut ops = role.get_entry_block(ctx).iter(ctx);
+    let for_op = loop {
+        let op = ops.next().ok_or_else(|| unsupported("missing mkt.for"))?;
+        if let Some(zero) = Operation::get_op::<TileZeroOp>(op, ctx) {
+            zeros.push(zero.get_result_res(ctx));
+        } else if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {
+            break for_op;
+        } else if is_tile_math(ctx, op) {
+            around_loop.push(op);
+        } else {
+            let opid = Operation::get_opid(op, ctx);
+            return Err(unsupported(&format!(
+                "unexpected op `{opid}` before mkt.for"
+            )));
+        }
+    };
+    let stream = read_stream_loop(ctx, task_name, for_op, bindings)?;
+    let loop_ref = for_op.get_operation().deref(ctx);
+    if loop_ref.operands().any(|init| !zeros.contains(&init)) {
+        return Err(unsupported("accumulators must start from mkt.tile_zero"));
+    }
+    around_loop.extend(ops);
+    Ok(ConsumerBody {
+        stream,
+        for_op,
+        around_loop,
+    })
+}
+
+/// Reads the consumer of a whole Task.
 pub fn read_consumer(
     ctx: &Context,
     task_name: &str,
@@ -63,36 +130,23 @@ pub fn read_consumer(
     let bindings = task_bindings.enter_role(ctx, role);
     let unsupported =
         |detail: &str| CodegenErr::unsupported(format!("@consumer of `@{task_name}`: {detail}"));
+    let ConsumerBody {
+        stream,
+        for_op,
+        around_loop,
+    } = read_consumer_loop(ctx, task_name, role, &bindings)?;
 
-    let mut zeros: Vec<Value> = Vec::new();
-    let mut stream: Option<StreamLoop> = None;
     let mut pages = PageOrigins::default();
     let mut side: Vec<usize> = Vec::new();
     let mut scope = ElementwiseScope::default();
+    define_accums(ctx, &mut scope, &stream, for_op);
     let mut epilogue: Option<ElementwiseFn> = None;
     let mut out: Option<usize> = None;
-
-    for op in role.get_entry_block(ctx).iter(ctx) {
-        if let Some(zero) = Operation::get_op::<TileZeroOp>(op, ctx) {
-            zeros.push(zero.get_result_res(ctx));
-        } else if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {
-            let read = read_stream_loop(ctx, task_name, for_op, &bindings)?;
-            let for_ref = op.deref(ctx);
-            if for_ref.operands().any(|init| !zeros.contains(&init)) {
-                return Err(unsupported("accumulators must start from mkt.tile_zero"));
-            }
-            for (result, carried) in for_ref.results().zip(&read.carried) {
-                let input = match *carried {
-                    Carried::Product(i) => i,
-                    Carried::RowSum(i) => read.b.len() + i,
-                };
-                scope.define(result, ElementwiseOp::Input(input), read.accum_dtype);
-            }
-            set_once(&mut stream, read, "mkt.for", task_name)?;
-        } else if let Some(read) = Operation::get_op::<ReadPageOp>(op, ctx) {
-            let stream = stream
-                .as_ref()
-                .ok_or_else(|| unsupported("mkt.read_page before the stream loop"))?;
+    for op in around_loop {
+        if Operation::is_op::<TileZeroOp>(op, ctx) {
+            continue;
+        }
+        if let Some(read) = Operation::get_op::<ReadPageOp>(op, ctx) {
             let channel = pages
                 .channel(read.get_operand_page(ctx))
                 .ok_or_else(|| unsupported("mkt.read_page of an unknown page"))?;
@@ -100,8 +154,8 @@ pub fn read_consumer(
                 side.push(channel);
                 side.len() - 1
             });
-            let input = stream.b.len() + stream.row_sums.len() + position;
-            define_page_tile(ctx, &mut scope, read, input)
+            let input = stream.num_accums() + position;
+            define_input_tile(ctx, &mut scope, read.get_result_tile(ctx), input)
                 .ok_or_else(|| unsupported("mkt.read_page result is not mkt.tile"))?;
             pages.visit(ctx, op, &bindings);
         } else if let Some(write) = Operation::get_op::<WritePageOp>(op, ctx) {
@@ -128,7 +182,7 @@ pub fn read_consumer(
     }
 
     Ok(Consumer {
-        stream: stream.ok_or_else(|| unsupported("missing mkt.for"))?,
+        stream,
         side,
         out: out.ok_or_else(|| unsupported("missing output mkt.ch_push"))?,
         epilogue: epilogue.ok_or_else(|| unsupported("missing mkt.write_page"))?,
@@ -191,7 +245,7 @@ fn read_stream_loop(
                 .channel(read.get_operand_page(ctx))
                 .ok_or_else(|| unsupported("mkt.read_page of an unknown page"))?;
             read_channels.push(channel);
-            define_page_tile(ctx, &mut scope, read, 0)
+            define_input_tile(ctx, &mut scope, read.get_result_tile(ctx), 0)
                 .ok_or_else(|| unsupported("mkt.read_page result is not mkt.tile"))?;
             pages.visit(ctx, op, bindings);
         } else if let Some(sum) = Operation::get_op::<TileReduceOp>(op, ctx) {
@@ -327,14 +381,27 @@ fn waited_values(ctx: &Context, wait: Ptr<Operation>) -> Vec<(Value, Value)> {
 // Elementwise Tile Math
 // =======================================================================
 
-/// Defines the tile that `read` returns as input `input`.
-fn define_page_tile(
+/// Defines the results of a loop with the accumulators of `stream` as the first inputs.
+pub fn define_accums(
     ctx: &Context,
     scope: &mut ElementwiseScope,
-    read: ReadPageOp,
+    stream: &StreamLoop,
+    for_op: ForOp,
+) {
+    let results = for_op.get_operation().deref(ctx);
+    for (result, &carried) in results.results().zip(&stream.carried) {
+        let input = ElementwiseOp::Input(stream.input(carried));
+        scope.define(result, input, stream.accum_dtype);
+    }
+}
+
+/// Defines `tile` as input `input`. Returns `None` if it is not a tile.
+pub fn define_input_tile(
+    ctx: &Context,
+    scope: &mut ElementwiseScope,
+    tile: Value,
     input: usize,
 ) -> Option<()> {
-    let tile = read.get_result_tile(ctx);
     let dtype = TileType::of_value(ctx, tile).ok()?.dtype();
     scope.define(tile, ElementwiseOp::Input(input), dtype);
     Some(())
@@ -342,7 +409,11 @@ fn define_page_tile(
 
 /// Adds an elementwise tile op to `scope`. Returns `None` if the op or one of its operands
 /// has no elementwise meaning there.
-fn define_tile_math(ctx: &Context, scope: &mut ElementwiseScope, op: Ptr<Operation>) -> Option<()> {
+pub fn define_tile_math(
+    ctx: &Context,
+    scope: &mut ElementwiseScope,
+    op: Ptr<Operation>,
+) -> Option<()> {
     let res = op.deref(ctx).get_result(0);
     if let Some(b) = Operation::get_op::<TileBroadcastOp>(op, ctx) {
         // `[m] -> [m, n]`: one value per row, which every column of the row reads. A value per

@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 
 use common::{DType, Device, Dim};
+use dialect_mkt::RoleBudget;
 
 use super::{
     cta::CtaLayout,
@@ -132,17 +133,17 @@ fn check_roles(task_name: &str, t: &GemmTask) -> Result<(), CodegenErr> {
             "task `@{task_name}` consumer warps ({warps}) must be a positive multiple of {WARPS_PER_WG} (one Hopper warpgroup)"
         )));
     }
-    if (t.loader.warps, t.storer.warps) != (1, 1) {
+    let services = [("loader", Some(t.loader)), ("storer", t.storer)];
+    let services = services
+        .into_iter()
+        .filter_map(|(role, b)| Some((role, b?)));
+    if let Some((role, budget)) = services.clone().find(|(_, b)| b.warps != 1) {
         return Err(CodegenErr::unsupported(format!(
-            "task `@{task_name}` asks for {} loader and {} storer warps; Hopper codegen supports one each",
-            t.loader.warps, t.storer.warps
+            "task `@{task_name}` asks for {} {role} warps; Hopper codegen supports one",
+            budget.warps
         )));
     }
-    for (role, regs) in [
-        ("loader", t.loader.regs),
-        ("consumer", t.consumer.regs),
-        ("storer", t.storer.regs),
-    ] {
+    for (role, RoleBudget { regs, .. }) in services.chain([("consumer", t.consumer)]) {
         if !SETMAXNREG_RANGE.contains(&regs) || !regs.is_multiple_of(SETMAXNREG_STEP) {
             return Err(CodegenErr::unsupported(format!(
                 "task `@{task_name}` {role} budget of {regs} registers is not a multiple of {SETMAXNREG_STEP} in {SETMAXNREG_RANGE:?}, which setmaxnreg requires"

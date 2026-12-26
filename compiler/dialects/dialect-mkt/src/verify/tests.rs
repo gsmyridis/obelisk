@@ -2,10 +2,14 @@
 //!
 //! The Tasks of the first layer in the fixture are in Stage B and those of the second in Stage A.
 
+use common::DType;
 use rstest::rstest;
 
 use super::*;
-use crate::test_util::{TWO_LAYER, cause, parse_mkt_graph};
+use crate::{
+    ops::{AttentionOpErr, GatherRowsErr},
+    test_util::{TWO_LAYER, attention, cause, parse_mkt_graph},
+};
 
 fn verify_text(text: &str) -> Result<()> {
     let ctx = &mut Context::new();
@@ -351,25 +355,39 @@ fn rejects_waiting_for_one_tile_and_reading_the_row() {
     assert_eq!(violation(&text), GraphVerifyErr::LoadNotCovered);
 }
 
-/// One Task per KV head appends to the caches `k` and `v`. `more` is what else is in the graph.
-fn attention(more: &str) -> String {
-    const ROW: &str = "mkt.gbuffer <[1, 16], f16, gpu:0>";
-    const CACHE: &str = "mkt.gbuffer <[32, 16], f16, gpu:0>";
-    const QKV: &str = "mkt.gbuffer <[1, 48], f16, gpu:0>";
-    const ANGLES: &str = "mkt.gbuffer <[32, 4], f32, gpu:0>";
-    const POS: &str = "mkt.gbuffer <[1], si32, gpu:0>";
-    format!(
-        "mkt.graph @attention
-{{
-  ^graph(qkv: {QKV}, k: {CACHE}, v: {CACHE}, cos: {ANGLES}, sin: {ANGLES}, pos: {POS}, out: {ROW}, idx: {POS}, copy: {ROW}):
-    mkt.tasks @attention (qkv, k, v, cos, sin, pos, out) <grid = [1, 2]>
-    {{
-      ^attention(i: mkt.coord , j: mkt.coord , qkv_: {QKV}, k_: {CACHE}, v_: {CACHE}, cos_: {ANGLES}, sin_: {ANGLES}, pos_: {POS}, out_: {ROW}):
-        mkt.decode_attn (qkv_, k_, v_, cos_, sin_, pos_, out_, i, j) <tile_m = 1, config = <heads = 2, kv_heads = 2, head_dim = 8, scale = 0.35, eps = 1e-6>>;
+/// Attention reads its buffers through raw addresses, so a kernel would misread one of another
+/// shape or dtype without noticing.
+#[rstest]
+#[case::angles_of_another_head_dim("[32, 4], f32", "[32, 8], f32", "cos")]
+#[case::cache_of_another_dtype("[32, 16], f16", "[32, 16], f32", "k_cache")]
+fn rejects_buffers_that_attention_would_misread(
+    #[case] from: &str,
+    #[case] to: &str,
+    #[case] name: &str,
+) {
+    let err = verify_text(&attention("").replace(from, to)).expect_err("it must be rejected");
+    let err = cause::<AttentionOpErr>(err);
+    assert!(
+        matches!(err, AttentionOpErr::BufferMismatch { buffer, .. } if buffer == name),
+        "{err}"
+    );
+}
+
+/// The kernel would take the bits of a float for a row number.
+#[test]
+fn rejects_gathering_by_float_indices() {
+    let text = "mkt.graph @g
+{
+  ^graph(table: mkt.gbuffer <[32, 16], f16, gpu:0>, idx: mkt.gbuffer <[1], f32, gpu:0>, out: mkt.gbuffer <[1, 16], f16, gpu:0>):
+    mkt.tasks @gather (table, idx, out) <grid = [1]>
+    {
+      ^gather(i: mkt.coord , table_: mkt.gbuffer <[32, 16], f16, gpu:0>, idx_: mkt.gbuffer <[1], f32, gpu:0>, out_: mkt.gbuffer <[1, 16], f16, gpu:0>):
+        mkt.gather_rows (table_, idx_, out_, i) <tile_m = 1>;
         mkt.yield ()
-    }}{more}
-}}"
-    )
+    }
+}";
+    let err = cause::<GatherRowsErr>(verify_text(text).expect_err("it must be rejected"));
+    assert_eq!(err, GatherRowsErr::IndicesDType { dtype: DType::F32 });
 }
 
 #[test]

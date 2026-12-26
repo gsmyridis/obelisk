@@ -1,7 +1,8 @@
 //! Event waits and signals of a Task family.
 //!
 //! All of them go inside `comptime if with_events:`, because the baseline kernels run one
-//! family after another and need none. Only the part counters of split Tasks are always used.
+//! family after another and need none. Only those between the parts of a split Task and its
+//! merge are always used.
 
 use common::DType;
 

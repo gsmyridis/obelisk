@@ -10,6 +10,8 @@
 //!  (verified IR)          (plain data)              (one CTA for all)   (source + metadata)
 //! ```
 //!
+//! Before that, a target may share Tasks among idle SMs (`dialect_mkt::passes::split_reductions`).
+//!
 //! # From a Task family to Mojo
 //!
 //! A `mkt.tasks` whose consumer multiplies `A @ B` tile by tile becomes one function, shortened

@@ -8,18 +8,10 @@ use them, so a kernel keeps one cursor into each and only ever moves it forward.
 The host fills the tables once (`LaunchState`) and every launch reuses them. Only `pointer_at`
 runs on the GPU.
 
-Two kinds of memory are handed out along the way:
-
-- **Shared between Task families:** `add_tensor` and `add_events`. Several families refer to
-  the same intermediate tensor or Event family, so these are kept in a list, and are found again
-  by their number in the graph.
-- **Private to one Task family:** `add_partials` and `add_partial_events`. A GEMM or attention
-  that is split along its stream axis keeps its partial results there, and the Events that say
-  they are complete. Exactly one table entry refers to each, so these return the address and nothing
-  else remembers it.
-
-Both kinds come from the same two buffers, whose sizes the constructor needs up front. Emitted
-code adds them up with `tensor_bytes` and `event_counters`, which round the same way.
+Several Task families refer to the same intermediate tensor or Event family. `add_tensor` and
+`add_events` therefore keep what they reserve in a list, where it is found again by its number in
+the graph. Both reserve from one buffer each, whose size the constructor needs up front. Emitted
+code adds it up with `tensor_bytes` and `event_counters`, which round the same way.
 """
 
 from std.math import align_up
@@ -71,11 +63,11 @@ struct LaunchState(Movable):
     var events: DeviceBuffer[.uint32]
     """The counters of every Event family. Emitted code zeroes them before each launch."""
     var arena: DeviceBuffer[.uint8]
-    """Intermediate tensors and partial results."""
+    """Intermediate tensors."""
     var arena_used: Int
     """Bytes of `arena` handed out so far."""
     var event_starts: List[Int]
-    """Where the counters of each shared Event family start in `events`."""
+    """Where the counters of each Event family start in `events`."""
     var counters_used: Int
     """Counters of `events` handed out so far."""
     var num_ctas: Int
@@ -97,7 +89,7 @@ struct LaunchState(Movable):
             num_descs: TMA descriptors in the table.
             num_addresses: Addresses in the table.
             num_counters: The sum of `event_counters` over all Event families.
-            arena_bytes: The sum of `tensor_bytes` over all tensors and partial results.
+            arena_bytes: The sum of `tensor_bytes` over all tensors.
             max_ctas: The SMs the graph was compiled for.
         """
         # A graph may have none of one kind. `max` keeps its buffer from being empty.
@@ -124,7 +116,7 @@ struct LaunchState(Movable):
 
     @inline(.never)
     def add_events(mut self, count: Int):
-        """Reserves the counters of the next shared Event family. See `event_address`."""
+        """Reserves the counters of the next Event family. See `event_address`."""
         self.event_starts.append(self._take_counters(count))
 
     @inline(.never)
@@ -132,27 +124,26 @@ struct LaunchState(Movable):
         """The address of the first counter of the `family`-th `add_events`."""
         return device_address(self.events, self.event_starts[family])
 
-    @inline(.never)
-    def add_partials(mut self, len: Int, elem_bytes: Int) -> UInt64:
-        """Reserves room for the partial results of one Task family and returns its address."""
-        return device_address(self.arena, self._take_arena(len, elem_bytes))
+    # On the GPU a buffer is only an address, so nothing there would notice a tensor or a counter
+    # outside of what was allocated. Too small a size is a mistake of the emitter, not of the caller,
+    # so it aborts.
 
-    @inline(.never)
-    def add_partial_events(mut self, count: Int) -> UInt64:
-        """Reserves `count` Event counters that only one Task family uses, and returns the
-        address of the first."""
-        return device_address(self.events, self._take_counters(count))
-
-    def _take_arena(mut self, len: Int, elem_bytes: Int) -> Int:
+    def _take_arena(mut self, num_elems: Int, elem_bytes: Int) -> Int:
         """Returns the byte offset of the next free part of the arena, and takes it."""
         var start = self.arena_used
-        self.arena_used += tensor_bytes(len, elem_bytes)
+        self.arena_used += tensor_bytes(num_elems, elem_bytes)
+        if self.arena_used > len(self.arena):
+            abort(String(t"the arena has {len(self.arena)} bytes, but {self.arena_used} are used"))
         return start
 
     def _take_counters(mut self, count: Int) -> Int:
         """Returns the index of the next free counter, and takes `count` from there."""
         var start = self.counters_used
         self.counters_used += event_counters(count)
+        if self.counters_used > len(self.events):
+            abort(
+                String(t"there are {len(self.events)} counters, but {self.counters_used} are used")
+            )
         return start
 
 

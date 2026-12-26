@@ -65,15 +65,21 @@ fn coord_term_parser<'a>(
 pub enum DimTileOffset {
     /// At element `coordinate * stride`. The tile is `stride` elements wide. Printed as `c0 * 128`.
     Scaled { arg_idx: usize, stride: i64 },
+    /// At element `coordinate` of a dimension that the tile does not have. Printed as `c0`.
+    Index { arg_idx: usize },
     /// At element 0 of a dimension of size 1, which the tile does not have.
     Zero,
+    /// At element 0, and the tile is as wide as the buffer.
+    All,
 }
 
 impl fmt::Display for DimTileOffset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Scaled { arg_idx, stride } => write!(f, "c{arg_idx} * {stride}"),
+            Self::Index { arg_idx } => write!(f, "c{arg_idx}"),
             Self::Zero => write!(f, "0"),
+            Self::All => write!(f, "all"),
         }
     }
 }
@@ -85,11 +91,18 @@ impl Parsable for DimTileOffset {
     type Parsed = Self;
 
     fn parse<'a>(state_stream: &mut StateStream<'a>, _arg: ()) -> ParseResult<'a, Self> {
-        coord_term_parser('*')
-            .map(|term| match term {
-                Some((arg_idx, stride)) => Self::Scaled { arg_idx, stride },
-                None => Self::Zero,
-            })
+        let term = coord_term_parser('*').map(|term| match term {
+            Some((arg_idx, stride)) => Self::Scaled { arg_idx, stride },
+            None => Self::Zero,
+        });
+        let word = keyword_parser("a coordinate `c<index>` or `all`", |word| match word {
+            "all" => Some(Self::All),
+            _ => {
+                let arg_idx = word.strip_prefix('c')?.parse().ok()?;
+                Some(Self::Index { arg_idx })
+            }
+        });
+        choice((attempt(term), word))
             .parse_stream(state_stream)
             .into()
     }

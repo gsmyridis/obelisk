@@ -47,7 +47,7 @@ pub(super) fn verify_hbm(
             if writers.insert(store.buffer, (idx, store)).is_some() {
                 return verify_err!(store.loc.clone(), GraphVerifyErr::MultipleWriters);
             }
-            verify_store_partitions_buffer(ctx, store, &task.grid)?;
+            verify_tiles_disjoint(ctx, store, &task.grid, Coverage::Whole)?;
         }
     }
     verify_updates(ctx, allocated, tasks)?;
@@ -119,18 +119,27 @@ fn verify_updates(ctx: &Context, allocated: &HashSet<Value>, tasks: &[TaskAccess
             if allocated.contains(&update.buffer) || touched[&update.buffer] != 1 {
                 return verify_err!(update.loc.clone(), GraphVerifyErr::UpdatedBufferIsShared);
             }
-            verify_store_partitions_buffer(ctx, update, &task.grid)?;
+            verify_tiles_disjoint(ctx, update, &task.grid, Coverage::Some)?;
         }
     }
     Ok(())
 }
 
-/// Checks that the tiles that all Tasks together store cover every element of the buffer exactly
-/// once.
-fn verify_store_partitions_buffer(
+/// How much of a buffer the tiles of all Tasks have to cover.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    Whole,
+    /// Any part. Enough for an update, which leaves the rest of the buffer as it was.
+    Some,
+}
+
+/// Checks that no element of the buffer is in the tiles of two Tasks and that the tiles have the
+/// `coverage`.
+fn verify_tiles_disjoint(
     ctx: &Context,
     store: &TileAccess,
     grid: &[BoundExpr],
+    coverage: Coverage,
 ) -> Result<()> {
     let shape = HbmBufferType::of_value(ctx, store.buffer)?.shape().to_vec();
     let mut used = vec![false; grid.len()];
@@ -142,7 +151,10 @@ fn verify_store_partitions_buffer(
                 !std::mem::replace(&mut used[*dim], true)
                     && *bound == BoundExpr::tiles_in(extent, *tile)
             }
-            DimBox::Tile(Coord::Step { .. }, _) => false,
+            DimBox::Slice(Coord::Grid { dim, .. }) => {
+                !std::mem::replace(&mut used[*dim], true) && coverage == Coverage::Some
+            }
+            DimBox::Tile(Coord::Step { .. }, _) | DimBox::Slice(Coord::Step { .. }) => false,
         };
         if !partitions {
             return verify_err!(store.loc.clone(), GraphVerifyErr::StoreNotAPartition);
@@ -193,7 +205,10 @@ fn verify_event_fires(ctx: &Context, ev: EventsOp, sig: &Signal, grid: &[BoundEx
     for (bound, used) in grid.iter().zip(used) {
         match bound {
             _ if used => {}
-            BoundExpr::Static(n) => collapsed *= *n as u64,
+            BoundExpr::Static(n) => match collapsed.checked_mul(*n as u64) {
+                Some(product) => collapsed = product,
+                None => return verify_err!(loc, GraphVerifyErr::TooManySignals),
+            },
             BoundExpr::CeilDiv { .. } => {
                 return verify_err!(loc, GraphVerifyErr::SymbolicUnreferencedGridDim);
             }
@@ -308,7 +323,7 @@ fn wait_covers_load(
         let span = i128::from(q) * i128::from(*store_tile);
         match (loaded, &wait.dims[j]) {
             // One Event out of several never stands for the whole dimension.
-            (DimBox::Whole, _) => false,
+            (DimBox::Whole | DimBox::Slice(_), _) => false,
             (DimBox::First, None) => true,
             (DimBox::First, Some((c, _))) => c.is_always_zero(),
             (DimBox::Tile(c, tile), None) => c.is_always_zero() && i128::from(*tile) <= span,

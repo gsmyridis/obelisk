@@ -1,8 +1,7 @@
 //! One Task family, ready to emit.
 //!
-//! [`LoweredFamily`] settles what the plan leaves to the target: over how many SMs a Task is
-//! split, where each channel lives in SMEM, and which addresses of the launch tables the family
-//! uses. The kernel templates and the host code both read it, so they agree on the layout of
+//! [`LoweredFamily`] settles what the plan leaves to the target: where each channel lives in
+//! SMEM, and which addresses of the launch tables the family uses. The kernel templates and the host code both read it, so they agree on the layout of
 //! the tables.
 
 use common::DType;
@@ -10,14 +9,12 @@ use common::DType;
 use super::{
     attention,
     gemm::{self, channels::PlacedChannel},
-    split::split_factor,
     structured,
 };
 use crate::{
     CodegenErr, mojo,
     plan::{BufferId, EventRef, MegakernelPlan, TaskFamily, TaskKind},
     source::{SourceWriter, emit},
-    target::hopper::config::HopperConfig,
 };
 
 pub struct LoweredFamily<'a> {
@@ -25,12 +22,15 @@ pub struct LoweredFamily<'a> {
     pub task: &'a TaskFamily,
     /// Names the family's code: `k<id>_tasks`, `K<id>_BM`. Families with the same code share it.
     pub id: usize,
-    /// Number of SMs that share each Task. `1` means the Task is not split.
-    pub split: usize,
+    /// Number of parts of each Task. `1` means the Task is not split.
+    ///
+    /// An SM runs all its parts of a split family first, and then all its merges, as the order of
+    /// the two `mkt.tasks` says. So an SM that waits in a merge never holds back a part.
+    pub split: i64,
     /// The channels of a GEMM, in the order of their TMA descriptors. Empty for other kinds.
     pub channels: Vec<PlacedChannel<'a>>,
-    /// The family's part of the address table: first buffers and scratch, then the counter of
-    /// finished parts if the Tasks are split, then one Event per wait and signal.
+    /// The family's part of the address table: first buffers, then the counters of finished parts
+    /// if the Tasks are split, then one Event per wait and signal.
     pub addresses: Vec<Address>,
 }
 
@@ -38,26 +38,17 @@ pub struct LoweredFamily<'a> {
 pub enum Address {
     /// A buffer that the Task accesses without TMA.
     Buffer(BufferId),
-    /// `f32` partial results of a split Task. Holds the number of elements, as Mojo source.
-    Scratch { num_elems: String },
-    /// For a split family, one counter per Task that counts its finished parts.
-    PartCounters { num_tasks: i64 },
     /// The first counter of the Event family with this index.
     Events(usize),
 }
 
 impl<'a> LoweredFamily<'a> {
-    pub fn new(
-        plan: &'a MegakernelPlan,
-        task: &'a TaskFamily,
-        id: usize,
-        config: &HopperConfig,
-    ) -> Self {
-        let split = split_factor(plan, task, config);
+    pub fn new(plan: &'a MegakernelPlan, task: &'a TaskFamily, id: usize) -> Self {
+        let split = task.split.as_ref();
         let (channels, mut addresses) = match &task.kind {
             TaskKind::Gemm(g) => (
-                gemm::channels::place_channels(g, id, split),
-                gemm::split_k::addresses(plan, g, split),
+                gemm::channels::place_channels(g, id),
+                gemm::split_k::addresses(g, split),
             ),
             TaskKind::Attention(a) => (Vec::new(), attention::addresses(a, split)),
             TaskKind::Gather(g) => (
@@ -66,6 +57,7 @@ impl<'a> LoweredFamily<'a> {
             ),
             TaskKind::Argmax(a) => (Vec::new(), [a.logits, a.out].map(Address::Buffer).into()),
         };
+        addresses.extend(split.map(|split| Address::Events(split.finished_parts)));
         let steps = task.as_gemm().map_or(&[][..], |g| &g.step_waits);
         let events = task.task_waits.iter().chain(steps).chain(&task.signals);
         addresses.extend(events.map(|event| Address::Events(event.family)));
@@ -73,7 +65,7 @@ impl<'a> LoweredFamily<'a> {
             plan,
             task,
             id,
-            split,
+            split: split.map_or(1, |split| split.num_parts),
             channels,
             addresses,
         }

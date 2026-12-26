@@ -549,7 +549,7 @@ impl NativeContext {
         emit_checks=false
     ))]
     fn emit_hopper_mojo(
-        &self,
+        &mut self,
         graph_handle: u32,
         num_sms: u32,
         group_m: u32,
@@ -569,7 +569,7 @@ impl NativeContext {
             ..HopperConfig::default()
         };
         let init = self.inits.get(&graph_handle);
-        emit_hopper_mojo(&self.ctx, graph, init, &config)
+        emit_hopper_mojo(&mut self.ctx, graph, init, &config)
             .map(raw_emitted_mojo)
             .map_err(|e| CompileError::new_err(e.to_string()))
     }

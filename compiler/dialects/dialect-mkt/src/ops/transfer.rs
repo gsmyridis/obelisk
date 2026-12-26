@@ -8,7 +8,7 @@
 //! The Stage A ops finish before the next op runs and move tile values. The Stage B ops only start
 //! a transfer to or from an SMEM page, and return a token for it.
 
-use common::{DType, TypeExt};
+use common::{DType, Dim, TypeExt};
 use pliron::{
     builtin::op_interfaces::{NResultsInterface, OneResultInterface},
     common_traits::Verify,
@@ -56,11 +56,13 @@ pub enum TransferErr {
         buffer: DType,
         tile: DType,
     },
-    #[error("{op_name} tile shape {tile_shape:?} does not match scaled offset strides {strides:?}")]
+    #[error(
+        "{op_name} tile shape {tile_shape:?} does not match its offset, which says {extents:?}"
+    )]
     TileShapeMismatch {
         op_name: String,
         tile_shape: Vec<i64>,
-        strides: Vec<i64>,
+        extents: Vec<Dim>,
     },
 }
 
@@ -117,7 +119,7 @@ macro_rules! impl_pad_accessors {
 }
 
 /// Checks that a tile of this shape and dtype, at `offset`, fits `buffer`. The tile has one
-/// dimension per entry of `offset` that has a coordinate.
+/// dimension per entry of `offset` that is not a single element.
 fn verify_buffer_tile(
     ctx: &Context,
     op: Ptr<Operation>,
@@ -146,23 +148,29 @@ fn verify_buffer_tile(
     };
     offset.verify(ctx)?;
     let entries = offset.entries().iter().map(|entry| match *entry {
-        DimTileOffset::Scaled { arg_idx, .. } => Some(arg_idx),
-        DimTileOffset::Zero => None,
+        DimTileOffset::Scaled { arg_idx, .. } | DimTileOffset::Index { arg_idx } => Some(arg_idx),
+        DimTileOffset::Zero | DimTileOffset::All => None,
     });
     verify_coords(ctx, op, coords, entries, buffer_ty.shape().len())?;
 
-    let strides = offset.entries().iter().filter_map(|entry| match *entry {
-        DimTileOffset::Scaled { stride, .. } => Some(stride),
-        DimTileOffset::Zero => None,
+    let extents = offset.entries().iter().zip(buffer_ty.shape());
+    let extents = extents.filter_map(|(entry, dim)| match *entry {
+        DimTileOffset::Scaled { stride, .. } => Some(Dim::Static(stride)),
+        DimTileOffset::Index { .. } | DimTileOffset::Zero => None,
+        DimTileOffset::All => Some(dim.clone()),
     });
-    let strides: Vec<i64> = strides.collect();
-    if tile_shape != strides {
+    let extents: Vec<Dim> = extents.collect();
+    if !tile_shape
+        .iter()
+        .map(|&n| Dim::Static(n))
+        .eq(extents.iter().cloned())
+    {
         return verify_err!(
             loc,
             TransferErr::TileShapeMismatch {
                 op_name,
                 tile_shape: tile_shape.to_vec(),
-                strides,
+                extents,
             }
         );
     }

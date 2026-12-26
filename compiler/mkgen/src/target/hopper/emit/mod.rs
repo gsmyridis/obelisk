@@ -31,10 +31,9 @@ mod launch;
 mod python_module;
 mod reference;
 mod sharing;
-mod split;
 mod structured;
 
-use self::{sharing::FamilySet, split::is_split};
+use self::sharing::FamilySet;
 use super::{config::HopperConfig, cta::CtaLayout};
 use crate::{
     BufferAccess, BufferSpec, CodegenErr, EmittedMojo,
@@ -52,9 +51,9 @@ struct Emission<'a> {
 }
 
 impl Emission<'_> {
-    /// Whether any Task is split over several SMs, which takes Events of its own.
+    /// Whether several SMs share a Task, which takes Events even without other families.
     fn has_splits(&self) -> bool {
-        self.families.all.iter().any(is_split)
+        self.plan.tasks.iter().any(|task| task.split.is_some())
     }
 }
 
@@ -66,7 +65,7 @@ pub fn emit_source(
 ) -> Result<EmittedMojo, CodegenErr> {
     let e = Emission {
         plan,
-        families: FamilySet::new(plan, config)?,
+        families: FamilySet::new(plan)?,
         cta,
         config,
     };
@@ -117,7 +116,7 @@ pub fn emit_source(
 /// How the megakernel uses a buffer. Only attention updates buffers in place: its KV caches.
 fn access(plan: &MegakernelPlan, buffer: BufferId) -> BufferAccess {
     let is_cache = |kind: &TaskKind| match kind {
-        TaskKind::Attention(a) => [a.k_cache, a.v_cache].contains(&buffer),
+        TaskKind::Attention(a) => [a.inputs.k_cache, a.inputs.v_cache].contains(&buffer),
         _ => false,
     };
     if plan.tasks.iter().any(|t| t.output() == buffer) {
