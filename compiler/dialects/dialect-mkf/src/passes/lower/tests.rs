@@ -76,6 +76,7 @@ fn matmul_casts_only_to_another_dtype(#[case] result: &str, #[case] body: &[&str
 #[case::narrow_float_result(DType::F32, DType::F16, DType::F32)]
 #[case::small_int_result(DType::SI8, DType::SI8, DType::SI32)]
 #[case::wide_result(DType::F16, DType::F64, DType::F64)]
+#[case::wide_result_of_other_signedness(DType::UI32, DType::SI64, DType::UI64)]
 fn accumulates_no_narrower_than_operands_or_result(
     #[case] input: DType,
     #[case] result: DType,

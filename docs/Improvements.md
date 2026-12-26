@@ -1,42 +1,17 @@
 # Improvements to Make
 
-Found while restructuring the repository, and left alone on purpose: the restructuring kept every emitted kernel as it was.
+Known shortcomings that are still open.
 Each entry says how sure we are.
 **Reproduced** means that a test showed it, **read** means that the code says so, and **suspected** means that it still needs a check.
 
 ## Correctness
 
-### Fix first
-
-1. **Split-K and Split-KV are invisible to the verifier** (read).
-   `mkgen` adds the partial results, their counters and the merging Tasks after `verify_mkt_graph` has run.
-   The proof that no Task reads too early or waits forever therefore does not cover them, which conflicts with criterion 5.
-   The fix is a pass on `mkt` that runs before the verifier.
-2. **The benchmark's correctness check can compare very little** (read, and visible in a recorded run).
-   It stops at the first near-tie of each sequence. The recorded run compared 127 of 256 tokens at batch size 4, and 584 of 1024 at 16.
-   It also reaches 96 positions at most, while the timed runs reach 1088, so long caches are never checked.
-   Feeding the reference tokens and comparing every position would fix both.
-3. **AR1 gets around its `f16` guard** (reproduced).
-   With `mul f32 → cast f16 → cast bf16 → matmul`, the scale is hoisted although `allow_f16` is off, and the unscaled value can overflow in `f16`.
-   `linear_users` in `dialect-mkg/src/passes/hoist_scale.rs` looks only at the dtype that the matmul reads.
-4. **Register counts are not checked after the build** (read).
-   Criterion 4 asks for it. The PTX audit runs before registers are allocated, so it cannot see a spill by the last assembler.
-
-### Checks that are missing
-
-5. **`mkt.decode_attn` accepts wrong operands** (reproduced): the shape and dtype of `cos` and `sin`, the dtype of the caches, and the dtype of the output are not checked. `mkt.gather_rows` accepts `f32` indices. Whether `mkg` rules these out earlier is open.
-6. **Two inputs make the compiler panic instead of reporting an error** (reproduced): a kernel whose result has rank 0, such as `add_reduce` over all dimensions (`mkgen/src/target/hopper/policy.rs`), and the text `mkg.attention (x)` with one operand (`dialect-mkg/src/interfaces.rs`). A graph without Tasks may panic too (suspected).
-7. **Reservations in the arena and the Event counters are not checked against their size** (read). If the emitter counted too little, kernels would write out of range silently. The check belongs in `_take_arena` and `_take_counters` in `hopper/launch.mojo`. `write_from_f32` does not check lengths either.
-8. **`accum_dtype_for` can choose an accumulator narrower than the result** (read), for example `ui32` for `si64`. See `dialect-mkf/src/passes/lower/matmul.rs`.
-9. **A schedule of a structured op may carry `wait` or `reuse` clauses** that have no effect and are not refused (read).
-10. **The mkt verifier cannot tell a graph input from an output** (suspected), so it accepts an in-place update of an output. `collapsed *= n` in `verify/hbm.rs` could overflow for enormous static grids.
-
-### Smaller
-
-11. The engine's cache key leaves out the GPU when `target_accelerator` is `None` (read). A cache shared by different GPUs would load the wrong library.
-12. An installed `_obelisk` wins over `OBELISK_EXT_LIB`, and one that fails to import is skipped silently (read).
-13. A register overflow is always blamed on the first Task family (read).
-14. The benchmark does not pin the revision of HuggingFace models. It records it.
+1. **The register budget of a role is only checked for spills** (read).
+   Criterion 4 asks for a check after the build. `Model.kernels()` asks the driver for the registers and the local memory of each kernel, and the GPU tests fail on a spill.
+   What the driver counts for a kernel that moves registers with `setmaxnreg` has not been looked at on a GPU, so nothing compares that number with the budgets yet.
+2. **The mkt verifier cannot tell a graph input from an output** (suspected), so it accepts an in-place update of an output. The signature of `mkt.graph` would have to say which is which.
+3. **The thresholds of the benchmark's check are estimates.** It fails if a predicted token's logit is more than 2.0 below HuggingFace's best one, or if more than 0.5% of the positions miss the margin. Both numbers need a run on a GPU to be calibrated (`bench/harness/reference_tokens.py`).
+4. **The benchmark does not record clocks or throttling**, and its warm-up has a fixed length instead of lasting until the times are stable.
 
 ## Performance
 
@@ -72,7 +47,7 @@ These appear in IR text or in saved files, so changing them breaks existing file
 ## Open points in the documents
 
 - `mkg.md` says that inputs are never changed, but attention updates its caches.
-- `AlgebraicRewrites.md`, section 11, gives Split-K to the scheduler. `mkgen` does it.
+- `AlgebraicRewrites.md`, section 11, gives Split-K to the scheduler. The pass `split_reductions` of `mkt` does it.
 - `StructuralFusions.md` calls the rules F1 to F3, the code SF1 to SF3.
 - The numbers of the `mks` rules S1 and S4 were reconstructed. Only S2, S3 and S5 were written down.
 - `docs/assets/TopologicalOrder.tiff` has 13 MB, and browsers do not show it.

@@ -61,6 +61,8 @@ pub enum StructuredOpErr {
         "operand {operand} is updated in place, so nothing else may use it, but it has {uses} uses"
     )]
     UpdatedValueIsShared { operand: usize, uses: usize },
+    #[error("operand {operand} is updated in place, but there are only {found} operands")]
+    MissingUpdatedOperand { operand: usize, found: usize },
 }
 
 /// How much of one result dimension a Task of a structured op may compute.
@@ -117,6 +119,15 @@ pub trait StructuredOpInterface {
             return Ok(());
         };
         for operand in this.updated_operands() {
+            // Pliron runs the verifiers of an op's interfaces before the op's own, which is the one
+            // that checks the number of operands.
+            let found = op.get_operation().deref(ctx).get_num_operands();
+            if operand >= found {
+                return verify_err!(
+                    op.loc(ctx),
+                    StructuredOpErr::MissingUpdatedOperand { operand, found }
+                );
+            }
             let value = op.get_operation().deref(ctx).get_operand(operand);
             if value.defining_op().is_some() {
                 return verify_err!(

@@ -112,3 +112,20 @@ fn attention_rejects_bad_heads_and_shared_cache() {
     batch[5] = "mkg.tensor <[2], si32, gpu:0>";
     assert!(attention(ctx, &batch, CONFIG).is_err());
 }
+
+/// Text can have any number of operands. Verifying it must not panic.
+#[test]
+fn attention_with_too_few_operands_is_rejected() {
+    let ctx = &mut Context::new();
+    let text = "
+        mkg.graph @g: builtin.function <(QKV) -> (ROW)> {
+          ^entry(q: QKV):
+            a = mkg.attention (q) [attn_config: mkg.attn_config <heads = 4, kv_heads = 2, head_dim = 64, scale = 0.125, eps = 1e-6>]
+                : (QKV) -> (ROW);
+            mkg.output (a)
+        }"
+    .replace("QKV", OPERANDS[0])
+    .replace("ROW", "mkg.tensor <[1, 256], bf16, gpu:0>");
+    let op = parse_from_str(Operation::top_level_parser(), ctx, &text).expect_ok(ctx);
+    assert!(op.deref(ctx).verify(ctx).is_err());
+}

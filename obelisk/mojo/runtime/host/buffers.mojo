@@ -99,7 +99,13 @@ def read_as_f32[dtype: DType](buf: DeviceBuffer[dtype]) raises -> List[Float32]:
 
 @inline(.never)
 def write_from_f32[dtype: DType](values: List[Float32], buf: DeviceBuffer[dtype]) raises:
-    """Copies a host list of the same length into `buf`, rounding to its dtype."""
+    """Copies a host list into `buf`, rounding to its dtype.
+
+    Raises:
+        If the two have different lengths.
+    """
+    if len(values) != len(buf):
+        raise Error(t"cannot write {len(values)} values to a buffer of {len(buf)}")
     with buf.map_to_host() as host:
         for i in range(len(buf)):
             host[i] = values[i].cast[dtype]()

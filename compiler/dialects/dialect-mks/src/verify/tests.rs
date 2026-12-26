@@ -154,6 +154,8 @@ fn stream_step_wait_rejected(
 #[rstest]
 #[case::rows_per_task("grid = [d0: 2, d1: 16], stream = []", true)]
 #[case::streams("grid = [d0: 2, d1: 16], stream = [d2: 4]", false)]
+#[case::waits_per_step("grid = [d0: 2, d1: 16], stream = [], wait = {in 0: task}", false)]
+#[case::keeps_a_page("grid = [d0: 2, d1: 16], stream = [], reuse = {in 0: retain}", false)]
 #[case::splits_the_columns("grid = [d0: 2, d1: 8], stream = []", false)]
 #[case::misses_a_dimension("grid = [d0: 2], stream = []", false)]
 fn structured_op_schedule(#[case] clauses: &str, #[case] legal: bool) {

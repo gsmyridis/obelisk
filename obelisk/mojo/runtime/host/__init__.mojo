@@ -14,4 +14,4 @@ from .buffers import (
     write_from_f32,
 )
 
-from .model import LoadedGraph, GraphProgram, python_module
+from .model import KernelResources, LoadedGraph, GraphProgram, python_module

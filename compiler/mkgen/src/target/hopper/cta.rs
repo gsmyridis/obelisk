@@ -65,17 +65,22 @@ impl CtaLayout {
             consumer_regs: 128,
             smem_bytes: 0,
         };
-        let mut cta = tasks
-            .iter()
-            .filter_map(TaskFamily::as_gemm)
-            .map(Self::for_gemm)
-            .reduce(|a, b| Self {
-                consumer_wgs: a.consumer_wgs.max(b.consumer_wgs),
-                service_regs: a.service_regs.max(b.service_regs),
-                consumer_regs: a.consumer_regs.max(b.consumer_regs),
+        let mut merged: Option<Self> = None;
+        for task in tasks {
+            let Some(gemm) = task.as_gemm() else { continue };
+            let own = Self::for_gemm(gemm);
+            let cta = merged.map_or(own, |a| Self {
+                consumer_wgs: a.consumer_wgs.max(own.consumer_wgs),
+                service_regs: a.service_regs.max(own.service_regs),
+                consumer_regs: a.consumer_regs.max(own.consumer_regs),
                 smem_bytes: 0,
-            })
-            .unwrap_or(WITHOUT_GEMMS);
+            });
+            // Each family may fit alone and yet not together with the ones before it, so the
+            // error names the family that made the CTA too large.
+            cta.check(&task.name)?;
+            merged = Some(cta);
+        }
+        let mut cta = merged.unwrap_or(WITHOUT_GEMMS);
         cta.smem_bytes = MIN_POOL_BYTES;
         for task in tasks {
             let needed_bytes = cta.pool_bytes(task);
@@ -88,7 +93,6 @@ impl CtaLayout {
             }
             cta.smem_bytes = cta.smem_bytes.max(needed_bytes);
         }
-        cta.check(&tasks[0].name)?;
         Ok(cta)
     }
 

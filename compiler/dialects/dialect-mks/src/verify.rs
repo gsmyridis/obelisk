@@ -102,8 +102,8 @@ pub enum ScheduleVerifyErr {
     )]
     StreamStepWaitWithoutMatchingProducerGrid { operand_index: usize },
     #[error(
-        "schedule of a structured op must have no `stream` axes and one `grid` axis per result \
-         dimension, tiled the way the op allows"
+        "schedule of a structured op must have one `grid` axis per result dimension, tiled the way \
+         the op allows, and nothing else"
     )]
     IllegalStructuredSchedule,
 }
@@ -187,13 +187,16 @@ fn verified_schedule(ctx: &Context, op: Ptr<Operation>) -> Result<ScheduleAttr> 
 // Structured Ops
 // =======================================================================
 
-/// Checks that the grid has one axis per result dimension, tiled the way the op allows.
+/// Checks that the grid has one axis per result dimension, tiled the way the op allows. The op has
+/// no stream loop, so `stream`, `wait` and `reuse` would have no effect.
 fn verify_structured_schedule(ctx: &Context, op: Ptr<Operation>, axes: &[GridTile]) -> Result<()> {
     let schedule = verified_schedule(ctx, op)?;
     let result = op.deref(ctx).get_result(0);
     let shape = TensorType::of_value(ctx, result)?.shape().to_vec();
     let mut dims = axes.iter().zip(&shape).zip(schedule.grid());
     let legal = schedule.stream().is_empty()
+        && schedule.wait_overrides().is_empty()
+        && schedule.reuse_policies().is_empty()
         && schedule.grid().len() == axes.len()
         && axes.len() == shape.len()
         && dims.all(|((axis, extent), at)| match (axis, extent) {

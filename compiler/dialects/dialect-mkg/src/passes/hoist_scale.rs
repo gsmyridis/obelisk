@@ -32,8 +32,9 @@ use crate::{
 /// Guards for [`hoist_scales`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HoistScaleOptions {
-    /// Allow the rewrite when the matmul reads `f16`. The unscaled operand then
-    /// has to fit `f16`'s range (65504), which nothing here can check.
+    /// Allow the rewrite when the scaled value is cast to `f16` on its way to
+    /// the matmul. The unscaled one then has to fit `f16`'s range (65504),
+    /// which nothing here can check.
     pub allow_f16: bool,
 }
 
@@ -149,8 +150,15 @@ fn linear_users(
             [_, _, ..] => return None,
             &[index] => {
                 if let Some(cast) = Operation::get_op::<CastOp>(op, ctx) {
+                    // The range is checked here and not at the matmul: `mul` is `f32` or wider,
+                    // so only a cast can narrow it, and a later cast may widen it again.
                     let (_, dtype) = rank_and_dtype(ctx, cast.get_result_res(ctx))?;
-                    if !dtype.is_float() {
+                    let in_range = match dtype {
+                        DType::BF16 | DType::F32 | DType::F64 => true,
+                        DType::F16 => opts.allow_f16,
+                        _ => false,
+                    };
+                    if !in_range {
                         return None;
                     }
                     scaled.push(cast.get_result_res(ctx));
@@ -160,13 +168,7 @@ fn linear_users(
                     chain.push(op);
                 } else {
                     let m = Operation::get_op::<MatmulOp>(op, ctx)?;
-                    let (_, dtype) = rank_and_dtype(ctx, m.get_operand_lhs(ctx))?;
-                    let in_range = match dtype {
-                        DType::BF16 | DType::F32 | DType::F64 => true,
-                        DType::F16 => opts.allow_f16,
-                        _ => false,
-                    };
-                    if index != 0 || !in_range {
+                    if index != 0 {
                         return None;
                     }
                     matmuls.push(m);

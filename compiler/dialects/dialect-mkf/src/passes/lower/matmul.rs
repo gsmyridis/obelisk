@@ -16,7 +16,7 @@ impl LowerOptions {
     /// Picks the dtype an `mkg.matmul` sums its products in. The sum is cast to
     /// `res_dtype` once, at the end.
     ///
-    /// It is meant to be no narrower than the operands or the result: summing 4096 `f32` products
+    /// It is no narrower than the operands or the result: summing 4096 `f32` products
     /// in `f16`, or `si8` products in `si8`, would overflow long before that cast.
     pub fn accum_dtype_for(&self, input_dtype: DType, res_dtype: DType) -> DType {
         use DType::*;
@@ -24,9 +24,9 @@ impl LowerOptions {
             (F16 | BF16 | F8E4M3FN | F8E5M2 | F32 | F64, F64) | (F64, _) => F64,
             (F16 | BF16 | F8E4M3FN | F8E5M2, _) => self.low_precision_accum,
             (F32, _) => F32,
-            (SI8 | SI16 | SI32, SI64) | (SI64, _) => SI64,
+            (SI8 | SI16 | SI32, SI64 | UI64 | F64) | (SI64, _) => SI64,
             (SI8 | SI16 | SI32, _) => SI32,
-            (UI8 | UI16 | UI32, UI64) | (UI64, _) => UI64,
+            (UI8 | UI16 | UI32, SI64 | UI64 | F64) | (UI64, _) => UI64,
             (UI8 | UI16 | UI32, _) => UI32,
             (Bool, _) => res_dtype,
         }

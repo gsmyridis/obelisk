@@ -91,6 +91,7 @@ fn emit_imports(w: &mut SourceWriter, with_checks: bool) {
             Buffers,
             DeferredError,
             GraphProgram,
+            KernelResources,
             buffer_as,
             python_module,
             try_read_as_f32,

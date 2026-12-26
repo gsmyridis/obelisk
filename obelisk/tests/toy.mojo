@@ -11,6 +11,7 @@ from max.gpu.host import DeviceContext
 from runtime.host import (
     Buffers,
     GraphProgram,
+    KernelResources,
     buffer_as,
     python_module,
     read_as_f32,
@@ -24,9 +25,7 @@ comptime Ptr = MutPointer[Float32, MutAnyOrigin]
 def step(x: Ptr, w: Ptr, scale: Ptr, total: Ptr, y: Ptr, sign: Float32):
     var i = global_idx.x
     total[unsafe_offset=i] += x[unsafe_offset=i]
-    y[unsafe_offset=i] = (
-        sign * total[unsafe_offset=i] * w[unsafe_offset=i] * scale[unsafe_offset=i]
-    )
+    y[unsafe_offset=i] = sign * total[unsafe_offset=i] * w[unsafe_offset=i] * scale[unsafe_offset=i]
 
 
 struct Program(GraphProgram):
@@ -46,9 +45,7 @@ struct Program(GraphProgram):
         return bufs.copy()
 
     @staticmethod
-    def launch(
-        ctx: DeviceContext, mut prepared: Buffers, dims: List[Int], separate: Bool
-    ) raises:
+    def launch(ctx: DeviceContext, mut prepared: Buffers, dims: List[Int], separate: Bool) raises:
         ctx.enqueue_function[step](
             buffer_as[F32](prepared, 0),
             buffer_as[F32](prepared, 1),
@@ -59,6 +56,11 @@ struct Program(GraphProgram):
             grid_dim=1,
             block_dim=dims[0],
         )
+
+    @staticmethod
+    def kernels(ctx: DeviceContext, separate: Bool) raises -> List[KernelResources]:
+        # Only the driver of an NVIDIA GPU can tell.
+        return []
 
 
 @export

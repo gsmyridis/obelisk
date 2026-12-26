@@ -83,15 +83,17 @@ class HopperTests(unittest.TestCase):
     ) -> Iterator[tuple[str, Model]]:
         compiled = self.session.compile(emitted)
         for mode, separate in (("separate kernels", True), ("megakernel", False)):
-            yield (
-                mode,
-                self.session.init(
-                    compiled,
-                    weights_registry=weights,
-                    dim_sizes=dim_sizes,
-                    separate_kernels=separate,
-                ),
+            model = self.session.init(
+                compiled,
+                weights_registry=weights,
+                dim_sizes=dim_sizes,
+                separate_kernels=separate,
             )
+            # The PTX audit cannot see this: the driver allocates registers after it.
+            for kernel in model.kernels():
+                with self.subTest(kernel=kernel):
+                    self.assertEqual(kernel.spilled_bytes, 0)
+            yield mode, model
 
     def check_block(
         self, name: str, define: Callable[[np.ndarray, Arrays], np.ndarray]

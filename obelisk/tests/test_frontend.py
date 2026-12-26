@@ -244,6 +244,15 @@ class CompilerTests(unittest.TestCase):
         kernels, _ = compile_fused(Rewrites(hoist_scales=False))
         self.assertGreater(kernels, 2)
 
+    def test_scalar_result_is_an_error_and_no_panic(self) -> None:
+        """Catches code that takes the number of rows from a shape without dimensions. A panic
+        of the compiler is not an ``Exception`` in Python."""
+        x_type = TensorType(DType.float16, [64], GPU)
+        with Graph("total", [x_type]) as graph:
+            graph.output(ops.sum(graph.inputs[0]))
+        with self.assertRaises(CompileError):
+            graph.emit_mojo()
+
     def test_dumps_every_stage(self) -> None:
         """Catches a stage that is missing from the dump."""
         mlp, x_type = relu_mlp()
@@ -275,6 +284,24 @@ class PackageTests(unittest.TestCase):
             import obelisk.pipelines.architectures.qwen3.weight_adapters
             import obelisk.tests.test_hopper
             sys.exit("obelisk._native" in sys.modules)
+        """
+        self.assertEqual(subprocess.run([sys.executable, "-c", code]).returncode, 0)
+
+    def test_the_compiler_of_the_environment_variable_wins(self) -> None:
+        """Catches an installed compiler that is used in place of the one asked for."""
+        code = """if True:
+            import importlib.machinery, os, sys, types
+            installed = types.ModuleType("obelisk._obelisk")
+            installed.__spec__ = importlib.machinery.ModuleSpec(installed.__name__, None)
+            installed.NativeContext = None
+            sys.modules[installed.__name__] = installed
+            from obelisk.errors import NativeLibraryError
+            os.environ["OBELISK_EXT_LIB"] = "/no/such/compiler.so"
+            try:
+                import obelisk._native
+            except NativeLibraryError:
+                sys.exit(0)
+            sys.exit(1)
         """
         self.assertEqual(subprocess.run([sys.executable, "-c", code]).returncode, 0)
 

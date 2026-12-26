@@ -126,6 +126,22 @@ fn refuses_more_registers_than_an_sm_has() {
     assert!(matches!(err, CodegenErr::RegisterBudgetExceeded { .. }));
 }
 
+/// Each family fits alone: 128 * 40 + 256 * 232 = 64,512 and 128 * 120 + 256 * 176 = 60,416. One
+/// CTA with the larger budget of each role needs 74,752. Catches blaming the first family.
+#[test]
+fn names_the_family_that_does_not_fit_with_the_others() {
+    let warps = WarpSpecializeConfig {
+        loader: RoleBudget::new(1, 120),
+        consumer: RoleBudget::new(8, 176),
+        ..WarpSpecializeConfig::default()
+    };
+    let err = emit(TWO_LAYER, &warps).unwrap_err();
+    let CodegenErr::RegisterBudgetExceeded { task, .. } = err else {
+        panic!("{err}");
+    };
+    assert_eq!(task, "second");
+}
+
 /// Each case is safe IR that the verifier accepts but the Hopper templates cannot
 /// express. Catches emitting a kernel that differs from what was verified.
 #[rstest]

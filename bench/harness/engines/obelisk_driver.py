@@ -63,6 +63,9 @@ def main(artifact: str, weights: str, launch: str) -> None:
         weights_registry=ConvertedWeights(Path(weights)),
         separate_kernels=launch == "separate",
     )
+    # Stdout is for answers. The log of the engine gets this.
+    for kernel in model.kernels():
+        print(kernel, file=sys.stderr, flush=True)
     (batch,) = model.inputs[0].shape
     times: list[float] = []
     print("ready", flush=True)

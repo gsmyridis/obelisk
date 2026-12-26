@@ -22,6 +22,8 @@ import importlib.metadata
 import importlib.util
 import math
 import os
+import shutil
+import subprocess
 import tempfile
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -37,11 +39,32 @@ from .dtype import DType
 if TYPE_CHECKING:
     from .graph import Graph
 
-__all__ = ["BuildError", "CompiledModel", "InferenceSession", "Model"]
+__all__ = [
+    "BuildError",
+    "CompiledModel",
+    "InferenceSession",
+    "KernelResources",
+    "Model",
+]
 
 
 class BuildError(RuntimeError):
     """Raised when Mojo cannot build a megakernel."""
+
+
+@dataclass(frozen=True, slots=True)
+class KernelResources:
+    """What a kernel takes per thread, as the GPU's driver reports it after assembling it."""
+
+    name: str
+    """The name of the kernel."""
+
+    registers: int
+    """The registers. What the driver counts for a kernel that changes them while it runs, as
+    megakernels do, has not been checked on a GPU."""
+
+    spilled_bytes: int
+    """Local memory, which emitted kernels use only for registers that did not fit."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +117,8 @@ class InferenceSession:
             runtime_digest(),
             str(toolchain and toolchain.submodule_search_locations),
             _mojo_version(),
-            str(target_accelerator),
+            # Mojo builds for this machine's GPU by default, and machines may share a cache.
+            target_accelerator or f"default for {_gpu_names()}",
         ):
             key.update(part.encode() + b"\0")
         name = emitted.graph_name
@@ -227,6 +251,16 @@ class Model:
         """
         return self._read([self._buffers[self._index[name]]])[0]
 
+    def kernels(self) -> list[KernelResources]:
+        """Asks the driver what the kernels of :meth:`execute` take. A kernel that spills
+        registers computes the right thing, but slowly."""
+        return [
+            KernelResources(str(name), int(registers), int(local_bytes))
+            for name, registers, local_bytes in self._program.kernels(
+                self._separate_kernels
+            )
+        ]
+
     def _read(self, specs: Sequence[BufferSpec]) -> list[np.ndarray]:
         arrays = [
             np.empty(self._shape(spec), _NUMPY_DTYPES[spec.dtype]) for spec in specs
@@ -295,6 +329,15 @@ def _mojo_version() -> str:
         except importlib.metadata.PackageNotFoundError:
             continue
     return "unknown"
+
+
+def _gpu_names() -> str:
+    """Returns the names of the NVIDIA GPUs of this machine, one per line."""
+    smi = shutil.which("nvidia-smi")
+    if smi is None:
+        return ""
+    command = [smi, "--query-gpu=name", "--format=csv,noheader"]
+    return subprocess.run(command, capture_output=True, text=True).stdout
 
 
 def _build(emitted: EmittedMojo, library: Path, target_accelerator: str | None) -> None:

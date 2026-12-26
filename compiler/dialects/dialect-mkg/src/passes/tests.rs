@@ -359,6 +359,15 @@ fn hoisting_maps_scale_dimensions(
      y = mkg.matmul (h, a2) : (t[B,8]:f16 , t[8,8]:f16 ) -> (t[B,8]:f32 );
      mkg.output (y)"
 )]
+#[case::f16_range_before_the_last_cast(
+    &["[B,8]:f32", "[B]:f32", "[8,8]:bf16"],
+    "sb = mkg.broadcast (a1) dims [0] : (t[B]:f32 ) -> (t[B,8]:f32 );
+     xs = mkg.mul (a0, sb) : t[B,8]:f32 ;
+     h = mkg.cast (xs) : (t[B,8]:f32 ) -> (t[B,8]:f16 );
+     b = mkg.cast (h) : (t[B,8]:f16 ) -> (t[B,8]:bf16 );
+     y = mkg.matmul (b, a2) : (t[B,8]:bf16 , t[8,8]:bf16 ) -> (t[B,8]:f32 );
+     mkg.output (y)"
+)]
 fn hoisting_declines(#[case] types: &[&str], #[case] body: &str) {
     let ctx = &mut Context::new();
     let g = parse_graph(ctx, types, "[B,8]:f32", body);

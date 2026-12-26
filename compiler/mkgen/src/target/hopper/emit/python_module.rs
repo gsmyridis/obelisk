@@ -1,22 +1,21 @@
 //! The Python module of the graph: a `Program` that tells `runtime.host` how to prepare and
 //! launch it, and the entry point that Python calls.
 
-use super::emit_title;
+use super::{Emission, emit_title};
 use crate::{
     CodegenErr,
     init::InitFn,
     mojo,
     plan::MegakernelPlan,
     source::{SourceWriter, emit},
-    target::hopper::config::HopperConfig,
 };
 
 pub fn emit_python_module(
     w: &mut SourceWriter,
-    plan: &MegakernelPlan,
+    e: &Emission,
     init: Option<&InitFn>,
-    config: &HopperConfig,
 ) -> Result<(), CodegenErr> {
+    let plan = e.plan;
     let name = &plan.graph_name;
     let syms = size_args(plan, &plan.sym_dims)?;
     let run_init = match init {
@@ -27,8 +26,21 @@ pub fn emit_python_module(
         ),
         None => "pass".to_string(),
     };
-    let launch_separate = if config.emit_baseline {
+    let launch_separate = if e.config.emit_baseline {
         format!("launch_{name}_baseline(ctx, prepared{syms})")
+    } else {
+        r#"raise Error("emitted without separate kernels")"#.to_string()
+    };
+    let resources = |kernel: String| {
+        format!(r#"KernelResources("{kernel}", ctx.compile_function[{kernel}]())"#)
+    };
+    let megakernel = resources(format!("{name}_megakernel"));
+    let separate_kernels = if e.config.emit_baseline {
+        let kernels = e
+            .families
+            .distinct()
+            .map(|f| resources(format!("{name}_baseline_k{}", f.id)));
+        format!("return [{}]", kernels.collect::<Vec<_>>().join(", "))
     } else {
         r#"raise Error("emitted without separate kernels")"#.to_string()
     };
@@ -56,6 +68,12 @@ pub fn emit_python_module(
                     {launch_separate}
                 else:
                     launch_{name}_megakernel(ctx, prepared{syms})
+
+            @staticmethod
+            def kernels(ctx: DeviceContext, separate: Bool) raises -> List[KernelResources]:
+                if separate:
+                    {separate_kernels}
+                return [{megakernel}]
 
 
         @export

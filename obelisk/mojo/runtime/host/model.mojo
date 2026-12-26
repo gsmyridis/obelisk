@@ -10,6 +10,7 @@ Python takes is the same for every graph, and lives here: the module has one cla
     graph.share_param(i)                        uploaded or taken from the buffers
     graph.prepare()                             runs the init step, builds the launch tables
     graph.write(...); graph.launch(separate); graph.read(...); graph.synchronize()
+    graph.kernels(separate)                     what the driver made of the kernels, any time
 
 Copies and launches run in the order they were started and only `add_param`, `prepare` and
 `synchronize` wait for them. Host memory is passed as an address, because `engine.py` checks
@@ -17,11 +18,32 @@ the size and dtype of every array before it gets here; nothing here can.
 """
 
 from std.os import abort
-from std.python import PythonObject
+from std.python import Python, PythonObject
 from std.python.bindings import PythonModuleBuilder
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, DeviceFunction
 
 from .buffers import Buffers
+
+
+struct KernelResources(Copyable):
+    """What a built kernel takes per thread, as the driver reports it.
+
+    Registers are allocated when the driver assembles the PTX, so nothing before that can tell
+    whether a kernel stayed within its budget.
+    """
+
+    var name: String
+    var registers: Int
+    """What this counts for a kernel that changes its registers with `setmaxnreg` has not been
+    checked on a GPU."""
+    var local_bytes: Int
+    """Local memory. Emitted kernels declare none, so any of it holds spilled registers."""
+
+    def __init__(out self, var name: String, kernel: DeviceFunction) raises:
+        """Asks the driver about `kernel`."""
+        self.name = name^
+        self.registers = kernel.get_attribute(.NUM_REGS)
+        self.local_bytes = kernel.get_attribute(.LOCAL_SIZE_BYTES)
 
 
 trait GraphProgram:
@@ -46,6 +68,11 @@ trait GraphProgram:
         ctx: DeviceContext, mut prepared: Self.Prepared, dims: List[Int], separate: Bool
     ) raises:
         """Starts one run: as one megakernel, or as `separate` kernels, one per Task family."""
+        ...
+
+    @staticmethod
+    def kernels(ctx: DeviceContext, separate: Bool) raises -> List[KernelResources]:
+        """Returns what each kernel that `launch` starts takes."""
         ...
 
 
@@ -141,6 +168,14 @@ struct LoadedGraph[Graph: GraphProgram](Movable, Writable):
         Self.Graph.launch(self_ptr[].ctx, prepared, self_ptr[].dims, Bool(py=separate))
 
     @staticmethod
+    def kernels(self_ptr: Self.Ptr, separate: PythonObject) raises -> PythonObject:
+        """Returns a list of `(name, registers, local_bytes)`."""
+        var all = Python.list()
+        for kernel in Self.Graph.kernels(self_ptr[].ctx, Bool(py=separate)):
+            all.append(Python.tuple(kernel.name, kernel.registers, kernel.local_bytes))
+        return all
+
+    @staticmethod
     def synchronize(self_ptr: Self.Ptr) raises:
         """Waits for everything started so far."""
         self_ptr[].ctx.synchronize()
@@ -164,6 +199,7 @@ def python_module[Graph: GraphProgram](name: StaticString) -> PythonObject:
             .def_method[Loaded.share_param]("share_param")
             .def_method[Loaded.prepare]("prepare")
             .def_method[Loaded.launch]("launch")
+            .def_method[Loaded.kernels]("kernels")
             .def_method[Loaded.synchronize]("synchronize")
         )
         return module.finalize()

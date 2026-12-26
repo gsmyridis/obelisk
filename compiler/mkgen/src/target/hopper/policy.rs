@@ -86,10 +86,11 @@ fn has_few_rows(ctx: &Context, graph: GraphOp) -> bool {
     kernels.peek().is_some()
         && kernels.all(|op| {
             let result = op.deref(ctx).get_result(0);
-            TensorType::of_value(ctx, result).is_ok_and(|ty| {
-                let shape = ty.shape();
-                let rows = &shape[shape.len().saturating_sub(2)];
-                matches!(rows, Dim::Static(m) if *m <= WGMMA_ROWS)
+            TensorType::of_value(ctx, result).is_ok_and(|ty| match ty.shape() {
+                [] => true,
+                [rows] | [.., rows, _] => {
+                    matches!(rows, Dim::Static(m) if *m <= WGMMA_ROWS)
+                }
             })
         })
 }

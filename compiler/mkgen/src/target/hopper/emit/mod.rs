@@ -82,7 +82,7 @@ pub fn emit_source(
     if let Some(init) = init {
         emit_init_section(&mut w, plan, init);
     }
-    python_module::emit_python_module(&mut w, plan, init, config)?;
+    python_module::emit_python_module(&mut w, &e, init)?;
     if config.emit_checks {
         emit_title(
             &mut w,

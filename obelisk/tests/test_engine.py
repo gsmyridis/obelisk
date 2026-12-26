@@ -12,9 +12,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
+from obelisk import engine
 from obelisk.artifact import BufferRole, BufferSpec, EmittedMojo
 from obelisk.dtype import DType
 from obelisk.engine import BuildError, CompiledModel, InferenceSession
@@ -134,6 +136,20 @@ class EngineTests(unittest.TestCase):
         for _ in range(2):
             with self.assertRaisesRegex(BuildError, "no_such_name"):
                 self.session.compile(toy("def f():\n    no_such_name()\n"))
+
+
+class CacheTests(unittest.TestCase):
+    def test_machines_with_different_gpus_do_not_share_a_library(self) -> None:
+        """Catches loading what was built for the GPU of another machine from a shared cache."""
+        libraries = set()
+        for gpu in ("NVIDIA H100 PCIe", "NVIDIA H200"):
+            with (
+                mock.patch.object(engine, "_gpu_names", return_value=gpu),
+                mock.patch.object(engine, "_build"),
+            ):
+                session = InferenceSession(cache_dir="unused")
+                libraries.add(session.compile(toy("")).library)
+        self.assertEqual(len(libraries), 2)
 
 
 @unittest.skipIf(MOJO is None, "mojo is not on PATH; use `pixi run`")
