@@ -95,6 +95,15 @@ impl CallArgs {
     }
 }
 
+/// Emits `wait_for_input`, which the kernel calls once it has started its loads of cached tokens.
+/// `check_plan` has made sure that they do not depend on the Events.
+fn emit_wait_fn(w: &mut SourceWriter, family: &LoweredFamily) {
+    w.block("def wait_for_input() {imm}:", |w| {
+        emit_cta_waits(w, family);
+        emit!(w, "pass");
+    });
+}
+
 /// Emits the loop over whole Tasks.
 pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, a: &AttentionTask) {
     let CallArgs {
@@ -108,7 +117,8 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, a: &AttentionTask
     } = CallArgs::new(family, a);
     let max_tokens = max_tokens(family.plan, a);
     let grid_n = a.config.num_kv_heads;
-    emit_task_loop(w, family, &a.grid_m, grid_n, a.tile_m, |w| {
+    emit_task_loop(w, family, &a.grid_m, grid_n, a.tile_m, false, |w| {
+        emit_wait_fn(w, family);
         emit!(
             w,
             r#"
@@ -117,7 +127,7 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, a: &AttentionTask
                 {rope},
                 {gains}, {out},
                 pages.unsafe_bitcast[Float32](), row0, row1, {max_tokens}, tj,
-                {scalars}, tid,
+                {scalars}, tid, wait_for_input,
             )
             "#
         );
@@ -155,7 +165,7 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
     );
     w.indented(|w| {
         recording::emit_start_task(w, family, "task");
-        emit_cta_waits(w, family);
+        emit_wait_fn(w, family);
         emit!(
             w,
             r#"
@@ -164,7 +174,7 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
                 {rope},
                 {gains}, {partials},
                 pages.unsafe_bitcast[Float32](), ti, {max_tokens}, tj, tile_idx, split_idx,
-                {scalars}, tid,
+                {scalars}, tid, wait_for_input,
             )
             "#
         );

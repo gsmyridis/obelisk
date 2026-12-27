@@ -30,12 +30,7 @@ fn emit(text: &str, warps: &WarpSpecializeConfig) -> Result<EmittedMojo, Codegen
     let ctx = &mut Context::new();
     let graph = parse_graph(ctx, text);
     warp_specialize_graph(ctx, graph, warps).expect_ok(ctx);
-    Target::Hopper.emit_mojo(
-        ctx,
-        graph,
-        None,
-        &MegakernelConfig::new(Target::Hopper.num_sms()),
-    )
+    Target::Hopper.emit_mojo(ctx, graph, None, &MegakernelConfig::new(Target::Hopper))
 }
 
 fn two_layer_task_wait() -> String {
@@ -89,7 +84,7 @@ fn swiglu_fits_hopper() {
     };
     warp_specialize_graph(ctx, mkt, &warps).expect_ok(ctx);
 
-    let config = MegakernelConfig::new(Target::Hopper.num_sms());
+    let config = MegakernelConfig::new(Target::Hopper);
     let emitted = Target::Hopper
         .emit_mojo(ctx, mkt, Some(&split), &config)
         .unwrap();
@@ -110,12 +105,7 @@ fn refuses_a_family_without_roles() {
     let ctx = &mut Context::new();
     let graph = parse_graph(ctx, TWO_LAYER);
     let err = Target::Hopper
-        .emit_mojo(
-            ctx,
-            graph,
-            None,
-            &MegakernelConfig::new(Target::Hopper.num_sms()),
-        )
+        .emit_mojo(ctx, graph, None, &MegakernelConfig::new(Target::Hopper))
         .unwrap_err();
     assert!(matches!(err, CodegenErr::NotWarpSpecialized { .. }));
 }

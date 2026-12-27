@@ -36,12 +36,18 @@ pub fn check_plan(
             ));
         }
     }
+    let mut written = HashSet::new();
     for task in &plan.tasks {
         match &task.kind {
             TaskKind::Gemm(g) => check_gemm(generation, &task.name, g)?,
-            TaskKind::Attention(a) => check_attention(&task.name, a)?,
+            TaskKind::Attention(a) => {
+                check_attention(&task.name, a)?;
+                check_early_loads(&task.name, a, &written)?;
+                written.extend([a.inputs.k_cache, a.inputs.v_cache]);
+            }
             TaskKind::Gather(_) | TaskKind::Argmax(_) => {}
         }
+        written.insert(task.output());
     }
     CtaLayout::for_tasks(generation, &plan.tasks)
 }
@@ -83,6 +89,25 @@ fn check_attention(task_name: &str, task: &AttentionTask) -> Result<(), CodegenE
     if head_dim % lanes != 0 || !matches!(head_dim / lanes, 1 | 2 | 4 | 8) {
         return Err(CodegenErr::unsupported(format!(
             "task `@{task_name}` has head_dim {head_dim}; the attention kernel needs 32, 64, 128 or 256"
+        )));
+    }
+    Ok(())
+}
+
+/// Attention loads cached tokens, and what it needs to find them, before it waits for its Events.
+/// So no earlier Task may have `written` any of that.
+fn check_early_loads(
+    task_name: &str,
+    task: &AttentionTask,
+    written: &HashSet<BufferId>,
+) -> Result<(), CodegenErr> {
+    let i = &task.inputs;
+    if [i.k_cache, i.v_cache, i.pos]
+        .iter()
+        .any(|buffer| written.contains(buffer))
+    {
+        return Err(CodegenErr::unsupported(format!(
+            "task `@{task_name}` reads a cache or positions that another task writes; the attention kernel loads them before it waits"
         )));
     }
     Ok(())

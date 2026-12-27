@@ -6,7 +6,7 @@ below leave some warps, steps or slices with nothing to do. `test_emitted_mojo.p
 """
 
 from std.random import random_float64, seed
-from std.sys import has_accelerator
+from std.sys import CompilationTarget, has_accelerator
 from std.testing import assert_equal
 from max.gpu import block_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
@@ -38,8 +38,11 @@ comptime THREADS_PER_CTA = 384
 comptime NUM_WARPS = 8
 comptime FIRST_WARP = 4
 """The kernels leave the first warps of a CTA to other roles, as megakernels do."""
+comptime WIDE_HEAD_WINDOW = 4 if CompilationTarget.is_macos() else 8
+"""The window for heads of 128 elements. On an M4 Max, a window of 8 with such heads gives wrong
+results: the queries change in registers although nothing writes to them, and narrower heads are
+right with every window. It looks like a fault of the Metal compiler with many registers in use."""
 
-comptime TOKENS_PER_STEP = 8
 comptime SCALE = Float32(0.0883883)
 comptime EPS = Float32(1e-6)
 
@@ -58,8 +61,13 @@ def shared_memory(zero: Int64) -> MutPointer[Float32, MutAnyOrigin, address_spac
     ]().unsafe_offset(Int(zero))
 
 
+def no_wait():
+    """The input is there before the kernel starts."""
+    pass
+
+
 def attention[
-    num_heads: Int, num_kv_heads: Int, head_dim: Int, has_qk_norm: Bool
+    num_heads: Int, num_kv_heads: Int, head_dim: Int, has_qk_norm: Bool, window: Int
 ](
     qkv: BF16Ptr,
     k_cache: BF16Ptr,
@@ -75,7 +83,7 @@ def attention[
 ):
     var row = block_idx.x // num_kv_heads
     decode_attention[
-        BF16, num_heads, num_kv_heads, head_dim, has_qk_norm, NUM_WARPS, FIRST_WARP, TOKENS_PER_STEP
+        BF16, num_heads, num_kv_heads, head_dim, has_qk_norm, NUM_WARPS, FIRST_WARP, window
     ](
         qkv,
         k_cache,
@@ -94,11 +102,17 @@ def attention[
         SCALE,
         EPS,
         thread_idx.x,
+        no_wait,
     )
 
 
 def attention_split[
-    num_heads: Int, num_kv_heads: Int, head_dim: Int, has_qk_norm: Bool, num_splits: Int
+    num_heads: Int,
+    num_kv_heads: Int,
+    head_dim: Int,
+    has_qk_norm: Bool,
+    window: Int,
+    num_splits: Int,
 ](
     qkv: BF16Ptr,
     k_cache: BF16Ptr,
@@ -121,7 +135,7 @@ def attention_split[
         has_qk_norm,
         NUM_WARPS,
         FIRST_WARP,
-        TOKENS_PER_STEP,
+        window,
         num_splits,
     ](
         qkv,
@@ -142,6 +156,7 @@ def attention_split[
         SCALE,
         EPS,
         thread_idx.x,
+        no_wait,
     )
 
 
@@ -213,7 +228,12 @@ def gather(table: BF16Ptr, indices: I32Ptr, dst: BF16Ptr, cols: Int64):
 
 
 def check_attention[
-    num_heads: Int, num_kv_heads: Int, head_dim: Int, has_qk_norm: Bool, num_splits: Int = 1
+    num_heads: Int,
+    num_kv_heads: Int,
+    head_dim: Int,
+    has_qk_norm: Bool,
+    window: Int = WIDE_HEAD_WINDOW,
+    num_splits: Int = 1,
 ](ctx: DeviceContext, s_max: Int, positions: List[Int32]) raises:
     """One decoding step with a new token at `positions[r]` in each row, whole or as Split-KV."""
     comptime kv_stride = num_kv_heads * head_dim
@@ -254,7 +274,7 @@ def check_attention[
 
     var num_tiles = num_rows * num_kv_heads
     comptime if num_splits == 1:
-        comptime kernel = attention[num_heads, num_kv_heads, head_dim, has_qk_norm]
+        comptime kernel = attention[num_heads, num_kv_heads, head_dim, has_qk_norm, window]
         ctx.enqueue_function[kernel](
             qkv,
             k_cache,
@@ -276,7 +296,9 @@ def check_attention[
         var partial = ctx.enqueue_create_buffer[.float32](
             num_tiles * num_splits * group * (head_dim + 4)
         )
-        comptime split = attention_split[num_heads, num_kv_heads, head_dim, has_qk_norm, num_splits]
+        comptime split = attention_split[
+            num_heads, num_kv_heads, head_dim, has_qk_norm, window, num_splits
+        ]
         ctx.enqueue_function[split](
             qkv,
             k_cache,
@@ -408,10 +430,15 @@ def main() raises:
     # No cached token, fewer than warps, and many with a last step that is not full.
     check_attention[16, 8, 128, True](ctx, 64, [0])
     check_attention[16, 8, 128, True](ctx, 700, [1, 9, 699])
-    # Four query heads per KV head. Positions on both sides of a full step of 8 x 8 tokens.
+    # Four query heads per KV head. Positions on both sides of a full round of windows.
     check_attention[32, 8, 128, True](ctx, 300, [128, 129])
     # Two elements per lane, no QK-norm.
     check_attention[4, 2, 64, False](ctx, 300, [7, 255])
+    # Wide windows: 8 tokens for Hopper and 16 for Blackwell, and one with a token for every lane.
+    check_attention[4, 2, 64, False, window=8](ctx, 300, [1, 64, 255])
+    check_attention[4, 2, 64, True, window=16](ctx, 300, [1, 129, 255])
+    check_attention[4, 2, 64, False, window=16, num_splits=4](ctx, 700, [5, 699])
+    check_attention[4, 2, 64, False, window=32](ctx, 300, [7, 299])
     # Groups of 3, as in Llama-3.2-3B: neither offsets nor partial results are powers of two.
     check_attention[24, 8, 128, False](ctx, 300, [128, 255])
     check_attention[24, 8, 128, False, num_splits=4](ctx, 700, [5, 699])

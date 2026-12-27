@@ -1,6 +1,7 @@
 //! What a caller may tune about code generation.
 
-use crate::CodegenErr;
+use super::limits::THREADS_PER_WARP;
+use crate::{CodegenErr, target::Target};
 
 /// Tunable parameters of the emitted code. They stay parameters, not constants in the templates,
 /// so that a benchmark can vary them (Criterion 8 in `CLAUDE.md`).
@@ -13,7 +14,7 @@ pub struct MegakernelConfig {
     /// the same time then read the same rows and columns, which L2 serves once.
     pub group_m: u32,
     /// Vectors that each thread of a decode-attention or argmax Task loads before it uses the
-    /// first one. More hide more memory latency and take more registers.
+    /// first one: a power of two up to 32. More hide more memory latency and take more registers.
     pub loads_in_flight: u32,
     /// Most SMs that may share the reduction of one GEMM Task (Split-K). `1` disables it. See
     /// [`split_reductions`](dialect_mkt::split_reductions()) for when a Task is split.
@@ -43,12 +44,20 @@ pub struct MegakernelConfig {
 // No measurement behind `group_m`, `loads_in_flight` and the split limits is recorded in the
 // repository.
 impl MegakernelConfig {
-    /// The defaults for a GPU with `num_sms` SMs.
-    pub fn new(num_sms: u32) -> Self {
+    /// The defaults for `target`.
+    pub fn new(target: Target) -> Self {
         Self {
-            num_sms,
+            num_sms: target.num_sms(),
             group_m: 8,
-            loads_in_flight: 8,
+            // To keep HBM busy, an SM needs its share of the bandwidth times the latency on their
+            // way. With 1 us, which is an estimate, that is 25 KB on an H100 and 54 KB on a B200.
+            // Attention with heads of 128 `bf16` elements loads K and V, so 8 warps with 8 tokens
+            // each have 32 KB on their way, and with 16 tokens 64 KB. Only Blackwell has the
+            // registers for the larger number.
+            loads_in_flight: match target {
+                Target::Hopper => 8,
+                Target::Blackwell => 16,
+            },
             max_split_k: 8,
             max_split_kv: 16,
             max_split_argmax: 64,
@@ -73,6 +82,12 @@ impl MegakernelConfig {
             return Err(CodegenErr::InvalidConfig {
                 field: "profile",
                 detail: "only the megakernel records its Tasks, so `emit_baseline` must be off",
+            });
+        }
+        if !self.loads_in_flight.is_power_of_two() || self.loads_in_flight > THREADS_PER_WARP {
+            return Err(CodegenErr::InvalidConfig {
+                field: "loads_in_flight",
+                detail: "must be a power of two up to 32, because the lanes of a warp divide the sums",
             });
         }
         match counts.into_iter().find(|&(_, value)| value == 0) {

@@ -18,13 +18,14 @@ use crate::{
 
 /// Emits the loop over a structured family's Tasks: wait, `call`, signal. The grid is
 /// `[grid_m, grid_n]`, and `call` works on the rows `row0..row1` of Task `(ti, tj)`. It must end
-/// with a barrier.
+/// with a barrier. If not `wait_first`, `call` has to wait for the Events itself.
 pub fn emit_task_loop(
     w: &mut SourceWriter,
     family: &LoweredFamily,
     grid_m: &BoundExpr,
     grid_n: i64,
     tile_m: i64,
+    wait_first: bool,
     call: impl FnOnce(&mut SourceWriter),
 ) {
     let result = family.plan.buffer(family.task.output());
@@ -43,7 +44,9 @@ pub fn emit_task_loop(
     );
     w.indented(|w| {
         recording::emit_start_task(w, family, "task");
-        emit_cta_waits(w, family);
+        if wait_first {
+            emit_cta_waits(w, family);
+        }
         call(w);
         emit_cta_signals(w, family);
         recording::emit_end_task(w, family);
@@ -53,7 +56,7 @@ pub fn emit_task_loop(
 
 pub fn emit_gather(w: &mut SourceWriter, family: &LoweredFamily, g: &GatherTask) {
     let (table, indices) = (family.plan.buffer(g.table), family.plan.buffer(g.indices));
-    emit_task_loop(w, family, &g.grid_m, 1, g.tile_m, |w| {
+    emit_task_loop(w, family, &g.grid_m, 1, g.tile_m, true, |w| {
         emit!(
             w,
             r#"
@@ -74,7 +77,7 @@ pub fn emit_gather(w: &mut SourceWriter, family: &LoweredFamily, g: &GatherTask)
 
 pub fn emit_argmax(w: &mut SourceWriter, family: &LoweredFamily, a: &ArgmaxTask) {
     let logits = family.plan.buffer(a.logits);
-    emit_task_loop(w, family, &a.grid_m, 1, a.tile_m, |w| {
+    emit_task_loop(w, family, &a.grid_m, 1, a.tile_m, true, |w| {
         emit!(
             w,
             r#"

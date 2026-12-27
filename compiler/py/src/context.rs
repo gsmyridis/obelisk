@@ -575,7 +575,8 @@ impl NativeContext {
             emit_baseline,
             emit_checks,
             profile,
-            ..MegakernelConfig::new(num_sms.unwrap_or(target.num_sms()))
+            num_sms: num_sms.unwrap_or(target.num_sms()),
+            ..MegakernelConfig::new(target)
         };
         let init = self.inits.get(&graph_handle);
         target

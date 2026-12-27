@@ -224,6 +224,30 @@ For decoding with small batches the numbers are different: one consumer warpgrou
 Attention and the final search for the best token do not use the tensor cores, and there the service warps should help with the arithmetic.
 With only 40 registers they would spill.
 
+### Attention over a cache
+
+At batch 16, an attention Task of Qwen3 reads far more cached tokens than registers can hold, and it has two enemies: the latency of HBM and the arithmetic per token.
+So a warp works on a *window* of tokens, 8 on Hopper and 16 on Blackwell (`loads_in_flight`).
+
+```text
+load the keys and values of the first window
+wait for the Events                       <- only the query, key and value of the new token need them
+loop:
+    multiply the query with all keys      each lane has a few elements of each vector
+    load the next keys                    into the registers that are now free
+    sum over the lanes                    one shuffle tree gives lane l the score of token l % window
+    softmax weights                       one maximum and one rescaling per window, not per token
+    add the weighted values
+    load the next values
+```
+
+Two things are gained.
+Loads are on their way during most of the arithmetic, and the first ones even while the Task waits for its input.
+And a window needs about as many shuffles as it has tokens, plus a few, where one sum per token would need five shuffles each.
+
+Loading before the wait is allowed because no other Task of the graph writes the caches or the positions.
+The generator checks that (`check.rs`) and refuses a graph where it does not hold.
+
 ### Keeping values out of registers
 
 The budget is shared by everything that is alive at the same time, and in a megakernel that is more than one kernel's values.
