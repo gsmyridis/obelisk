@@ -39,7 +39,7 @@ __all__ = ["Activity", "HeaderField", "RecordField", "Timeline"]
 
 
 # =======================================================================
-# What the megakernel writes. `runtime/hopper/records.mojo` defines it.
+# What the megakernel writes. `runtime/nvidia/records.mojo` defines it.
 # =======================================================================
 
 

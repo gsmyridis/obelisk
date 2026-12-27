@@ -51,7 +51,7 @@ impl Default for HopperConfig {
 }
 
 impl HopperConfig {
-    pub(super) fn validate(&self) -> Result<(), CodegenErr> {
+    pub(crate) fn validate(&self) -> Result<(), CodegenErr> {
         let counts = [
             ("num_sms", self.num_sms),
             ("group_m", self.group_m),

@@ -4,7 +4,7 @@ use super::{Emission, emit_title};
 use crate::{
     plan::{GemmTask, TaskFamily},
     source::{SourceWriter, emit},
-    target::hopper::{HopperConfig, cta::SERVICE_WGS},
+    target::nvidia::{HopperConfig, cta::SERVICE_WGS},
 };
 
 pub fn emit_header(w: &mut SourceWriter, e: &Emission) {
@@ -65,7 +65,7 @@ fn emit_imports(w: &mut SourceWriter, config: &HopperConfig) {
             tile_layout_k_major_typed,
             tile_layout_mn_major_typed,
         )
-        from runtime.hopper import (
+        from runtime.nvidia import (
             DESCRIPTOR_BYTES,
             LaunchState,
             MAX_REGISTERS_METADATA,
@@ -104,7 +104,7 @@ fn emit_imports(w: &mut SourceWriter, config: &HopperConfig) {
     if config.profile {
         w.template(
             r#"
-            from runtime.hopper import RecordField, TaskRecorder, WaitTimer
+            from runtime.nvidia import RecordField, TaskRecorder, WaitTimer
             from runtime.host import TaskRecords
             "#,
         );

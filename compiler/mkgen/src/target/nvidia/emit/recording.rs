@@ -2,7 +2,7 @@
 //!
 //! The templates of the Task families call these functions at the places where a stage ends. If
 //! the graph is emitted without `profile` they write nothing, so the kernels that are benchmarked
-//! contain no trace of them. `obelisk/mojo/runtime/hopper/records.mojo` defines the records.
+//! contain no trace of them. `obelisk/mojo/runtime/nvidia/records.mojo` defines the records.
 //!
 //! ```text
 //!              whole GEMM              part of a GEMM        merge, structured Task

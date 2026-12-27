@@ -51,7 +51,8 @@
 //! | [`pipeline`] | Every stage from `mkg` to Stage-B `mkt`, in order |
 //! | [`plan`] | The plan's vocabulary. Read this first |
 //! | [`extract`] | Reads the IR into a plan, and refuses what a plan cannot say |
-//! | [`target::hopper`] | The Hopper target: limits, policy, checks and templates |
+//! | [`target::nvidia`] | What NVIDIA targets share: limits, checks and templates |
+//! | [`target::hopper`] | The Hopper target: tile sizes and register budgets |
 //! | `elementwise` | The math of an epilogue or a row sum, as a list of ops |
 //! | `init` | The host function that computes derived weights |
 //! | `mojo` | How sizes, dtypes and Events are spelled in Mojo |

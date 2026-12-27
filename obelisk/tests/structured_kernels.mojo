@@ -11,7 +11,7 @@ from std.testing import assert_equal
 from max.gpu import block_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.memory import AddressSpace, external_memory
-from runtime.hopper import (
+from runtime.nvidia import (
     argmax_rows,
     decode_attention,
     decode_attention_merge,

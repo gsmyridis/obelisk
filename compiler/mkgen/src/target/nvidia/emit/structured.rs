@@ -1,4 +1,4 @@
-//! Structured Task families: each Task is one call of a kernel in `runtime.hopper`. This file
+//! Structured Task families: each Task is one call of a kernel in `runtime.nvidia`. This file
 //! has the loop around the call, and the calls of the row lookup and of argmax; `attention.rs`
 //! has the third.
 

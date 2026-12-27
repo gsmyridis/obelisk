@@ -17,7 +17,7 @@ pub mod whole;
 use common::DType;
 
 use crate::{
-    CodegenErr, mojo, plan::GemmTask, source::SourceWriter, target::hopper::limits::SWIZZLE_SPAN,
+    CodegenErr, mojo, plan::GemmTask, source::SourceWriter, target::nvidia::limits::SWIZZLE_SPAN,
 };
 
 /// Emits the elementwise math of a family, which the kernels and the CPU reference both call:

@@ -3,23 +3,8 @@
 //! [`emit_hopper_mojo`] shares Tasks among idle SMs, extracts the plan, checks it against the
 //! hardware and writes Mojo.
 //!
-//! - [`limits`]: what the hardware allows.
-//! - [`config`]: what a caller may tune about the emitted code.
-//! - [`policy`]: the tile sizes and register budgets that the earlier stages use for Hopper.
-//! - `cta`: the one CTA that all Task families share.
-//! - `check`: refuses a plan that breaks a limit or that no template can express.
-//! - `emit`: the templates.
-
-mod check;
-
-pub mod config;
-pub use config::HopperConfig;
-
-mod cta;
-
-mod emit;
-
-pub mod limits;
+//! [`policy`] has the tile sizes and register budgets that the earlier stages use for Hopper. The
+//! rest is in [`nvidia`](super::nvidia).
 
 pub mod policy;
 pub use policy::choose_configs;
@@ -31,6 +16,8 @@ use dialect_mkg::passes::InitSplit;
 use dialect_mkt::{GraphOp, SplitConfig, split_reductions};
 use pliron::{context::Context, op::Op, operation::Operation, printable::Printable};
 
+pub use super::nvidia::{HopperConfig, limits};
+use super::nvidia::{check, emit};
 use crate::{
     CodegenErr, EmittedMojo, extract::extract_plan, init::emit_init, pipeline::clone_graph,
     plan::MegakernelPlan,

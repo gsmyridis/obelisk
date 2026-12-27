@@ -4,7 +4,7 @@ Each says which mistake it catches. `test_engine.py` runs this file.
 """
 
 from std.testing import assert_equal, assert_raises, assert_true, TestSuite
-from runtime.hopper import (
+from runtime.nvidia import (
     dim_trigger_count,
     half_row_offset,
     row_sum_lane,

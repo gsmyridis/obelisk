@@ -17,7 +17,7 @@ use crate::{
     mojo,
     plan::{Buffer, BufferId, MegakernelPlan},
     source::{SourceWriter, emit},
-    target::hopper::check::tma_buffers,
+    target::nvidia::check::tma_buffers,
 };
 
 pub fn emit_launchers(w: &mut SourceWriter, e: &Emission) {

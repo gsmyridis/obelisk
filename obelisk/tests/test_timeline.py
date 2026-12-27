@@ -66,7 +66,7 @@ def run(cycles_per_ns: tuple[int, int] = (1, 2)) -> Timeline:
 class TimelineTests(unittest.TestCase):
     def test_reads_the_layout_that_the_runtime_writes(self) -> None:
         """Catches a field added or moved on one side only: every time would be another one."""
-        source = (RUNTIME_DIR / "runtime/hopper/records.mojo").read_text("utf-8")
+        source = (RUNTIME_DIR / "runtime/nvidia/records.mojo").read_text("utf-8")
         for fields in (HeaderField, RecordField):
             assert issubclass(fields, IntEnum)
             struct = source.split(f"struct {fields.__name__}:")[1].split("\nstruct ")[0]

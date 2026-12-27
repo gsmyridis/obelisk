@@ -50,7 +50,7 @@ struct KernelResources(Copyable):
 
 @fieldwise_init
 struct TaskRecords(Copyable):
-    """The Task records of a run. `runtime.hopper.records` says what they contain."""
+    """The Task records of a run. `runtime.nvidia.records` says what they contain."""
 
     var words: DeviceBuffer[.uint64]
     var num_sms: Int

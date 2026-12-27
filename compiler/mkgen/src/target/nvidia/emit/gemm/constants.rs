@@ -9,7 +9,7 @@ use crate::{
     mojo,
     plan::GemmTask,
     source::{SourceWriter, emit},
-    target::hopper::limits::{THREADS_PER_WG, WARPS_PER_WG, WGMMA_ROWS},
+    target::nvidia::limits::{THREADS_PER_WG, WARPS_PER_WG, WGMMA_ROWS},
 };
 
 pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {

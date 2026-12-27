@@ -1,4 +1,4 @@
-"""Building blocks of the kernels emitted for NVIDIA Hopper (`sm_90a`).
+"""Building blocks of the kernels emitted for NVIDIA GPUs.
 
 - `events`: signal and wait on Events, the counters that order Tasks across SMs.
 - `tiles`: which Task computes which tile, and which thread holds which element of it.
