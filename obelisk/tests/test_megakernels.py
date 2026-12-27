@@ -1,9 +1,9 @@
 """Runs megakernels on an NVIDIA H100 or H200 and compares them with their definition:
 
-    python -m unittest -v obelisk.tests.test_hopper
+    python -m unittest -v obelisk.tests.test_megakernels
 
 Skipped on any other machine. On a machine without the compiler, set ``OBELISK_ARTIFACTS`` to
-what ``python -m obelisk.tests.test_hopper --emit DIR`` wrote on one that has it.
+what ``python -m obelisk.tests.test_megakernels --emit DIR`` wrote on one that has it.
 
 Each graph runs both as a megakernel and as separate kernels. If only the megakernel is
 wrong, look at its events; if both are, look at the tiles.

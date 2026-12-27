@@ -3,7 +3,7 @@
     pixi run python -m unittest obelisk.tests.test_engine
 
 The engine runs a small graph written by hand (`toy.mojo`), on whatever GPU this machine has.
-Whole megakernels need an H100: see `test_hopper.py`.
+Whole megakernels need an H100: see `test_megakernels.py`.
 """
 
 from __future__ import annotations

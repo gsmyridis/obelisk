@@ -4,7 +4,7 @@
 - ``test_architectures``: the Qwen3 and Llama 3 models and their checkpoint conversion.
 - ``test_emitted_mojo``: emitted source, on any machine with Mojo.
 - ``test_engine``: the engine and the Mojo runtime, on the GPU of this machine.
-- ``test_hopper``: whole megakernels, on an H100 or H200.
+- ``test_megakernels``: whole megakernels, on an H100 or H200.
 
 Run all with ``pixi run python -m unittest discover -s obelisk/tests -t .``. Tests that need
 something this machine lacks are skipped.

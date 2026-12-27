@@ -90,7 +90,7 @@ uv run --no-project --python 3.12 --with rich python -m unittest discover -s ben
 The kernels themselves are tested on an H100 or H200, and the tests are skipped elsewhere:
 
 ```sh
-python -m unittest obelisk.tests.test_hopper
+python -m unittest obelisk.tests.test_megakernels
 ```
 
 Before a commit: `cargo fmt`, `cargo clippy --workspace --all-targets` and `ruff check obelisk`.

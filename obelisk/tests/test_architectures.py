@@ -2,7 +2,7 @@
 
     pixi run python -m unittest obelisk.tests.test_architectures
 
-`test_emitted_mojo.py` and `test_hopper.py` check what the model computes.
+`test_emitted_mojo.py` and `test_megakernels.py` check what the model computes.
 """
 
 from __future__ import annotations

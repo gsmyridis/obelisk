@@ -8,7 +8,7 @@
     <out>/<model>/manifest.json   the hyperparameters and options it was compiled with
     <out>/<model>/b<B>/           the megakernel, as `EmittedMojo.save` writes it
     <out>/<model>/b<B>-profile/   the same with timestamps, if `--profile` is given
-    <out>/tests/<graph>/          the small graphs that `obelisk.tests.test_hopper` runs
+    <out>/tests/<graph>/          the small graphs that `obelisk.tests.test_megakernels` runs
 
 Compiling here keeps Rust off the GPU machine: that only runs `mojo build`.
 """
@@ -28,7 +28,7 @@ sys.path.insert(0, str(REPO))
 
 from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM  # noqa: E402
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM  # noqa: E402
-from obelisk.tests import test_hopper  # noqa: E402
+from obelisk.tests import test_megakernels  # noqa: E402
 
 MODELS = {
     "Qwen/Qwen3-1.7B": Qwen3ForCausalLM(Qwen3Config.qwen3_1_7b()),
@@ -101,9 +101,9 @@ def main() -> None:
         raise SystemExit(
             f"Obelisk has no config for {unknown}; add it to MODELS in {__file__}"
         )
-    for graph in test_hopper.GRAPHS:
+    for graph in test_megakernels.GRAPHS:
         print(f"compiling the test graph {graph} to Mojo", flush=True)
-        test_hopper.emit(graph).save(args.out / "tests" / graph)
+        test_megakernels.emit(graph).save(args.out / "tests" / graph)
     for model in args.models:
         compile_model(
             model,

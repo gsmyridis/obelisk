@@ -4,7 +4,7 @@
 
 The CPU reference of each graph is compared with its definition in numpy, and the kernels are
 cross-compiled for Hopper. The attention, argmax and gather kernels use no Hopper instruction,
-so they run on this machine's GPU if it has one. Only `test_hopper.py`, on an H100, runs whole
+so they run on this machine's GPU if it has one. Only `test_megakernels.py`, on an H100, runs whole
 megakernels.
 """
 

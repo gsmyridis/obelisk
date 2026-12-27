@@ -119,7 +119,7 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
     def _test_small_graphs(self) -> None:
         """Runs small graphs first: they show in seconds which part of a megakernel is broken."""
         done = subprocess.run(
-            [sys.executable, "-m", "unittest", "obelisk.tests.test_hopper"],
+            [sys.executable, "-m", "unittest", "obelisk.tests.test_megakernels"],
             cwd=BENCH_DIR,
             env={
                 **os.environ,

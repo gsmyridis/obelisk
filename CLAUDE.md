@@ -289,7 +289,7 @@ leave it out.
   emitted without `profile` must contain nothing of the recording.
 - `bench/cli.py` sets up a GPU machine, benchmarks on it and fetches the results. What it installs,
   runs and measures is declared in `bench/configs/`; `bench/METRICS.md` defines the metrics.
-- A refactoring must leave the emitted kernels as they are. `obelisk/tests/test_hopper.py --emit`
+- A refactoring must leave the emitted kernels as they are. `obelisk/tests/test_megakernels.py --emit`
   writes them, so compare the PTX before and after.
 - The Rust toolchain is pinned in `rust-toolchain.toml`. Mojo/MAX nightly is installed through
   pixi: use `pixi run mojo …`.

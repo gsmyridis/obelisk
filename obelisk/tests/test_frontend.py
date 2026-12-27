@@ -283,7 +283,7 @@ class PackageTests(unittest.TestCase):
             import obelisk.engine
             import obelisk.pipelines.architectures.decoder_common.weight_adapters
             import obelisk.pipelines.architectures.llama3
-            import obelisk.tests.test_hopper
+            import obelisk.tests.test_megakernels
             sys.exit("obelisk._native" in sys.modules)
         """
         self.assertEqual(subprocess.run([sys.executable, "-c", code]).returncode, 0)
