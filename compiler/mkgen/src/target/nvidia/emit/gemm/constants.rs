@@ -3,7 +3,7 @@
 use super::{
     super::family::LoweredFamily,
     channels::{ChannelUse, PlacedChannel},
-    panel_elems,
+    few_rows, panel_elems,
 };
 use crate::{
     mojo,
@@ -29,7 +29,8 @@ pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
         bk = t.bk,
         threads = consumer_wgs * THREADS_PER_WG,
     );
-    if !t.row_sums.is_empty() {
+    let few_rows = few_rows::applies(t);
+    if !t.row_sums.is_empty() && !few_rows {
         let panel = panel_elems(t.a.channel.dtype);
         emit!(
             w,
@@ -41,8 +42,8 @@ pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
             vector = panel / 8,
         );
     }
-    // Each channel defines its dtype below, but these tiles have no channel in a split Task.
-    if family.split > 1 {
+    // Each channel defines its dtype below, but these tiles have no channel in a split Task or one with few rows.
+    if family.split > 1 || few_rows {
         emit!(w, "comptime K{id}_OUT_DTYPE = {}", mojo::dtype(t.out.dtype));
         for (i, s) in t.side.iter().enumerate() {
             let dtype = mojo::dtype(s.channel.dtype);
@@ -52,7 +53,11 @@ pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
     for channel in &family.channels {
         emit_channel_constants(w, id, channel);
     }
-    family.generation.emit_gemm_constants(w, family, t);
+    if few_rows {
+        few_rows::emit_constants(w, id, t);
+    } else {
+        family.generation.emit_gemm_constants(w, family, t);
+    }
     w.blank();
 }
 
@@ -67,7 +72,7 @@ fn emit_channel_constants(w: &mut SourceWriter, id: usize, c: &PlacedChannel) {
         comptime K{id}_PAGE_{up}_BYTES = {bytes}
         "#,
         dtype = mojo::dtype(c.channel.dtype),
-        depth = c.channel.depth,
+        depth = c.depth,
         bytes = c.channel.page_bytes(),
     );
     match c.usage {
@@ -86,6 +91,19 @@ fn emit_channel_constants(w: &mut SourceWriter, id: usize, c: &PlacedChannel) {
             comptime K{id}_TMA_{up}_T = TMATensorTile[K{id}_{up}_DTYPE, Coord(Idx[K{id}_BN], Idx[K{id}_BK]), Coord(Idx[K{id}_BK], Idx[{panel}]), is_k_major=False]
             "#
         ),
+        ChannelUse::ResidentLhs | ChannelUse::PlainRhs => {
+            let [rows, cols] = match c.usage {
+                ChannelUse::PlainRhs => ["BK", "BN"],
+                _ => ["BM", "BK"],
+            };
+            emit!(
+                w,
+                r#"
+                comptime K{id}_{up}_SMEM_LAYOUT = row_major[K{id}_{rows}, K{id}_{cols}]()
+                comptime K{id}_TMA_{up}_T = TMATensorTile[K{id}_{up}_DTYPE, Coord(Idx[K{id}_{rows}], Idx[K{id}_{cols}]), Coord(Idx[K{id}_{rows}], Idx[K{id}_{cols}]), is_k_major=True]
+                "#
+            );
+        }
         ChannelUse::Side | ChannelUse::Out => emit!(
             w,
             r#"

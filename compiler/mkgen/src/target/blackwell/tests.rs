@@ -1,7 +1,9 @@
 //! What Blackwell refuses that Hopper accepts. `obelisk/tests` compiles what is emitted, and the
 //! tests of [`hopper`](crate::target::hopper) cover the checks that both share.
 
-use dialect_mkt::{GraphOp, RoleBudget, warp_specialize_graph};
+use std::collections::HashSet;
+
+use dialect_mkt::{BoundExpr, GraphOp, RoleBudget, warp_specialize_graph};
 use pliron::{context::Context, operation::Operation, parsable::parse_from_str, result::ExpectOk};
 use rstest::rstest;
 
@@ -9,7 +11,7 @@ use super::{Blackwell, policy::many_row_configs};
 use crate::{
     extract::extract_plan,
     plan::{GemmTask, TaskFamily},
-    target::nvidia::generation::Generation,
+    target::nvidia::{emit::gemm::few_rows, generation::Generation},
 };
 
 /// Two chained matrix products. The first Task family has the roles of a Hopper GPU, and the
@@ -44,4 +46,25 @@ fn refuses_what_tensor_memory_cannot_do(#[case] change: fn(&mut GemmTask)) {
     Blackwell.check_gemm("second", &task).unwrap();
     change(&mut task);
     assert!(Blackwell.check_gemm("second", &task).is_err());
+}
+
+/// Each case would compile, and then be wrong on the GPU:
+///
+/// - a right operand that another Task computes is loaded before it is there,
+/// - TMA cannot copy rows of 24 bytes,
+/// - threads that share the 32 steps of a page 128 ways read behind its end.
+#[rstest]
+#[case::computed_right_operand(|t: &mut GemmTask| t.b[0].load.buffer = t.a.load.buffer)]
+#[case::unaligned_rows(|t: &mut GemmTask| t.bn = 12)]
+#[case::more_shares_than_steps(|t: &mut GemmTask| (t.bn, t.bk) = (8, 32))]
+fn refuses_what_products_with_few_rows_cannot_do(#[case] change: fn(&mut GemmTask)) {
+    let mut task = accepted_task();
+    let written = HashSet::from([task.a.load.buffer]);
+    task.bm = 4;
+    task.bn = 32;
+    task.num_steps = BoundExpr::Static(8);
+    task.step_waits.clear();
+    few_rows::check("second", &task, &written).unwrap();
+    change(&mut task);
+    assert!(few_rows::check("second", &task, &written).is_err());
 }

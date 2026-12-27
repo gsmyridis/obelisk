@@ -57,10 +57,17 @@ fn box_params(t: &GemmTask, c: &PlacedChannel) -> String {
             "Coord(Idx[{bn}], Idx[{bk}]), k_major_tma=False, swizzle_mode=TensorMapSwizzle.SWIZZLE_128B, __desc_shape=Coord(Idx[{bk}], Idx[{}])",
             panel_elems(c.channel.dtype)
         ),
-        // Without `__desc_shape` the box is that of a swizzled panel, not the tile. The load then
-        // moves fewer bytes than the mbarrier expects, and its consumer waits forever.
-        ChannelUse::Side | ChannelUse::Out => format!(
-            "Coord(Idx[{bm}], Idx[{bn}]), k_major_tma=True, swizzle_mode=TensorMapSwizzle.SWIZZLE_NONE, __desc_shape=Coord(Idx[{bm}], Idx[{bn}])"
-        ),
+        ChannelUse::ResidentLhs => plain_box([bm, bk]),
+        ChannelUse::PlainRhs => plain_box([bk, bn]),
+        ChannelUse::Side | ChannelUse::Out => plain_box([bm, bn]),
     }
+}
+
+/// The parameters for a box that keeps its rows in order in SMEM.
+fn plain_box([rows, cols]: [i64; 2]) -> String {
+    // Without `__desc_shape` the box is that of a swizzled panel, not the tile. The load then
+    // moves fewer bytes than the mbarrier expects, and its consumer waits forever.
+    format!(
+        "Coord(Idx[{rows}], Idx[{cols}]), k_major_tma=True, swizzle_mode=TensorMapSwizzle.SWIZZLE_NONE, __desc_shape=Coord(Idx[{rows}], Idx[{cols}])"
+    )
 }

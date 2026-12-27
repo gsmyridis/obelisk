@@ -39,6 +39,9 @@ pub(super) fn split(ctx: &mut Context, tasks: TasksOp, config: &SplitConfig) -> 
     let Some(whole) = WholeTask::parse(ctx, tasks) else {
         return Ok(false);
     };
+    if whole.result.tile[0] < config.min_split_k_rows.into() {
+        return Ok(false);
+    }
     let sms_per_task = config.sms_per_task(&whole.grid).unwrap_or(1);
     let most = sms_per_task.min(config.max_split_k.into());
     // Every part gets as many steps as the others. One step alone would not be worth it: a part

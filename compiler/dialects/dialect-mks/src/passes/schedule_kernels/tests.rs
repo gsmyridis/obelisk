@@ -1,4 +1,4 @@
-use dialect_mkf::passes::LowerMkgToMkf;
+use dialect_mkf::passes::{LowerMkgToMkf, LowerOptions, lower_graph};
 use pliron::{pass::Passes, printable::Printable, result::ExpectOk};
 use rstest::rstest;
 
@@ -73,6 +73,50 @@ fn schedules_two_matmuls(
 
     let status = schedule_graph(ctx, graph, &config).expect_ok(ctx);
     assert_eq!(status, IRStatus::Unchanged);
+}
+
+/// Catches narrow tiles for a product that should not have them: one with too many rows for plain
+/// arithmetic, and one whose right operand cannot be loaded before the wait, because the graph
+/// computes it.
+#[rstest]
+#[case::few_rows(8, "x, w", "grid = [d0: 4, d1: 32], stream = [d2: 128]")]
+#[case::too_many_rows(3, "x, w", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
+#[case::computed_right_operand(8, "x, v", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
+fn products_with_few_rows_get_narrow_tasks(
+    #[case] max_rows: i64,
+    #[case] operands: &str,
+    #[case] expected: &str,
+) {
+    let ctx = &mut Context::new();
+    let ty = |rows: i64| format!("mkg.tensor <[{rows}, 4096], f16, gpu:0>");
+    let (x, w) = (ty(4), ty(4096));
+    let text = format!(
+        "mkg.graph @g: builtin.function <({x}, {w}) -> ({x}, {w})>
+        {{
+          ^entry(x: {x}, w: {w}):
+            v = mkg.matmul (w, w) : ({w}, {w}) -> ({w});
+            y = mkg.matmul ({operands}) : ({x}, {w}) -> ({x});
+            mkg.output (y, v)
+        }}"
+    );
+    let graph = parse_graph(ctx, &text);
+    lower_graph(ctx, graph, &LowerOptions::default()).expect_ok(ctx);
+    let config = ScheduleConfig {
+        few_rows: Some(FewRowTiles {
+            max_rows,
+            max_lhs_elems: 1 << 16,
+            max_tasks: 148,
+            tile_n_step: 16,
+            max_tile_n: 64,
+            tile_k: 128,
+        }),
+        ..TASK_WAIT()
+    };
+    schedule_graph(ctx, graph, &config).expect_ok(ctx);
+    let product = graph.get_entry_block(ctx).iter(ctx).nth(1).unwrap();
+    let expected = schedule(ctx, expected);
+    assert_eq!(op_schedule(ctx, product), Some(expected));
+    verify_scheduled_graph(ctx, graph).expect_ok(ctx);
 }
 
 /// Splitting `d1` between Tasks would make them all write the second output.

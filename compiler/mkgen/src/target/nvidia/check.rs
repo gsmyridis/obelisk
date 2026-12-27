@@ -10,6 +10,7 @@ use common::{DType, Device, Dim};
 
 use super::{
     cta::CtaLayout,
+    emit::gemm::few_rows,
     generation::Generation,
     limits::{
         MAX_SMEM_BYTES, MBARRIER_BYTES, SWIZZLE_SPAN, THREADS_PER_WARP, TMA_MAX_BOX,
@@ -39,7 +40,7 @@ pub fn check_plan(
     let mut written = HashSet::new();
     for task in &plan.tasks {
         match &task.kind {
-            TaskKind::Gemm(g) => check_gemm(generation, &task.name, g)?,
+            TaskKind::Gemm(g) => check_gemm(generation, &task.name, g, &written)?,
             TaskKind::Attention(a) => {
                 check_attention(&task.name, a)?;
                 check_early_loads(&task.name, a, &written)?;
@@ -57,7 +58,10 @@ pub fn tma_buffers(plan: &MegakernelPlan) -> HashSet<BufferId> {
     plan.tasks
         .iter()
         .filter_map(|task| task.as_gemm())
-        .flat_map(|g| g.inputs().map(|i| i.load.buffer).chain([g.store.buffer]))
+        .flat_map(|g| {
+            let tiles = g.inputs().map(|i| i.load.buffer).chain([g.store.buffer]);
+            tiles.collect::<Vec<_>>()
+        })
         .collect()
 }
 
@@ -117,9 +121,14 @@ fn check_gemm(
     generation: &dyn Generation,
     task_name: &str,
     t: &GemmTask,
+    written: &HashSet<BufferId>,
 ) -> Result<(), CodegenErr> {
     check_dtypes(generation, task_name, t)?;
     check_roles(task_name, t)?;
+    if few_rows::applies(t) {
+        few_rows::check(task_name, t, written)?;
+        return CtaLayout::for_gemm(t).check(generation, task_name);
+    }
     check_tile(task_name, t)?;
     generation.check_gemm(task_name, t)?;
 
@@ -139,6 +148,9 @@ fn check_gemm(
 /// The mbarriers of a GEMM Task: for every page one that says it is full and one that says it is
 /// empty, and then those of the generation.
 pub fn num_mbarriers(generation: &dyn Generation, t: &GemmTask) -> u32 {
+    if few_rows::applies(t) {
+        return few_rows::num_mbarriers(t);
+    }
     t.num_page_mbarriers() + generation.extra_mbarriers(t)
 }
 

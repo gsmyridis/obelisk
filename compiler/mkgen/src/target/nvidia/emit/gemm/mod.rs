@@ -5,11 +5,13 @@
 //! - [`stream`]: the loader's loop over `K`.
 //! - [`whole`]: Tasks that one SM runs.
 //! - [`split_k`]: Tasks that several SMs share.
+//! - [`few_rows`]: Tasks with so few rows that they use no tensor cores.
 //! - [`descriptors`]: the host function that builds the TMA descriptors.
 
 pub mod channels;
 pub mod constants;
 pub mod descriptors;
+pub mod few_rows;
 pub mod split_k;
 pub mod stream;
 pub mod whole;

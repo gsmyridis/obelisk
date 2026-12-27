@@ -5,11 +5,11 @@
 //! No choice here has been measured on a GPU yet.
 
 use dialect_mkg::ops::GraphOp;
-use dialect_mks::ScheduleConfig;
+use dialect_mks::{FewRowTiles, ScheduleConfig};
 use dialect_mkt::{RoleBudget, WarpSpecializeConfig};
 use pliron::context::Context;
 
-use super::limits::MAX_REGS_PER_THREAD;
+use super::limits::{MAX_REGS_PER_THREAD, NUM_SMS};
 use crate::{
     pipeline::StageConfigs,
     target::nvidia::{limits::PAGE_POOL_BYTES, rows::has_few_rows},
@@ -63,6 +63,20 @@ fn few_row_configs() -> StageConfigs {
             // Split-K and Split-KV already keep most SMs busy, so a wait per step would pay for a
             // fence and gain nothing.
             enable_stream_step_wait: false,
+            few_rows: Some(FewRowTiles {
+                // By an estimate, multiplying more rows without tensor cores takes longer than
+                // loading the weights. Never tuned; the kernel can do up to 16.
+                max_rows: 8,
+                // 128 KB of f16, which leaves about 90 KB of SMEM for pages of weights.
+                max_lhs_elems: 64 * 1024,
+                max_tasks: NUM_SMS.into(),
+                // 32 bytes of f16, the least that a read from HBM transfers.
+                tile_n_step: 16,
+                // A product that needs more has more weights than latency to save on, and its
+                // sums would take ever more SMEM. Never tuned.
+                max_tile_n: 64,
+                tile_k: 128,
+            }),
             ..ScheduleConfig::default()
         },
         warps: WarpSpecializeConfig {

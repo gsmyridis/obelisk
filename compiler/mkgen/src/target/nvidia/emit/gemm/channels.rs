@@ -19,6 +19,11 @@ pub enum ChannelUse {
     Lhs,
     /// Right operand of one product: MN-major, one page per stream step.
     Rhs,
+    /// Left operand of a Task with few rows: a row-major tile per stream step, all of which are in
+    /// SMEM at the same time. There is one pair of mbarriers for all.
+    ResidentLhs,
+    /// Right operand of a product with few rows: row-major `[k, n]`, one page per stream step.
+    PlainRhs,
     /// Row-major tile for the epilogue, loaded once per Task, after the stream.
     Side,
     /// Row-major tile of the result.
@@ -31,6 +36,8 @@ pub struct PlacedChannel<'a> {
     pub label: String,
     pub usage: ChannelUse,
     pub channel: &'a Channel,
+    /// Pages of the ring. At least as many as the plan asks for, which cannot cause a deadlock.
+    pub depth: u32,
     pub transfer: &'a TileTransfer,
     /// Position among the family's TMA descriptors.
     pub descriptor: usize,
@@ -69,6 +76,7 @@ pub fn place_channels(task: &GemmTask, id: usize) -> Vec<PlacedChannel<'_>> {
             label,
             usage,
             channel,
+            depth: channel.depth,
             transfer,
             descriptor,
             pool_offset,
@@ -78,6 +86,47 @@ pub fn place_channels(task: &GemmTask, id: usize) -> Vec<PlacedChannel<'_>> {
         });
         pool_offset += channel.total_bytes();
         mbarrier += 2 * channel.depth;
+    }
+    placed
+}
+
+/// Places the channels that a Task with few rows uses: the left operand, of which SMEM holds all
+/// `num_steps` tiles, and then the right operands in rings of `depth` pages.
+pub fn place_few_row_channels(
+    task: &GemmTask,
+    id: usize,
+    num_steps: usize,
+    depth: u32,
+) -> Vec<PlacedChannel<'_>> {
+    let mut placed = vec![PlacedChannel {
+        label: "a".to_string(),
+        usage: ChannelUse::ResidentLhs,
+        channel: &task.a.channel,
+        depth: 1,
+        transfer: &task.a.load,
+        descriptor: 0,
+        pool_offset: 0,
+        first_full: 0,
+        first_empty: 1,
+        id,
+    }];
+    let mut pool_offset = num_steps * task.a.channel.page_bytes();
+    let mut mbarrier = 2;
+    for (i, b) in task.b.iter().enumerate() {
+        placed.push(PlacedChannel {
+            label: format!("b{i}"),
+            usage: ChannelUse::PlainRhs,
+            channel: &b.channel,
+            depth,
+            transfer: &b.load,
+            descriptor: 1 + i,
+            pool_offset,
+            first_full: mbarrier,
+            first_empty: mbarrier + depth,
+            id,
+        });
+        pool_offset += depth as usize * b.channel.page_bytes();
+        mbarrier += 2 * depth;
     }
     placed
 }
@@ -103,12 +152,15 @@ impl PlacedChannel<'_> {
     }
 
     fn is_streamed(&self) -> bool {
-        matches!(self.usage, ChannelUse::Lhs | ChannelUse::Rhs)
+        matches!(
+            self.usage,
+            ChannelUse::Lhs | ChannelUse::Rhs | ChannelUse::PlainRhs
+        )
     }
 
     /// Where its current page starts in the pool, given an explicit stage expression.
     pub fn page_offset_at(&self, stage: &str) -> String {
-        if self.is_streamed() {
+        if self.is_streamed() || self.usage == ChannelUse::ResidentLhs {
             format!(
                 "{} + {stage} * K{}_PAGE_{}_BYTES",
                 self.pool_offset,
@@ -181,7 +233,7 @@ impl PlacedChannel<'_> {
         let one = "1".to_string();
         let (producers, consumers) = match self.usage {
             ChannelUse::Lhs | ChannelUse::Rhs => (one, generation.page_arrivals(self, t)),
-            ChannelUse::Side => (one, consumers),
+            ChannelUse::Side | ChannelUse::ResidentLhs | ChannelUse::PlainRhs => (one, consumers),
             ChannelUse::Out => (consumers, one),
         };
         emit!(

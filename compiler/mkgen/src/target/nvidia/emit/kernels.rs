@@ -12,7 +12,7 @@ use crate::{
 pub fn emit_megakernel(w: &mut SourceWriter, e: &Emission) {
     let name = &e.plan.graph_name;
     let arch = e.generation.architecture().name;
-    let has_gemms = e.families.all.iter().any(LoweredFamily::is_gemm);
+    let has_gemms = e.families.all.iter().any(LoweredFamily::uses_tensor_cores);
     emit_title(
         w,
         &format!("Persistent Warp-Specialized {arch} Megakernel (@{name})"),
@@ -66,11 +66,11 @@ pub fn emit_baseline_kernel(w: &mut SourceWriter, e: &Emission, family: &Lowered
         &name,
         &["desc_at", "address_at"],
         false,
-        family.is_gemm(),
+        family.uses_tensor_cores(),
     );
     w.indented(|w| {
         w.append(&family.call("False"));
-        e.generation.emit_kernel_end(w, family.is_gemm());
+        e.generation.emit_kernel_end(w, family.uses_tensor_cores());
     });
     w.blank();
 }

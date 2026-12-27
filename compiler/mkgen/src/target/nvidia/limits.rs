@@ -17,6 +17,8 @@ pub const MAX_REGS_PER_CTA: u32 = 65_536;
 pub const THREADS_PER_WARP: u32 = 32;
 pub const WARPS_PER_WG: u32 = 4;
 pub const THREADS_PER_WG: u32 = WARPS_PER_WG * THREADS_PER_WARP;
+/// The fewest rows that tensor cores compute at once.
+pub const MIN_MMA_ROWS: i64 = 64;
 /// Row pitch granularity of a TMA tensor descriptor, in bytes.
 pub const TMA_PITCH_ALIGN: usize = 16;
 /// Largest TMA box extent along one dimension, in elements.

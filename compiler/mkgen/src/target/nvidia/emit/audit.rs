@@ -16,18 +16,18 @@ pub fn emit_audit(w: &mut SourceWriter, e: &Emission) {
     let graph = &e.plan.graph_name;
     let arch = e.generation.architecture();
     // A split GEMM writes its result without TMA.
-    let stores_by_tma = |family: &LoweredFamily| family.is_gemm() && family.split == 1;
+    let stores_by_tma = |family: &LoweredFamily| family.uses_tensor_cores() && family.split == 1;
     let mut kernels = vec![AuditedKernel {
         name: format!("{graph}_megakernel"),
         has_events: !e.plan.events.is_empty() || e.has_splits(),
-        has_gemm: e.families.all.iter().any(LoweredFamily::is_gemm),
+        has_gemm: e.families.all.iter().any(LoweredFamily::uses_tensor_cores),
         has_tma_store: e.families.all.iter().any(stores_by_tma),
     }];
     if e.config.emit_baseline {
         kernels.extend(e.families.distinct().map(|family| AuditedKernel {
             name: format!("{graph}_baseline_k{}", family.id),
             has_events: family.split > 1,
-            has_gemm: family.is_gemm(),
+            has_gemm: family.uses_tensor_cores(),
             has_tma_store: stores_by_tma(family),
         }));
     }

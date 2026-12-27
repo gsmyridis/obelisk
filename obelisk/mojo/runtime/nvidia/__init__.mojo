@@ -4,6 +4,7 @@
 - `tiles`: which Task computes which tile, and which thread holds which element of it.
 - `gather`, `attention`, `argmax`: whole kernels for the ops that are not a GEMM. They use no
   tensor cores, so any GPU with 32-wide warps can run them.
+- `few_rows`: matrix products in plain arithmetic, for so few rows that tensor cores do not pay.
 - `launch`: host code that fills the tables of descriptors and addresses that Tasks read.
 - `registers`: the registers that a kernel is launched with, and how to keep few of them occupied.
 - `tensor_memory`: matrix products on Blackwell, and who reads which element of them.
@@ -30,6 +31,8 @@ from .events import (
     wait_store_read,
     wait_store_visible,
 )
+
+from .few_rows import SUM_COLUMNS, FewRowSums, few_row_sum
 
 from .gather import gather_rows
 

@@ -15,6 +15,7 @@
 //! if those have enough registers.
 
 use super::{
+    emit::gemm::few_rows,
     generation::Generation,
     limits::{
         MAX_REGS_PER_CTA, MAX_THREADS_PER_CTA, PAGE_POOL_BYTES, THREADS_PER_WG, WARPS_PER_WG,
@@ -137,6 +138,7 @@ impl CtaLayout {
         }
         let warps = warps as usize;
         match &task.kind {
+            TaskKind::Gemm(g) if few_rows::applies(g) => few_rows::SmemLayout::of(g).total_bytes,
             TaskKind::Gemm(g) => g.page_bytes(),
             TaskKind::Gather(_) => 0,
             // For each warp and query head: peak, total, two alignment floats, and weighted sum.

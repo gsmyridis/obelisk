@@ -77,6 +77,9 @@ pub struct SplitConfig {
     pub num_sms: u32,
     /// The most parts of one matrix product Task. `1` turns Split-K off.
     pub max_split_k: u32,
+    /// The fewest rows per Task of a matrix product that is split. A Task with fewer rows has few
+    /// columns too, because its schedule already gives every SM a Task.
+    pub min_split_k_rows: u32,
     /// The most parts of one attention Task. `1` turns Split-KV off.
     pub max_split_kv: u32,
     /// The most parts of one argmax Task. `1` turns Split-Argmax off.

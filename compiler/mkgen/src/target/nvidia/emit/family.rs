@@ -8,7 +8,7 @@ use common::{DType, Dim};
 
 use super::{
     attention,
-    gemm::{self, channels::PlacedChannel},
+    gemm::{self, channels::PlacedChannel, few_rows},
     recording, structured,
 };
 use crate::{
@@ -60,6 +60,9 @@ impl<'a> LoweredFamily<'a> {
     ) -> Self {
         let split = task.split.as_ref();
         let (channels, mut addresses) = match &task.kind {
+            TaskKind::Gemm(g) if few_rows::applies(g) => {
+                (few_rows::place_channels(g, id), few_rows::addresses(g))
+            }
             TaskKind::Gemm(g) => (
                 gemm::channels::place_channels(g, id),
                 gemm::split_k::addresses(g, split),
@@ -95,13 +98,16 @@ impl<'a> LoweredFamily<'a> {
         }
     }
 
-    pub fn is_gemm(&self) -> bool {
-        self.task.as_gemm().is_some()
+    /// Whether the Tasks multiply on tensor cores.
+    pub fn uses_tensor_cores(&self) -> bool {
+        self.task.as_gemm().is_some_and(|g| !few_rows::applies(g))
     }
 
     /// The generation's own parameter of `k<id>_tasks`, if this family takes it.
     fn generation_parameter(&self) -> Option<(&'static str, &'static str)> {
-        self.generation.gemm_parameter().filter(|_| self.is_gemm())
+        self.generation
+            .gemm_parameter()
+            .filter(|_| self.uses_tensor_cores())
     }
 
     fn step_waits(&self) -> &'a [EventRef] {
@@ -178,6 +184,7 @@ impl<'a> LoweredFamily<'a> {
             recorder = recording::parameter(self),
         );
         w.indented(|w| match &self.task.kind {
+            TaskKind::Gemm(g) if few_rows::applies(g) => few_rows::emit_loop(w, self, g),
             TaskKind::Gemm(g) if self.split > 1 => gemm::split_k::emit_loops(w, self, g),
             TaskKind::Gemm(g) => gemm::whole::emit_loop(w, self, g),
             TaskKind::Attention(a) if self.split > 1 => attention::emit_split_loops(w, self, a),

@@ -1,4 +1,4 @@
-"""Checks the attention, argmax and gather kernels on this machine's GPU against the CPU
+"""Checks the attention, argmax, gather and few-row product kernels on this machine's GPU against the CPU
 reference. They use no tensor cores, so any GPU with 32-wide warps will do.
 
 What can go wrong is which warp or lane handles which token, column or element, so the shapes
@@ -9,16 +9,22 @@ from std.random import random_float64, seed
 from std.sys import CompilationTarget, has_accelerator
 from std.testing import assert_equal
 from max.gpu import block_idx, thread_idx
+from max.gpu.sync import barrier
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.memory import AddressSpace, external_memory
 from runtime.nvidia import (
+    SUM_COLUMNS,
+    FewRowSums,
     argmax_rows,
     argmax_rows_merge,
     argmax_rows_split,
     decode_attention,
     decode_attention_merge,
     decode_attention_split,
+    few_row_sum,
     gather_rows,
+    load_aligned,
+    store_aligned,
 )
 from runtime.host import read_as_f32
 from runtime.testing import (
@@ -45,6 +51,10 @@ right with every window. It looks like a fault of the Metal compiler with many r
 
 comptime SCALE = Float32(0.0883883)
 comptime EPS = Float32(1e-6)
+
+
+comptime FEW_ROW_STEPS = 128
+"""Steps per page of the products with few rows."""
 
 
 # =======================================================================
@@ -404,6 +414,91 @@ def check_gather(ctx: DeviceContext) raises:
     print("ok gather")
 
 
+@inline(.always)
+def square[W: Int](x: SIMD[.float32, W]) -> SIMD[.float32, W]:
+    return x * x
+
+
+def few_row_products[
+    rows: Int, cols: Int, num_steps: Int
+](lhs: BF16Ptr, rhs: BF16Ptr, dst: F32Ptr, zero: Int64):
+    """Computes two products, with `rhs` and with the columns after it, and the sums of squares
+    of the rows of `lhs`. Megakernels let TMA fill the pages, here the threads do."""
+    comptime Sums = FewRowSums[rows, cols, FEW_ROW_STEPS, 2]
+    comptime K = num_steps * FEW_ROW_STEPS
+    var tid = thread_idx.x
+    var smem = shared_memory(zero)
+    var warp_sums = smem.unsafe_offset(Sums.stored_floats)
+    var tiles = warp_sums.unsafe_offset(4 * rows).unsafe_bitcast[Scalar[BF16]]()
+    var page = tiles.unsafe_offset(rows * K)
+    for i in range(tid, rows * K, THREADS_PER_CTA):
+        var tile = i // (rows * FEW_ROW_STEPS)
+        var row = i // FEW_ROW_STEPS % rows
+        tiles[unsafe_offset=i] = lhs[
+            unsafe_offset=row * K + tile * FEW_ROW_STEPS + i % FEW_ROW_STEPS
+        ]
+    barrier()
+    var consumer = tid < 128
+    var sums = Sums(tid % 128)
+    comptime for i in range(2):
+        for step in range(num_steps):
+            for at in range(tid, FEW_ROW_STEPS * cols, THREADS_PER_CTA):
+                var k = step * FEW_ROW_STEPS + at // cols
+                page[unsafe_offset=at] = rhs[
+                    unsafe_offset=k * 2 * cols + i * cols + at % cols
+                ]
+            barrier()
+            if consumer:
+                sums.add_page[i=i](tiles.unsafe_offset(step * rows * FEW_ROW_STEPS), page)
+            barrier()
+    if consumer:
+        sums.store(smem)
+        comptime for row in range(rows):
+            var part = few_row_sum[square, rows, FEW_ROW_STEPS, num_steps](tiles, row, tid)
+            if tid % 32 == 0:
+                warp_sums[unsafe_offset=row * 4 + tid // 32] = part
+    barrier()
+    for idx in range(tid, 2 * rows * cols // SUM_COLUMNS, THREADS_PER_CTA):
+        var vec = idx % (cols // SUM_COLUMNS)
+        var row = idx // (cols // SUM_COLUMNS)
+        var total: SIMD[.float32, SUM_COLUMNS]
+        if row < rows:
+            total = Sums.total[0](smem, row, vec)
+        else:
+            total = Sums.total[1](smem, row - rows, vec)
+        store_aligned[SUM_COLUMNS](dst, idx * SUM_COLUMNS, total)
+    if tid < rows:
+        dst[unsafe_offset=2 * rows * cols + tid] = load_aligned[4](
+            warp_sums, tid * 4
+        ).reduce_add()
+
+
+def check_few_rows[rows: Int, cols: Int, num_steps: Int](ctx: DeviceContext) raises:
+    comptime K = num_steps * FEW_ROW_STEPS
+    var lhs = random_buffer(ctx, rows * K, 1.0)
+    var rhs = random_buffer(ctx, K * 2 * cols, 1.0)
+    var dst = ctx.enqueue_create_buffer[.float32](2 * rows * cols + rows)
+    ctx.enqueue_function[few_row_products[rows, cols, num_steps]](
+        lhs, rhs, dst, Int64(0), grid_dim=1, block_dim=THREADS_PER_CTA, shared_mem_bytes=32768
+    )
+    ctx.synchronize()
+    var a = read_as_f32(lhs)
+    var b = read_as_f32(rhs)
+    var expected = List[Float32](length=2 * rows * cols + rows, fill=0)
+    for row in range(rows):
+        for k in range(K):
+            var x = a[row * K + k]
+            for i in range(2):
+                for n in range(cols):
+                    expected[(i * rows + row) * cols + n] += x * b[k * 2 * cols + i * cols + n]
+            expected[2 * rows * cols + row] += x * x
+    var result = read_as_f32(dst)
+    for i in range(len(expected)):
+        if abs(result[i] - expected[i]) > 1e-3 * max(Float32(1.0), abs(expected[i])):
+            raise Error(t"few rows: element {i} is {result[i]}, expected {expected[i]}")
+    print("ok few rows", rows, cols, num_steps)
+
+
 def random_buffer(ctx: DeviceContext, len: Int, limit: Float64) raises -> DeviceBuffer[BF16]:
     """Uniformly distributed between `-limit` and `limit`."""
     var buf = ctx.enqueue_create_buffer[BF16](len)
@@ -452,3 +547,8 @@ def main() raises:
     check_argmax_split[16](ctx, 64)
     check_argmax_split[64](ctx, 151936)
     check_gather(ctx)
+    # Every thread busy, and columns that leave threads idle, with few and with many rows. An
+    # M4 has 32 KB of shared memory, which 8 rows would exceed.
+    check_few_rows[1, 16, 3](ctx)
+    check_few_rows[4, 48, 2](ctx)
+    check_few_rows[6, 24, 2](ctx)

@@ -119,7 +119,7 @@ Two details make the result trustworthy.
 - **The parts are added in a fixed order.** The usual alternative is to let each SM add its part to the output atomically. This needs no scratch buffer, but the order then depends on who comes first. Floating-point addition is not associative, so the same input could give different outputs on two runs.
 - **The epilogue runs after the merge.** `relu(a + b)` is not `relu(a) + relu(b)`, so a fused nonlinearity cannot be applied to a partial sum.
 
-The compiler splits a product only if its Tasks do not fill the GPU.
+The compiler splits a product only if its Tasks do not fill the GPU, and on Blackwell only if it has [more than a few rows](#products-with-few-rows).
 The factor is the largest one, up to 8, for which the parts still fit on the SMs, the steps divide evenly, and each part keeps at least two steps.
 
 ### Split-KV
@@ -432,6 +432,31 @@ One multiplication of 64 rows keeps the tensor cores half busy, but a decode ste
 
 Two products that share their left side need twice the columns, and there are 512.
 `mkgen` refuses a Task that needs more.
+
+### Products with few rows
+
+With one row, 63 of the 64 rows that a tensor core computes are padding.
+That alone would not matter, because arithmetic is not the limit.
+The harm is in the columns: a tile cannot be narrower than 64, so there are too few Tasks, and Split-K has to add partial sums through HBM and an extra round of waiting.
+
+So a product with at most 8 rows does not use the tensor cores.
+Its tiles are as wide as it takes for every SM to have one Task, for example 16 columns for a result with 2048 and 48 for one with 6144.
+The 128 consumer threads multiply in plain arithmetic:
+
+```text
+loader      fill the pages of w      wait for x       load all of x      the rest of w
+consumer                                                 multiply page by page  ─► sums to SMEM
+consumer                                                                barrier ─► add, epilogue, store
+```
+
+- **`x` stays.** A row of 2048 numbers is 4 KB, so all of it fits in SMEM next to the pages of `w`.
+- **`w` comes early.** Weights depend on no other Task. The loader fills every free page before it waits for `x`, so the time of waiting is used for loading. The generator checks that no Task writes `w`, and refuses the graph otherwise.
+- **Nothing is split.** The threads divide the columns and the steps among them, and add up through SMEM instead of HBM.
+
+The scheduler decides this per product (`FewRowTiles`), from its sizes.
+The head of a language model has 150,000 columns, so its Tasks fill the GPU with tiles of 64 columns anyway, and it stays with the tensor cores.
+Hopper does not use this yet.
+No NVIDIA GPU has run it: the arithmetic was checked on another GPU, and the limit of 8 rows is an estimate.
 
 The decode graphs of Qwen3-1.7B and Llama 3.2 1B run correctly on a B200, but the sizes are derived and were never compared with others.
 

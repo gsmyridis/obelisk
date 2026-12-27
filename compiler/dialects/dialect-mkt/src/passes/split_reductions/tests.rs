@@ -14,6 +14,7 @@ use crate::{
 const CONFIG: SplitConfig = SplitConfig {
     num_sms: 132,
     max_split_k: 8,
+    min_split_k_rows: 1,
     max_split_kv: 16,
     max_split_argmax: 64,
     min_argmax_cols: 2048,
@@ -109,10 +110,12 @@ fn splits_attention() {
     assert_eq!(families(ctx, graph), expected);
 }
 
-/// Catches a split that has no SMs to run on, and one whose number of Tasks is a guess.
+/// Catches a split that has no SMs to run on, one whose number of Tasks is a guess, and one of a
+/// Task that has no template for its parts.
 #[rstest]
 #[case::no_idle_sms(small_batch_two_layer(), SplitConfig { num_sms: 7, ..CONFIG })]
 #[case::symbolic_grid(TWO_LAYER.to_string(), CONFIG)]
+#[case::few_rows_per_task(small_batch_two_layer(), SplitConfig { min_split_k_rows: 129, ..CONFIG })]
 fn leaves_a_graph_whole(#[case] text: String, #[case] config: SplitConfig) {
     let ctx = &mut Context::new();
     let (_, status) = split_text(ctx, &text, &config);

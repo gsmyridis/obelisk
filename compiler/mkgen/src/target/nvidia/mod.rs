@@ -21,6 +21,7 @@ pub(super) mod generation;
 use generation::Generation;
 
 pub mod limits;
+use limits::MIN_MMA_ROWS;
 
 pub(super) mod rows;
 
@@ -60,6 +61,7 @@ fn split_and_extract(
     let split = SplitConfig {
         num_sms: config.num_sms,
         max_split_k: config.max_split_k,
+        min_split_k_rows: MIN_MMA_ROWS as u32,
         max_split_kv: config.max_split_kv,
         max_split_argmax: config.max_split_argmax,
         min_argmax_cols: config.min_argmax_cols,
