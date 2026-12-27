@@ -5,6 +5,7 @@
 # kind = "huggingface": transformers in-process, eager or torch.compile.
 # kind = "obelisk": a generated megakernel run by `obelisk.engine`.
 # kind = "mpk": MPK's own Qwen3 demo for Hopper, built from source.
+# kind = "megakittens": MegaKittens' own Llama demo for Hopper, built from source.
 # kind = "fake": simulated engine, for running the harness without a GPU.
 #
 # Keys of every engine; the others are options of its kind (see harness/config.py):
@@ -104,6 +105,18 @@ batched_tokens = { 1 = 1, 4 = 4, 16 = 16 }  # one per sequence; the demo's defau
 max_seq_length = 4096    # no effect on speed: 1088 gives the same TPOT
 check_margin = 0.5
 request_timeout_s = 1200 # the first answer includes nvcc compiling the megakernel
+
+# The first generation of MegaKittens. Its demo is written for Llama 3.2 1B and batch 1, so it has to
+# be selected by name, with that model and the workload `single`.
+[engines.megakittens]
+kind = "megakittens"
+enabled = false
+architecture = "sm_90a"
+install_script = "harness/engines/build_megakittens.sh"
+report_versions = ["torch", "transformers"]
+models = ["meta-llama/Llama-3.2-1B-Instruct"]
+check_margin = 0.5
+request_timeout_s = 600
 
 [engines.fake]
 kind = "fake"

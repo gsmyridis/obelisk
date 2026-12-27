@@ -151,6 +151,16 @@ class MpkOptions:
 
 
 @dataclass(frozen=True)
+class MegakittensOptions:
+    """The Llama demo of MegaKittens."""
+
+    models: list[str]
+    """The models that its kernels are written for."""
+    check_margin: float
+    request_timeout_s: float
+
+
+@dataclass(frozen=True)
 class FakeOptions:
     """The timing model of the simulated engine."""
 
@@ -160,7 +170,12 @@ class FakeOptions:
 
 
 EngineOptions = (
-    ServerOptions | HuggingFaceOptions | ObeliskOptions | MpkOptions | FakeOptions
+    ServerOptions
+    | HuggingFaceOptions
+    | ObeliskOptions
+    | MpkOptions
+    | MegakittensOptions
+    | FakeOptions
 )
 
 _OPTIONS: dict[str, type[EngineOptions]] = {
@@ -168,6 +183,7 @@ _OPTIONS: dict[str, type[EngineOptions]] = {
     "huggingface": HuggingFaceOptions,
     "obelisk": ObeliskOptions,
     "mpk": MpkOptions,
+    "megakittens": MegakittensOptions,
     "fake": FakeOptions,
 }
 
@@ -191,7 +207,9 @@ class EngineConfig:
     @property
     def is_checked(self) -> bool:
         """Whether it must reproduce HuggingFace's tokens before it is timed."""
-        return isinstance(self.options, (ObeliskOptions, MpkOptions))
+        return isinstance(
+            self.options, (ObeliskOptions, MpkOptions, MegakittensOptions)
+        )
 
     def check_workload(self, workload: Workload) -> None:
         """Fails if the engine cannot run the workload, before anything is installed or billed."""
@@ -200,6 +218,16 @@ class EngineConfig:
                 workload.longest_sequence <= REFERENCE_LEN,
                 f"engine {self.name!r}: prompt length + decode_len exceeds REFERENCE_LEN, "
                 "so its output could not be checked",
+            )
+        if isinstance(self.options, MegakittensOptions):
+            _check(
+                set(workload.models) <= set(self.options.models),
+                f"engine {self.name!r} only runs {self.options.models}; "
+                "leave it out with --engines",
+            )
+            _check(
+                workload.batch_sizes == [1],
+                f"engine {self.name!r} only runs batch 1; use a workload without others",
             )
         if isinstance(self.options, MpkOptions):
             _check(
@@ -257,7 +285,7 @@ class EngineCatalog:
             if engine.kind == "huggingface":
                 return engine
         raise SystemExit(
-            "config error: obelisk and mpk need a huggingface engine to be checked against"
+            "config error: the checked engines need a huggingface engine to be checked against"
         )
 
 

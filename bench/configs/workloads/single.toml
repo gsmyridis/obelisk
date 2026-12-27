@@ -1,0 +1,11 @@
+# `decode` with a single sequence, for engines that cannot run a batch (MegaKittens).
+models = ["Qwen/Qwen3-1.7B"]
+batch_sizes = [1]
+prompt_lens = [64]
+decode_len = 1024
+max_model_len = 4096
+seed = 0
+warmup = 2
+repeats = 5
+latency_repeats = 5
+engine_timeout_s = 5400

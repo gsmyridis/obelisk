@@ -82,6 +82,7 @@ tests/                      run on the laptop, see tests/__init__.py for the com
 |---|---|---|---|---|---|
 | `decode` | 1.7B, 8B | 1, 4, 16 | 64 + 1024 | all | the setting of MPK, an average over growing contexts |
 | `context` | 1.7B, 8B | 1, 4, 16 | 128, 1024, 3072 + 256 | Obelisk, vLLM, SGLang, 3 rounds | the headline table |
+| `single` | 1.7B | 1 | 64 + 1024 | all | `decode` for engines that cannot run a batch |
 | `quick` | 1.7B | 1, 16 | 128, 2048 + 256 | Obelisk | after each change of the compiler, on a kept pod |
 | `smoke` | 1.7B | 1, 4 | 16 + 32 | all | whether everything runs |
 
@@ -196,3 +197,17 @@ its own Qwen3 demo for Hopper up to the launch, so the graph and the grid sizes 
   `harness/engines/mpk.py` explains why the differential TPOT still covers the same decode steps.
 - **Tuning**: one batched token per sequence was fastest at every batch size on an H100.
   `--split-kv-cache` (via `demo_flags`) crashes there with an illegal memory access.
+
+## MegaKittens
+
+`harness/engines/build_megakittens.sh` builds a pinned revision of the first generation of MegaKittens
+(HazyResearch/Megakernels, branch `main`), and `harness/engines/megakittens_driver.py` generates tokens as its
+own `generate.py` does.
+
+- **Only Llama 3.2 1B at batch 1.** The kernels of the demo are written for these shapes. Run it with
+  `--engines megakittens --workload single --models meta-llama/Llama-3.2-1B-Instruct`.
+- **Not the current MegaKittens.** The branch `mk-v2` compiles other graphs, but its kernels need a
+  Blackwell GPU.
+- **The CPU takes part in every step.** The demo launches its megakernel once per token and computes the
+  embedding and the argmax with PyTorch, so its TPOT includes three launches.
+- **The same correctness gate as MPK's**: it continues the reference prompts freely.

@@ -11,6 +11,7 @@ from ..config import (
     EngineConfig,
     FakeOptions,
     HuggingFaceOptions,
+    MegakittensOptions,
     MpkOptions,
     ObeliskOptions,
     ServerOptions,
@@ -52,6 +53,16 @@ def create(
             return MpkEngine(
                 options,
                 model,
+                config.env,
+                log_stem.with_name(log_stem.name + ".driver.log"),
+            )
+        case MegakittensOptions() as options:
+            from .megakittens import MegakittensEngine
+
+            return MegakittensEngine(
+                options,
+                model,
+                workload,
                 config.env,
                 log_stem.with_name(log_stem.name + ".driver.log"),
             )

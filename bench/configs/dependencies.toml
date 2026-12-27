@@ -73,16 +73,16 @@ install = "uv venv --clear --python 3.12 envs/harness"
 needed = "any"
 check = "c++ -dumpversion"
 install = "$SUDO apt-get update && $SUDO apt-get install -y build-essential"
-kinds = ["obelisk", "mpk"]
+kinds = ["obelisk", "mpk", "megakittens"]
 
 [git]
 needed = "any"
 check = "git --version | awk '{print $3}'"
 install = "$SUDO apt-get update && $SUDO apt-get install -y git"
-kinds = ["mpk"]
+kinds = ["mpk", "megakittens"]
 
 [nvcc]
 needed = ">= 12.8"       # that of the image in runpod.toml, the only one MPK was built with
 check = "/usr/local/cuda/bin/nvcc --version | grep -oE 'release [0-9.]+' | awk '{print $2}'"
 hint = "install the CUDA toolkit in /usr/local/cuda, or use the image in runpod.toml"
-kinds = ["mpk"]
+kinds = ["mpk", "megakittens"]

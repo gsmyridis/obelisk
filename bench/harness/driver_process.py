@@ -1,7 +1,7 @@
 """A child process that runs a kernel and answers one line per request.
 
 A kernel that deadlocks spins forever, and only killing its process ends the wait. So kernels run
-in a driver of their own (`engines/obelisk_driver.py`, `engines/mpk_driver.py`), and every wait
+in a driver of their own (`engines/*_driver.py`), and every wait
 for an answer has a deadline.
 
 A driver prints `ready` once it can take requests. A request is a line on its stdin, an answer a
