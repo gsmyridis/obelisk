@@ -24,6 +24,7 @@ from max.gpu.compute.arch.tcgen05 import (
     tcgen05_alloc,
     tcgen05_dealloc,
     tcgen05_ld,
+    tcgen05_load_wait,
     tcgen05_release_allocation_lock,
 )
 from max.gpu.host.nvidia.tma import TensorMapSwizzle
@@ -153,20 +154,118 @@ def multiply_pages[
         )
 
 
+comptime SWAPPED_COLUMNS = 16
+"""The columns of tensor memory that one `multiply_swapped_pages` takes."""
+
+
+@inline(.always)
+def swapped_atom[rows: Int]() -> Int:
+    """Returns how many rows a left operand with `rows` rows, at most 16, takes in SMEM for
+    `multiply_swapped_pages`. Swizzled operands consist of groups of 8 rows."""
+    return 8 if rows <= 8 else 16
+
+
+@inline(.always)
+def swapped_rows[BN: Int]() -> Int:
+    """Returns the height of the product that `multiply_swapped_pages` computes for `BN` columns of
+    the result. Rows from `BN` on hold garbage."""
+    return 64 if BN <= 64 else 128
+
+
+@inline(.always)
+def swapped_panel[BN: Int]() -> Int:
+    """Returns the columns in a panel of a page with `BN` columns: the most that divide it."""
+    return 64 if BN % 64 == 0 else 32 if BN % 32 == 0 else 16
+
+
+@inline(.always)
+def swapped_swizzle[BN: Int]() -> TensorMapSwizzle:
+    """Returns the swizzle of a page with `BN` columns, which spans one row of a panel."""
+    comptime panel = swapped_panel[BN]()
+    return (
+        TensorMapSwizzle.SWIZZLE_128B if panel
+        == 64 else TensorMapSwizzle.SWIZZLE_64B if panel
+        == 32 else TensorMapSwizzle.SWIZZLE_32B
+    )
+
+
+@inline(.always)
+def multiply_swapped_pages[
+    dtype: DType, rows: Int, BN: Int, BK: Int
+](
+    rhs: MutPointer[UInt8, _, address_space=AddressSpace.shared],
+    lhs: MutPointer[UInt8, _, address_space=AddressSpace.shared],
+    product: UInt32,
+    accumulate: Bool,
+):
+    """Starts the transposed product of two pages, `rhs^T * lhs^T`. One thread calls this.
+
+    The hardware computes at least 64 rows but as few as 16 columns. So a left operand with few
+    rows takes the place of the right one, and less of the product is padding.
+
+    Up to 63 columns behind the page `rhs` are read, for rows of the product that nobody uses.
+
+    Parameters:
+        dtype: The element type of the pages, a 16-bit float.
+        rows: The rows of `lhs`, at most 16.
+        BN: The columns of `rhs`, a multiple of 16.
+        BK: The columns of `lhs` and rows of `rhs`, a multiple of 64.
+
+    Args:
+        rhs: The page `[BK, BN]`, MN-major and swizzled by `swapped_swizzle[BN]()`.
+        lhs: The page `[swapped_atom[rows](), BK]`, K-major and swizzled by 128 bytes.
+        product: Where the product is in tensor memory. For every 128 columns of the result it has
+            `SWAPPED_COLUMNS` columns.
+        accumulate: Whether to add to what is there. Otherwise it is overwritten.
+    """
+    comptime panel_elems = swapped_panel[BN]()
+    comptime panel_bytes = 2 * panel_elems
+    comptime atom = swapped_atom[rows]()
+    # With at most 8 rows, the hardware reads them twice instead of 8 rows of padding.
+    comptime group_bytes = 8 * PANEL_BYTES if atom == 16 else 0
+    comptime unused_stride = 16
+    var b_desc = MMASmemDescriptor.create[
+        group_bytes, unused_stride, TensorMapSwizzle.SWIZZLE_128B
+    ](lhs)
+    comptime for first in range(0, BN, 128):
+        var a_desc = MMASmemDescriptor.create[
+            8 * panel_bytes, BK * panel_bytes, swapped_swizzle[BN]()
+        ](rhs.unsafe_offset(first * BK * 2))
+        # In `max.gpu`, `transpose_a=True` is an MN-major A and `transpose_b=True` a K-major B.
+        var instruction = UMMAInsDescriptor[UMMAKind.KIND_F16].create[
+            DType.float32,
+            dtype,
+            dtype,
+            Coord(UInt32(swapped_rows[BN - first]()), UInt32(SWAPPED_COLUMNS)),
+            transpose_a=True,
+            transpose_b=True,
+        ]()
+        comptime for step in range(BK // MMA_K):
+            mma[1](
+                a_desc + step * MMA_K * panel_bytes,
+                b_desc + lhs_step_offset[atom](step),
+                product + UInt32(first // 128 * SWAPPED_COLUMNS),
+                instruction,
+                c_scale=UInt32(1) if step > 0 or accumulate else UInt32(0),
+            )
+
+
 # =======================================================================
 # Reading a product
 # =======================================================================
 
 
-comptime cells_per_load[BM: Int]: Int = BM * LOAD_COLUMNS // 128
+comptime cells_per_load[BM: Int, columns: Int = LOAD_COLUMNS]: Int = BM * columns // 128
 """Elements of a product of `BM` rows that one thread gets from `load_product`."""
 
 
 @inline(.always)
 def load_product[
-    BM: Int
-](product: UInt32, first_column: Int, tid_in_wg: Int) -> Array[Float32, cells_per_load[BM]]:
-    """Starts to read this thread's elements of the `LOAD_COLUMNS` columns from `first_column` on.
+    BM: Int, columns: Int = LOAD_COLUMNS
+](product: UInt32, first_column: Int, tid_in_wg: Int) -> Array[
+    Float32, cells_per_load[BM, columns]
+]:
+    """Starts to read this thread's elements of the `columns` columns from `first_column` on.
 
     All threads of a warpgroup must call this. The values are there after `tcgen05_load_wait`.
     `product_coord` says which elements they are.
@@ -179,20 +278,20 @@ def load_product[
         return tcgen05_ld[
             datapaths=32,
             bits=32,
-            repeat=LOAD_COLUMNS,
+            repeat=columns,
             dtype=DType.float32,
             pack=False,
-            width=cells_per_load[BM],
+            width=cells_per_load[BM, columns],
         ](address)
     else:
         comptime assert BM == 64, "a product has 64 or 128 rows"
         return tcgen05_ld[
             datapaths=16,
             bits=256,
-            repeat=LOAD_COLUMNS // 8,
+            repeat=columns // 8,
             dtype=DType.float32,
             pack=False,
-            width=cells_per_load[BM],
+            width=cells_per_load[BM, columns],
         ](address)
 
 
@@ -205,6 +304,36 @@ def product_coord[BM: Int, cell: Int](first_column: Int, tid_in_wg: Int) -> Tupl
         # The same order as in the registers of a WGMMA on Hopper.
         var at = wgmma_fragment_coord[cell](0, 1, 0, tid_in_wg)
         return (at[0], first_column + at[1])
+
+
+@inline(.always)
+def store_swapped_product[
+    rows: Int, cols: Int
+](product: UInt32, tid_in_wg: Int, dst: MutPointer[Float32, _, address_space=AddressSpace.shared],):
+    """Reads a product of `multiply_swapped_pages` and writes it to SMEM the right way around.
+
+    All threads of a warpgroup call this, after the product is done.
+
+    Parameters:
+        rows: The rows of the result.
+        cols: The columns of the result.
+
+    Args:
+        product: Where the product is in tensor memory.
+        tid_in_wg: The index of the thread in its warpgroup.
+        dst: The result, `[rows, cols]` and row-major.
+    """
+    comptime columns = swapped_atom[rows]()
+    comptime for first in range(0, cols, 128):
+        comptime BM = swapped_rows[cols - first]()
+        var cells = load_product[BM, columns](
+            product + UInt32(first // 128 * SWAPPED_COLUMNS), 0, tid_in_wg
+        )
+        tcgen05_load_wait()
+        comptime for cell in range(cells_per_load[BM, columns]):
+            var at = product_coord[BM, cell](0, tid_in_wg)
+            if first + at[0] < cols and at[1] < rows:
+                dst[unsafe_offset=at[1] * cols + first + at[0]] = cells[cell]
 
 
 # =======================================================================

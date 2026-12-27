@@ -50,7 +50,7 @@ pub fn check_plan(
         }
         written.insert(task.output());
     }
-    CtaLayout::for_tasks(generation, &plan.tasks)
+    CtaLayout::for_tasks(generation, plan)
 }
 
 /// Buffers that a GEMM family moves tiles of, each through a TMA descriptor.

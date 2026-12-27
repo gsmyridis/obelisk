@@ -75,19 +75,26 @@ fn schedules_two_matmuls(
     assert_eq!(status, IRStatus::Unchanged);
 }
 
-/// Catches narrow tiles for a product that should not have them: one with too many rows for plain
-/// arithmetic, and one whose right operand cannot be loaded before the wait, because the graph
-/// computes it.
+/// Catches narrow tiles for a product that should not have them: one with too many rows for the
+/// kernel, one whose tiles would be too long or need too much of the left operand for their width,
+/// and one whose right operand cannot be loaded before the wait, because the graph computes it. Also catches a last round of
+/// Tasks that keeps only some SMs busy.
 #[rstest]
-#[case::few_rows(8, "x, w", "grid = [d0: 4, d1: 32], stream = [d2: 128]")]
-#[case::too_many_rows(3, "x, w", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
-#[case::computed_right_operand(8, "x, v", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
+#[case::few_rows(8, [128, 512], 148, "x, w", "grid = [d0: 4, d1: 32], stream = [d2: 128]")]
+#[case::several_tasks_per_sm(8, [128, 512], 3, "x, w", "grid = [d0: 4, d1: 240], stream = [d2: 32]")]
+#[case::too_many_rows(3, [128, 512], 148, "x, w", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
+#[case::too_many_steps(8, [127, 512], 148, "x, w", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
+#[case::too_much_of_the_left_operand(8, [128, 511], 148, "x, w", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
+#[case::computed_right_operand(8, [128, 512], 148, "x, v", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
 fn products_with_few_rows_get_narrow_tasks(
     #[case] max_rows: i64,
+    #[case] max_per_column: [i64; 2],
+    #[case] num_sms: i64,
     #[case] operands: &str,
     #[case] expected: &str,
 ) {
     let ctx = &mut Context::new();
+    let [max_steps_per_column, max_lhs_elems_per_column] = max_per_column;
     let ty = |rows: i64| format!("mkg.tensor <[{rows}, 4096], f16, gpu:0>");
     let (x, w) = (ty(4), ty(4096));
     let text = format!(
@@ -105,10 +112,13 @@ fn products_with_few_rows_get_narrow_tasks(
         few_rows: Some(FewRowTiles {
             max_rows,
             max_lhs_elems: 1 << 16,
-            max_tasks: 148,
+            num_sms,
             tile_n_step: 16,
-            max_tile_n: 64,
-            tile_k: 128,
+            max_tile_n: 256,
+            max_tile_k: 128,
+            max_rhs_elems: 1 << 13,
+            max_steps_per_column,
+            max_lhs_elems_per_column,
         }),
         ..TASK_WAIT()
     };

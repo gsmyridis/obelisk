@@ -54,10 +54,10 @@ fn emit_imports(w: &mut SourceWriter, e: &Emission) {
         from std.memory import stack_allocation as smem_array
         from std.python import PythonObject
         from std.utils.static_tuple import StaticTuple
-        from max.gpu import MAX_THREADS_PER_BLOCK_METADATA, warp_id
+        from max.gpu import MAX_THREADS_PER_BLOCK_METADATA, WARP_SIZE, warp_id
         from max.gpu.host import DeviceContext, DeviceBuffer
         from max.gpu.memory import AddressSpace, fence_async_view_proxy, external_memory
-        from max.gpu.sync import barrier
+        from max.gpu.sync import barrier, syncwarp
         from max.gpu.primitives import elect_one_sync, warp
         from max.gpu.host.nvidia.tma import TMADescriptor, TensorMapSwizzle
         from layout import TileTensor, Coord, Idx, row_major
@@ -73,6 +73,11 @@ fn emit_imports(w: &mut SourceWriter, e: &Emission) {
             dim_trigger_count,
             SUM_COLUMNS,
             FewRowSums,
+            multiply_swapped_pages,
+            store_swapped_product,
+            swapped_atom,
+            swapped_panel,
+            swapped_swizzle,
             few_row_sum,
             event_counters,
             event_signal_release,
@@ -84,6 +89,7 @@ fn emit_imports(w: &mut SourceWriter, e: &Emission) {
             decode_attention,
             decode_attention_merge,
             decode_attention_split,
+            describe_cache,
             gather_rows,
             load_aligned,
             pointer_at,
@@ -106,7 +112,7 @@ fn emit_imports(w: &mut SourceWriter, e: &Emission) {
             try_read_as_f32,
             try_write_from_f32,
         )
-        from runtime.scalar import relu, round_to, silu
+        from runtime.scalar import relu, round_to, silu, widen
         "#,
     );
     e.generation.emit_imports(w);
@@ -144,8 +150,11 @@ fn emit_cta_constants(w: &mut SourceWriter, e: &Emission) {
         .iter()
         .filter_map(TaskFamily::as_gemm)
         .map(|t| num_mbarriers(e.generation, t))
+        // Each page of a cache has one that says that it is full, and one that says it is empty.
+        .chain(e.families.all.iter().map(|f| 2 * f.cache_ring as u32))
         .max()
-        .unwrap_or(1);
+        .unwrap_or(0)
+        .max(1);
     let (structured_warps, structured_first_warp) = if e.cta.service_runs_structured() {
         ("SERVICE_WARPS + CONSUMER_WARPS", "0")
     } else {

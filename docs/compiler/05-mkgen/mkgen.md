@@ -248,6 +248,20 @@ And a window needs about as many shuffles as it has tokens, plus a few, where on
 Loading before the wait is allowed because no other Task of the graph writes the caches or the positions.
 The generator checks that (`check.rs`) and refuses a graph where it does not hold.
 
+Registers still limit how much is on its way at once.
+So where a Task may have to read more than 1024 tokens, Blackwell streams them with TMA through a ring of pages in SMEM (`_CacheRing`), and loads the next pages during the arithmetic.
+The first page is requested only after the wait, so a short slice does better without the ring.
+A step of Qwen3-1.7B with 16 sequences on a B200, in microseconds:
+
+| tokens in the cache | registers | ring |
+|---|---|---|
+| 300 | 1498 | 1511 |
+| 1088 | 1805 | 1696 |
+| 2176 | 2225 | 1942 |
+| 3500 | 2792 | 2298 |
+
+From 1088 tokens on, the ring reads the cache at the bandwidth of the memory.
+
 ### Keeping values out of registers
 
 The budget is shared by everything that is alive at the same time, and in a megakernel that is more than one kernel's values.
@@ -446,26 +460,31 @@ With one row, 63 of the 64 rows that a tensor core computes are padding.
 That alone would not matter, because arithmetic is not the limit.
 The harm is in the columns: a tile cannot be narrower than 64, so there are too few Tasks, and Split-K has to add partial sums through HBM and an extra round of waiting.
 
-So a product with at most 8 rows does not use the tensor cores.
-Its tiles are as wide as it takes for every SM to have one Task, for example 16 columns for a result with 2048 and 48 for one with 6144.
-The 128 consumer threads multiply in plain arithmetic:
+So on Blackwell a product with at most 16 rows gets Tasks that are as wide as it takes for every SM to have one, for example 48 columns for a result with 6144.
+Each Task computes in the cheaper of two ways, neither of which needs wide tiles:
+
+- **Plain arithmetic.** The 128 consumer threads divide the columns and the steps of a page among them, and add up through SMEM. The time grows with every column and every row.
+- **Swapped operands.** The tensor cores compute `wᵀ · xᵀ`, which is the transposed result. The columns of the tile are now the rows that a tensor core wants 64 or 128 of, and the few rows of `x` are the columns, of which 16 are enough. The time is the same for every tile of up to 128 columns and 16 rows.
+
+A tile of 16 columns and one row is cheaper in plain arithmetic, and one of 48 columns on the tensor cores.
+`is_swapped` in `few_rows.rs` compares the two with numbers that were fitted to a B200.
 
 ```text
 loader      fill the pages of w      wait for x       load all of x      the rest of w
-consumer                                                 multiply page by page  ─► sums to SMEM
-consumer                                                                barrier ─► add, epilogue, store
+consumer or tensor cores                                 multiply page by page  ─► result to SMEM
+consumer                                                                barrier ─► epilogue, store
 ```
 
 - **`x` stays.** A row of 2048 numbers is 4 KB, so all of it fits in SMEM next to the pages of `w`.
 - **`w` comes early.** Weights depend on no other Task. The loader fills every free page before it waits for `x`, so the time of waiting is used for loading. The generator checks that no Task writes `w`, and refuses the graph otherwise.
-- **Nothing is split.** The threads divide the columns and the steps among them, and add up through SMEM instead of HBM.
+- **Nothing is split**, so there is no merge to wait for.
 
-The scheduler decides this per product (`FewRowTiles`), from its sizes.
-The head of a language model has 150,000 columns, so its Tasks fill the GPU with tiles of 64 columns anyway, and it stays with the tensor cores.
+The scheduler decides per product (`FewRowTiles`) and from its sizes whether it gets such tiles.
+A tile can also be too narrow: the down-projection of Qwen3-1.7B would get 16 columns for 6144 steps, and then the arithmetic takes longer than reading the weights.
+Such a product keeps the general tiles, which are wider because they divide the steps among several Tasks and merge the results.
+On a B200 that made a step of the model 26 us shorter at batch 1, of about 1300.
+
 Hopper does not use this yet.
-No NVIDIA GPU has run it: the arithmetic was checked on another GPU, and the limit of 8 rows is an estimate.
-
-The decode graphs of Qwen3-1.7B and Llama 3.2 1B run correctly on a B200, but the sizes are derived and were never compared with others.
 
 ## Checks before anything is emitted
 

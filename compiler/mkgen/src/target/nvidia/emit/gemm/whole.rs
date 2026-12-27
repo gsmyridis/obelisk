@@ -316,7 +316,7 @@ fn emit_epilogue(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
 
     let side_tiles = sides(&family.channels).map(|side| {
         format!(
-            "rebind[Scalar[K{id}_{}_DTYPE]](smem_{}[row_at, at[1]]).cast[DType.float32]()",
+            "widen(rebind[Scalar[K{id}_{}_DTYPE]](smem_{}[row_at, at[1]]))",
             side.upper(),
             side.label
         )

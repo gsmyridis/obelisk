@@ -110,6 +110,10 @@ impl Generation for Blackwell {
         Ok(())
     }
 
+    fn streams_caches(&self) -> bool {
+        true
+    }
+
     // =======================================================================
     // Around the Tasks
     // =======================================================================
@@ -488,7 +492,7 @@ fn emit_row_sums(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num
             if sums_row:
                 var a_elems = pages.unsafe_offset({offset}).unsafe_bitcast[Scalar[K{id}_A_DTYPE]]()
                 comptime for vec in range(K{id}_BK // (threads_per_row[K{id}_BM] * K{id}_VEC_ELEMS)):
-                    var a_vec = a_elems.unsafe_load[width=K{id}_VEC_ELEMS, alignment=16](shared_row_offset[K{id}_BM, K{id}_PANEL_ELEMS, vec](tid_in_wg)).cast[DType.float32]()
+                    var a_vec = widen(a_elems.unsafe_load[width=K{id}_VEC_ELEMS, alignment=16](shared_row_offset[K{id}_BM, K{id}_PANEL_ELEMS, vec](tid_in_wg)))
             "#,
             full = a.full(),
             offset = a.page_offset_at("a_stage"),

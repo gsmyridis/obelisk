@@ -1,7 +1,7 @@
 //! `audit_<graph>`, for tests: cross-compiles every kernel to the PTX of its target, on any
 //! host, and has `runtime.testing` check it, for example for spills.
 
-use super::{Emission, bool_literal, family::LoweredFamily};
+use super::{Emission, bool_literal, family::LoweredFamily, gemm::few_rows};
 use crate::source::{SourceWriter, emit};
 
 /// A kernel and what its PTX must contain.
@@ -15,19 +15,26 @@ struct AuditedKernel {
 pub fn emit_audit(w: &mut SourceWriter, e: &Emission) {
     let graph = &e.plan.graph_name;
     let arch = e.generation.architecture();
-    // A split GEMM writes its result without TMA.
-    let stores_by_tma = |family: &LoweredFamily| family.uses_tensor_cores() && family.split == 1;
+    // A GEMM that is split or has few rows writes its result without TMA.
+    let stores_by_tma = |family: &LoweredFamily| {
+        let gemm = family.task.as_gemm();
+        gemm.is_some_and(|g| !few_rows::applies(g)) && family.split == 1
+    };
+    let multiplies_on_tensor_cores = |family: &LoweredFamily| {
+        let gemm = family.task.as_gemm();
+        gemm.is_some_and(|g| !few_rows::applies(g) || few_rows::is_swapped(g))
+    };
     let mut kernels = vec![AuditedKernel {
         name: format!("{graph}_megakernel"),
         has_events: !e.plan.events.is_empty() || e.has_splits(),
-        has_gemm: e.families.all.iter().any(LoweredFamily::uses_tensor_cores),
+        has_gemm: e.families.all.iter().any(multiplies_on_tensor_cores),
         has_tma_store: e.families.all.iter().any(stores_by_tma),
     }];
     if e.config.emit_baseline {
         kernels.extend(e.families.distinct().map(|family| AuditedKernel {
             name: format!("{graph}_baseline_k{}", family.id),
             has_events: family.split > 1,
-            has_gemm: family.uses_tensor_cores(),
+            has_gemm: multiplies_on_tensor_cores(family),
             has_tma_store: stores_by_tma(family),
         }));
     }

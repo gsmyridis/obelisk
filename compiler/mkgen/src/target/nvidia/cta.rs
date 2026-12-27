@@ -15,7 +15,7 @@
 //! if those have enough registers.
 
 use super::{
-    emit::gemm::few_rows,
+    emit::{attention::CacheRing, gemm::few_rows},
     generation::Generation,
     limits::{
         MAX_REGS_PER_CTA, MAX_THREADS_PER_CTA, PAGE_POOL_BYTES, THREADS_PER_WG, WARPS_PER_WG,
@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     CodegenErr,
-    plan::{GemmTask, TaskFamily, TaskKind},
+    plan::{GemmTask, MegakernelPlan, TaskFamily, TaskKind},
 };
 
 /// `@loader` and `@storer` need one warp each, but registers are budgeted for whole warpgroups.
@@ -64,10 +64,10 @@ impl CtaLayout {
     /// The smallest CTA that can run every Task family.
     pub fn for_tasks(
         generation: &dyn Generation,
-        tasks: &[TaskFamily],
+        plan: &MegakernelPlan,
     ) -> Result<Self, CodegenErr> {
         let mut merged: Option<Self> = None;
-        for task in tasks {
+        for task in &plan.tasks {
             let Some(gemm) = task.as_gemm() else { continue };
             let own = Self::for_gemm(gemm);
             let cta = merged.map_or(own, |a| Self {
@@ -83,8 +83,8 @@ impl CtaLayout {
         }
         let mut cta = merged.unwrap_or_else(|| generation.cta_without_gemms());
         cta.smem_bytes = MIN_POOL_BYTES;
-        for task in tasks {
-            let needed_bytes = cta.pool_bytes(task);
+        for task in &plan.tasks {
+            let needed_bytes = cta.pool_bytes(generation, plan, task);
             if needed_bytes > PAGE_POOL_BYTES {
                 return Err(CodegenErr::SmemBudgetExceeded {
                     task: task.name.clone(),
@@ -110,6 +110,16 @@ impl CtaLayout {
         self.service_regs >= MIN_STRUCTURED_REGS
     }
 
+    /// The warps that run structured Tasks.
+    pub fn structured_warps(&self) -> u32 {
+        let service_wgs = if self.service_runs_structured() {
+            SERVICE_WGS
+        } else {
+            0
+        };
+        (service_wgs + self.consumer_wgs) * WARPS_PER_WG
+    }
+
     /// Checks the thread and register limits. `task` is the family that an error names.
     pub fn check(&self, generation: &dyn Generation, task: &str) -> Result<(), CodegenErr> {
         if self.threads() > MAX_THREADS_PER_CTA {
@@ -131,20 +141,20 @@ impl CtaLayout {
     }
 
     /// Bytes of the page pool that `task` uses on this CTA. Mbarriers live elsewhere.
-    fn pool_bytes(&self, task: &TaskFamily) -> usize {
-        let mut warps = self.consumer_wgs * WARPS_PER_WG;
-        if self.service_runs_structured() {
-            warps += SERVICE_WGS * WARPS_PER_WG;
-        }
-        let warps = warps as usize;
+    fn pool_bytes(
+        &self,
+        generation: &dyn Generation,
+        plan: &MegakernelPlan,
+        task: &TaskFamily,
+    ) -> usize {
+        let warps = self.structured_warps() as usize;
         match &task.kind {
             TaskKind::Gemm(g) if few_rows::applies(g) => few_rows::SmemLayout::of(g).total_bytes,
             TaskKind::Gemm(g) => g.page_bytes(),
             TaskKind::Gather(_) => 0,
-            // For each warp and query head: peak, total, two alignment floats, and weighted sum.
             TaskKind::Attention(a) => {
-                let group = a.config.num_heads / a.config.num_kv_heads;
-                warps * (group * (a.config.head_dim + 4)) as usize * size_of::<f32>()
+                let ring = CacheRing::of(generation, plan, a, task.split.as_ref(), warps);
+                ring.offset + ring.total_bytes()
             }
             // For each warp: its best value and where it is.
             TaskKind::Argmax(_) => warps * (size_of::<f32>() + size_of::<i32>()),

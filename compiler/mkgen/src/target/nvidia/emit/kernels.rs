@@ -30,7 +30,7 @@ pub fn emit_megakernel(w: &mut SourceWriter, e: &Emission) {
             let emit_calls = |w: &mut SourceWriter| {
                 for family in families {
                     w.append(&family.call("True"));
-                    emit!(w, "desc_at += {}", family.channels.len());
+                    emit!(w, "desc_at += {}", family.described_buffers().len());
                     emit!(w, "address_at += {}", family.addresses.len());
                     if family.profile {
                         emit!(w, "recorder.end_family()");

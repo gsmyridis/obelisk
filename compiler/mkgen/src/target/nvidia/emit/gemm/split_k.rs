@@ -340,10 +340,7 @@ fn emit_merge_element(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
         args.push(format!("SIMD[DType.float32, 4](rsum{i})"));
     }
     for i in 0..t.side.len() {
-        emit!(
-            w,
-            "var side{i} = load_aligned[4](side_ptr{i}, goff).cast[DType.float32]()"
-        );
+        emit!(w, "var side{i} = widen(load_aligned[4](side_ptr{i}, goff))");
         args.push(format!("side{i}"));
     }
     emit!(

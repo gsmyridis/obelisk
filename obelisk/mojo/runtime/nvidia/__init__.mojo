@@ -21,6 +21,7 @@ from .attention import (
     decode_attention,
     decode_attention_merge,
     decode_attention_split,
+    describe_cache,
 )
 
 from .events import (
@@ -74,7 +75,12 @@ from .tensor_memory import (
     multiply_pages,
     product_coord,
     rhs_step_offset,
+    multiply_swapped_pages,
     row_sum_of_cells,
     shared_row_offset,
+    store_swapped_product,
+    swapped_atom,
+    swapped_panel,
+    swapped_swizzle,
     threads_per_row,
 )

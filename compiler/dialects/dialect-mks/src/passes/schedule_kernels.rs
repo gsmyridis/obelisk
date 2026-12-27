@@ -93,8 +93,9 @@ pub struct ScheduleConfig {
 
 /// Tiles for matrix products with so few rows that the left operand of a whole Task fits in SMEM.
 ///
-/// A Task then computes all rows, and the columns are divided so that every SM gets about one Task.
-/// Reading weights is what takes the time of such a product, so it is what the SMs should share.
+/// A Task then computes all rows, and the columns are divided so that every SM gets as many Tasks,
+/// one if they are not too wide. Reading weights is what takes the time of such a product, so it
+/// is what the SMs should share.
 ///
 /// A product gets these tiles if its sizes are static and within the limits below, and if its
 /// right operands are inputs of the graph.
@@ -104,14 +105,25 @@ pub struct FewRowTiles {
     pub max_rows: i64,
     /// The most elements of the left operand, over all rows.
     pub max_lhs_elems: i64,
-    /// How many Tasks there should be at most: the number of SMs.
-    pub max_tasks: i64,
+    /// How many SMs there are to share the columns.
+    pub num_sms: i64,
     /// `N` is a multiple of this.
     pub tile_n_step: i64,
-    /// The most columns of a Task. A product that would need more keeps the general tiles.
+    /// The most columns of a Task. A product that needs more gets several Tasks per SM.
     pub max_tile_n: i64,
-    /// Tile size of the reduction axis.
-    pub tile_k: i64,
+    /// The most steps of the reduction axis that are streamed at once.
+    pub max_tile_k: i64,
+    /// The most elements of a tile of the right operand. Wide Tasks stream fewer steps at once.
+    pub max_rhs_elems: i64,
+    /// The most steps for each column of a Task.
+    ///
+    /// A Task with few columns and many steps loads and multiplies its weights in small pieces,
+    /// which takes longer than reading them from memory. General tiles are wider there, because
+    /// they divide the steps among several Tasks and merge the partial results.
+    pub max_steps_per_column: i64,
+    /// The most elements of the left operand for each column of a Task, for the same reason.
+    /// Every Task loads the whole operand, and dividing the steps divides it as well.
+    pub max_lhs_elems_per_column: i64,
 }
 
 impl Default for ScheduleConfig {
@@ -151,10 +163,16 @@ impl ScheduleConfig {
             [
                 ("few_rows.max_rows", few.max_rows),
                 ("few_rows.max_lhs_elems", few.max_lhs_elems),
-                ("few_rows.max_tasks", few.max_tasks),
+                ("few_rows.num_sms", few.num_sms),
                 ("few_rows.tile_n_step", few.tile_n_step),
                 ("few_rows.max_tile_n", few.max_tile_n),
-                ("few_rows.tile_k", few.tile_k),
+                ("few_rows.max_tile_k", few.max_tile_k),
+                ("few_rows.max_rhs_elems", few.max_rhs_elems),
+                ("few_rows.max_steps_per_column", few.max_steps_per_column),
+                (
+                    "few_rows.max_lhs_elems_per_column",
+                    few.max_lhs_elems_per_column,
+                ),
             ]
         })) {
             if value <= 0 {
@@ -352,8 +370,9 @@ fn few_row_tiles(
     few: &FewRowTiles,
 ) -> Option<[AxisTile; 3]> {
     let op = kernel.get_operation();
-    let mut body = kernel.get_body_block(ctx).iter(ctx);
-    if !body.any(|op| Operation::is_op::<ContractOp>(op, ctx)) {
+    let body = kernel.get_body_block(ctx).iter(ctx);
+    let products = body.filter(|op| Operation::is_op::<ContractOp>(*op, ctx));
+    if products.count() == 0 {
         return None;
     }
     // Whatever is streamed without the rows is a right operand.
@@ -372,17 +391,25 @@ fn few_row_tiles(
     };
     let (rows, cols, steps) = (extent(m)?, extent(n)?, extent(k)?);
     let ceil_div = |num: i64, den: i64| ceil_div(num.into(), den.into()) as i64;
-    let tile_n = ceil_div(ceil_div(cols, few.max_tasks), few.tile_n_step) * few.tile_n_step;
-    let applies = rows <= few.max_rows
-        && rows.checked_mul(steps)? <= few.max_lhs_elems
-        && tile_n <= few.max_tile_n;
-    applies.then(|| {
-        [
-            AxisTile::new(m, rows),
-            AxisTile::new(n, tile_n),
-            AxisTile::new(k, few.tile_k),
-        ]
-    })
+    if rows > few.max_rows || rows.checked_mul(steps)? > few.max_lhs_elems {
+        return None;
+    }
+    // Rounds up, so that the last round of Tasks is not only for the columns that are left over.
+    let tasks_per_sm = ceil_div(cols, few.max_tile_n.checked_mul(few.num_sms)?);
+    let tile_n = ceil_div(cols, tasks_per_sm * few.num_sms);
+    let tile_n = ceil_div(tile_n, few.tile_n_step) * few.tile_n_step;
+    if steps > few.max_steps_per_column.checked_mul(tile_n)?
+        || rows * steps > few.max_lhs_elems_per_column.checked_mul(tile_n)?
+    {
+        return None;
+    }
+    // The largest power of two that keeps a tile of the right operand within its limit.
+    let tile_k = 1 << (few.max_rhs_elems / tile_n).max(1).ilog2();
+    Some([
+        AxisTile::new(m, rows),
+        AxisTile::new(n, tile_n),
+        AxisTile::new(k, few.max_tile_k.min(tile_k)),
+    ])
 }
 
 /// Builds the schedule of a structured op, which has one grid axis per result dimension and no

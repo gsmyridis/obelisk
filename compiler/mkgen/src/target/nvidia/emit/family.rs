@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use common::{DType, Dim};
 
 use super::{
-    attention,
+    attention::{self, CacheRing},
     gemm::{self, channels::PlacedChannel, few_rows},
     recording, structured,
 };
@@ -37,6 +37,8 @@ pub struct LoweredFamily<'a> {
     pub split: i64,
     /// The channels of a GEMM, in the order of their TMA descriptors. Empty for other kinds.
     pub channels: Vec<PlacedChannel<'a>>,
+    /// The pages through which attention streams the caches, or 0 if it loads them without TMA.
+    pub cache_ring: usize,
     /// The family's part of the address table: first buffers, then the counters of finished parts
     /// if the Tasks are split, then one Event per wait and signal.
     pub addresses: Vec<Address>,
@@ -50,6 +52,8 @@ pub struct LoweredFamily<'a> {
 pub struct FamilyOptions {
     pub profile: bool,
     pub early_weight_loads: bool,
+    /// The warps that run structured Tasks.
+    pub structured_warps: usize,
     /// Every buffer that a Task writes.
     pub written: HashSet<BufferId>,
 }
@@ -94,6 +98,12 @@ impl<'a> LoweredFamily<'a> {
                 (Vec::new(), addrs)
             }
         };
+        let cache_ring = match &task.kind {
+            TaskKind::Attention(a) => {
+                CacheRing::of(generation, plan, a, split, options.structured_warps).depth
+            }
+            _ => 0,
+        };
         addresses.extend(split.map(|split| Address::Events(split.finished_parts)));
         let steps = task.as_gemm().map_or(&[][..], |g| &g.step_waits);
         let events = task.task_waits.iter().chain(steps).chain(&task.signals);
@@ -105,6 +115,7 @@ impl<'a> LoweredFamily<'a> {
             id,
             split: split.map_or(1, |split| split.num_parts),
             channels,
+            cache_ring,
             addresses,
             profile: options.profile,
             early_weight_loads: options.early_weight_loads
@@ -116,9 +127,18 @@ impl<'a> LoweredFamily<'a> {
         }
     }
 
-    /// Whether the Tasks multiply on tensor cores.
+    /// The buffers that TMA descriptors of the family describe, in their order.
+    pub fn described_buffers(&self) -> Vec<BufferId> {
+        match &self.task.kind {
+            TaskKind::Attention(a) if self.cache_ring > 0 => attention::described_buffers(a).into(),
+            _ => self.channels.iter().map(|c| c.transfer.buffer).collect(),
+        }
+    }
+
+    /// Whether the Tasks are products, which take what the generation needs for tensor cores. That
+    /// includes the few that then multiply in plain arithmetic.
     pub fn uses_tensor_cores(&self) -> bool {
-        self.task.as_gemm().is_some_and(|g| !few_rows::applies(g))
+        self.task.as_gemm().is_some()
     }
 
     /// The generation's own parameter of `k<id>_tasks`, if this family takes it.
@@ -168,6 +188,11 @@ impl<'a> LoweredFamily<'a> {
         w.blank();
         if let TaskKind::Gemm(g) = &self.task.kind {
             gemm::descriptors::emit_describe_fn(&mut w, self, g);
+        }
+        if let TaskKind::Attention(a) = &self.task.kind
+            && self.cache_ring > 0
+        {
+            attention::emit_describe_fn(&mut w, self, a);
         }
         w.blank();
         Ok(w.finish())

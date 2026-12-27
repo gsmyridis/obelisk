@@ -10,7 +10,7 @@ Terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md), and "Criterion N" r
 kernel. Each target (`choose_configs` in `compiler/mkgen/src/target/*/policy.rs`) picks one of two fixed
 configurations: `64 × 64 × 128` with `wait = task` for a small static batch, and `128 × 128 × 64` with
 `wait = stream_step` otherwise. With `ScheduleConfig::few_rows`, a product with few rows gets tiles of its own,
-as narrow as it takes for each SM to have one Task. The analytical filter and the autotuner of §5 are not written yet.
+as narrow as it takes for each SM to have one Task, unless they would be very long for their width. The analytical filter and the autotuner of §5 are not written yet.
 
 ---
 

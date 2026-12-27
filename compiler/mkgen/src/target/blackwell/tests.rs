@@ -51,12 +51,12 @@ fn refuses_what_tensor_memory_cannot_do(#[case] change: fn(&mut GemmTask)) {
 /// Each case would compile, and then be wrong on the GPU:
 ///
 /// - a right operand that another Task computes is loaded before it is there,
-/// - TMA cannot copy rows of 24 bytes,
-/// - threads that share the 32 steps of a page 128 ways read behind its end.
+/// - no swizzle has panels of 8 elements, which 24 columns would need,
+/// - a page with half a panel of the left operand would be loaded and multiplied as if it had all.
 #[rstest]
 #[case::computed_right_operand(|t: &mut GemmTask| t.b[0].load.buffer = t.a.load.buffer)]
-#[case::unaligned_rows(|t: &mut GemmTask| t.bn = 12)]
-#[case::more_shares_than_steps(|t: &mut GemmTask| (t.bn, t.bk) = (8, 32))]
+#[case::no_whole_panels(|t: &mut GemmTask| t.bn = 24)]
+#[case::half_a_panel(|t: &mut GemmTask| t.bk = 32)]
 fn refuses_what_products_with_few_rows_cannot_do(#[case] change: fn(&mut GemmTask)) {
     let mut task = accepted_task();
     let written = HashSet::from([task.a.load.buffer]);

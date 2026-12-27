@@ -14,6 +14,7 @@ from max.gpu.memory import AddressSpace
 from max.gpu.primitives import warp
 from max.gpu.sync import barrier
 
+from ..scalar import widen
 from .aligned import load_aligned
 
 comptime _LOG2_WARP_SIZE = 5
@@ -76,7 +77,7 @@ def argmax_rows[
                         vecs[u] = load_aligned[width](row, (i + u * workers) * width)
                 comptime for u in range(vecs_per_step):
                     if i + u * workers < num_vecs:
-                        var vec_max = vecs[u].cast[.float32]().reduce_max()
+                        var vec_max = widen(vecs[u]).reduce_max()
                         if vec_max > top:
                             top = vec_max
                             best_vec = i + u * workers
@@ -84,7 +85,7 @@ def argmax_rows[
 
             var best = top
             var index = Int32(best_vec * width)
-            var vec = load_aligned[width](row, best_vec * width).cast[.float32]()
+            var vec = widen(load_aligned[width](row, best_vec * width))
             # From the back, so that the first of equal elements is the last one written.
             comptime for e in range(width):
                 comptime back = width - 1 - e
@@ -158,7 +159,7 @@ def argmax_rows_split[
                     vecs[u] = load_aligned[width](row, (i + u * workers) * width)
             comptime for u in range(vecs_per_step):
                 if i + u * workers < end:
-                    var vec_max = vecs[u].cast[.float32]().reduce_max()
+                    var vec_max = widen(vecs[u]).reduce_max()
                     if not found or vec_max > top:
                         top = vec_max
                         best_vec = i + u * workers
@@ -170,7 +171,7 @@ def argmax_rows_split[
         if found:
             best = top
             index = Int32(best_vec * width)
-            var vec = load_aligned[width](row, best_vec * width).cast[.float32]()
+            var vec = widen(load_aligned[width](row, best_vec * width))
             comptime for e in range(width):
                 comptime back = width - 1 - e
                 if vec[back] == best:

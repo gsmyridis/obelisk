@@ -477,7 +477,7 @@ fn emit_row_sums(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, a_s
             var row = summed_row(m_iter, K{id}_CONSUMER_WGS, cons_wg, tid_in_wg)
             if ti * K{id}_BM + row < {total_rows}:
                 comptime for vec in range(K{id}_BK // (2 * K{id}_VEC_ELEMS)):
-                    var a_vec = a_elems.unsafe_load[width=K{id}_VEC_ELEMS, alignment=16](half_row_offset[K{id}_BM, K{id}_PANEL_ELEMS, vec](row, tid_in_wg)).cast[DType.float32]()
+                    var a_vec = widen(a_elems.unsafe_load[width=K{id}_VEC_ELEMS, alignment=16](half_row_offset[K{id}_BM, K{id}_PANEL_ELEMS, vec](row, tid_in_wg)))
         "#,
         offset = family.channels[0].page_offset_at(a_stage),
     );

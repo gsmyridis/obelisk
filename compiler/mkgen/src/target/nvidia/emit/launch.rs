@@ -110,7 +110,7 @@ fn with_cursors<'c, 'a>(
     let (mut desc_at, mut address_at) = (0, 0);
     families.iter().map(move |family| {
         let at = (family, desc_at, address_at);
-        desc_at += family.channels.len();
+        desc_at += family.described_buffers().len();
         address_at += family.addresses.len();
         at
     })
@@ -201,7 +201,10 @@ fn emit_reservation(w: &mut SourceWriter, e: &Emission) {
     emit!(
         w,
         "var prepared = LaunchState(ctx, {}, {}, num_counters, arena_bytes, NUM_SMS)",
-        families.iter().map(|f| f.channels.len()).sum::<usize>(),
+        families
+            .iter()
+            .map(|f| f.described_buffers().len())
+            .sum::<usize>(),
         families.iter().map(|f| f.addresses.len()).sum::<usize>()
     );
 }
@@ -218,13 +221,13 @@ fn emit_tables(w: &mut SourceWriter, e: &Emission, lists: &InternalBufferLists) 
     w.indented(|w| {
         for (family, desc_at, address_at) in with_cursors(&e.families.all) {
             emit!(w, "# @{}", family.task.name);
-            if !family.channels.is_empty() {
-                let channels = family.channels.iter();
+            let described = family.described_buffers();
+            if !described.is_empty() {
                 emit!(
                     w,
                     "k{}_describe(errors, ctx, descs.unsafe_offset({desc_at}){}{})",
                     family.id,
-                    mojo::trailing(channels.map(|c| lists.place(e.plan, c.transfer.buffer))),
+                    mojo::trailing(described.iter().map(|&buffer| lists.place(e.plan, buffer))),
                     mojo::sym_args(&e.plan.sym_dims)
                 );
             }

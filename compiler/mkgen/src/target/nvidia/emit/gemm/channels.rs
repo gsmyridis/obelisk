@@ -24,6 +24,10 @@ pub enum ChannelUse {
     ResidentLhs,
     /// Right operand of a product with few rows: row-major `[k, n]`, one page per stream step.
     PlainRhs,
+    /// Like `ResidentLhs`, but K-major, for `multiply_swapped_pages`.
+    SwappedLhs,
+    /// Like `PlainRhs`, but MN-major, for `multiply_swapped_pages`.
+    SwappedRhs,
     /// Row-major tile for the epilogue, loaded once per Task, after the stream.
     Side,
     /// Row-major tile of the result.
@@ -95,12 +99,13 @@ pub fn place_channels(task: &GemmTask, id: usize) -> Vec<PlacedChannel<'_>> {
 pub fn place_few_row_channels(
     task: &GemmTask,
     id: usize,
-    num_steps: usize,
+    [lhs, rhs]: [ChannelUse; 2],
+    lhs_bytes: usize,
     depth: u32,
 ) -> Vec<PlacedChannel<'_>> {
     let mut placed = vec![PlacedChannel {
         label: "a".to_string(),
-        usage: ChannelUse::ResidentLhs,
+        usage: lhs,
         channel: &task.a.channel,
         depth: 1,
         transfer: &task.a.load,
@@ -110,12 +115,12 @@ pub fn place_few_row_channels(
         first_empty: 1,
         id,
     }];
-    let mut pool_offset = num_steps * task.a.channel.page_bytes();
+    let mut pool_offset = lhs_bytes;
     let mut mbarrier = 2;
     for (i, b) in task.b.iter().enumerate() {
         placed.push(PlacedChannel {
             label: format!("b{i}"),
-            usage: ChannelUse::PlainRhs,
+            usage: rhs,
             channel: &b.channel,
             depth,
             transfer: &b.load,
@@ -154,7 +159,7 @@ impl PlacedChannel<'_> {
     fn is_streamed(&self) -> bool {
         matches!(
             self.usage,
-            ChannelUse::Lhs | ChannelUse::Rhs | ChannelUse::PlainRhs
+            ChannelUse::Lhs | ChannelUse::Rhs | ChannelUse::PlainRhs | ChannelUse::SwappedRhs
         )
     }
 
@@ -220,7 +225,9 @@ impl PlacedChannel<'_> {
     /// Emits the initialization of its mbarriers, with `page` as the loop variable.
     ///
     /// An mbarrier counts the arrivals at it. One thread fills or drains a page on behalf of a
-    /// service role, but every consumer thread arrives for itself. How the products are done with
+    /// service role, but every consumer thread arrives for itself. With few rows, one per warp
+    /// does: a page then takes little time, and each arrival at an mbarrier waits for the others.
+    /// How the products are done with
     /// a page depends on the generation.
     pub fn emit_init(
         &self,
@@ -233,7 +240,11 @@ impl PlacedChannel<'_> {
         let one = "1".to_string();
         let (producers, consumers) = match self.usage {
             ChannelUse::Lhs | ChannelUse::Rhs => (one, generation.page_arrivals(self, t)),
-            ChannelUse::Side | ChannelUse::ResidentLhs | ChannelUse::PlainRhs => (one, consumers),
+            ChannelUse::PlainRhs => (one, t.consumer.warps.to_string()),
+            ChannelUse::SwappedRhs | ChannelUse::SwappedLhs | ChannelUse::ResidentLhs => {
+                (one.clone(), one)
+            }
+            ChannelUse::Side => (one, consumers),
             ChannelUse::Out => (consumers, one),
         };
         emit!(

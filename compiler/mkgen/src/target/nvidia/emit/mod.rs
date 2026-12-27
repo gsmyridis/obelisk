@@ -24,7 +24,7 @@
 //! measures the megakernel itself and not a different implementation (Criterion 8 in
 //! `CLAUDE.md`).
 
-mod attention;
+pub mod attention;
 mod audit;
 mod events;
 pub mod family;
@@ -76,6 +76,7 @@ pub fn emit_source(
     let options = FamilyOptions {
         profile: config.profile,
         early_weight_loads: config.early_weight_loads,
+        structured_warps: cta.structured_warps() as usize,
         written: plan.written_buffers(),
     };
     let e = Emission {

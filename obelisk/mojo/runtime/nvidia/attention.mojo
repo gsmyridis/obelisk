@@ -20,6 +20,11 @@ not depend on each other, and there are fewer of them.
 depend on the Tasks that compute the queries. A kernel loads its first window *before* it calls
 `wait_for_input`, and then the latency of memory passes while it waits for the queries.
 
+**Pages for long slices.** Registers hold one window per warp, and so limit how many tokens can be on
+their way at once. With `ring_depth > 0`, TMA streams the tokens through a ring of pages in SMEM
+(`_CacheRing`) instead, and the loads go on during the arithmetic. This order starts later: the first
+page is requested *after* `wait_for_input`. So it pays off for slices with hundreds of tokens.
+
 **Whole or split.** `decode_attention` does all of this in one Task. With few rows there are fewer
 such Tasks than SMs, so Split-KV cuts the cached tokens into `num_splits` slices as well: each
 `decode_attention_split` Task attends to one slice and writes its softmax to HBM, and a
@@ -38,12 +43,17 @@ where `group = num_heads / num_kv_heads` is the number of query heads per KV hea
 from std.bit import log2_floor
 from std.math import exp2, max as math_max, rsqrt
 from std.utils.static_tuple import StaticTuple
+from std.sys import size_of
+from layout import Coord, Idx, TileTensor, row_major
+from layout.tma_async import SharedMemBarrier, TMATensorTile, create_tensor_tile
 from max.gpu import WARP_SIZE
+from max.gpu.host import DeviceContext
+from max.gpu.host.nvidia.tma import TensorMapSwizzle, TMADescriptor
 from max.gpu.memory import AddressSpace
 from max.gpu.primitives import warp
-from max.gpu.sync import barrier
+from max.gpu.sync import barrier, syncwarp
 
-from ..scalar import round_to
+from ..scalar import round_to, widen
 from .aligned import load_aligned, store_aligned
 
 comptime _LOG2_E = Float32(1.4426950408889634)
@@ -72,6 +82,7 @@ def decode_attention[
     num_warps: Int,
     first_warp: Int,
     window: Int,
+    ring_depth: Int,
     Wait: def() -> None,
 ](
     qkv: MutPointer[Scalar[dtype], _],
@@ -83,6 +94,8 @@ def decode_attention[
     q_norm: MutPointer[Scalar[dtype], _],
     k_norm: MutPointer[Scalar[dtype], _],
     dst: MutPointer[Scalar[dtype], _],
+    cache_descs: MutPointer[TMADescriptor, _],
+    mbars: MutPointer[SharedMemBarrier, _, address_space=AddressSpace.shared],
     smem: MutPointer[Float32, _, address_space=AddressSpace.shared],
     row_start: Int,
     row_end: Int,
@@ -108,6 +121,8 @@ def decode_attention[
         first_warp: The first of them.
         window: Cached tokens that a warp loads and processes at once: a power of two up to 32.
             More hide more of the latency of HBM and take more registers.
+        ring_depth: If not 0, TMA streams the cached tokens through as many pages of SMEM, with
+            `num_warps * window` tokens each. See `_CacheRing`.
         Wait: The type of `wait_for_input`.
 
     Args:
@@ -121,7 +136,11 @@ def decode_attention[
         q_norm: The RMSNorm weight of the queries, `[head_dim]`.
         k_norm: The RMSNorm weight of the keys, `[head_dim]`.
         dst: The result, `[rows, num_heads, head_dim]`.
-        smem: Room for `num_warps * group * (head_dim + 4)` floats.
+        cache_descs: What `describe_cache` returned for `k_cache`, and then for `v_cache`. Not used
+            without a ring.
+        mbars: `2 * ring_depth` mbarriers.
+        smem: Room for `num_warps * group * (head_dim + 4)` floats, and then from the next multiple
+            of 1024 bytes on for the ring.
         row_start: The first row of this Task.
         row_end: The end of its rows, exclusive.
         s_max: How many tokens the cache holds per row.
@@ -141,7 +160,9 @@ def decode_attention[
     var active = w >= 0 and w < num_warps
 
     for r in range(row_start, row_end):
-        _attend_to_slice[num_heads, num_kv_heads, head_dim, has_qk_norm, num_warps, window, 1](
+        _attend_to_slice[
+            num_heads, num_kv_heads, head_dim, has_qk_norm, num_warps, window, ring_depth, 1
+        ](
             qkv,
             k_cache,
             v_cache,
@@ -150,6 +171,8 @@ def decode_attention[
             pos,
             q_norm,
             k_norm,
+            cache_descs,
+            mbars,
             smem,
             r,
             s_max,
@@ -179,6 +202,7 @@ def decode_attention_split[
     num_warps: Int,
     first_warp: Int,
     window: Int,
+    ring_depth: Int,
     num_splits: Int,
     Wait: def() -> None,
 ](
@@ -191,6 +215,8 @@ def decode_attention_split[
     q_norm: MutPointer[Scalar[dtype], _],
     k_norm: MutPointer[Scalar[dtype], _],
     partial: MutPointer[Float32, _],
+    cache_descs: MutPointer[TMADescriptor, _],
+    mbars: MutPointer[SharedMemBarrier, _, address_space=AddressSpace.shared],
     smem: MutPointer[Float32, _, address_space=AddressSpace.shared],
     r: Int,
     s_max: Int,
@@ -224,7 +250,9 @@ def decode_attention_split[
     var lane = tid % WARP_SIZE
     var w = tid // WARP_SIZE - first_warp
     var active = w >= 0 and w < num_warps
-    _attend_to_slice[num_heads, num_kv_heads, head_dim, has_qk_norm, num_warps, window, num_splits](
+    _attend_to_slice[
+        num_heads, num_kv_heads, head_dim, has_qk_norm, num_warps, window, ring_depth, num_splits
+    ](
         qkv,
         k_cache,
         v_cache,
@@ -233,6 +261,8 @@ def decode_attention_split[
         pos,
         q_norm,
         k_norm,
+        cache_descs,
+        mbars,
         smem,
         r,
         s_max,
@@ -362,7 +392,7 @@ struct _RunningSoftmax[E: Int, num_heads: Int](TrivialRegisterPassable):
             self.total[g] = self.total[g] * decay
             self.weighted_sum[g] = self.weighted_sum[g] * decay
         comptime for u in range(window):
-            var value = values[u].cast[.float32]()
+            var value = widen(values[u])
             comptime for g in range(Self.num_heads):
                 var weight = warp.shuffle_idx(weights[g], UInt32(u))
                 self.total[g] += weight
@@ -417,6 +447,7 @@ def _attend_to_slice[
     has_qk_norm: Bool,
     num_warps: Int,
     window: Int,
+    ring_depth: Int,
     num_splits: Int,
 ](
     qkv: MutPointer[Scalar[dtype], _],
@@ -427,6 +458,8 @@ def _attend_to_slice[
     pos: MutPointer[Int32, _],
     q_norm: MutPointer[Scalar[dtype], _],
     k_norm: MutPointer[Scalar[dtype], _],
+    cache_descs: MutPointer[TMADescriptor, _],
+    mbars: MutPointer[SharedMemBarrier, _, address_space=AddressSpace.shared],
     smem: MutPointer[Float32, _, address_space=AddressSpace.shared],
     r: Int,
     s_max: Int,
@@ -456,11 +489,33 @@ def _attend_to_slice[
     var start = split_idx * slice_len
     var end = min(start + slice_len, p)
     var cache_at = (r * s_max) * kv_stride + h_kv * head_dim + lane * E
+    comptime Ring = _CacheRing[dtype, head_dim, num_warps, window, ring_depth]
+    var ring = Ring(
+        smem.unsafe_offset(_aligned_floats(num_warps * group * State.num_floats)),
+        start,
+        end,
+        r * s_max,
+        h_kv * head_dim,
+    )
     # A warp that does not compute has a window behind the last token, and loads nothing.
     var tokens = _TokenWindow[dtype, E, window](start + w if active else end, end)
-    tokens.load_keys[kv_stride, num_warps](k_cache, cache_at)
-    tokens.load_values[kv_stride, num_warps](v_cache, cache_at)
+    comptime if ring_depth > 0:
+        if w == 0 and lane == 0:
+            Ring.init(mbars)
+        barrier()
+    else:
+        tokens.load_keys[kv_stride, num_warps](k_cache, cache_at)
+        tokens.load_values[kv_stride, num_warps](v_cache, cache_at)
     wait_for_input()
+    comptime if ring_depth > 0:
+        # Requesting the pages before `wait_for_input` would hide a trip to memory. But a megakernel
+        # with two attention Tasks in a row on an SM then hung on a B200: the pages arrived, with
+        # the right contents, and yet `wait_full` never returned. The cause is unknown. Neither
+        # other addresses for the mbarriers and pages, nor an mbarrier arrival per copy, nor a
+        # pause after the initialization changed it. In this order the same graph ran 295,400 steps.
+        if w == 0 and lane == 0:
+            for page in range(min(ring_depth, ring.num_pages)):
+                ring.load(cache_descs, mbars, page)
 
     if active:
         var scale_log2 = scale * _LOG2_E
@@ -484,7 +539,31 @@ def _attend_to_slice[
                 eps,
                 scale_log2,
             )
-        while tokens.first < end:
+        comptime if ring_depth > 0:
+            for page in range(ring.num_pages):
+                # The page before the last one is free once the slowest warp is done with it. To wait
+                # for the last one would make this warp wait for the others in every step.
+                if w == 0 and lane == 0 and page > 0 and page - 1 + ring_depth < ring.num_pages:
+                    ring.wait_empty(mbars, page - 1)
+                    ring.load(cache_descs, mbars, page - 1 + ring_depth)
+                ring.wait_full(mbars, page)
+                var at = w * head_dim + lane * E
+                tokens.keys = tokens.read_page[head_dim, num_warps](ring.keys(page), at)
+                var products = _dot_products(q, tokens.keys)
+                tokens.values = tokens.read_page[head_dim, num_warps](ring.values(page), at)
+                var penalty = Float32(0.0) if tokens.contains[num_warps](
+                    lane % window
+                ) else _NO_TOKEN
+                var scores = StaticTuple[Float32, group](fill=_NO_TOKEN)
+                comptime for g in range(group):
+                    scores[g] = _sum_over_lanes(products[g], lane) * scale_log2 + penalty
+                state.add_tokens(scores, tokens.values)
+                syncwarp()
+                if lane == 0:
+                    ring.release(mbars, page)
+                tokens.first += window * num_warps
+        # Without a ring. With one, every token is behind the last by now.
+        while ring_depth == 0 and tokens.first < end:
             # The keys of the next window are loaded into the registers of this one as soon as the
             # scores no longer need them, and likewise the values. So loads are on their way
             # during most of the arithmetic, without registers for a second window.
@@ -545,6 +624,22 @@ struct _TokenWindow[dtype: DType, E: Int, size: Int](TrivialRegisterPassable):
         self.values = self._load[stride, num_warps](cache, cache_at)
 
     @inline(.always)
+    def read_page[
+        head_dim: Int, num_warps: Int
+    ](
+        self,
+        page: MutPointer[Scalar[Self.dtype], _, address_space=AddressSpace.shared],
+        at: Int,
+    ) -> StaticTuple[Self.Vec, Self.size]:
+        """Returns this lane's elements of the keys or the values in a page of a `_CacheRing`, where
+        those of the first token are at `at`."""
+        var read = StaticTuple[Self.Vec, Self.size](fill=Self.Vec(0.0))
+        comptime for u in range(Self.size):
+            if self.contains[num_warps](u):
+                read[u] = load_aligned[Self.E](page, at + u * num_warps * head_dim)
+        return read
+
+    @inline(.always)
     def _load[
         stride: Int, num_warps: Int
     ](self, cache: MutPointer[Scalar[Self.dtype], _], cache_at: Int) -> StaticTuple[
@@ -558,6 +653,144 @@ struct _TokenWindow[dtype: DType, E: Int, size: Int](TrivialRegisterPassable):
         return loaded
 
 
+# =======================================================================
+# Cached tokens in SMEM
+# =======================================================================
+
+
+@inline(.always)
+def _aligned_floats(count: Int) -> Int:
+    """Returns the smallest multiple of 1024 bytes that holds `count` floats, in floats."""
+    return (count + 255) // 256 * 256
+
+
+comptime _CacheTile[dtype: DType, tokens: Int, head_dim: Int] = TMATensorTile[
+    dtype,
+    Coord(Idx[tokens], Idx[head_dim]),
+    Coord(Idx[tokens], Idx[head_dim]),
+    is_k_major=True,
+]
+"""The descriptor of a KV cache, of which TMA copies `tokens` tokens of one KV head at once."""
+
+
+def describe_cache[
+    dtype: DType, //, tokens: Int, head_dim: Int
+](ctx: DeviceContext, cache: TileTensor[dtype, _, _]) raises -> TMADescriptor:
+    """Returns the descriptor with which attention streams a KV cache.
+
+    Parameters:
+        dtype: The dtype of the cache.
+        tokens: The tokens of a page: `num_warps * window` of the kernel.
+        head_dim: Elements per head.
+
+    Args:
+        ctx: The device of the cache.
+        cache: `[rows * s_max, num_kv_heads * head_dim]`.
+    """
+    return create_tensor_tile[
+        Coord(Idx[tokens], Idx[head_dim]),
+        k_major_tma=True,
+        swizzle_mode=TensorMapSwizzle.SWIZZLE_NONE,
+        __desc_shape=Coord(Idx[tokens], Idx[head_dim]),
+    ](ctx, cache).descriptor
+
+
+struct _CacheRing[dtype: DType, head_dim: Int, num_warps: Int, window: Int, depth: Int](
+    TrivialRegisterPassable
+):
+    """The cached tokens of one Task, which TMA streams through `depth` pages of SMEM.
+
+    A page holds the keys and then the values of `num_warps * window` consecutive tokens, and warp
+    `w` takes tokens `w`, `w + num_warps`, ... of it. All pages but the one in use can be on their way
+    at the same time, which is more than registers can hold.
+
+    Page `i` of the stream lies in page `i % depth` of the ring. An mbarrier's phase flips each time
+    it completes, so the parity of `i // depth` is the phase to wait for.
+    """
+
+    comptime Page = MutPointer[
+        Scalar[Self.dtype], MutUntrackedOrigin, address_space=AddressSpace.shared
+    ]
+    comptime tokens = Self.num_warps * Self.window
+    comptime elems = Self.tokens * Self.head_dim
+    """Of the keys of a page, and of its values."""
+
+    var pages: Self.Page
+    var num_pages: Int
+    """Of the stream."""
+    var cache_row: Int
+    """The row of the cache with the first token, counting all rows of the batch."""
+    var cache_col: Int
+
+    @inline(.always)
+    def __init__(
+        out self,
+        smem: MutPointer[Float32, _, address_space=AddressSpace.shared],
+        start: Int,
+        end: Int,
+        row_at: Int,
+        cache_col: Int,
+    ):
+        """The tokens `start..end` of the row whose token 0 is in row `row_at` of the cache."""
+        self.pages = rebind[Self.Page](smem.unsafe_bitcast[Scalar[Self.dtype]]())
+        self.num_pages = max(end - start + Self.tokens - 1, 0) // Self.tokens
+        self.cache_row = row_at + start
+        self.cache_col = cache_col
+
+    @staticmethod
+    @inline(.always)
+    def init(mbars: MutPointer[SharedMemBarrier, _, address_space=AddressSpace.shared]):
+        """Initializes the mbarriers. One thread calls this, before a `barrier()`."""
+        comptime for i in range(Self.depth):
+            mbars[unsafe_offset=i].init(1)
+            mbars[unsafe_offset=Self.depth + i].init(Int32(Self.num_warps))
+
+    @inline(.always)
+    def keys(self, page: Int) -> Self.Page:
+        return self.pages.unsafe_offset(page % Self.depth * 2 * Self.elems)
+
+    @inline(.always)
+    def values(self, page: Int) -> Self.Page:
+        return self.keys(page).unsafe_offset(Self.elems)
+
+    @inline(.always)
+    def load(
+        self,
+        descs: MutPointer[TMADescriptor, _],
+        mbars: MutPointer[SharedMemBarrier, _, address_space=AddressSpace.shared],
+        page: Int,
+    ):
+        """Starts to load page `page` of the stream. One thread calls this, once it is free."""
+        comptime Tile = _CacheTile[Self.dtype, Self.tokens, Self.head_dim]
+        comptime layout = row_major[Self.tokens, Self.head_dim]()
+        ref full = mbars[unsafe_offset=page % Self.depth]
+        full.expect_bytes(Int32(2 * Self.elems * size_of[Self.dtype]()))
+        var at = (self.cache_col, self.cache_row + page * Self.tokens)
+        descs.unsafe_bitcast[Tile]()[].async_copy(TileTensor(self.keys(page), layout), full, at)
+        descs.unsafe_offset(1).unsafe_bitcast[Tile]()[].async_copy(
+            TileTensor(self.values(page), layout), full, at
+        )
+
+    @inline(.always)
+    def wait_full(
+        self, mbars: MutPointer[SharedMemBarrier, _, address_space=AddressSpace.shared], page: Int
+    ):
+        mbars[unsafe_offset=page % Self.depth].wait(UInt32(page // Self.depth & 1))
+
+    @inline(.always)
+    def wait_empty(
+        self, mbars: MutPointer[SharedMemBarrier, _, address_space=AddressSpace.shared], page: Int
+    ):
+        mbars[unsafe_offset=Self.depth + page % Self.depth].wait(UInt32(page // Self.depth & 1))
+
+    @inline(.always)
+    def release(
+        self, mbars: MutPointer[SharedMemBarrier, _, address_space=AddressSpace.shared], page: Int
+    ):
+        """Says that a warp is done with a page. One of its lanes calls this."""
+        _ = mbars[unsafe_offset=Self.depth + page % Self.depth].arrive()
+
+
 @inline(.always)
 def _dot_products[
     dtype: DType, E: Int, group: Int, window: Int, //
@@ -569,7 +802,7 @@ def _dot_products[
         fill=StaticTuple[Float32, window](fill=Float32(0.0))
     )
     comptime for u in range(window):
-        var k = keys[u].cast[.float32]()
+        var k = widen(keys[u])
         comptime for g in range(group):
             var part = q[g][0] * k[0]
             comptime for i in range(1, E):
@@ -697,7 +930,7 @@ def _load_rotated[
 ) -> SIMD[.float32, E]:
     """This lane's elements of the query or key at `row[at]`, normalised (QK-norm, if the model
     has it) and rotated to `position`."""
-    var x = load_aligned[E](row, at).cast[.float32]()
+    var x = widen(load_aligned[E](row, at))
     comptime if has_qk_norm:
         x = _warp_rms_norm(x, norm_weight, lane, eps)
     return _warp_rope[dtype](x, cos, sin, position, lane)
@@ -712,7 +945,7 @@ def _warp_rms_norm[
     """RMSNorm of a vector that a warp holds, `E` consecutive elements per lane."""
     var sq = warp.sum((x * x).reduce_add())
     var inv_rms = rsqrt(sq / Float32(E * WARP_SIZE) + eps)
-    var w = load_aligned[E](weight, lane * E).cast[.float32]()
+    var w = widen(load_aligned[E](weight, lane * E))
     return round_to[dtype](x * inv_rms) * w
 
 

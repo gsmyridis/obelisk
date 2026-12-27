@@ -93,6 +93,12 @@ pub trait Generation {
     /// all generations require.
     fn check_gemm(&self, task: &str, t: &GemmTask) -> Result<(), CodegenErr>;
 
+    /// Whether TMA streams the cached tokens of attention through SMEM. Otherwise the threads load
+    /// them into registers, which hold less, so that less is on its way at the same time.
+    fn streams_caches(&self) -> bool {
+        false
+    }
+
     // =======================================================================
     // Around the Tasks
     // =======================================================================

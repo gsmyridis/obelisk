@@ -104,6 +104,20 @@ fn emit_channel_constants(w: &mut SourceWriter, id: usize, c: &PlacedChannel) {
                 "#
             );
         }
+        ChannelUse::SwappedLhs => emit!(
+            w,
+            r#"
+            comptime K{id}_{up}_SMEM_LAYOUT = tile_layout_k_major_typed[K{id}_{up}_DTYPE, K{id}_BM, {panel}, TensorMapSwizzle.SWIZZLE_128B]
+            comptime K{id}_TMA_{up}_T = TMATensorTile[K{id}_{up}_DTYPE, Coord(Idx[K{id}_BM], Idx[{panel}]), Coord(Idx[K{id}_BM], Idx[{panel}]), is_k_major=True]
+            "#
+        ),
+        ChannelUse::SwappedRhs => emit!(
+            w,
+            r#"
+            comptime K{id}_{up}_SMEM_LAYOUT = tile_layout_mn_major_typed[K{id}_{up}_DTYPE, K{id}_BN, K{id}_BK, swapped_swizzle[K{id}_BN]()]
+            comptime K{id}_TMA_{up}_T = TMATensorTile[K{id}_{up}_DTYPE, Coord(Idx[K{id}_BN], Idx[K{id}_BK]), Coord(Idx[K{id}_BK], Idx[swapped_panel[K{id}_BN]()]), is_k_major=False]
+            "#
+        ),
         ChannelUse::Side | ChannelUse::Out => emit!(
             w,
             r#"

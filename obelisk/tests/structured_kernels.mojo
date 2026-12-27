@@ -10,7 +10,9 @@ from std.sys import CompilationTarget, has_accelerator
 from std.testing import assert_equal
 from max.gpu import block_idx, thread_idx
 from max.gpu.sync import barrier
+from layout.tma_async import SharedMemBarrier
 from max.gpu.host import DeviceBuffer, DeviceContext
+from max.gpu.host.nvidia.tma import TMADescriptor
 from max.gpu.memory import AddressSpace, external_memory
 from runtime.nvidia import (
     SUM_COLUMNS,
@@ -76,6 +78,10 @@ def no_wait():
     pass
 
 
+# Attention runs here without a ring of pages, because only NVIDIA GPUs have TMA. So its arguments for
+# descriptors and mbarriers get pointers that nothing reads.
+
+
 def attention[
     num_heads: Int, num_kv_heads: Int, head_dim: Int, has_qk_norm: Bool, window: Int
 ](
@@ -93,7 +99,7 @@ def attention[
 ):
     var row = block_idx.x // num_kv_heads
     decode_attention[
-        BF16, num_heads, num_kv_heads, head_dim, has_qk_norm, NUM_WARPS, FIRST_WARP, window
+        BF16, num_heads, num_kv_heads, head_dim, has_qk_norm, NUM_WARPS, FIRST_WARP, window, 0
     ](
         qkv,
         k_cache,
@@ -104,6 +110,8 @@ def attention[
         q_norm,
         k_norm,
         dst,
+        k_cache.unsafe_bitcast[TMADescriptor](),
+        shared_memory(zero).unsafe_bitcast[SharedMemBarrier](),
         shared_memory(zero),
         row,
         row + 1,
@@ -146,6 +154,7 @@ def attention_split[
         NUM_WARPS,
         FIRST_WARP,
         window,
+        0,
         num_splits,
     ](
         qkv,
@@ -157,6 +166,8 @@ def attention_split[
         q_norm,
         k_norm,
         partial,
+        k_cache.unsafe_bitcast[TMADescriptor](),
+        shared_memory(zero).unsafe_bitcast[SharedMemBarrier](),
         shared_memory(zero),
         tile // num_kv_heads,
         Int(s_max),
