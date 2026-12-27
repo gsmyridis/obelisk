@@ -49,7 +49,7 @@ WIDTH_WITHOUT_TERMINAL = 160
 
 
 def log(message: str, source: str = "bench", *, error: bool = False) -> None:
-    """Prints a message with the time, in yellow.
+    """Prints a message after its source and the time, which are yellow.
 
     Args:
         message: One or more lines. Each gets the time.
@@ -61,7 +61,7 @@ def log(message: str, source: str = "bench", *, error: bool = False) -> None:
     for line in message.splitlines():
         run_log.line(f"{prefix} {line}")
         # Soft wrapping leaves long lines in one piece, so that paths and commands can be copied.
-        console.print(Text(f"{prefix} {line}", "yellow"), soft_wrap=True)
+        console.print(Text.assemble((prefix, "yellow"), f" {line}"), soft_wrap=True)
 
 
 class OutputLog:

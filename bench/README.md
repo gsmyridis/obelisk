@@ -36,7 +36,7 @@ bench/cli.py report bench/results/RUN_ID           # the tables of a recorded ru
 place. During an installation the last lines of its output are shown below the table. They go away
 when it is over, and stay if it failed.
 
-Every other line is a log line, `[source HH:MM:SS] message` in yellow. The source is `bench` for the
+Every other line is a log line, `[source HH:MM:SS] message` with the brackets in yellow. The source is `bench` for the
 tool itself. For output that it passes on it is `cargo`, `compile` or `install`, and for the run
 itself `pod`, `host` (with `--host`) or `run` (with `--local`). A line from a pod or host has the time
 at which it reached the laptop, up to 15 s after it was printed. In a pipe there are no colours, and
