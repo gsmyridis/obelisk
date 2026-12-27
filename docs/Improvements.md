@@ -13,16 +13,17 @@ Each entry says how sure we are.
 2. **The mkt verifier cannot tell a graph input from an output** (suspected), so it accepts an in-place update of an output. The signature of `mkt.graph` would have to say which is which.
 3. **The thresholds of the benchmark's check are estimates.** It fails if a predicted token's logit is more than 2.0 below HuggingFace's best one, or if more than 0.5% of the positions miss the margin. Both numbers need a run on a GPU to be calibrated (`bench/harness/reference_tokens.py`).
 4. **Llama 3.2 has not run on a GPU.** Its kernels compile for Hopper, and the attention kernel was tested by itself with its shape. The whole megakernel, the converted checkpoint and the benchmark's check still need an H100.
-5. **Task records have only been read for a small graph on a GPU.** On an H100 the timer that aligns the clocks advanced by 64 or 128 ns, and no merge seemed to start before its parts were done. Open is how much recording slows down a step of a whole model.
+5. **The timeline aligns the clocks of SMs with one straight line per SM, which is too coarse for a whole model.** On Qwen3-1.7B (H100, 27 December 2026) the clock rate differed between groups of SMs and changed during a step, and merges seemed to start up to 11 us before their parts were done. Times within one SM are off by a few percent at most, but the spans of kernels and the bandwidth over time are not reliable to better than that. The shared timer advanced by 32 to 128 ns, so reading it in every Task would be enough. Recording made a step less than 1% slower.
    The stamp right after the barrier that ends a Task came up to 4 us too early, and it is not known why. The analysis ends a Task at its last other stamp instead, so a `store` time leaves out the barrier itself. Parts of a split Task stamp `STORED` after a barrier too, so the check of the clocks may miss an error.
    In a Task with two consumer warpgroups only the first is recorded, and the loads of attention are not told apart from its arithmetic.
 6. **The benchmark does not record clocks or throttling**, and its warm-up has a fixed length instead of lasting until the times are stable.
 
 ## Performance
 
-None of this is measured. A timeline (engine `obelisk-profile` of the benchmark) is the way to find out which of it matters. The first group is about SMs or bandwidth, and is where a gain is most likely.
+Only the first item is measured. A timeline (engine `obelisk-profile` of the benchmark) is the way to find out which of the others matter. The first group is about SMs or bandwidth, and is where a gain is most likely.
 
 1. **The gate-and-up kernel of the MLP of Qwen3-1.7B leaves 36 SMs idle.** It has 96 Tasks for 132 SMs and is not split, because 132 / 96 rounds down to 1.
+   On an H100 at batch 1, the average SM has no task for 24% of a step. The SMs that this kernel uses have none for 11%, and the 32 that only it leaves out for 51%. Four more SMs only run the output layer, because every other kernel has at most 128 Tasks.
    The same happens to the QKV kernel of Llama-3.2-3B at batch 1, which has 80 Tasks and leaves 52 SMs idle.
 2. **Tuning constants that were never swept:** `group_m = 8`, `loads_in_flight = 8`, `max_split_k = 8`, `max_split_kv = 16`, the budget of 168 registers for small batches, and the pause of 64 ns between polls of an Event. See also issue 23.
 3. **Partial results of Split-KV are read and written one float at a time**, because a header of two floats spoils the alignment. A header of four would allow vector access.
