@@ -9,7 +9,7 @@ use crate::{
     mojo,
     plan::GemmTask,
     source::{SourceWriter, emit},
-    target::nvidia::limits::{THREADS_PER_WG, WARPS_PER_WG, WGMMA_ROWS},
+    target::nvidia::limits::{THREADS_PER_WG, WARPS_PER_WG},
 };
 
 pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
@@ -23,23 +23,17 @@ pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
         comptime K{id}_BK = {bk}
         comptime K{id}_CONSUMER_WGS = {consumer_wgs}
         comptime K{id}_CONSUMER_THREADS = {threads}
-        comptime K{id}_NUM_M_MMAS = {num_m_mmas}
-        comptime K{id}_C_FRAG_SIZE = {fragment}
-        comptime K{id}_C_REG_LAYOUT = row_major[K{id}_NUM_M_MMAS, K{id}_C_FRAG_SIZE]()
         "#,
         bm = t.bm,
         bn = t.bn,
         bk = t.bk,
         threads = consumer_wgs * THREADS_PER_WG,
-        num_m_mmas = t.bm / (i64::from(consumer_wgs) * WGMMA_ROWS),
-        fragment = WGMMA_ROWS * t.bn / i64::from(THREADS_PER_WG),
     );
     if !t.row_sums.is_empty() {
         let panel = panel_elems(t.a.channel.dtype);
         emit!(
             w,
             r#"
-            comptime K{id}_ROW_SUM_LAYOUT = row_major[K{id}_NUM_M_MMAS]()
             # Elements in one 128-byte panel row, and in the 16-byte vectors it is read by.
             comptime K{id}_PANEL_ELEMS = {panel}
             comptime K{id}_VEC_ELEMS = {vector}
@@ -58,21 +52,8 @@ pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
     for channel in &family.channels {
         emit_channel_constants(w, id, channel);
     }
-    emit!(
-        w,
-        r#"
-        comptime K{id}_WGMMA = TensorCoreAsync[
-            DType.float32,
-            K{id}_A_DTYPE,
-            K{id}_A_DTYPE,
-            Coord(Idx[64], Idx[K{id}_BN], Idx[16]),
-            a_swizzle=TensorMapSwizzle.SWIZZLE_128B,
-            b_swizzle=TensorMapSwizzle.SWIZZLE_128B,
-            transpose_b=False,
-        ]
-
-        "#
-    );
+    family.generation.emit_gemm_constants(w, family, t);
+    w.blank();
 }
 
 fn emit_channel_constants(w: &mut SourceWriter, id: usize, c: &PlacedChannel) {

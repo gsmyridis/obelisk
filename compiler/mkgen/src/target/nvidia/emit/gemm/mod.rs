@@ -2,7 +2,7 @@
 //!
 //! - [`constants`]: sizes, layouts and descriptor types.
 //! - [`channels`]: pages and mbarriers.
-//! - [`stream`]: the loop over `K`, in the loader and in the consumer.
+//! - [`stream`]: the loader's loop over `K`.
 //! - [`whole`]: Tasks that one SM runs.
 //! - [`split_k`]: Tasks that several SMs share.
 //! - [`descriptors`]: the host function that builds the TMA descriptors.
@@ -11,7 +11,7 @@ pub mod channels;
 pub mod constants;
 pub mod descriptors;
 pub mod split_k;
-mod stream;
+pub mod stream;
 pub mod whole;
 
 use common::DType;

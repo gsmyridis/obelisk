@@ -1,8 +1,8 @@
-//! What Hopper hardware (`sm_90a`, e.g. H100 SXM5) allows.
+//! What the hardware of all supported generations allows.
 //!
 //! A CTA (cooperative thread array) is the group of threads that runs on one SM. Its warps have
-//! 32 threads each, and four of them form a warpgroup (WG), the unit that WGMMA and `setmaxnreg`
-//! work on.
+//! 32 threads each, and four of them form a warpgroup (WG), the unit that computes a matrix product
+//! together.
 
 /// Dynamic SMEM of one CTA.
 pub const MAX_SMEM_BYTES: usize = 227 * 1024;
@@ -17,13 +17,6 @@ pub const MAX_REGS_PER_CTA: u32 = 65_536;
 pub const THREADS_PER_WARP: u32 = 32;
 pub const WARPS_PER_WG: u32 = 4;
 pub const THREADS_PER_WG: u32 = WARPS_PER_WG * THREADS_PER_WARP;
-/// Register counts `setmaxnreg` accepts.
-pub const SETMAXNREG_RANGE: std::ops::RangeInclusive<u32> = 24..=256;
-pub const SETMAXNREG_STEP: u32 = 8;
-
-/// Rows of the result that one warpgroup computes with one `wgmma.mma_async`.
-pub const WGMMA_ROWS: i64 = 64;
-
 /// Row pitch granularity of a TMA tensor descriptor, in bytes.
 pub const TMA_PITCH_ALIGN: usize = 16;
 /// Largest TMA box extent along one dimension, in elements.

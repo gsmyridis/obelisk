@@ -16,7 +16,7 @@ use super::{
         recording,
     },
     channels::streamed,
-    stream::{emit_accumulation, emit_load_step, emit_prefetches},
+    stream::{emit_load_step, emit_mbarrier_init, emit_prefetches},
 };
 use crate::{
     mojo,
@@ -107,13 +107,10 @@ fn emit_partial_row_sums(w: &mut SourceWriter, t: &GemmTask) {
 // =======================================================================
 
 fn emit_part(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num_steps: i64) {
+    let generation = family.generation;
     recording::emit_start_task(w, family, "task");
     w.blank();
-    w.block("if tid == 0:", |w| {
-        for channel in &family.channels {
-            channel.emit_init(w, "st");
-        }
-    });
+    w.block("if tid == 0:", |w| emit_mbarrier_init(w, family, t, "st"));
     emit!(w, "barrier()");
     w.blank();
     w.block("if wg_id == 0:", |w| {
@@ -122,13 +119,14 @@ fn emit_part(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num_ste
                 emit_part_loader(w, family, t, num_steps);
             });
         });
+        generation.emit_service_branches(w, family, t, &num_steps.to_string());
     });
     w.block("else:", |w| {
         emit!(w, "var cons_wg = wg_id - SERVICE_WGS");
         emit!(w, "var tid_in_wg = tid & 127");
         let header = format!("if cons_wg < K{}_CONSUMER_WGS:", family.id);
         w.block(&header, |w| {
-            emit_accumulation(w, family, t, &num_steps.to_string());
+            generation.emit_accumulation(w, family, t, &num_steps.to_string());
             recording::emit_computed(w, family);
             emit_store_products(w, family, t);
             if !t.row_sums.is_empty() {
@@ -153,58 +151,47 @@ fn emit_part_loader(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, 
         emit!(w, "var k = k_start + k_off");
         emit_load_step(w, family, t, false);
     });
+    family.generation.emit_loader_end(w, family);
     recording::emit_event_waits(w, family);
 }
 
 fn emit_store_products(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let [rows, cols] = result_size(family, t);
     emit_partial_products(w, t);
-    emit!(
-        w,
-        r#"
-        comptime for m_iter in range(K{id}_NUM_M_MMAS):
-            comptime for frag in range(K{id}_C_FRAG_SIZE):
-                var at = wgmma_fragment_coord[frag](m_iter, K{id}_CONSUMER_WGS, cons_wg, tid_in_wg)
-                var gr = ti * K{id}_BM + at[0]
-                var gc = tj * K{id}_BN + at[1]
-                if gr < {rows} and gc < {cols}:
-                    var off = (s * {rows} + gr) * {cols} + gc
-        "#,
-        id = family.id,
-    );
-    for i in 0..t.b.len() {
+    let id = family.id;
+    let generation = family.generation;
+    generation.emit_for_elements(w, family, t, false, &|w, element| {
         emit!(
             w,
-            "            pprod{i}[unsafe_offset=off] = rebind[Float32](product{i}[m_iter, frag])"
+            r#"
+            var gr = ti * K{id}_BM + at[0]
+            var gc = tj * K{id}_BN + at[1]
+            if gr < {rows} and gc < {cols}:
+                var off = (s * {rows} + gr) * {cols} + gc
+            "#
         );
-    }
+        for (i, product) in element.products.iter().enumerate() {
+            emit!(w, "    pprod{i}[unsafe_offset=off] = {product}");
+        }
+    });
 }
 
-/// Emits the store of the row sums. The two threads that share a row add their halves, and the
-/// even one stores the sum.
 fn emit_store_row_sums(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let id = family.id;
     let [rows, _] = result_size(family, t);
     emit_partial_row_sums(w, t);
-    let header = format!("comptime for m_iter in range(K{id}_NUM_M_MMAS):");
-    w.block(&header, |w| {
-        emit!(
-            w,
-            "var lr = summed_row(m_iter, K{id}_CONSUMER_WGS, cons_wg, tid_in_wg)"
-        );
-        for i in 0..t.row_sums.len() {
-            emit!(w, "var h{i} = rebind[Float32](half_sum{i}[m_iter])");
-            emit!(w, "var full{i} = h{i} + warp.shuffle_xor(h{i}, UInt32(1))");
-        }
+    let generation = family.generation;
+    generation.emit_for_summed_rows(w, family, t, &|w, row| {
+        let condition = row.condition.map_or(String::new(), |c| format!("{c} and "));
         emit!(
             w,
             r#"
-            if (tid_in_wg & 1) == 0 and ti * K{id}_BM + lr < {rows}:
+            if {condition}ti * K{id}_BM + lr < {rows}:
                 var roff = (s * base_tasks + tile_idx) * K{id}_BM + lr
             "#
         );
-        for i in 0..t.row_sums.len() {
-            emit!(w, "    prsum{i}[unsafe_offset=roff] = full{i}");
+        for (i, sum) in row.sums.iter().enumerate() {
+            emit!(w, "    prsum{i}[unsafe_offset=roff] = {sum}");
         }
     });
 }

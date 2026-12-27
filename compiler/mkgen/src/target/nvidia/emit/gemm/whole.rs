@@ -7,7 +7,7 @@ use super::{
         recording,
     },
     channels::{PlacedChannel, sides, streamed},
-    stream::{emit_accumulation, emit_load_step, emit_prefetches},
+    stream::{emit_load_step, emit_mbarrier_init, emit_prefetches},
 };
 use crate::{
     mojo,
@@ -47,14 +47,12 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
 }
 
 fn emit_task(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
+    let generation = family.generation;
+    let num_steps = mojo::bound(&t.num_steps);
     recording::emit_start_task(w, family, "task");
     w.blank();
     emit!(w, "# Initialize channel mbarriers cleanly for this Task.");
-    w.block("if tid == 0:", |w| {
-        for channel in &family.channels {
-            channel.emit_init(w, "s");
-        }
-    });
+    w.block("if tid == 0:", |w| emit_mbarrier_init(w, family, t, "s"));
     emit!(w, "barrier()");
     w.blank();
     w.block("if wg_id == 0:", |w| {
@@ -69,19 +67,21 @@ fn emit_task(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
             );
             w.block("if elect_one_sync():", |w| emit_storer(w, family));
         });
+        generation.emit_service_branches(w, family, t, &num_steps);
     });
     w.block("else:", |w| {
         emit!(
             w,
             r#"
-            # @consumer role (Hopper WGMMA + fused epilogue)
+            # @consumer role ({mma} + fused epilogue)
             var cons_wg = wg_id - SERVICE_WGS
             var tid_in_wg = tid & 127
-            "#
+            "#,
+            mma = generation.architecture().mma,
         );
         let header = format!("if cons_wg < K{}_CONSUMER_WGS:", family.id);
         w.block(&header, |w| {
-            emit_accumulation(w, family, t, &mojo::bound(&t.num_steps));
+            generation.emit_accumulation(w, family, t, &num_steps);
             w.blank();
             emit_epilogue(w, family, t);
             recording::emit_computed(w, family);
@@ -117,6 +117,7 @@ fn emit_loader(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     w.block(&header, |w| {
         emit_load_step(w, family, t, same_for_row(&t.step_waits));
     });
+    family.generation.emit_loader_end(w, family);
     recording::emit_event_waits(w, family);
     if tracks_row(family, t) {
         emit_if_events(w, |w| emit!(w, "prev_ti = ti"));
@@ -166,35 +167,27 @@ fn emit_epilogue(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     out.emit_tile(w);
     emit!(w, "comptime assert smem_out.flat_rank == 2");
 
-    // In the order of `GemmTask::epilogue`'s inputs.
-    let products = (0..t.b.len()).map(|i| format!("rebind[Float32](product{i}[m_iter, frag])"));
-    let row_sums = (0..t.row_sums.len()).map(|i| format!("row_sum{i}[(frag >> 1) & 1]"));
-    let side_tiles = sides(&family.channels).map(|side| {
-        format!(
-            "rebind[Scalar[K{id}_{}_DTYPE]](smem_{}[at[0], at[1]]).cast[DType.float32]()",
-            side.upper(),
-            side.label
-        )
-    });
-    let args: Vec<String> = products.chain(row_sums).chain(side_tiles).collect();
-    let header = format!("comptime for m_iter in range(K{id}_NUM_M_MMAS):");
-    w.block(&header, |w| {
-        for i in 0..t.row_sums.len() {
-            emit!(
-                w,
-                "var row_sum{i} = share_row_sum(rebind[Float32](half_sum{i}[m_iter]), tid_in_wg)"
-            );
-        }
+    let side_tiles: Vec<String> = sides(&family.channels)
+        .map(|side| {
+            format!(
+                "rebind[Scalar[K{id}_{}_DTYPE]](smem_{}[at[0], at[1]]).cast[DType.float32]()",
+                side.upper(),
+                side.label
+            )
+        })
+        .collect();
+    let total_rows = mojo::dim(&family.plan.buffer(t.store.buffer).shape[0]);
+    let generation = family.generation;
+    generation.emit_for_elements(w, family, t, true, &|w, element| {
+        // In the order of `GemmTask::epilogue`'s inputs.
+        let args = [&element.products[..], &element.row_sums, &side_tiles].concat();
         emit!(
             w,
             r#"
-            comptime for frag in range(K{id}_C_FRAG_SIZE):
-                var at = wgmma_fragment_coord[frag](m_iter, K{id}_CONSUMER_WGS, cons_wg, tid_in_wg)
-                if ti * K{id}_BM + at[0] < {total_rows}:
-                    var value = k{id}_epilogue[1]({args})
-                    smem_out[at[0], at[1]] = rebind[smem_out.ElementType](value.cast[K{id}_OUT_DTYPE]())
+            if ti * K{id}_BM + at[0] < {total_rows}:
+                var value = k{id}_epilogue[1]({args})
+                smem_out[at[0], at[1]] = rebind[smem_out.ElementType](value.cast[K{id}_OUT_DTYPE]())
             "#,
-            total_rows = mojo::dim(&family.plan.buffer(t.store.buffer).shape[0]),
             args = args.join(", "),
         );
     });

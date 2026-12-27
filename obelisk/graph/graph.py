@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..artifact import BufferRole, EmittedMojo
-from ..compiler import LoweredGraph, Rewrites, Stage
+from ..compiler import LoweredGraph, Rewrites, Stage, Target
 from ..errors import GraphBuildError
 from .type import TensorType
 from .value import StrongTensorValueLike, TensorValue
@@ -175,12 +175,17 @@ class Graph:
         return self._native.print_ir(self._handle)
 
     def compile(
-        self, stage: Stage | str = Stage.MKT_STAGE_B, *, rewrites: Rewrites = Rewrites()
+        self,
+        stage: Stage | str = Stage.MKT_STAGE_B,
+        *,
+        target: Target = Target.HOPPER,
+        rewrites: Rewrites = Rewrites(),
     ) -> LoweredGraph:
         """Lowers a copy of the graph to ``stage``, verifying it after every pass.
 
         Args:
             stage: The stage to stop at. Defaults to the last one before Mojo.
+            target: The GPU to compile for.
             rewrites: The algebraic rewrites to apply on the way.
 
         Returns:
@@ -192,13 +197,14 @@ class Graph:
         stage = Stage.parse(stage)
         is_parameter = self._parameter_flags()
         handle, init_handle, sources = self._native.compile_graph(
-            self._handle, int(stage), is_parameter, rewrites._as_tuple()
+            self._handle, int(stage), is_parameter, rewrites._as_tuple(), target
         )
         init = None
         if init_handle is not None:
             init = LoweredGraph(
                 self._native,
                 init_handle,
+                target=target,
                 name=f"{self.name}_init",
                 inputs=[
                     (name, BufferRole.WEIGHT)
@@ -214,6 +220,7 @@ class Graph:
         return LoweredGraph(
             self._native,
             handle,
+            target=target,
             stage=stage,
             name=self.name,
             init=init,
@@ -228,14 +235,15 @@ class Graph:
     def emit_mojo(
         self,
         *,
-        num_sms: int = 132,
+        target: Target = Target.HOPPER,
+        num_sms: int | None = None,
         group_m: int = 8,
         emit_baseline: bool = True,
         emit_checks: bool = False,
         profile: bool = False,
         rewrites: Rewrites = Rewrites(),
     ) -> EmittedMojo:
-        """Compiles the graph and generates Mojo source for NVIDIA Hopper.
+        """Compiles the graph and generates Mojo source for ``target``.
 
         .. code-block:: python
 
@@ -248,8 +256,9 @@ class Graph:
             assert emitted.buffers[0].name == "x"
 
         Args:
+            target: The GPU to compile for.
             num_sms: The number of SMs to run on. It must not exceed what the GPU has.
-                Defaults to the 132 of an H100.
+                Defaults to the 132 of an H100 on Hopper.
             group_m: The height, in tiles, of the groups in which tiles are handed to
                 SMs.
             emit_baseline: Whether to also generate the same math as separate kernels,
@@ -265,9 +274,9 @@ class Graph:
             The generated source and its static resource use.
 
         Raises:
-            CompileError: If the graph cannot be compiled for Hopper.
+            CompileError: If the graph cannot be compiled for ``target``.
         """
-        return self.compile(rewrites=rewrites).emit_mojo(
+        return self.compile(target=target, rewrites=rewrites).emit_mojo(
             num_sms=num_sms,
             group_m=group_m,
             emit_baseline=emit_baseline,
@@ -276,20 +285,29 @@ class Graph:
         )
 
     def dump_stages(
-        self, out_dir: str | Path, *, rewrites: Rewrites = Rewrites()
+        self,
+        out_dir: str | Path,
+        *,
+        target: Target = Target.HOPPER,
+        rewrites: Rewrites = Rewrites(),
     ) -> Path:
         """Runs every stage and writes each result as text (``.plir``) and as a
         diagram (``.dot``).
 
         Args:
             out_dir: The directory to write to. It is created if it does not exist.
+            target: The GPU to compile for.
             rewrites: The algebraic rewrites to apply.
 
         Returns:
             ``out_dir`` as a path.
         """
         self._native.trace_dir(
-            self._handle, str(out_dir), self._parameter_flags(), rewrites._as_tuple()
+            self._handle,
+            str(out_dir),
+            self._parameter_flags(),
+            rewrites._as_tuple(),
+            target,
         )
         return Path(out_dir)
 

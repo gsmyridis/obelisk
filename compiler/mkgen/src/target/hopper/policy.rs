@@ -5,19 +5,20 @@
 //! `compiler/dialects/dialect-mks/docs/TileSelection.md`. The policy is a heuristic with two
 //! cases, not a search.
 
-use common::{Dim, TypeExt};
-use dialect_mkf::ops::kernel::KernelOp;
-use dialect_mkg::{ops::GraphOp, types::TensorType};
+use dialect_mkg::ops::GraphOp;
 use dialect_mks::ScheduleConfig;
 use dialect_mkt::{RoleBudget, WarpSpecializeConfig};
-use pliron::{context::Context, operation::Operation};
+use pliron::context::Context;
 
-use super::limits::{PAGE_POOL_BYTES, WGMMA_ROWS};
-use crate::pipeline::StageConfigs;
+use super::limits::WGMMA_ROWS;
+use crate::{
+    pipeline::StageConfigs,
+    target::nvidia::{limits::PAGE_POOL_BYTES, rows::has_few_rows},
+};
 
 /// Chooses the schedule and the warp specialization of a graph of fused `mkf.kernel`s.
 pub fn choose_configs(ctx: &Context, graph: GraphOp) -> StageConfigs {
-    if has_few_rows(ctx, graph) {
+    if has_few_rows(ctx, graph, WGMMA_ROWS) {
         few_row_configs()
     } else {
         many_row_configs()
@@ -73,24 +74,4 @@ fn few_row_configs() -> StageConfigs {
             ..many_row_configs().warps
         },
     }
-}
-
-/// Whether `graph` has kernels and all their results have at most [`WGMMA_ROWS`] rows, known at
-/// compile time.
-fn has_few_rows(ctx: &Context, graph: GraphOp) -> bool {
-    let mut kernels = graph
-        .get_entry_block(ctx)
-        .iter(ctx)
-        .filter(|&op| Operation::is_op::<KernelOp>(op, ctx))
-        .peekable();
-    kernels.peek().is_some()
-        && kernels.all(|op| {
-            let result = op.deref(ctx).get_result(0);
-            TensorType::of_value(ctx, result).is_ok_and(|ty| match ty.shape() {
-                [] => true,
-                [rows] | [.., rows, _] => {
-                    matches!(rows, Dim::Static(m) if *m <= WGMMA_ROWS)
-                }
-            })
-        })
 }

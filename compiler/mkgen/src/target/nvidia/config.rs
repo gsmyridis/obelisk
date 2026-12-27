@@ -1,13 +1,12 @@
-//! What a caller may tune about Hopper code generation.
+//! What a caller may tune about code generation.
 
 use crate::CodegenErr;
 
 /// Tunable parameters of the emitted code. They stay parameters, not constants in the templates,
 /// so that a benchmark can vary them (Criterion 8 in `CLAUDE.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HopperConfig {
-    /// Upper bound on the CTAs launched, one per SM. The default is the SM count of an H100
-    /// SXM5. The launcher clamps it to the device's SM count, because a CTA that is not resident
+pub struct MegakernelConfig {
+    /// Upper bound on the CTAs launched, one per SM. The launcher clamps it to the device's SM count, because a CTA that is not resident
     /// can never signal the Events that resident CTAs spin on.
     pub num_sms: u32,
     /// Height, in tiles, of the groups in which a GEMM's grid is handed to SMs. SMs that run at
@@ -35,10 +34,11 @@ pub struct HopperConfig {
 
 // No measurement behind `group_m`, `loads_in_flight` and the split limits is recorded in the
 // repository.
-impl Default for HopperConfig {
-    fn default() -> Self {
+impl MegakernelConfig {
+    /// The defaults for a GPU with `num_sms` SMs.
+    pub fn new(num_sms: u32) -> Self {
         Self {
-            num_sms: 132,
+            num_sms,
             group_m: 8,
             loads_in_flight: 8,
             max_split_k: 8,
@@ -48,9 +48,7 @@ impl Default for HopperConfig {
             emit_checks: false,
         }
     }
-}
 
-impl HopperConfig {
     pub(crate) fn validate(&self) -> Result<(), CodegenErr> {
         let counts = [
             ("num_sms", self.num_sms),

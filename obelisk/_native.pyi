@@ -138,11 +138,13 @@ class NativeContext:
         target_stage: int,
         params: Sequence[bool],
         rewrites: tuple[bool, bool, bool],
+        target: str,
     ) -> tuple[int, int | None, list[tuple[bool, int]]]:
         """Returns ``(graph, init_graph, main_inputs)``.
 
         ``params[i]`` says whether input ``i`` of the graph is a parameter. ``rewrites`` holds
-        the fields of :class:`~obelisk.compiler.Rewrites`, in order.
+        the fields of :class:`~obelisk.compiler.Rewrites`, in order. ``target`` is the value of a
+        :class:`~obelisk.compiler.Target`.
 
         ``main_inputs[i]`` is ``(True, r)`` if input ``i`` of the compiled graph is result
         ``r`` of the init graph, and ``(False, j)`` if it is input ``j`` of the source graph.
@@ -154,13 +156,15 @@ class NativeContext:
         out_dir: str,
         params: Sequence[bool],
         rewrites: tuple[bool, bool, bool],
+        target: str,
     ) -> None:
         """Writes the graph to ``out_dir`` after each stage, as text and as a diagram."""
 
-    def emit_hopper_mojo(
+    def emit_mojo(
         self,
         graph_handle: int,
-        num_sms: int = 132,
+        target: str,
+        num_sms: int | None = None,
         group_m: int = 8,
         emit_baseline: bool = True,
         emit_checks: bool = False,

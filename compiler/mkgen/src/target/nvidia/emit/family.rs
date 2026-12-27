@@ -1,8 +1,8 @@
 //! One Task family, ready to emit.
 //!
 //! [`LoweredFamily`] settles what the plan leaves to the target: where each channel lives in
-//! SMEM, and which addresses of the launch tables the family uses. The kernel templates and the host code both read it, so they agree on the layout of
-//! the tables.
+//! SMEM, and which addresses of the launch tables the family uses. The kernel
+//! templates and the host code both read it, so they agree on the layout of the tables.
 
 use common::{DType, Dim};
 
@@ -15,9 +15,11 @@ use crate::{
     CodegenErr, TaskFamilyInfo, mojo,
     plan::{BufferId, EventRef, MegakernelPlan, TaskFamily, TaskKind},
     source::{SourceWriter, emit},
+    target::nvidia::generation::Generation,
 };
 
 pub struct LoweredFamily<'a> {
+    pub generation: &'a dyn Generation,
     pub plan: &'a MegakernelPlan,
     pub task: &'a TaskFamily,
     /// Names the family's code: `k<id>_tasks`, `K<id>_BM`. Families with the same code share it.
@@ -45,7 +47,13 @@ pub enum Address {
 }
 
 impl<'a> LoweredFamily<'a> {
-    pub fn new(plan: &'a MegakernelPlan, task: &'a TaskFamily, id: usize, profile: bool) -> Self {
+    pub fn new(
+        generation: &'a dyn Generation,
+        plan: &'a MegakernelPlan,
+        task: &'a TaskFamily,
+        id: usize,
+        profile: bool,
+    ) -> Self {
         let split = task.split.as_ref();
         let (channels, mut addresses) = match &task.kind {
             TaskKind::Gemm(g) => (
@@ -64,6 +72,7 @@ impl<'a> LoweredFamily<'a> {
         let events = task.task_waits.iter().chain(steps).chain(&task.signals);
         addresses.extend(events.map(|event| Address::Events(event.family)));
         Self {
+            generation,
             plan,
             task,
             id,
@@ -72,6 +81,15 @@ impl<'a> LoweredFamily<'a> {
             addresses,
             profile,
         }
+    }
+
+    pub fn is_gemm(&self) -> bool {
+        self.task.as_gemm().is_some()
+    }
+
+    /// The generation's own parameter of `k<id>_tasks`, if this family takes it.
+    fn generation_parameter(&self) -> Option<(&'static str, &'static str)> {
+        self.generation.gemm_parameter().filter(|_| self.is_gemm())
     }
 
     fn step_waits(&self) -> &'a [EventRef] {
@@ -137,10 +155,13 @@ impl<'a> LoweredFamily<'a> {
                 mbars: MutPointer[SharedMemBarrier, MutAnyOrigin, address_space=AddressSpace.shared],
                 sm_id: Int,
                 num_sms: Int,
-                tid: Int{syms}{recorder},
+                tid: Int{own}{syms}{recorder},
             ):
             "#,
             id = self.id,
+            own = self
+                .generation_parameter()
+                .map_or(String::new(), |(name, ty)| format!(", {name}: {ty}")),
             syms = mojo::sym_params(&self.plan.sym_dims),
             recorder = recording::parameter(self),
         );
@@ -183,8 +204,10 @@ impl<'a> LoweredFamily<'a> {
     /// The statement that calls `k<id>_tasks`.
     pub fn call(&self, with_events: &str) -> String {
         format!(
-            "k{}_tasks[{with_events}](descs, addresses, desc_at, address_at, pages, mbars, sm_id, num_sms, tid{}{})",
+            "k{}_tasks[{with_events}](descs, addresses, desc_at, address_at, pages, mbars, sm_id, num_sms, tid{}{}{})",
             self.id,
+            self.generation_parameter()
+                .map_or(String::new(), |(name, _)| format!(", {name}")),
             mojo::sym_args(&self.plan.sym_dims),
             recording::argument(self)
         )

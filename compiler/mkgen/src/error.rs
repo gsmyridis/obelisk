@@ -2,13 +2,15 @@
 
 use thiserror::Error;
 
+use crate::{plan::GemmTask, target::nvidia::limits::WARPS_PER_WG};
+
 /// Why no source could be emitted for an `mkt.graph`.
 ///
 /// Every case is found before any source leaves the crate: what the templates cannot express is
 /// refused, never approximated.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CodegenErr {
-    #[error("invalid HopperConfig `{field}`: {detail}")]
+    #[error("invalid configuration `{field}`: {detail}")]
     InvalidConfig {
         field: &'static str,
         detail: &'static str,
@@ -21,7 +23,7 @@ pub enum CodegenErr {
     #[error("unsupported mkt construct: {detail}")]
     Unsupported { detail: String },
     #[error(
-        "task family `@{task}` exceeds Hopper dynamic SMEM limit: needs {needed_bytes} bytes, max is {max_bytes} bytes"
+        "task family `@{task}` exceeds the dynamic SMEM of a CTA: needs {needed_bytes} bytes, max is {max_bytes} bytes"
     )]
     SmemBudgetExceeded {
         task: String,
@@ -29,7 +31,7 @@ pub enum CodegenErr {
         max_bytes: usize,
     },
     #[error(
-        "task family `@{task}` exceeds Hopper CTA thread limit: needs {needed_threads} threads, max is {max_threads}"
+        "task family `@{task}` exceeds the threads of a CTA: needs {needed_threads} threads, max is {max_threads}"
     )]
     ThreadBudgetExceeded {
         task: String,
@@ -37,7 +39,7 @@ pub enum CodegenErr {
         max_threads: u32,
     },
     #[error(
-        "task family `@{task}` exceeds Hopper CTA register file ({needed_regs} > {max_regs}); lower role register budgets or consumer warp count"
+        "task family `@{task}` exceeds the register file of an SM ({needed_regs} > {max_regs}); lower role register budgets or consumer warp count"
     )]
     RegisterBudgetExceeded {
         task: String,
@@ -45,9 +47,9 @@ pub enum CodegenErr {
         max_regs: u32,
     },
     #[error(
-        "task family `@{task}` has invalid WGMMA shape [{m}, {n}, {k}] for {consumer_wgs} consumer warpgroup(s): {detail}"
+        "task family `@{task}` has a tile [{m}, {n}, {k}] that {consumer_wgs} consumer warpgroup(s) cannot compute: {detail}"
     )]
-    InvalidWgmmaShape {
+    InvalidMmaShape {
         task: String,
         m: i64,
         n: i64,
@@ -61,6 +63,17 @@ impl CodegenErr {
     pub(crate) fn unsupported(detail: impl Into<String>) -> Self {
         Self::Unsupported {
             detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn invalid_mma_shape(task: &str, t: &GemmTask, detail: &'static str) -> Self {
+        Self::InvalidMmaShape {
+            task: task.to_string(),
+            m: t.bm,
+            n: t.bn,
+            k: t.bk,
+            consumer_wgs: t.consumer.warps / WARPS_PER_WG,
+            detail,
         }
     }
 }

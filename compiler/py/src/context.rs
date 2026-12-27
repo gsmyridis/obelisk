@@ -16,7 +16,7 @@ use dialect_mkg::{
 };
 use mkgen::{
     pipeline::{CompileOptions, Stage, StageGraph, compile, compile_and_dump},
-    target::hopper::{HopperConfig, choose_configs, emit_hopper_mojo},
+    target::{MegakernelConfig, Target},
 };
 use pliron::{
     builtin::given_names::set_block_arg_name,
@@ -41,8 +41,8 @@ use crate::{
     handles::Handles,
     marshal::{
         RawDim, RawEmittedMojo, RawInputSource, RawRewrites, RawTensorType, parse_combiner,
-        parse_device, parse_dtype, parse_identifier, parse_rewrites, parse_shape, raw_emitted_mojo,
-        raw_input_sources, raw_tensor_type,
+        parse_device, parse_dtype, parse_identifier, parse_rewrites, parse_shape, parse_target,
+        raw_emitted_mojo, raw_input_sources, raw_tensor_type,
     },
 };
 
@@ -88,12 +88,11 @@ impl NativeContext {
     }
 }
 
-/// The options for the only target there is.
-fn hopper_options(params: &[bool], rewrites: RawRewrites) -> CompileOptions<'_> {
+fn compile_options(params: &[bool], rewrites: RawRewrites, target: Target) -> CompileOptions<'_> {
     CompileOptions {
         params,
         rewrites: parse_rewrites(rewrites),
-        choose_configs,
+        choose_configs: target.choose_configs(),
     }
 }
 
@@ -499,19 +498,21 @@ impl NativeContext {
     /// `(graph, init_graph, main_inputs)`.
     ///
     /// `params[i]` says whether graph input `i` is a parameter, fixed before the graph first
-    /// runs. Whatever depends only on parameters moves into the init graph.
+    /// runs. Whatever depends only on parameters moves into the init graph. `target` names the GPU
+    /// that the schedule is for.
     fn compile_graph(
         &mut self,
         graph_handle: u32,
         target_stage: u32,
         params: Vec<bool>,
         rewrites: RawRewrites,
+        target: &str,
     ) -> PyResult<(u32, Option<u32>, Vec<RawInputSource>)> {
         let last = Stage::from_number(target_stage).ok_or_else(|| {
             CompileError::new_err(format!("unknown compilation stage `{target_stage}`"))
         })?;
         let source = self.mkg_graph(graph_handle)?;
-        let options = hopper_options(&params, rewrites);
+        let options = compile_options(&params, rewrites, parse_target(target)?);
         let compiled = compile(&mut self.ctx, source, &options, last)
             .map_err(|e| compile_error(&self.ctx, e))?;
 
@@ -533,26 +534,31 @@ impl NativeContext {
         out_dir: &str,
         params: Vec<bool>,
         rewrites: RawRewrites,
+        target: &str,
     ) -> PyResult<()> {
         let source = self.mkg_graph(graph_handle)?;
-        let options = hopper_options(&params, rewrites);
+        let options = compile_options(&params, rewrites, parse_target(target)?);
         compile_and_dump(&mut self.ctx, source, &options, Path::new(out_dir))
             .map_err(|e| compile_error(&self.ctx, e))
     }
 
-    /// Emits NVIDIA Hopper (`sm_90a`) Mojo source from a Stage-B `mkt.graph` handle.
+    #[allow(clippy::too_many_arguments)]
+    /// Emits Mojo source for `target` from a Stage-B `mkt.graph` handle. `num_sms` defaults to what
+    /// the target's largest GPU has.
     #[pyo3(signature = (
         graph_handle,
-        num_sms=132,
+        target,
+        num_sms=None,
         group_m=8,
         emit_baseline=true,
         emit_checks=false,
         profile=false
     ))]
-    fn emit_hopper_mojo(
+    fn emit_mojo(
         &mut self,
         graph_handle: u32,
-        num_sms: u32,
+        target: &str,
+        num_sms: Option<u32>,
         group_m: u32,
         emit_baseline: bool,
         emit_checks: bool,
@@ -560,19 +566,20 @@ impl NativeContext {
     ) -> PyResult<RawEmittedMojo> {
         let StageGraph::Mkt(graph) = self.graphs.get(graph_handle)? else {
             return Err(CompileError::new_err(
-                "emit_hopper_mojo expects a Stage-B mkt.graph (call compile('mkt') first)",
+                "emit_mojo expects a Stage-B mkt.graph (call compile('mkt') first)",
             ));
         };
-        let config = HopperConfig {
-            num_sms,
+        let target = parse_target(target)?;
+        let config = MegakernelConfig {
             group_m,
             emit_baseline,
             emit_checks,
             profile,
-            ..HopperConfig::default()
+            ..MegakernelConfig::new(num_sms.unwrap_or(target.num_sms()))
         };
         let init = self.inits.get(&graph_handle);
-        emit_hopper_mojo(&mut self.ctx, graph, init, &config)
+        target
+            .emit_mojo(&mut self.ctx, graph, init, &config)
             .map(raw_emitted_mojo)
             .map_err(|e| CompileError::new_err(e.to_string()))
     }

@@ -10,8 +10,10 @@ use dialect_mkt::{
 use pliron::{context::Context, operation::Operation, parsable::parse_from_str, result::ExpectOk};
 use rstest::rstest;
 
-use super::{HopperConfig, emit_hopper_mojo, limits::PAGE_POOL_BYTES};
-use crate::{CodegenErr, EmittedMojo};
+use crate::{
+    CodegenErr, EmittedMojo,
+    target::{MegakernelConfig, Target, nvidia::limits::PAGE_POOL_BYTES},
+};
 
 /// Two chained matrix products. The first Task family already has its roles; the second is still
 /// in Stage A.
@@ -28,7 +30,12 @@ fn emit(text: &str, warps: &WarpSpecializeConfig) -> Result<EmittedMojo, Codegen
     let ctx = &mut Context::new();
     let graph = parse_graph(ctx, text);
     warp_specialize_graph(ctx, graph, warps).expect_ok(ctx);
-    emit_hopper_mojo(ctx, graph, None, &HopperConfig::default())
+    Target::Hopper.emit_mojo(
+        ctx,
+        graph,
+        None,
+        &MegakernelConfig::new(Target::Hopper.num_sms()),
+    )
 }
 
 fn two_layer_task_wait() -> String {
@@ -82,13 +89,19 @@ fn swiglu_fits_hopper() {
     };
     warp_specialize_graph(ctx, mkt, &warps).expect_ok(ctx);
 
-    let config = HopperConfig::default();
-    let emitted = emit_hopper_mojo(ctx, mkt, Some(&split), &config).unwrap();
+    let config = MegakernelConfig::new(Target::Hopper.num_sms());
+    let emitted = Target::Hopper
+        .emit_mojo(ctx, mkt, Some(&split), &config)
+        .unwrap();
     assert!(emitted.smem_bytes <= PAGE_POOL_BYTES);
 
     // `x` is `[B, 2048]`; an init result is `[2048, 6144]`.
     split.main_inputs.swap(0, 2);
-    assert!(emit_hopper_mojo(ctx, mkt, Some(&split), &config).is_err());
+    assert!(
+        Target::Hopper
+            .emit_mojo(ctx, mkt, Some(&split), &config)
+            .is_err()
+    );
 }
 
 /// Catches emitting a Stage-A family, which no warp would run.
@@ -96,7 +109,14 @@ fn swiglu_fits_hopper() {
 fn refuses_a_family_without_roles() {
     let ctx = &mut Context::new();
     let graph = parse_graph(ctx, TWO_LAYER);
-    let err = emit_hopper_mojo(ctx, graph, None, &HopperConfig::default()).unwrap_err();
+    let err = Target::Hopper
+        .emit_mojo(
+            ctx,
+            graph,
+            None,
+            &MegakernelConfig::new(Target::Hopper.num_sms()),
+        )
+        .unwrap_err();
     assert!(matches!(err, CodegenErr::NotWarpSpecialized { .. }));
 }
 

@@ -11,12 +11,14 @@ use crate::{
 /// launch tables moving along.
 pub fn emit_megakernel(w: &mut SourceWriter, e: &Emission) {
     let name = &e.plan.graph_name;
+    let arch = e.generation.architecture().name;
+    let has_gemms = e.families.all.iter().any(LoweredFamily::is_gemm);
     emit_title(
         w,
-        &format!("Persistent Warp-Specialized Hopper Megakernel (@{name})"),
+        &format!("Persistent Warp-Specialized {arch} Megakernel (@{name})"),
     );
     let kernel = format!("{name}_megakernel");
-    emit_kernel_head(w, e, &kernel, &[], e.config.profile);
+    emit_kernel_head(w, e, &kernel, &[], e.config.profile, has_gemms);
     w.indented(|w| {
         if e.config.profile {
             emit!(w, "recorder.start_kernel(tid)");
@@ -44,6 +46,7 @@ pub fn emit_megakernel(w: &mut SourceWriter, e: &Emission) {
         if e.config.profile {
             emit!(w, "recorder.end_kernel(tid)");
         }
+        e.generation.emit_kernel_end(w, has_gemms);
     });
     w.blank();
 }
@@ -57,39 +60,54 @@ pub fn emit_baseline_kernel(w: &mut SourceWriter, e: &Emission, family: &Lowered
         &format!("Baseline: Task Family k{id} as a Separate Kernel (no cross-SM events)"),
     );
     let name = format!("{}_baseline_k{id}", e.plan.graph_name);
-    emit_kernel_head(w, e, &name, &["desc_at", "address_at"], false);
-    w.indented(|w| w.append(&family.call("False")));
+    emit_kernel_head(
+        w,
+        e,
+        &name,
+        &["desc_at", "address_at"],
+        false,
+        family.is_gemm(),
+    );
+    w.indented(|w| {
+        w.append(&family.call("False"));
+        e.generation.emit_kernel_end(w, family.is_gemm());
+    });
     w.blank();
 }
 
 /// Emits a kernel's signature, thread coordinates and shared memory. `cursors` are extra
 /// parameters after the tables. With `profile`, the kernel also takes the buffer of the Task records
-/// and has a `recorder`.
+/// and has a `recorder`. `has_gemms` says whether it runs GEMM Tasks.
 fn emit_kernel_head(
     w: &mut SourceWriter,
     e: &Emission,
     name: &str,
     cursors: &[&str],
     profile: bool,
+    has_gemms: bool,
 ) {
     let cursors = cursors.iter().map(ToString::to_string);
     // A kernel cannot take an `Int`, so each integer arrives as an `Int64`.
     let ints: Vec<String> = cursors
         .chain(e.plan.sym_dims.iter().map(mojo::sym))
         .collect();
-    // `setmaxnreg` draws from the registers that all threads together have at launch.
+    w.block("@__llvm_metadata(", |w| {
+        emit!(
+            w,
+            "MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(THREADS_PER_CTA)),"
+        );
+        if let Some(entry) = e.generation.kernel_metadata(e.cta) {
+            emit!(w, "{entry},");
+        }
+    });
     emit!(
         w,
         r#"
-        @__llvm_metadata(
-            MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(THREADS_PER_CTA)),
-            MAX_REGISTERS_METADATA=__mlir_attr.`{launch_regs} : i32`,
         )
         def {name}(
             desc_table: MutPointer[UInt8, MutAnyOrigin],
             addresses: MutPointer[UInt64, MutAnyOrigin],
-        "#,
-        launch_regs = e.cta.launch_regs(),
+        "#
     );
     w.indented(|w| {
         if profile {
@@ -116,14 +134,9 @@ fn emit_kernel_head(
             var pages = external_memory[UInt8, address_space=AddressSpace.shared, alignment=128]()
             var mbars = smem_array[MAX_MBARS, SharedMemBarrier, address_space=AddressSpace.shared]()
 
-            # Move registers from the service warpgroup to the consumers, once.
-            if Int(warp_id()) < SERVICE_WARPS:
-                warpgroup_reg_dealloc[SERVICE_REGS]()
-            else:
-                warpgroup_reg_alloc[CONSUMER_REGS]()
-
             "#,
         );
+        e.generation.emit_kernel_start(w, has_gemms);
         if profile {
             emit!(
                 w,

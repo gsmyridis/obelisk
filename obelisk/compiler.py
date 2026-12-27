@@ -1,15 +1,15 @@
 """The compiler as the front end sees it: its stages, its options and lowered graphs.
 
-:meth:`obelisk.graph.Graph.compile` lowers a graph to a :class:`Stage`, applying the algebraic
-:class:`Rewrites` on the way. The result is a :class:`LoweredGraph`, which can be printed at any
-stage and turned into Mojo at the last one.
+:meth:`obelisk.graph.Graph.compile` lowers a graph to a :class:`Stage` for a :class:`Target`,
+applying the algebraic :class:`Rewrites` on the way. The result is a :class:`LoweredGraph`, which
+can be printed at any stage and turned into Mojo at the last one.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
 from .artifact import BufferRole, BufferSpec, EmittedMojo, TaskFamilySpec
@@ -22,8 +22,19 @@ __all__ = [
     "LoweredGraph",
     "Rewrites",
     "Stage",
+    "Target",
     "parse_ir",
 ]
+
+
+class Target(StrEnum):
+    """The GPU generation that a graph is compiled for.
+
+    It decides tile sizes from :attr:`Stage.MKS` on, and the instructions in the Mojo source.
+    """
+
+    HOPPER = "hopper"
+    """NVIDIA Hopper (``sm_90a``), such as the H100."""
 
 
 class Stage(IntEnum):
@@ -124,6 +135,9 @@ class LoweredGraph:
     stage: Stage | None
     """The stage it was lowered to, or ``None`` if it was parsed."""
 
+    target: Target
+    """The GPU it was lowered for, and that :meth:`emit_mojo` generates code for."""
+
     name: str | None
     """The name of the graph, or ``None`` if it was parsed."""
 
@@ -142,6 +156,7 @@ class LoweredGraph:
         native: NativeContext,
         handle: int,
         *,
+        target: Target,
         stage: Stage | None = None,
         name: str | None = None,
         init: LoweredGraph | None = None,
@@ -149,6 +164,7 @@ class LoweredGraph:
     ) -> None:
         self._native = native
         self._handle = handle
+        self.target = target
         self.stage = stage
         self.name = name
         self.init = init
@@ -169,17 +185,17 @@ class LoweredGraph:
     def emit_mojo(
         self,
         *,
-        num_sms: int = 132,
+        num_sms: int | None = None,
         group_m: int = 8,
         emit_baseline: bool = True,
         emit_checks: bool = False,
         profile: bool = False,
     ) -> EmittedMojo:
-        """Generates Mojo source for NVIDIA Hopper.
+        """Generates Mojo source for :attr:`target`.
 
         Args:
             num_sms: The number of SMs to run on. It must not exceed what the GPU has.
-                Defaults to the 132 of an H100.
+                Defaults to the 132 of an H100 on Hopper.
             group_m: The height, in tiles, of the groups in which tiles are handed to
                 SMs.
             emit_baseline: Whether to also generate the same math as separate kernels,
@@ -208,8 +224,9 @@ class LoweredGraph:
             register_budget,
             families,
             events,
-        ) = self._native.emit_hopper_mojo(
+        ) = self._native.emit_mojo(
             self._handle,
+            self.target,
             num_sms=num_sms,
             group_m=group_m,
             emit_baseline=emit_baseline and not profile,
@@ -260,11 +277,12 @@ def _buffer_specs(
     return tuple(specs)
 
 
-def parse_ir(ir_text: str) -> LoweredGraph:
+def parse_ir(ir_text: str, *, target: Target = Target.HOPPER) -> LoweredGraph:
     """Reads a graph from the text that ``to_ir`` returns, and verifies it.
 
     Args:
         ir_text: The text of a graph before lowering, or of one lowered to a task graph.
+        target: The GPU that a task graph was lowered for.
 
     Returns:
         The graph. Its names and its stage are not known.
@@ -276,4 +294,4 @@ def parse_ir(ir_text: str) -> LoweredGraph:
     from ._native import NativeContext
 
     native = NativeContext()
-    return LoweredGraph(native, native.parse_ir(ir_text))
+    return LoweredGraph(native, native.parse_ir(ir_text), target=target)

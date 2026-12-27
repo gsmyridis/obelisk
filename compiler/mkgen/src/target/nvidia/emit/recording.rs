@@ -26,7 +26,7 @@ use crate::{
 
 /// The variable of the thread that waits for Events, a `WaitTimer`.
 pub const EVENT_WAITS: &str = "event_waits";
-/// The variable of the consumer threads, a `WaitTimer`.
+/// The variable of the threads that wait for pages to multiply, a `WaitTimer`.
 pub const PAGE_WAITS: &str = "page_waits";
 
 const FIRST_CONSUMER_THREAD: &str = "if cons_wg == 0 and tid_in_wg == 0:";
@@ -127,12 +127,17 @@ pub fn emit_page_timer(w: &mut SourceWriter, family: &LoweredFamily) {
     }
 }
 
-/// Emits the write of [`PAGE_WAITS`] to the record.
+/// Emits the write of [`PAGE_WAITS`] to the record, for code that one thread runs.
 pub fn emit_page_waits(w: &mut SourceWriter, family: &LoweredFamily) {
     if family.profile {
-        w.block(FIRST_CONSUMER_THREAD, |w| {
-            emit!(w, "recorder.page_waits({PAGE_WAITS})");
-        });
+        emit!(w, "recorder.page_waits({PAGE_WAITS})");
+    }
+}
+
+/// As [`emit_page_waits`], for code that all consumer threads run.
+pub fn emit_consumer_page_waits(w: &mut SourceWriter, family: &LoweredFamily) {
+    if family.profile {
+        w.block(FIRST_CONSUMER_THREAD, |w| emit_page_waits(w, family));
     }
 }
 

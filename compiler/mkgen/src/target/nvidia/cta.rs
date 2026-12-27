@@ -2,7 +2,8 @@
 //!
 //! Every SM runs one CTA from launch to exit, so all Task families share its threads, registers
 //! and SMEM. Warpgroup 0, the service warpgroup, runs `@loader` on warp 0 and `@storer` on
-//! warp 1. The other warpgroups run `@consumer`:
+//! warp 1. The other warpgroups run `@consumer`. A [`Generation`] may give the idle service warps a
+//! job:
 //!
 //! ```text
 //! warp   0        1        2 3    4 5 6 7   8 9 10 11
@@ -13,16 +14,18 @@
 //! Structured Tasks have no roles. They run on the consumer warps, and on the service warps too
 //! if those have enough registers.
 
-use super::limits::{
-    MAX_REGS_PER_CTA, MAX_THREADS_PER_CTA, PAGE_POOL_BYTES, SETMAXNREG_STEP, THREADS_PER_WG,
-    WARPS_PER_WG,
+use super::{
+    generation::Generation,
+    limits::{
+        MAX_REGS_PER_CTA, MAX_THREADS_PER_CTA, PAGE_POOL_BYTES, THREADS_PER_WG, WARPS_PER_WG,
+    },
 };
 use crate::{
     CodegenErr,
     plan::{GemmTask, TaskFamily, TaskKind},
 };
 
-/// `@loader` and `@storer` need one warp each, but `setmaxnreg` budgets whole warpgroups.
+/// `@loader` and `@storer` need one warp each, but registers are budgeted for whole warpgroups.
 pub const SERVICE_WGS: u32 = 1;
 
 /// Registers per thread from which on the service warps also run structured Tasks, whose
@@ -58,14 +61,10 @@ impl CtaLayout {
     }
 
     /// The smallest CTA that can run every Task family.
-    pub fn for_tasks(tasks: &[TaskFamily]) -> Result<Self, CodegenErr> {
-        // For a graph of structured Tasks only. The origin of the budgets is not recorded.
-        const WITHOUT_GEMMS: CtaLayout = CtaLayout {
-            consumer_wgs: 1,
-            service_regs: 40,
-            consumer_regs: 128,
-            smem_bytes: 0,
-        };
+    pub fn for_tasks(
+        generation: &dyn Generation,
+        tasks: &[TaskFamily],
+    ) -> Result<Self, CodegenErr> {
         let mut merged: Option<Self> = None;
         for task in tasks {
             let Some(gemm) = task.as_gemm() else { continue };
@@ -78,10 +77,10 @@ impl CtaLayout {
             });
             // Each family may fit alone and yet not together with the ones before it, so the
             // error names the family that made the CTA too large.
-            cta.check(&task.name)?;
+            cta.check(generation, &task.name)?;
             merged = Some(cta);
         }
-        let mut cta = merged.unwrap_or(WITHOUT_GEMMS);
+        let mut cta = merged.unwrap_or_else(|| generation.cta_without_gemms());
         cta.smem_bytes = MIN_POOL_BYTES;
         for task in tasks {
             let needed_bytes = cta.pool_bytes(task);
@@ -105,22 +104,13 @@ impl CtaLayout {
         (SERVICE_WGS * self.service_regs + self.consumer_wgs * self.consumer_regs) * THREADS_PER_WG
     }
 
-    /// Registers per thread at launch, when all have the same number: the average of the budgets,
-    /// rounded up to what `setmaxnreg` can count. The budgets are taken from this pool, and a pool
-    /// that is too small would make the consumers wait for registers forever.
-    pub fn launch_regs(&self) -> u32 {
-        self.regs()
-            .div_ceil(self.threads())
-            .next_multiple_of(SETMAXNREG_STEP)
-    }
-
     /// Whether structured Tasks also run on the service warps.
     pub fn service_runs_structured(&self) -> bool {
         self.service_regs >= MIN_STRUCTURED_REGS
     }
 
     /// Checks the thread and register limits. `task` is the family that an error names.
-    pub fn check(&self, task: &str) -> Result<(), CodegenErr> {
+    pub fn check(&self, generation: &dyn Generation, task: &str) -> Result<(), CodegenErr> {
         if self.threads() > MAX_THREADS_PER_CTA {
             return Err(CodegenErr::ThreadBudgetExceeded {
                 task: task.to_string(),
@@ -128,7 +118,7 @@ impl CtaLayout {
                 max_threads: MAX_THREADS_PER_CTA,
             });
         }
-        let needed_regs = self.launch_regs() * self.threads();
+        let needed_regs = generation.launch_regs(self) * self.threads();
         if needed_regs > MAX_REGS_PER_CTA {
             return Err(CodegenErr::RegisterBudgetExceeded {
                 task: task.to_string(),
@@ -136,15 +126,7 @@ impl CtaLayout {
                 max_regs: MAX_REGS_PER_CTA,
             });
         }
-        // The kernel shrinks the service warpgroup and grows the consumers, and `setmaxnreg` is
-        // undefined in the other direction.
-        if self.service_regs > self.consumer_regs {
-            return Err(CodegenErr::unsupported(format!(
-                "task family `@{task}` makes the service warps need {} registers and the consumers {}; Hopper codegen only moves registers to the consumers",
-                self.service_regs, self.consumer_regs
-            )));
-        }
-        Ok(())
+        generation.check_register_split(self, task)
     }
 
     /// Bytes of the page pool that `task` uses on this CTA. Mbarriers live elsewhere.

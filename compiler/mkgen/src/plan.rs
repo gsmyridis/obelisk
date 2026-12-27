@@ -226,6 +226,22 @@ impl GemmTask {
         self.inputs().map(|i| &i.channel).chain([&self.out])
     }
 
+    /// The roles with their budgets.
+    pub fn role_budgets(&self) -> impl Iterator<Item = (&'static str, RoleBudget)> {
+        [
+            ("loader", Some(self.loader)),
+            ("storer", self.storer),
+            ("consumer", Some(self.consumer)),
+        ]
+        .into_iter()
+        .filter_map(|(role, budget)| Some((role, budget?)))
+    }
+
+    /// Two mbarriers for every page of every channel.
+    pub fn num_page_mbarriers(&self) -> u32 {
+        2 * self.channels().map(|c| c.depth).sum::<u32>()
+    }
+
     /// Bytes of SMEM pages one Task needs.
     pub fn page_bytes(&self) -> usize {
         self.channels().map(Channel::total_bytes).sum()

@@ -1,4 +1,4 @@
-//! Writes Hopper (`sm_90a`) Mojo source from a checked [`MegakernelPlan`].
+//! Writes Mojo source from a checked [`MegakernelPlan`].
 //!
 //! The emitted file has these sections, one per file of this module:
 //!
@@ -16,6 +16,8 @@
 //! and a repeated run of them, such as the layers of a model, becomes a loop (`sharing.rs`). So
 //! kernel parameters have a fixed size and code size does not grow with depth.
 //!
+//! What depends on the generation of the GPU comes from a [`Generation`].
+//!
 //! With `profile`, the Tasks also record when they go through their stages (`recording.rs`).
 //!
 //! The baseline kernels call the same `k<id>_tasks` as the megakernel, so comparing the two
@@ -25,19 +27,19 @@
 mod attention;
 mod audit;
 mod events;
-mod family;
-mod gemm;
+pub mod family;
+pub mod gemm;
 mod header;
 mod kernels;
 mod launch;
 mod python_module;
-mod recording;
+pub mod recording;
 mod reference;
 mod sharing;
 mod structured;
 
 use self::{family::LoweredFamily, sharing::FamilySet};
-use super::{config::HopperConfig, cta::CtaLayout};
+use super::{config::MegakernelConfig, cta::CtaLayout, generation::Generation};
 use crate::{
     BufferAccess, BufferSpec, CodegenErr, EmittedMojo,
     init::InitFn,
@@ -47,10 +49,11 @@ use crate::{
 
 /// What every section of the file is written from.
 struct Emission<'a> {
+    generation: &'a dyn Generation,
     plan: &'a MegakernelPlan,
     families: FamilySet<'a>,
     cta: &'a CtaLayout,
-    config: &'a HopperConfig,
+    config: &'a MegakernelConfig,
 }
 
 impl Emission<'_> {
@@ -61,14 +64,16 @@ impl Emission<'_> {
 }
 
 pub fn emit_source(
+    generation: &dyn Generation,
     plan: &MegakernelPlan,
     init: Option<&InitFn>,
     cta: &CtaLayout,
-    config: &HopperConfig,
+    config: &MegakernelConfig,
 ) -> Result<EmittedMojo, CodegenErr> {
     let e = Emission {
+        generation,
         plan,
-        families: FamilySet::new(plan, config.profile)?,
+        families: FamilySet::new(generation, plan, config.profile)?,
         cta,
         config,
     };
@@ -87,10 +92,9 @@ pub fn emit_source(
     }
     python_module::emit_python_module(&mut w, &e, init)?;
     if config.emit_checks {
-        emit_title(
-            &mut w,
-            "Checks for Tests (CPU Reference & sm_90a PTX Audit)",
-        );
+        let ptx = generation.architecture().ptx;
+        let title = format!("Checks for Tests (CPU Reference & {ptx} PTX Audit)");
+        emit_title(&mut w, &title);
         reference::emit_reference(&mut w, &e);
         audit::emit_audit(&mut w, &e);
     }

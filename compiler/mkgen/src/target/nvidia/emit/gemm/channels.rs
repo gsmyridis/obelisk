@@ -9,6 +9,7 @@ use crate::{
     mojo,
     plan::{Channel, GemmTask, TileTransfer},
     source::{SourceWriter, emit},
+    target::nvidia::generation::Generation,
 };
 
 /// What the pages of a channel hold, which decides their layout and how often they are loaded.
@@ -41,7 +42,7 @@ pub struct PlacedChannel<'a> {
     /// Index of the "empty" mbarrier of its first page.
     first_empty: u32,
     /// Id of the Task family, which prefixes the names of its constants.
-    id: usize,
+    pub id: usize,
 }
 
 /// Places the channels of `task` that have pages one after another, `out` last.
@@ -157,13 +158,22 @@ impl PlacedChannel<'_> {
 
     /// Emits the initialization of its mbarriers, with `page` as the loop variable.
     ///
-    /// An mbarrier counts the threads that arrive at it. One thread fills or drains a page on
-    /// behalf of a service role, but every consumer thread arrives for itself.
-    pub fn emit_init(&self, w: &mut SourceWriter, page: &str) {
+    /// An mbarrier counts the arrivals at it. One thread fills or drains a page on behalf of a
+    /// service role, but every consumer thread arrives for itself. How the products are done with
+    /// a page depends on the generation.
+    pub fn emit_init(
+        &self,
+        w: &mut SourceWriter,
+        generation: &dyn Generation,
+        t: &GemmTask,
+        page: &str,
+    ) {
         let consumers = format!("K{}_CONSUMER_THREADS", self.id);
+        let one = "1".to_string();
         let (producers, consumers) = match self.usage {
-            ChannelUse::Out => (consumers.as_str(), "1"),
-            _ => ("1", consumers.as_str()),
+            ChannelUse::Lhs | ChannelUse::Rhs => (one, generation.page_arrivals(self, t)),
+            ChannelUse::Side => (one, consumers),
+            ChannelUse::Out => (consumers, one),
         };
         emit!(
             w,

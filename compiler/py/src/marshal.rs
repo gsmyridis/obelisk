@@ -5,11 +5,11 @@
 use common::{Combiner, DType, Device, Dim};
 use dialect_mkg::passes::{InitSplit, InputSource, RewriteOptions};
 use dialect_mkg::types::TensorType;
-use mkgen::{BufferAccess, BufferSpec, EmittedMojo};
+use mkgen::{BufferAccess, BufferSpec, EmittedMojo, target::Target};
 use pliron::identifier::Identifier;
 use pyo3::PyResult;
 
-use crate::errors::{GraphBuildError, VerificationError};
+use crate::errors::{CompileError, GraphBuildError, VerificationError};
 
 /// `(is_symbolic, size, name)`.
 pub type RawDim = (bool, i64, Option<String>);
@@ -67,6 +67,11 @@ pub fn parse_device(kind: &str, id: u32) -> PyResult<Device> {
             "unknown device kind `{kind}`"
         ))),
     }
+}
+
+/// Parses the value of an `obelisk.compiler.Target`.
+pub fn parse_target(name: &str) -> PyResult<Target> {
+    Target::from_name(name).ok_or_else(|| CompileError::new_err(format!("unknown target `{name}`")))
 }
 
 /// Parses a name that Python passed as `field`.
