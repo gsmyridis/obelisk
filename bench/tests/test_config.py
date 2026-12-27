@@ -24,6 +24,23 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(changed), self.assertRaisesRegex(SystemExit, "mpk"):
                 mpk.check_workload(replace(workload, **changed))
 
+    def test_megakittens_rejects_a_workload_that_it_cannot_run(self) -> None:
+        workload = replace(
+            Workload.load(CONFIGS / "workloads" / "single.toml"),
+            models=["meta-llama/Llama-3.2-1B-Instruct"],
+        )
+        engine = EngineCatalog.load(CONFIGS / "engines.toml").engines["megakittens"]
+        engine.check_workload(workload)
+        for changed in (
+            {"batch_sizes": [1, 4]},
+            {"models": ["meta-llama/Llama-3.2-3B-Instruct"]},
+        ):
+            with (
+                self.subTest(changed),
+                self.assertRaisesRegex(SystemExit, "megakittens"),
+            ):
+                engine.check_workload(replace(workload, **changed))
+
     def test_obelisk_is_not_timed_beyond_what_is_checked(self) -> None:
         workload = Workload.load(CONFIGS / "workloads" / "context.toml")
         obelisk = EngineCatalog.load(CONFIGS / "engines.toml").engines["obelisk"]

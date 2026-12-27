@@ -3,9 +3,10 @@
 compile = false: eager PyTorch with a dynamic KV cache. One kernel launch per op and Python
 dispatch in every step: the floor.
 
-compile = true: the documented transformers recipe, a static KV cache (fixed shapes) and
+compile = true: the documented transformers recipe, a static KV cache (fixed shapes) and a
+`CompileConfig`. transformers then runs the decode steps through
 torch.compile(mode="reduce-overhead", fullgraph=True), which fuses elementwise ops with Inductor
-and replays each step as a CUDA graph.
+and replays each step as a CUDA graph. It runs the prompt eagerly.
 
 `generate()` still runs Python per step (logits processors, stopping criteria), so this is
 "torch.compile as most users get it", not a hand-trimmed loop. A static cache is created again when
@@ -17,7 +18,7 @@ from __future__ import annotations
 import time
 
 import torch
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, CompileConfig
 from transformers.generation.streamers import BaseStreamer
 
 from ..config import HuggingFaceOptions
@@ -40,11 +41,13 @@ class HuggingFaceEngine(Engine):
         self._model.eval()
         self.vocab_size = self._model.get_input_embeddings().num_embeddings
         if options.compile:
-            # Distinct shapes: prefill vs decode, x batch sizes, x the two cache lengths.
+            # Distinct shapes: batch sizes x the two cache lengths.
             torch._dynamo.config.cache_size_limit = 64
             self._model.generation_config.cache_implementation = "static"
-            self._model.forward = torch.compile(
-                self._model.forward, mode="reduce-overhead", fullgraph=True
+            # Not torch.compile(model.forward): that also compiles the prompt, whose CUDA graph
+            # would create the KV cache as its output, and the next graph overwrites outputs.
+            self._model.generation_config.compile_config = CompileConfig(
+                mode="reduce-overhead", fullgraph=True
             )
 
     def describe(self) -> dict:

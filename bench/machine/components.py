@@ -174,9 +174,12 @@ def _checkpoint(model: str) -> Component:
     )
     # A download by commit does not say what `main` is, and engines ask the cache for that.
     name_it = f"mkdir -p {entry}/refs && printf %s {revision} > {entry}/refs/main"
+    # The download also caches the list of all files. huggingface_hub compares a snapshot with it when it
+    # is offline, and would refuse the one without `original/*` as incomplete.
+    forget_list = f"rm -rf {entry}/trees"
     return _stamped(
         f"checkpoint {slug(model)}",
-        [download, name_it],
+        [download, name_it, forget_list],
         f"{entry}/.obelisk-bench-complete",
         f"{model}@{revision}",
         f"{model} at {revision[:8]}",
