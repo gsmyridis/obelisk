@@ -13,7 +13,8 @@ Each entry says how sure we are.
 2. **The mkt verifier cannot tell a graph input from an output** (suspected), so it accepts an in-place update of an output. The signature of `mkt.graph` would have to say which is which.
 3. **The thresholds of the benchmark's check are estimates.** It fails if a predicted token's logit is more than 2.0 below HuggingFace's best one, or if more than 0.5% of the positions miss the margin. Both numbers need a run on a GPU to be calibrated (`bench/harness/reference_tokens.py`).
 4. **Llama 3.2 has not run on a GPU.** Its kernels compile for Hopper, and the attention kernel was tested by itself with its shape. The whole megakernel, the converted checkpoint and the benchmark's check still need an H100.
-5. **Task records have not been read on a GPU.** The profiled megakernel compiles for Hopper and the analysis was tested on records written by hand. Open are how much recording slows a step down, and how well the clocks of the SMs can be aligned.
+5. **Task records have only been read for a small graph on a GPU.** On an H100 the timer that aligns the clocks advanced by 64 or 128 ns, and no merge seemed to start before its parts were done. Open is how much recording slows down a step of a whole model.
+   The stamp right after the barrier that ends a Task came up to 4 us too early, and it is not known why. The analysis ends a Task at its last other stamp instead, so a `store` time leaves out the barrier itself. Parts of a split Task stamp `STORED` after a barrier too, so the check of the clocks may miss an error.
    In a Task with two consumer warpgroups only the first is recorded, and the loads of attention are not told apart from its arithmetic.
 6. **The benchmark does not record clocks or throttling**, and its warm-up has a fixed length instead of lasting until the times are stable.
 

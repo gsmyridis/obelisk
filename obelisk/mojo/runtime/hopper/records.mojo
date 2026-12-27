@@ -59,7 +59,8 @@ struct RecordField:
     comptime STORED = 6
     """The result was visible to other SMs, right before the signals."""
     comptime ENDED = 7
-    """All roles were done."""
+    """All roles were done. It can be too early, by the time that thread 0 waited for the others.
+    The host corrects it with the other stamps."""
     comptime EVENT_WAIT = 8
     """A duration: how long the Task waited for Events."""
     comptime PAGE_WAIT = 9

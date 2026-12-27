@@ -184,6 +184,16 @@ class Timeline:
             np.nan,
         )
         times[:, _DURATIONS] = used[:, _DURATIONS] * ns_per_cycle[sm, None]
+        # Thread 0 stamps the end of a task right after a barrier. On an H100 that stamp was up to
+        # 4 us earlier than those of other roles from before the barrier, as if thread 0 had read
+        # the clock when it got there itself. The barrier comes first in the machine code, and why
+        # it does not hold back the clock is not known. What does hold is that a task lasts until
+        # its last stage, and that the SM starts the next one after that.
+        ended = np.nanmax(times[:, _STAMPS], axis=1)
+        times[:, RecordField.ENDED] = ended
+        follows = np.flatnonzero(sm[1:] == sm[:-1]) + 1
+        started = times[:, RecordField.STARTED]
+        started[follows] = np.maximum(started[follows], ended[follows - 1])
         return cls(
             words=words,
             families=tuple(families),

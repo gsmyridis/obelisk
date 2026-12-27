@@ -101,6 +101,19 @@ class TimelineTests(unittest.TestCase):
         total = sum(time.sum() for time in activities.values()) + timeline.idle_tail()
         self.assertAlmostEqual(total, 2 * timeline.duration)
 
+    def test_a_task_lasts_until_its_last_stage(self) -> None:
+        """Catches trusting the stamps next to a barrier, which came too early on an H100: tasks
+        ended before their result was computed."""
+        words = run().words.copy()
+        first = words[0, HeaderField.COUNT :]
+        cycles = words[0, HeaderField.FIRST_CYCLES]
+        first[RecordField.ENDED] = cycles + 70
+        first[RecordField.COUNT + RecordField.STARTED] = cycles + 75
+        timeline = Timeline.from_words(words, FAMILIES)
+        # The result was visible at 130.
+        self.assertAlmostEqual(timeline.at(RecordField.ENDED)[0], 130)
+        self.assertAlmostEqual(timeline.at(RecordField.STARTED)[1], 130)
+
     def test_estimates_the_bandwidth(self) -> None:
         """Catches bytes that are lost, and time without any load that is overlooked."""
         times, rate, loading = run().weight_bandwidth()
