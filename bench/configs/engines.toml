@@ -28,7 +28,9 @@ command = "vllm serve {model} --port {port} --dtype bfloat16 --max-num-seqs {max
 kind = "openai_server"
 packages = ["sglang==1.0.1"]
 report_versions = ["sglang", "torch", "flashinfer-python", "sgl-kernel"]
-command = "python -m sglang.launch_server --model-path {model} --port {port} --dtype bfloat16 --max-running-requests {max_batch} --context-length {max_model_len}"
+# DeepGEMM serves FP8, MoE and deterministic inference, none of which runs here. It would fail at the
+# start, because it needs nvcc 12.9 and the image has 12.8.
+command = "env SGLANG_ENABLE_JIT_DEEPGEMM=false python -m sglang.launch_server --model-path {model} --port {port} --dtype bfloat16 --max-running-requests {max_batch} --context-length {max_model_len}"
 
 [engines.max]
 kind = "openai_server"
