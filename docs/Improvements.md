@@ -12,8 +12,8 @@ Each entry says how sure we are.
    In the graphs with a 40-register service warpgroup (MLP and SwiGLU in the tests), `ptxas` reports C7507: it ignores `setmaxnreg`, because the code needs more than 40 registers there. They run without spilling, but every thread keeps the registers it was launched with. The decode graphs are not affected. No test sees such remarks, because they come from the assembler, and only the GPU's driver has one here.
 2. **The mkt verifier cannot tell a graph input from an output** (suspected), so it accepts an in-place update of an output. The signature of `mkt.graph` would have to say which is which.
 3. **The thresholds of the benchmark's check are estimates.** It fails if a predicted token's logit is more than 2.0 below HuggingFace's best one, or if more than 0.5% of the positions miss the margin. Both numbers need a run on a GPU to be calibrated (`bench/harness/reference_tokens.py`).
-4. **Llama 3.2 has not run on a GPU.** Its kernels compile for Hopper, and the attention kernel was tested by itself with its shape. The whole megakernel, the converted checkpoint and the benchmark's check still need an H100.
-5. **Blackwell has not run on a GPU.** Its kernels pass the PTX audit, and `ptxas` assembles those of the test graphs for `sm_100a` without spills. That says nothing about whether they compute the right thing. Most in need of a check are the layout in which products are read from tensor memory and the order of arrivals at the end of a Task (`target/blackwell/generation.rs`). `obelisk.tests.test_megakernels` runs on a B200 as it is.
+4. **Llama 3.2 3B has not run on a GPU.** The 1B matches HuggingFace on a B200, and a small graph with the shape of the 3B's attention matches its definition there.
+5. **On a B200, only the decode graphs of two models and the small test graphs have run** (27 December 2026). Qwen3-1.7B and Llama 3.2 1B matched HuggingFace at batch 1, 4 and 16. Other tile sizes and page counts than theirs were only assembled.
 6. **The timeline aligns the clocks of SMs with one straight line per SM, which is too coarse for a whole model.** On Qwen3-1.7B (H100, 27 December 2026) the clock rate differed between groups of SMs and changed during a step, and merges seemed to start up to 11 us before their parts were done. Times within one SM are off by a few percent at most, but the spans of kernels and the bandwidth over time are not reliable to better than that. The shared timer advanced by 32 to 128 ns, so reading it in every Task would be enough. Recording made a step less than 1% slower.
    The stamp right after the barrier that ends a Task came up to 4 us too early, and it is not known why. The analysis ends a Task at its last other stamp instead, so a `store` time leaves out the barrier itself. Parts of a split Task stamp `STORED` after a barrier too, so the check of the clocks may miss an error.
    In a Task with two consumer warpgroups only the first is recorded, and the loads of attention are not told apart from its arithmetic.
@@ -21,7 +21,7 @@ Each entry says how sure we are.
 
 ## Performance
 
-Only the first item is measured. A timeline (engine `obelisk-profile` of the benchmark) is the way to find out which of the others matter. The first group is about SMs or bandwidth, and is where a gain is most likely.
+Only the first item and the start of item 10 are measured. A timeline (engine `obelisk-profile` of the benchmark) is the way to find out which of the others matter. The first group is about SMs or bandwidth, and is where a gain is most likely.
 
 1. **The gate-and-up kernel of the MLP of Qwen3-1.7B leaves 36 SMs idle.** It has 96 Tasks for 132 SMs and is not split, because 132 / 96 rounds down to 1.
    On an H100 at batch 1, the average SM has no task for 24% of a step. The SMs that this kernel uses have none for 11%, and the 32 that only it leaves out for 51%. Four more SMs only run the output layer, because every other kernel has at most 128 Tasks.
@@ -34,7 +34,11 @@ Only the first item is measured. A timeline (engine `obelisk-profile` of the ben
 7. **Signed `//` and `%` in kernels** cost extra instructions. In one case we counted 7 more in PTX.
 8. **Reading a buffer on the host copies it back to the device** (suspected). It affects only the init step.
 9. **A flat kernel loads inputs that it does not use.** Kernels with a stream axis skip them.
-10. **Blackwell: nothing is tuned, and three things are left out** (read). Tiles, depths and `LOAD_COLUMNS` are derived and not measured.
+10. **Blackwell: nothing is tuned, and a step uses little of the bandwidth** (measured on one B200, 27 December 2026, 64 prompt and 1024 decoded tokens). Qwen3-1.7B took 1.862, 2.101 and 2.717 ms per token at batch 1, 4 and 16, and Llama 3.2 1B 1.179, 1.200 and 1.537 ms. That is 21 to 27% of what reading weights and KV cache at peak bandwidth would allow.
+   - Attention does not get faster with a larger GPU. In the last step of Qwen3-1.7B at batch 16, with a context of 1088, it takes 58 us per layer, about half of the step, and nearly all of that is arithmetic. At batch 1 it is 15 us.
+   - At batch 1 the average SM has no Task for 34% of a step and waits for pages, first loads or inputs for another 29%. Weights are read at 1.9 TB/s on average, of 8.
+   - The down projection of the MLP, whose Tasks are split along K, spans 30 to 35 us per layer, of which an SM computes 3 to 4.
+   - Tiles, depths and `LOAD_COLUMNS` are derived and were never swept.
    - Tasks do not overlap on an SM. The tensor cores wait while the epilogue runs, although tensor memory has room for the next product.
    - Pairs of SMs do not cooperate (`cta_group::2`), so each loads its own copy of what they share.
    - A tile of 64 rows, which small batches use, keeps the tensor cores half busy. This should not matter as long as memory is the limit.

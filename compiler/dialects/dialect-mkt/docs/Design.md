@@ -280,7 +280,7 @@ With a small batch there are fewer Tasks than SMs. `split_reductions` then turns
 ## 4. Hardware Lowering Contract (Criterion 7)
 
 Every `mkt` op is defined by what it does, and has a documented lowering in `mkgen`. `mkgen` targets
-both. The Blackwell column has not run on a GPU yet.
+both.
 
 | `mkt` construct | Hopper (`sm_90`) lowering | Blackwell (`sm_100`) lowering |
 |---|---|---|

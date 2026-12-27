@@ -11,7 +11,7 @@ A Task starts as soon as the data that it needs is ready, no matter what the res
 Obelisk plans the tiles, the memory and the dependencies at compile time, and checks in the task graph that no Task reads data too early or waits forever.
 
 It targets NVIDIA Hopper (H100, H200) and Blackwell for data centers (B200), and can compile a whole decode step of Qwen3 (1.7B and 8B) and Llama 3.2 (1B and 3B).
-It is a research project: there is no prefill and no server, and the kernels for Blackwell compile but have not run on a GPU yet.
+It is a research project: there is no prefill and no server, and nothing is tuned for Blackwell yet.
 
 ## Example
 
@@ -111,7 +111,25 @@ Median time per output token for Qwen3-1.7B on an H100 SXM (3.35 TB/s), with pro
 
 Obelisk and the other engines ran on different machines of the same type, between which vLLM varied by 3 to 4%.
 MPK started from prompts of one token and decoded up to the same lengths.
-This is one model. Llama 3.2 has not run on a GPU yet.
+This is one model.
+
+The same workload on one B200 (8 TB/s), on 27 December 2026. All engines ran on the same machine, once:
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| **Qwen3-1.7B**, limit set by the memory bandwidth | 0.438 ms | 0.463 ms | 0.562 ms |
+| Obelisk | 1.862 ms | 2.101 ms | 2.717 ms |
+| SGLang 1.0.1 | 1.280 ms | 1.347 ms | 1.448 ms |
+| vLLM 0.35.0 | 1.493 ms | 1.698 ms | 1.933 ms |
+| MPK | 2.109 ms | 2.114 ms | 2.548 ms |
+| PyTorch 2.16, compiled | 2.196 ms | 2.624 ms | 3.961 ms |
+| **Llama 3.2 1B**, limit set by the memory bandwidth | 0.311 ms | 0.318 ms | 0.347 ms |
+| Obelisk | 1.179 ms | 1.200 ms | 1.537 ms |
+| SGLang 1.0.1 | 1.260 ms | 1.295 ms | 1.332 ms |
+| vLLM 0.35.0 | 1.455 ms | 1.495 ms | 1.692 ms |
+| PyTorch 2.16, compiled | 1.338 ms | 1.654 ms | 2.437 ms |
+
+[Improvements](docs/Improvements.md) says where the time goes on a B200.
 The time to the first token is not compared, because Obelisk feeds the prompt token by token.
 [Benchmarking](docs/benchmarking/Benchmarking.md) explains the method, and [bench/](bench/README.md) runs it.
 

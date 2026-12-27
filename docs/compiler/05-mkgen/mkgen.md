@@ -339,7 +339,7 @@ One multiplication of 64 rows keeps the tensor cores half busy, but a decode ste
 Two products that share their left side need twice the columns, and there are 512.
 `mkgen` refuses a Task that needs more.
 
-None of this has run on a GPU yet, so the sizes are derived and not measured.
+The decode graphs of Qwen3-1.7B and Llama 3.2 1B run correctly on a B200, but the sizes are derived and were never compared with others.
 
 ## Checks before anything is emitted
 
