@@ -52,7 +52,7 @@ from harness.config import (
     ObeliskOptions,
     Workload,
 )
-from harness.gpu import GpuProfile, load_profiles, profile_of
+from harness.gpu import OBELISK_TARGETS, GpuProfile, load_profiles, profile_of
 from harness.results import load_results
 from machine import run_log, runpod, stored_references
 from machine.components import (
@@ -100,9 +100,10 @@ class Selection:
 
     def check_gpu(self, profile: GpuProfile) -> None:
         for engine in self.engines:
-            if engine.architecture not in (None, profile.architecture):
+            known = engine.architectures
+            if known is not None and profile.architecture not in known:
                 raise SystemExit(
-                    f"engine {engine.name!r} only runs on {engine.architecture}, "
+                    f"engine {engine.name!r} only runs on {', '.join(known)}, "
                     f"and {profile.name} is {profile.architecture}"
                 )
 
@@ -143,9 +144,11 @@ class Selection:
         return shlex.join(self.harness_command("envs/harness/bin/python", run_id))
 
 
-def compile_command(selection: Selection) -> list[str]:
+def compile_command(selection: Selection, profile: GpuProfile) -> list[str]:
     """How to compile the megakernels of a run. Fails if the GPU machine would build them with
-    another Mojo than the one that the compiler is developed against."""
+    another Mojo than the one that the compiler is developed against, or if there is no target for
+    its GPU."""
+    selection.check_gpu(profile)
     lock = (REPO / "pixi.lock").read_text()
     for engine in selection.engines:
         for package in engine.packages if engine.kind == "obelisk" else ():
@@ -169,13 +172,14 @@ def compile_command(selection: Selection) -> list[str]:
             "--out",
             str(ARTIFACTS),
         ),
+        *("--target", OBELISK_TARGETS[profile.architecture]),
         *(["--profile"] if selection.profiles else []),
     ]
 
 
-def compile_megakernels(selection: Selection) -> None:
+def compile_megakernels(selection: Selection, profile: GpuProfile) -> None:
     """Compiles the megakernels of a run into `artifacts/`, from the working tree."""
-    command = compile_command(selection)
+    command = compile_command(selection, profile)
     shutil.rmtree(ARTIFACTS, ignore_errors=True)
     log("building the compiler", "cargo")
     build = ["cargo", "build", "-p", "obelisk-py"]
@@ -364,10 +368,14 @@ def _run(args: argparse.Namespace, selection: Selection, run_id: str) -> None:
         RunPod.from_environment().find_own(args.pod)
     if selection.uses_obelisk:
         run_log.section("Compilation on the laptop")
-        compile_megakernels(selection)
+        # The GPU of a machine is only known after connecting, and that may bill it.
+        compiled_for = _pod_config(args)[1]
+        compile_megakernels(selection, compiled_for)
 
     run_log.section("Machine")
     with reach_machine(args) as machine:
+        if selection.uses_obelisk:
+            _check_compiled_for(compiled_for, expected_gpu(args, machine))
         _drop_blocked(selection, _set_up(args, selection, machine))
         if selection.uses_obelisk:
             machine.upload([(ARTIFACTS, "artifacts"), (REPO / "obelisk", "obelisk")])
@@ -392,6 +400,15 @@ def _run(args: argparse.Namespace, selection: Selection, run_id: str) -> None:
         _finish(run_dir)
         if status != 0:
             raise SystemExit(f"the run ended with status {status}")
+
+
+def _check_compiled_for(compiled_for: GpuProfile, found: GpuProfile) -> None:
+    """Fails before anything is installed for megakernels that cannot run."""
+    if compiled_for.architecture != found.architecture:
+        raise SystemExit(
+            f"the megakernels were compiled for {compiled_for.name}, but the machine has "
+            f"{found.name}: pass --gpu {found.profile}"
+        )
 
 
 def _finish(run_dir: Path) -> None:
@@ -441,7 +458,7 @@ def _dry_run(args: argparse.Namespace, selection: Selection, run_id: str) -> Non
             )
         )
     if selection.uses_obelisk:
-        print("\ncompile here:", shlex.join(compile_command(selection)))
+        print("\ncompile here:", shlex.join(compile_command(selection, profile)))
     if not args.local:
         print("\ncheck there, and install if missing:")
         for c in selection.components(profile):
@@ -492,7 +509,7 @@ def cmd_compile(args: argparse.Namespace) -> None:
     if not selection.uses_obelisk:
         raise SystemExit("no Obelisk engine is selected")
     with _recorded(LOGS / f"{_now()}-compile.md"):
-        compile_megakernels(selection)
+        compile_megakernels(selection, _pod_config(args)[1])
 
 
 def cmd_gpus(_: argparse.Namespace) -> None:
@@ -614,7 +631,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="also write summary.md and metrics.json there",
     )
-    command("compile", cmd_compile, "only compile the megakernels", selection)
+    command(
+        "compile", cmd_compile, "only compile the megakernels", selection
+    ).add_argument(
+        "--gpu", help="the GPU to compile for, a profile in configs/gpus.toml"
+    )
     command("gpus", cmd_gpus, "list RunPod's GPUs")
     command("pods", cmd_pods, "list the pods that this tool created")
     command("down", cmd_down, "terminate a pod that this tool created").add_argument(

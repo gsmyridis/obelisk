@@ -23,6 +23,7 @@ bench/cli.py run --new-pod --dry-run               # the request and every step;
 bench/cli.py run --new-pod --workload smoke        # the shortest real run
 bench/cli.py run --new-pod --engines vllm obelisk --models Qwen/Qwen3-1.7B
 bench/cli.py run --new-pod --workload context      # the headline table, takes hours
+bench/cli.py run --new-pod --gpu b200 --engines obelisk vllm      # another GPU than in runpod.toml
 
 # The same pod for many runs. Only the first one installs anything.
 bench/cli.py run --new-pod --keep-pod --workload smoke
@@ -161,8 +162,9 @@ the working tree. The GPU machine gets the emitted Mojo and the `obelisk` Python
 - **No prefill graph yet.** Prompts are fed token by token. That cancels in the differential TPOT, but
   the time to first token is not comparable with the other engines.
 - **Every step is synchronised**: the host reads each token before it launches the next step.
-- **Hopper only** (H100, H200). The tool refuses other GPUs, and Mojo versions that differ from
-  `pixi.lock`.
+- **Hopper and Blackwell** (H100, H200, B200). Megakernels are compiled for the GPU in `runpod.toml`,
+  or for that of `--gpu`, before the machine is reached. The tool refuses machines with a GPU of
+  another architecture, and Mojo versions that differ from `pixi.lock`.
 
 ### Where a step loses time
 
@@ -186,7 +188,8 @@ a timeline.
 ## MPK
 
 `harness/engines/build_mpk.sh` builds a pinned revision of MPK, and `harness/engines/mpk_driver.py` runs
-its own Qwen3 demo for Hopper up to the launch, so the graph and the grid sizes are upstream's.
+its own Qwen3 demo up to the launch, so the graph and the grid sizes are upstream's. `mpk` is the demo
+for Hopper, and `mpk-blackwell` the one for Blackwell.
 
 - **One patch**: at this revision no Hopper graph can be generated, because a template placeholder is
   missing upstream. The script adds it, and fails if the fix stops applying.

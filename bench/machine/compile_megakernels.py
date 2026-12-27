@@ -1,7 +1,7 @@
 """Compiles models with Obelisk and writes what the GPU machine needs to run them.
 
     pixi run python bench/machine/compile_megakernels.py --models MODEL...
-        --batches 1 4 16 --max-seq-len 4096 --out bench/artifacts
+        --batches 1 4 16 --max-seq-len 4096 --target hopper --out bench/artifacts
 
 `cli.py` calls it. A megakernel is compiled for one batch size, so each has its own directory:
 
@@ -26,6 +26,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
+from obelisk.compiler import Target  # noqa: E402
 from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM  # noqa: E402
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM  # noqa: E402
 from obelisk.tests import test_megakernels  # noqa: E402
@@ -39,7 +40,13 @@ MODELS = {
 
 
 def compile_model(
-    model: str, batches: list[int], max_seq_len: int, out: Path, *, profile: bool
+    model: str,
+    batches: list[int],
+    max_seq_len: int,
+    out: Path,
+    *,
+    target: str,
+    profile: bool,
 ) -> None:
     """Compiles one model for every batch size into `out`, and with `profile` also a megakernel
     that records when its Tasks run."""
@@ -49,10 +56,10 @@ def compile_model(
         print(f"compiling the graph of {model} B={batch} to Mojo", flush=True)
         started = time.monotonic()
         graph = module.trace_decode(batch_size=batch, max_seq_len=max_seq_len)
-        emitted = graph.emit_mojo()
+        emitted = graph.emit_mojo(target=target)
         emitted.save(out / f"b{batch}")
         if profile:
-            graph.emit_mojo(profile=True).save(out / f"b{batch}-profile")
+            graph.emit_mojo(target=target, profile=True).save(out / f"b{batch}-profile")
         kernels[str(batch)] = {
             "task_families": emitted.num_task_families,
             "event_families": emitted.num_event_families,
@@ -68,6 +75,7 @@ def compile_model(
     manifest = {
         "model": model,
         "max_seq_len": max_seq_len,
+        "target": target,
         "architecture": module.config.architecture,
         "config": dataclasses.asdict(module.config),
         "kernels": kernels,
@@ -94,6 +102,7 @@ def main() -> None:
     parser.add_argument("--models", nargs="+", required=True)
     parser.add_argument("--batches", nargs="+", type=int, required=True)
     parser.add_argument("--max-seq-len", type=int, required=True)
+    parser.add_argument("--target", choices=[t.value for t in Target], required=True)
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -103,13 +112,14 @@ def main() -> None:
         )
     for graph in test_megakernels.GRAPHS:
         print(f"compiling the test graph {graph} to Mojo", flush=True)
-        test_megakernels.emit(graph, "hopper").save(args.out / "tests" / graph)
+        test_megakernels.emit(graph, args.target).save(args.out / "tests" / graph)
     for model in args.models:
         compile_model(
             model,
             args.batches,
             args.max_seq_len,
             args.out / model.replace("/", "--"),
+            target=args.target,
             profile=args.profile,
         )
 

@@ -38,6 +38,7 @@ hbm_bandwidth = 4.8e12
 [gpus.b200]
 name = "NVIDIA B200"
 architecture = "sm_100a"
+sm_count = 148
 hbm_bandwidth = 8.0e12
 
 [gpus.a100-80gb]

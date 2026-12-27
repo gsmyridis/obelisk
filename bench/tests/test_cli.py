@@ -14,6 +14,7 @@ from unittest import mock
 import cli
 from harness import run as harness_run
 from harness.config import CONFIGS, EngineCatalog
+from harness.gpu import load_profiles
 from machine import components, stored_references
 from machine.components import reference_stamp
 from machine.remote import RemoteMachine
@@ -163,6 +164,25 @@ class CliTests(LocalMachineTestCase):
                         f"afterwards the pod is {after}",
                         self.cli("run", "--dry-run", *where),
                     )
+
+    def test_megakernels_are_compiled_for_the_gpu(self) -> None:
+        """One for another generation fails only after a machine is billed and set up."""
+        dry_run = ("run", "--dry-run", "--local", "--gpu")
+        for gpu, target in (("h200", "hopper"), ("b200", "blackwell")):
+            shown = self.cli(*dry_run, gpu, engine="obelisk")
+            self.assertIn(f"--target {target}", shown)
+        with self.assertRaisesRegex(SystemExit, "'mpk' only runs on sm_90a"):
+            self.cli(*dry_run, "b200", engine="mpk")
+
+        # The machine of these tests has an H200.
+        with (
+            mock.patch.object(cli, "compile_megakernels"),
+            mock.patch.object(
+                cli, "_pod_config", return_value=(None, load_profiles()["b200"])
+            ),
+            self.assertRaisesRegex(SystemExit, "pass --gpu h200"),
+        ):
+            self.cli("run", "--host", "gpu", engine="obelisk")
 
     def test_a_kept_pod_is_used_again(self) -> None:
         """No pod is created or terminated, and the one that is used does not stop mid-run."""

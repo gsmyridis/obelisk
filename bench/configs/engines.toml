@@ -4,7 +4,7 @@
 #   Placeholders: {model} {port} {max_batch} {max_model_len}
 # kind = "huggingface": transformers in-process, eager or torch.compile.
 # kind = "obelisk": a generated megakernel run by `obelisk.engine`.
-# kind = "mpk": MPK's own Qwen3 demo for Hopper, built from source.
+# kind = "mpk": one of MPK's own Qwen3 demos, built from source.
 # kind = "megakittens": MegaKittens' own Llama demo for Hopper, built from source.
 # kind = "fake": simulated engine, for running the harness without a GPU.
 #
@@ -14,7 +14,7 @@
 #                       the same packages.
 #   install_script      finishes the venv, for engines built from source
 #   report_versions     packages whose versions are recorded with each result
-#   architecture        the only GPU architecture it runs on
+#   architectures       the GPU architectures it runs on, default all
 #   enabled             whether it runs when no engine is named, default true
 
 python = "3.12"          # interpreter of every venv on the GPU machine
@@ -59,7 +59,7 @@ compile = false          # dynamic KV cache, no compile: the floor every compile
 # checks. Each batch size must reproduce HuggingFace's greedy tokens before it is timed.
 [engines.obelisk]
 kind = "obelisk"
-architecture = "sm_90a"
+architectures = ["sm_90a", "sm_100a"]
 launch = "megakernel"
 packages = ["mojo==1.3.0.dev2026120317", "max==26.8.0.dev2026120317", "numpy"]
 uv_args = ["--index", "https://whl.modular.com/nightly/simple/"]
@@ -70,7 +70,7 @@ request_timeout_s = 600  # a kernel that deadlocks never returns; the first requ
 # The same tiles launched as one kernel per task family: what fusing into a megakernel buys.
 [engines.obelisk-separate]
 kind = "obelisk"
-architecture = "sm_90a"
+architectures = ["sm_90a", "sm_100a"]
 launch = "separate"
 env = "obelisk"
 packages = ["mojo==1.3.0.dev2026120317", "max==26.8.0.dev2026120317", "numpy"]
@@ -83,7 +83,7 @@ request_timeout_s = 600
 # results/RUN_ID/timelines. Its times include the recording, so compare them with `obelisk`.
 [engines.obelisk-profile]
 kind = "obelisk"
-architecture = "sm_90a"
+architectures = ["sm_90a", "sm_100a"]
 launch = "megakernel"
 profile = true
 enabled = false          # select it by name, next to `obelisk`
@@ -97,7 +97,7 @@ request_timeout_s = 600
 # MPK, the closest prior work. `install_script` pins the revision, patches it and builds it.
 [engines.mpk]
 kind = "mpk"
-architecture = "sm_90a"
+architectures = ["sm_90a"]
 install_script = "harness/engines/build_mpk.sh"
 report_versions = ["torch", "transformers"]
 demo = "demo/qwen3/demo_hopper.py"
@@ -106,12 +106,26 @@ max_seq_length = 4096    # no effect on speed: 1088 gives the same TPOT
 check_margin = 0.5
 request_timeout_s = 1200 # the first answer includes nvcc compiling the megakernel
 
+# The same revision of MPK with its demo for Blackwell, which has other kernels and grid sizes.
+[engines.mpk-blackwell]
+kind = "mpk"
+enabled = false          # select it by name, instead of `mpk`
+architectures = ["sm_100a"]
+env = "mpk"
+install_script = "harness/engines/build_mpk.sh"
+report_versions = ["torch", "transformers"]
+demo = "demo/qwen3/demo.py"
+batched_tokens = { 1 = 1, 4 = 4, 16 = 16 }  # as on Hopper; not tuned on a B200
+max_seq_length = 4096
+check_margin = 0.5
+request_timeout_s = 1200
+
 # The first generation of MegaKittens. Its demo is written for Llama 3.2 1B and batch 1, so it has to
 # be selected by name, with that model and the workload `single`.
 [engines.megakittens]
 kind = "megakittens"
 enabled = false
-architecture = "sm_90a"
+architectures = ["sm_90a"]
 install_script = "harness/engines/build_megakittens.sh"
 report_versions = ["torch", "transformers"]
 models = ["meta-llama/Llama-3.2-1B-Instruct"]

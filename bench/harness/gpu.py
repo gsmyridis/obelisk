@@ -37,6 +37,10 @@ class GpuProfile:
     sm_count: int | None = None
 
 
+OBELISK_TARGETS = {"sm_90a": "hopper", "sm_100a": "blackwell"}
+"""The target that Obelisk compiles for, by the architecture of the GPU."""
+
+
 def load_profiles() -> dict[str, GpuProfile]:
     """Every profile by its key in gpus.toml."""
     raw = tomllib.loads((CONFIGS / "gpus.toml").read_text())

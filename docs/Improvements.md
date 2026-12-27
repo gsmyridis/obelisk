@@ -38,7 +38,6 @@ Only the first item is measured. A timeline (engine `obelisk-profile` of the ben
    - Tasks do not overlap on an SM. The tensor cores wait while the epilogue runs, although tensor memory has room for the next product.
    - Pairs of SMs do not cooperate (`cta_group::2`), so each loads its own copy of what they share.
    - A tile of 64 rows, which small batches use, keeps the tensor cores half busy. This should not matter as long as memory is the limit.
-11. **The benchmark only runs on Hopper.** `bench/machine/compile_megakernels.py` compiles for it, and `bench/configs/engines.toml` lists no engine for `sm_100a`.
 
 ## Structure
 

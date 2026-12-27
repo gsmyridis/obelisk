@@ -201,7 +201,8 @@ class EngineConfig:
     uv_args: list[str] = field(default_factory=list)
     install_script: str | None = None
     report_versions: list[str] = field(default_factory=list)
-    architecture: str | None = None
+    architectures: list[str] | None = None
+    """The GPU architectures it runs on. None means all of them."""
     enabled: bool = True
 
     @property
