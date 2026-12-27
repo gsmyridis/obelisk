@@ -32,8 +32,10 @@ class HuggingFaceEngine(Engine):
     ) -> None:
         self._compile = options.compile
         self._device = torch.device(device)
+        # Engines cannot download anything, so also not the kernels that transformers would replace
+        # some layers by. Their version could not be pinned either.
         self._model = AutoModelForCausalLM.from_pretrained(
-            model, dtype=torch.bfloat16, device_map=device
+            model, dtype=torch.bfloat16, device_map=device, use_kernels=False
         )
         self._model.eval()
         self.vocab_size = self._model.get_input_embeddings().num_embeddings

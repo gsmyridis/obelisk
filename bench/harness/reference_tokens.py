@@ -68,8 +68,10 @@ def generate(model: str, length: int) -> dict:
         raise SystemExit("TEXT is too short for the reference prompts")
     prompts = [ids[i * stride : i * stride + PROMPT_LEN] for i in range(BATCH)]
 
+    # By default transformers replaces layers by kernels that it downloads, in whatever version is
+    # the newest. The reference is transformers' own code, and nothing can be downloaded here.
     lm = AutoModelForCausalLM.from_pretrained(
-        model, dtype="bfloat16", device_map="cuda"
+        model, dtype="bfloat16", device_map="cuda", use_kernels=False
     ).eval()
     greedy, top = decode(lm, prompts, PROMPT_LEN + NEW_TOKENS)
     # Sampled, because greedy text soon repeats itself. The next token of a repetition can be
