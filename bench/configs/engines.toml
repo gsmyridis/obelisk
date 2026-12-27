@@ -28,10 +28,12 @@ command = "vllm serve {model} --port {port} --dtype bfloat16 --max-num-seqs {max
 [engines.sglang]
 kind = "openai_server"
 packages = ["sglang==1.0.1"]
+install_script = "harness/engines/finish_sglang.sh"
 report_versions = ["sglang", "torch", "flashinfer-python", "sgl-kernel"]
-# DeepGEMM serves FP8, MoE and deterministic inference, none of which runs here. It would fail at the
-# start, because it needs nvcc 12.9 and the image has 12.8.
-command = "env SGLANG_ENABLE_JIT_DEEPGEMM=false python -m sglang.launch_server --model-path {model} --port {port} --dtype bfloat16 --max-running-requests {max_batch} --context-length {max_model_len}"
+# It compiles kernels when it starts, by default with the CUDA toolkit of the image. That one is too
+# old for a B200, where a vector of 32 bytes fails to compile, so it gets the one in its own venv.
+# DeepGEMM serves FP8, MoE and deterministic inference, none of which runs here, so it is left out.
+command = "bash -c 'CUDA_HOME=$PWD/envs/sglang/lib/python3.12/site-packages/nvidia/cu13 SGLANG_ENABLE_JIT_DEEPGEMM=false exec python -m sglang.launch_server --model-path {model} --port {port} --dtype bfloat16 --max-running-requests {max_batch} --context-length {max_model_len}'"
 
 [engines.max]
 kind = "openai_server"
