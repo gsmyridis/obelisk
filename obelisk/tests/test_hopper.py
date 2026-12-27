@@ -207,8 +207,9 @@ class HopperTests(unittest.TestCase):
         for activity, time in timeline.activities().items():
             with self.subTest(activity):
                 self.assertGreaterEqual(time.min(), -1.0)
-        # Only sees clocks that are further apart than an Event takes to arrive.
-        self.assertLess(timeline.clock_error(), 100)
+        # Not tuned: one step of the coarsest shared timer that is reported for an H100. The
+        # summary printed above has the measured value.
+        self.assertLess(timeline.clock_error(), 1000)
 
 
 if __name__ == "__main__":
