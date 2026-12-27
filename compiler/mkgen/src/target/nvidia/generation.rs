@@ -154,6 +154,10 @@ pub trait Generation {
     /// Emits what `@loader` does after the last page of the family, or of a split Task's part.
     fn emit_loader_end(&self, _w: &mut SourceWriter, _family: &LoweredFamily) {}
 
+    /// Whether the consumer threads of a whole GEMM keep the row sums for the next Task, which often
+    /// has the same rows. That is worth it if they have other work while the products run.
+    fn keeps_row_sums(&self) -> bool;
+
     /// Emits what the consumer threads keep from one Task to the next. With `keep_row_sums` that
     /// includes the row sums.
     fn emit_consumer_start(

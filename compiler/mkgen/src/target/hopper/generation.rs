@@ -190,6 +190,10 @@ impl Generation for Hopper {
         format!("K{}_CONSUMER_THREADS", channel.id)
     }
 
+    fn keeps_row_sums(&self) -> bool {
+        true
+    }
+
     fn emit_consumer_start(
         &self,
         w: &mut SourceWriter,

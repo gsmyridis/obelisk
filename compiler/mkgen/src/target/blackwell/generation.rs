@@ -247,19 +247,22 @@ impl Generation for Blackwell {
         }
     }
 
+    /// The consumer has nothing else to do while the products run. Keeping the sums also made
+    /// `ptxas` spill registers in the megakernel of one of the test graphs.
+    fn keeps_row_sums(&self) -> bool {
+        false
+    }
+
     fn emit_consumer_start(
         &self,
         w: &mut SourceWriter,
         family: &LoweredFamily,
         t: &GemmTask,
-        keep_row_sums: bool,
+        _keep_row_sums: bool,
     ) {
         emit_slot_cursor(w, 0);
         if !t.row_sums.is_empty() {
             family.channels[0].emit_cursor(w, 0);
-        }
-        if keep_row_sums {
-            emit_row_shares(w, t);
         }
     }
 
@@ -270,10 +273,10 @@ impl Generation for Blackwell {
         family: &LoweredFamily,
         t: &GemmTask,
         num_steps: &str,
-        reuse_row_sums: Option<&str>,
+        _reuse_row_sums: Option<&str>,
     ) {
         if !t.row_sums.is_empty() {
-            emit_row_sums(w, family, t, num_steps, reuse_row_sums);
+            emit_row_sums(w, family, t, num_steps);
         }
         emit!(w, "{}.wait(slot_phase)", products_done(t, "slot"));
         emit!(w, "tcgen05_fence_after()");
@@ -463,41 +466,20 @@ fn emit_products(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num
     recording::emit_page_waits(w, family);
 }
 
-fn emit_row_shares(w: &mut SourceWriter, t: &GemmTask) {
-    for i in 0..t.row_sums.len() {
-        emit!(w, "var row_share{i} = Float32(0)");
-    }
-}
-
 /// Emits the stream loop of the consumer threads, which sum the rows of A from the pages that
 /// the products read at the same time. Rows that are only padding are left out.
-///
-/// The threads go through the pages even if they reuse the sums of the Task before, because each
-/// page waits for their arrival before it is filled again.
-fn emit_row_sums(
-    w: &mut SourceWriter,
-    family: &LoweredFamily,
-    t: &GemmTask,
-    num_steps: &str,
-    reuse: Option<&str>,
-) {
+fn emit_row_sums(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num_steps: &str) {
     let id = family.id;
     let a = &family.channels[0];
     let total_rows = mojo::dim(&family.plan.buffer(t.store.buffer).shape[0]);
     emit!(w, "# Row sums of A, computed while the products run.");
-    let in_bounds =
-        format!("ti * K{id}_BM + tid_in_wg // threads_per_row[K{id}_BM] < {total_rows}");
-    if let Some(reuse) = reuse {
-        w.block(&format!("if not {reuse}:"), |w| {
-            for i in 0..t.row_sums.len() {
-                emit!(w, "row_share{i} = Float32(0)");
-            }
-        });
-        emit!(w, "var sums_row = not {reuse} and {in_bounds}");
-    } else {
-        emit_row_shares(w, t);
-        emit!(w, "var sums_row = {in_bounds}");
+    for i in 0..t.row_sums.len() {
+        emit!(w, "var row_share{i} = Float32(0)");
     }
+    emit!(
+        w,
+        "var sums_row = ti * K{id}_BM + tid_in_wg // threads_per_row[K{id}_BM] < {total_rows}"
+    );
     w.block(&format!("for _ in range({num_steps}):"), |w| {
         emit!(
             w,

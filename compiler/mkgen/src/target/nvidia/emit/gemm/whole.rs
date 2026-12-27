@@ -257,7 +257,7 @@ fn emit_consumer_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
     // The next tile of a row has the same row sums. Registers are scarcest in the stream loop,
     // where the accumulators and the row sums are live in any case. Keeping the sums until the
     // next tile only makes them live in the epilogue too, where the addresses of the loop are not.
-    let cache_row_sum = !t.row_sums.is_empty();
+    let cache_row_sum = !t.row_sums.is_empty() && family.generation.keeps_row_sums();
     family
         .generation
         .emit_consumer_start(w, family, t, cache_row_sum);
