@@ -1,6 +1,6 @@
 """Tests of the Qwen3 model and of converting its checkpoints:
 
-    pixi run python -m unittest obelisk.tests.test_qwen3
+    pixi run python -m unittest obelisk.tests.test_architectures
 
 `test_emitted_mojo.py` and `test_hopper.py` check what the model computes.
 """
@@ -22,8 +22,10 @@ from obelisk.dtype import DType
 from obelisk.errors import CompileError, VerificationError
 from obelisk.graph import DeviceRef, Graph, TensorType, ops
 from obelisk.nn import rope_tables
+from obelisk.pipelines.architectures.decoder_common.weight_adapters import (
+    convert_state_dict,
+)
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
-from obelisk.pipelines.architectures.qwen3.weight_adapters import convert_state_dict
 
 TINY = Qwen3Config(
     hidden_size=256,

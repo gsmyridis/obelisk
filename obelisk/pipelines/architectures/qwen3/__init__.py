@@ -1,7 +1,4 @@
-"""Qwen3: dense causal language models, decoding one token at a time.
-
-With ``qk_norm=False`` the same model is Llama 3.
-"""
+"""Qwen3: dense causal language models that normalize the heads of queries and keys."""
 
 from .model_config import Qwen3Config
 from .qwen3 import Qwen3ForCausalLM

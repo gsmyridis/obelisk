@@ -15,7 +15,8 @@ from pathlib import Path
 
 import numpy as np
 from obelisk.nn import rope
-from obelisk.pipelines.architectures.qwen3 import Qwen3Config, weight_adapters
+from obelisk.pipelines.architectures.decoder_common import weight_adapters
+from obelisk.pipelines.architectures.qwen3 import Qwen3Config
 
 
 class SafetensorsCheckpoint(Mapping[str, np.ndarray]):

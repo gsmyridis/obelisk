@@ -83,7 +83,7 @@ Tests that need no GPU:
 ```sh
 cargo test --workspace
 pixi run python -m unittest obelisk.tests.test_frontend obelisk.tests.test_engine \
-    obelisk.tests.test_emitted_mojo obelisk.tests.test_qwen3
+    obelisk.tests.test_emitted_mojo obelisk.tests.test_architectures
 uv run --no-project --python 3.12 --with rich python -m unittest discover -s bench/tests -t bench
 ```
 

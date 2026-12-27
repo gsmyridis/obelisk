@@ -281,7 +281,7 @@ class PackageTests(unittest.TestCase):
             import sys
             sys.modules["rich"] = None  # Importing it now fails.
             import obelisk.engine
-            import obelisk.pipelines.architectures.qwen3.weight_adapters
+            import obelisk.pipelines.architectures.decoder_common.weight_adapters
             import obelisk.tests.test_hopper
             sys.exit("obelisk._native" in sys.modules)
         """

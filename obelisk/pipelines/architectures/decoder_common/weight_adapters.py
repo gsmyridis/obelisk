@@ -1,4 +1,6 @@
-"""Turns a HuggingFace Qwen3 checkpoint into the inputs of the model's graph.
+"""Turns a HuggingFace checkpoint into the inputs of the model's graph.
+
+The checkpoints of Qwen3 and Llama 3 have the same names and layouts.
 
 This runs where the weights are, on the GPU machine, so it does not need the compiler.
 """
@@ -11,13 +13,13 @@ import numpy as np
 
 from obelisk.nn.rope import rope_tables
 
-from .model_config import Qwen3Config
+from .model_config import DecoderConfig
 
 
 def convert_state_dict(
-    checkpoint: Mapping[str, np.ndarray], config: Qwen3Config, *, max_seq_len: int
+    checkpoint: Mapping[str, np.ndarray], config: DecoderConfig, *, max_seq_len: int
 ) -> Mapping[str, np.ndarray]:
-    """Converts a checkpoint to what the graph of :meth:`Qwen3ForCausalLM.trace_decode` takes.
+    """Converts a checkpoint to what the graph of :meth:`.DecoderForCausalLM.trace_decode` takes.
 
     The result has every input that is the same for all decode steps: the parameters and the
     RoPE tables. It fits ``weights_registry`` of :meth:`obelisk.engine.InferenceSession.init`.
