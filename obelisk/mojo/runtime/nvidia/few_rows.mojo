@@ -89,8 +89,8 @@ struct FewRowSums[rows: Int, cols: Int, steps: Int, num_products: Int](TrivialRe
         if self.share >= Self.num_shares:
             return
         comptime for first in range(0, own_steps, batch):
-            var weights = StaticTuple[SIMD[dtype, SUM_COLUMNS], batch](fill = 0)
-            var elems = StaticTuple[StaticTuple[Scalar[dtype], Self.rows], batch](fill = {fill = 0})
+            var weights = StaticTuple[SIMD[dtype, SUM_COLUMNS], batch](fill=0)
+            var elems = StaticTuple[StaticTuple[Scalar[dtype], Self.rows], batch](fill={fill = 0})
             comptime for b in range(batch):
                 var k = self.share + (first + b) * Self.num_shares
                 weights[b] = load_aligned[SUM_COLUMNS](rhs, k * Self.cols + self.vec * SUM_COLUMNS)

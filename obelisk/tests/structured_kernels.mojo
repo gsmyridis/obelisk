@@ -444,9 +444,7 @@ def few_row_products[
         for step in range(num_steps):
             for at in range(tid, FEW_ROW_STEPS * cols, THREADS_PER_CTA):
                 var k = step * FEW_ROW_STEPS + at // cols
-                page[unsafe_offset=at] = rhs[
-                    unsafe_offset=k * 2 * cols + i * cols + at % cols
-                ]
+                page[unsafe_offset=at] = rhs[unsafe_offset=k * 2 * cols + i * cols + at % cols]
             barrier()
             if consumer:
                 sums.add_page[i=i](tiles.unsafe_offset(step * rows * FEW_ROW_STEPS), page)
@@ -468,9 +466,7 @@ def few_row_products[
             total = Sums.total[1](smem, row - rows, vec)
         store_aligned[SUM_COLUMNS](dst, idx * SUM_COLUMNS, total)
     if tid < rows:
-        dst[unsafe_offset=2 * rows * cols + tid] = load_aligned[4](
-            warp_sums, tid * 4
-        ).reduce_add()
+        dst[unsafe_offset=2 * rows * cols + tid] = load_aligned[4](warp_sums, tid * 4).reduce_add()
 
 
 def check_few_rows[rows: Int, cols: Int, num_steps: Int](ctx: DeviceContext) raises:
