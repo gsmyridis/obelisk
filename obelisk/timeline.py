@@ -491,7 +491,7 @@ class Timeline:
                 of_family = self.family == family
                 if not of_family.any():
                     continue
-                span.append(self.span(family))
+                span.append(self.span(int(family)))
                 sms.append(len(np.unique(self.sm[of_family])))
             if not span:
                 continue

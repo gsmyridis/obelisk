@@ -46,9 +46,9 @@ def decode(
             START_NS + end,
             32,
         ]
-        for i, ((family, is_merge, task), *stamps, event, page) in enumerate(
-            stages[sm]
-        ):
+        for i, (name, *times) in enumerate(stages[sm]):
+            family, is_merge, task = name
+            *stamps, event, page = times
             at = HeaderField.COUNT + i * RecordField.COUNT
             words[sm, at : at + RecordField.COUNT] = [
                 (1 << 63) | (family << 40) | (is_merge << 32) | task,
