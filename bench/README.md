@@ -134,8 +134,9 @@ the working tree. The GPU machine gets the emitted Mojo and the `obelisk` Python
 
 - **`obelisk`** launches the megakernel. **`obelisk-separate`** launches the same tiles as one kernel
   per task family, so the difference between the two is what fusion buys.
-- **Tests first.** `obelisk.tests.test_hopper` runs small graphs on the GPU and compares them with
-  their definition in numpy, before any checkpoint is loaded.
+- **Tests first.** All megakernels are built at once, those of the tests included. Then
+  `obelisk.tests.test_hopper` runs small graphs on the GPU and compares them with their definition in
+  numpy, before any checkpoint is loaded.
 - **Correctness gate.** Before a batch size is timed, it must agree with eager HuggingFace
   (`harness/reference_tokens.py`). It is fed sequences that HuggingFace sampled, as long as the longest
   case, and the token that it predicts after every position is compared. A token whose logit is within

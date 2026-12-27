@@ -97,17 +97,24 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
         }
 
     def start(self) -> None:
+        # All in one pool, because the tests would build theirs one after another. They find them in
+        # the cache of `InferenceSession`.
+        status("building the megakernels and the small graphs with mojo")
+        tests = self._artifacts.parent / "tests"
+        artifacts = [
+            *(self._artifacts / self._options.artifact(b) for b in self._batches),
+            *(path.parent for path in sorted(tests.glob("*/manifest.json"))),
+        ]
+        started = time.monotonic()
+        with ThreadPoolExecutor() as pool:
+            list(pool.map(self._build, artifacts))
+        self._build_s = time.monotonic() - started
         status("testing small graphs")
         self._test_small_graphs()
         snapshot = find_snapshot(self.model)
         if snapshot is None:
             raise RuntimeError(f"no checkpoint of {self.model}")
         obelisk_weights.convert(self._manifest, snapshot, self._weights)
-        status("building the megakernels with mojo")
-        started = time.monotonic()
-        with ThreadPoolExecutor() as pool:
-            list(pool.map(self._build, self._batches))
-        self._build_s = time.monotonic() - started
 
     def _test_small_graphs(self) -> None:
         """Runs small graphs first: they show in seconds which part of a megakernel is broken."""
@@ -127,11 +134,9 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
         if done.returncode != 0:
             raise RuntimeError("the megakernel tests failed")
 
-    def _build(self, batch: int) -> None:
-        """Fills the session's cache, from which the driver loads the megakernel."""
-        InferenceSession().compile(
-            EmittedMojo.load(self._artifacts / self._options.artifact(batch))
-        )
+    def _build(self, artifact: Path) -> None:
+        """Fills the session's cache, from which the driver and the tests load megakernels."""
+        InferenceSession().compile(EmittedMojo.load(artifact))
 
     def launch_driver(self, batch: int) -> ObeliskDriver:
         module, artifact = (
