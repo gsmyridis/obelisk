@@ -8,7 +8,7 @@ use super::{
         events::{emit_if_events, emit_step_waits},
         family::LoweredFamily,
     },
-    channels::streamed,
+    channels::{ChannelUse, PlacedChannel, streamed},
 };
 use crate::{
     plan::GemmTask,
@@ -32,17 +32,63 @@ pub fn emit_mbarrier_init(w: &mut SourceWriter, family: &LoweredFamily, t: &Gemm
     family.generation.emit_extra_mbarrier_init(w, t);
 }
 
-/// Emits the body of the loader's stream loop, for step `k`.
+/// Emits the loads of the right operands that need not wait for the Events, into all pages there
+/// are. `num_steps` is the number of stream steps, and `first` the step of the whole Task that this
+/// loader starts at.
+pub fn emit_early_loads(
+    w: &mut SourceWriter,
+    family: &LoweredFamily,
+    num_steps: &str,
+    first: &str,
+) {
+    if !family.early_weight_loads {
+        return;
+    }
+    let depths = right_operands(family).map(|channel| channel.depth);
+    let depth = depths.min().expect("a GEMM has a right operand");
+    emit!(
+        w,
+        r#"
+        var early_steps = min({depth}, {num_steps})
+        for early in range(early_steps):
+            var k = {first}early
+        "#
+    );
+    w.indented(|w| {
+        for channel in right_operands(family) {
+            channel.emit_load(w);
+        }
+    });
+}
+
+fn right_operands<'c, 'a>(
+    family: &'c LoweredFamily<'a>,
+) -> impl Iterator<Item = &'c PlacedChannel<'a>> {
+    let channels = family.channels.iter();
+    channels.filter(|channel| channel.usage == ChannelUse::Rhs)
+}
+
+/// Emits the body of the loader's stream loop, for step `k`, which is step `offset` of this loader.
 pub fn emit_load_step(
     w: &mut SourceWriter,
     family: &LoweredFamily,
     t: &GemmTask,
     wait_once_per_row: bool,
+    offset: &str,
 ) {
     emit_if_events(w, |w| {
         emit_step_waits(w, family, &t.step_waits, wait_once_per_row);
     });
-    for channel in streamed(&family.channels) {
-        channel.emit_load(w);
+    if !family.early_weight_loads {
+        for channel in streamed(&family.channels) {
+            channel.emit_load(w);
+        }
+        return;
     }
+    family.channels[0].emit_load(w);
+    w.block(&format!("if {offset} >= early_steps:"), |w| {
+        for channel in right_operands(family) {
+            channel.emit_load(w);
+        }
+    });
 }

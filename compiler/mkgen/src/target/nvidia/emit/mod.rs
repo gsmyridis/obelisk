@@ -38,7 +38,10 @@ mod reference;
 mod sharing;
 mod structured;
 
-use self::{family::LoweredFamily, sharing::FamilySet};
+use self::{
+    family::{FamilyOptions, LoweredFamily},
+    sharing::FamilySet,
+};
 use super::{config::MegakernelConfig, cta::CtaLayout, generation::Generation};
 use crate::{
     BufferAccess, BufferSpec, CodegenErr, EmittedMojo,
@@ -70,10 +73,15 @@ pub fn emit_source(
     cta: &CtaLayout,
     config: &MegakernelConfig,
 ) -> Result<EmittedMojo, CodegenErr> {
+    let options = FamilyOptions {
+        profile: config.profile,
+        early_weight_loads: config.early_weight_loads,
+        written: plan.written_buffers(),
+    };
     let e = Emission {
         generation,
         plan,
-        families: FamilySet::new(generation, plan, config.profile)?,
+        families: FamilySet::new(generation, plan, &options)?,
         cta,
         config,
     };

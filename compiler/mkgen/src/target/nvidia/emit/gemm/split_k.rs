@@ -16,7 +16,7 @@ use super::{
         recording,
     },
     channels::streamed,
-    stream::{emit_load_step, emit_mbarrier_init, emit_prefetches},
+    stream::{emit_early_loads, emit_load_step, emit_mbarrier_init, emit_prefetches},
 };
 use crate::{
     mojo,
@@ -150,11 +150,12 @@ fn emit_part_loader(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, 
     for channel in streamed(&family.channels) {
         channel.emit_cursor(w, 1);
     }
+    emit_early_loads(w, family, &num_steps.to_string(), "k_start + ");
     recording::emit_event_timer(w, family);
     emit_if_events(w, |w| emit_task_waits(w, family));
     w.block(&format!("for k_off in range({num_steps}):"), |w| {
         emit!(w, "var k = k_start + k_off");
-        emit_load_step(w, family, t, false);
+        emit_load_step(w, family, t, false, "k_off");
     });
     family.generation.emit_loader_end(w, family);
     recording::emit_event_waits(w, family);

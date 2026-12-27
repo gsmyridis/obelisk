@@ -4,6 +4,8 @@
 //! SMEM, and which addresses of the launch tables the family uses. The kernel
 //! templates and the host code both read it, so they agree on the layout of the tables.
 
+use std::collections::HashSet;
+
 use common::{DType, Dim};
 
 use super::{
@@ -13,7 +15,7 @@ use super::{
 };
 use crate::{
     CodegenErr, TaskFamilyInfo, mojo,
-    plan::{BufferId, EventRef, MegakernelPlan, TaskFamily, TaskKind},
+    plan::{BufferId, EventRef, MegakernelPlan, TaskFamily, TaskKind, TileInput},
     source::{SourceWriter, emit},
     target::nvidia::generation::Generation,
 };
@@ -40,6 +42,16 @@ pub struct LoweredFamily<'a> {
     pub addresses: Vec<Address>,
     /// Whether the Tasks write records. See [`recording`](super::recording).
     pub profile: bool,
+    /// Whether the loader of a GEMM fills the pages of the right operands before it waits.
+    pub early_weight_loads: bool,
+}
+
+/// What the families of a megakernel have in common.
+pub struct FamilyOptions {
+    pub profile: bool,
+    pub early_weight_loads: bool,
+    /// Every buffer that a Task writes.
+    pub written: HashSet<BufferId>,
 }
 
 /// One 64-bit entry of the address table: an address in HBM.
@@ -56,7 +68,7 @@ impl<'a> LoweredFamily<'a> {
         plan: &'a MegakernelPlan,
         task: &'a TaskFamily,
         id: usize,
-        profile: bool,
+        options: &FamilyOptions,
     ) -> Self {
         let split = task.split.as_ref();
         let (channels, mut addresses) = match &task.kind {
@@ -94,7 +106,13 @@ impl<'a> LoweredFamily<'a> {
             split: split.map_or(1, |split| split.num_parts),
             channels,
             addresses,
-            profile,
+            profile: options.profile,
+            early_weight_loads: options.early_weight_loads
+                && task.as_gemm().is_some_and(|g| {
+                    let is_written = |b: &TileInput| options.written.contains(&b.load.buffer);
+                    g.step_waits.is_empty() && !g.b.iter().any(is_written)
+                })
+                && !task.task_waits.is_empty(),
         }
     }
 

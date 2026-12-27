@@ -424,6 +424,13 @@ A slot works like a page.
 It has one mbarrier for "products ready" and one for "products read", on which the issuing thread waits before it starts the next product there.
 If two Tasks do not fit, there is one slot, and the products of a Task wait for the epilogue of the one before.
 
+### Weights before the wait
+
+A product with more rows waits for `x` too, and its weights could be on their way meanwhile.
+So on Blackwell the loader of every product that waits once per Task first fills all its pages of `w`, then waits, and then loads `x` along with the rest of `w` (`early_weight_loads`).
+It does so only if no Task writes `w`.
+Hopper has the same option, which is off until it has been measured.
+
 ### Tiles
 
 For large batches a tile has 128 rows, the most that one multiplication computes.

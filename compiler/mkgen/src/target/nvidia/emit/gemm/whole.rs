@@ -8,7 +8,7 @@ use super::{
         recording,
     },
     channels::{PlacedChannel, sides, streamed},
-    stream::{emit_load_step, emit_mbarrier_init, emit_prefetches},
+    stream::{emit_early_loads, emit_load_step, emit_mbarrier_init, emit_prefetches},
 };
 use crate::{
     mojo,
@@ -109,6 +109,7 @@ fn emit_loader_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) 
             "#
         );
         recording::emit_role_call(w, family, "start_task(task, 0)");
+        emit_early_loads(w, family, &num_steps, "");
         recording::emit_event_timer(w, family);
         emit_if_events(w, |w| {
             if same_for_row(&family.task.task_waits) {
@@ -122,7 +123,7 @@ fn emit_loader_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) 
         }
         let header = format!("for k in range({num_steps}):");
         w.block(&header, |w| {
-            emit_load_step(w, family, t, same_for_row(&t.step_waits));
+            emit_load_step(w, family, t, same_for_row(&t.step_waits), "k");
         });
         // Waiting for the one page of a side tile before the stream would hold back the stream
         // until the epilogue of the last tile is done.

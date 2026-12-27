@@ -16,6 +16,9 @@ pub struct MegakernelConfig {
     /// Vectors that each thread of a decode-attention or argmax Task loads before it uses the
     /// first one: a power of two up to 32. More hide more memory latency and take more registers.
     pub loads_in_flight: u32,
+    /// Whether GEMM Tasks fill the pages of their right operands before they wait for their left one.
+    /// It applies to right operands that no Task writes, such as weights.
+    pub early_weight_loads: bool,
     /// Most SMs that may share the reduction of one GEMM Task (Split-K). `1` disables it. See
     /// [`split_reductions`](dialect_mkt::split_reductions()) for when a Task is split.
     pub max_split_k: u32,
@@ -58,6 +61,8 @@ impl MegakernelConfig {
                 Target::Hopper => 8,
                 Target::Blackwell => 16,
             },
+            // Not tried on Hopper yet.
+            early_weight_loads: matches!(target, Target::Blackwell),
             max_split_k: 8,
             max_split_kv: 16,
             max_split_argmax: 64,

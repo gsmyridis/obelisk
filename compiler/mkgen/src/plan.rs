@@ -17,6 +17,8 @@
 //!     Split              how several SMs share each Task
 //! ```
 
+use std::collections::HashSet;
+
 use common::{AttentionConfig, DType, Device, Dim};
 use dialect_mkt::{BoundExpr, DimTriggerCount, RoleBudget};
 
@@ -53,6 +55,16 @@ impl MegakernelPlan {
         external
             .map(|(i, b)| (BufferId::External(i), b))
             .chain(internal.map(|(i, b)| (BufferId::Internal(i), b)))
+    }
+
+    /// Every buffer that a Task writes, caches included.
+    pub fn written_buffers(&self) -> HashSet<BufferId> {
+        let caches = self.tasks.iter().filter_map(|task| match &task.kind {
+            TaskKind::Attention(a) => Some([a.inputs.k_cache, a.inputs.v_cache]),
+            _ => None,
+        });
+        let outputs = self.tasks.iter().map(TaskFamily::output);
+        outputs.chain(caches.flatten()).collect()
     }
 }
 
