@@ -15,7 +15,7 @@ import hashlib
 import re
 import shlex
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import asdict, dataclass
 
 from harness.config import (
@@ -79,8 +79,18 @@ def components_for(
     engines: Sequence[EngineConfig],
     models: Sequence[str],
     profile: GpuProfile,
+    stored_references: Collection[str] = (),
 ) -> list[Component]:
-    """What a run of these engines on these models needs, in the order of installation."""
+    """What a run of these engines on these models needs, in the order of installation.
+
+    Args:
+        catalog: The engines there are, one of which generates the reference tokens.
+        engines: The engines of the run.
+        models: The models of the run.
+        profile: The GPU of the machine.
+        stored_references: The models whose reference tokens the laptop has. If it has all of them,
+            the machine does not need the venv that generates them.
+    """
     checked = [e for e in engines if e.is_checked]
     components = _declared(engines, profile)
     # venv name -> an engine that says what goes in it, and the engines that need it.
@@ -89,7 +99,7 @@ def components_for(
         for e in engines
         if e.kind != "fake"
     }
-    if checked:
+    if checked and not set(models) <= set(stored_references):
         reference = catalog.reference_engine()
         users = venvs.get(reference.env, (reference, set()))[1] | {
             e.name for e in checked
@@ -174,30 +184,63 @@ def _checkpoint(model: str) -> Component:
     )
 
 
-def _reference_tokens(model: str, catalog: EngineCatalog, users: set[str]) -> Component:
+@dataclass(frozen=True)
+class ReferenceStamp:
+    """Where the reference tokens of a model are, and what they were generated from."""
+
+    tokens: str
+    """The file with the tokens. Like `path` relative to the benchmark's directory."""
+    path: str
+    """The file with the digest, which is written after the tokens."""
+    inputs: str
+
+    @property
+    def digest(self) -> str:
+        return _digest(self.inputs)
+
+
+def reference_component_name(model: str) -> str:
+    """The name of the component that is the reference tokens of a model."""
+    return f"reference tokens {slug(model)}"
+
+
+def reference_stamp(model: str, catalog: EngineCatalog) -> ReferenceStamp:
+    """Identifies the reference tokens that the current configuration gives for a model."""
     reference = catalog.reference_engine()
-    generate = (
-        f"HF_HUB_OFFLINE=1 envs/{reference.env}/bin/python -m harness.reference_tokens"
-        f" {shlex.quote(model)} {REFERENCE_LEN}"
-    )
     # The prompts and the decoding are in that file.
     inputs = "\0".join(
         [
-            generate,
+            _generate_reference(model, reference),
             pinned_revision(model),
             *reference.packages,
             (BENCH_DIR / "harness" / "reference_tokens.py").read_text(),
         ]
     )
-    stamp = f"reference/{slug(model)}.complete"
+    name = f"reference/{slug(model)}"
+    return ReferenceStamp(f"{name}.json", f"{name}.complete", inputs)
+
+
+def _generate_reference(model: str, reference: EngineConfig) -> str:
+    return (
+        f"HF_HUB_OFFLINE=1 envs/{reference.env}/bin/python -m harness.reference_tokens"
+        f" {shlex.quote(model)} {REFERENCE_LEN}"
+    )
+
+
+def _reference_tokens(model: str, catalog: EngineCatalog, users: set[str]) -> Component:
+    stamp = reference_stamp(model, catalog)
     return _stamped(
-        f"reference tokens {slug(model)}",
-        [generate],
-        stamp,
-        inputs,
+        reference_component_name(model),
+        [_generate_reference(model, catalog.reference_engine())],
+        stamp.path,
+        stamp.inputs,
         "by HuggingFace",
         users,
     )
+
+
+def _digest(inputs: str) -> str:
+    return hashlib.sha256(inputs.encode()).hexdigest()[:16]
 
 
 def _stamped(
@@ -209,7 +252,7 @@ def _stamped(
     users: set[str] | None,
 ) -> Component:
     """A component whose install steps end with writing the digest of `inputs` to `stamp`."""
-    digest = hashlib.sha256(inputs.encode()).hexdigest()[:16]
+    digest = _digest(inputs)
     return Component(
         name=name,
         needed=f"== {digest}",

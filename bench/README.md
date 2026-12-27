@@ -72,7 +72,8 @@ configs/engines.toml        engines: pinned packages, launch command, options
 configs/gpus.toml           GPU profiles: architecture, bandwidth, minimum driver, disk, RAM
 configs/dependencies.toml   what a machine needs: check command, version, install command
 configs/runpod.toml         the pod
-machine/                    laptop: ssh, RunPod, check and install, their display, compiling megakernels
+machine/                    laptop: ssh, RunPod, check and install, their display, compiling megakernels,
+                            keeping the reference tokens
 harness/                    GPU machine: engines, timing, metrics, report
 tests/                      run on the laptop, see tests/__init__.py for the command
 ```
@@ -98,6 +99,21 @@ runs Qwen3, so name the other engines with `--engines`.
 
 On the machine everything is in `~/obelisk-bench`, except the caches in `~/hf` (or `$HF_HOME`) and
 `~/.cache/uv`. Every engine has its own venv, because each pins its own torch and CUDA stack.
+
+### What outlives a pod
+
+The reference tokens of HuggingFace, in `reference/` on the laptop. Generating those of Qwen3-1.7B took
+3 min 38 s of the H100 on 2026-12-27, more than everything that was installed and downloaded for that
+run of Obelisk (about 1 min). `setup` and `run` fetch them from the first machine that generates them
+and upload them to the next ones. If those of all models are there, Obelisk and MPK do not need the
+PyTorch venv either.
+
+They are generated again when their inputs change: the revision of the model, the pinned packages of
+the first HuggingFace engine in `engines.toml`, their length or `harness/reference_tokens.py`. To force
+it, delete `reference/` on the laptop, and use a new machine.
+
+Venvs and checkpoints are installed again on every new pod. Built megakernels are not kept either: Mojo
+builds them for the CPU of the machine, and pods have different ones.
 
 ## Results
 

@@ -4,6 +4,7 @@ whose tools are stand-ins. Only ssh and real installations are missing."""
 import contextlib
 import io
 import json
+import shutil
 import signal
 import subprocess
 import sys
@@ -12,6 +13,9 @@ from unittest import mock
 
 import cli
 from harness import run as harness_run
+from harness.config import CONFIGS, EngineCatalog
+from machine import components, stored_references
+from machine.components import reference_stamp
 from machine.remote import RemoteMachine
 from machine.runpod import RunPod
 
@@ -52,9 +56,11 @@ class CliTests(LocalMachineTestCase):
         )
         self.enterContext(mock.patch.object(harness_run, "RESULTS", self.results))
         self.enterContext(mock.patch.object(cli, "LOGS", self.root / "logs"))
+        self.laptop = self.root / "laptop-bench"
+        self.enterContext(mock.patch.object(stored_references, "LAPTOP", self.laptop))
 
-    def cli(self, *argv: str) -> str:
-        selection = ["--workload", "smoke", "--engines", "fake"]
+    def cli(self, *argv: str, engine: str = "fake") -> str:
+        selection = ["--workload", "smoke", "--engines", engine]
         args = cli.parse_args([*argv, *(selection if argv[0] != "stop" else [])])
         with contextlib.redirect_stdout(io.StringIO()) as shown:
             args.function(args)
@@ -93,6 +99,39 @@ class CliTests(LocalMachineTestCase):
         )
         (metrics,) = json.loads((run_dir / "metrics.json").read_text())
         self.assertEqual(metrics["cases"][0]["peak_gpu_memory_bytes"], 4 << 20)
+
+    def test_reference_tokens_outlive_the_machine(self) -> None:
+        """Generating them takes minutes of every new pod. Outdated ones would let a wrong kernel
+        pass, or fail a correct one."""
+        model = "Qwen/Qwen3-1.7B"
+        catalog = EngineCatalog.load(CONFIGS / "engines.toml")
+        stamp = reference_stamp(model, catalog)
+
+        def set_up() -> None:
+            # Not every component of Obelisk can be there, for example enough memory.
+            with contextlib.suppress(SystemExit):
+                self.cli("setup", "--host", "gpu", engine="obelisk")
+
+        (self.bench_dir / "reference").mkdir(parents=True)
+        (self.bench_dir / stamp.tokens).write_text("tokens")
+        (self.bench_dir / stamp.path).write_text(stamp.digest + "\n")
+        set_up()
+        self.assertTrue((self.bench_dir / "envs" / "torch").exists())
+        self.assertEqual((self.laptop / stamp.tokens).read_text(), "tokens")
+
+        shutil.rmtree(self.bench_dir)  # the next machine
+        set_up()
+        self.assertEqual((self.bench_dir / stamp.tokens).read_text(), "tokens")
+        self.assertEqual(
+            (self.bench_dir / stamp.path).read_text().strip(), stamp.digest
+        )
+        self.assertFalse(
+            (self.bench_dir / "envs" / "torch").exists(),
+            "nothing is left that needs PyTorch",
+        )
+
+        with mock.patch.object(components, "REFERENCE_LEN", 1):
+            self.assertEqual(stored_references.stored_models([model], catalog), [])
 
     def test_a_machine_with_another_gpu_is_refused(self) -> None:
         with self.assertRaisesRegex(SystemExit, "missing: gpu"):

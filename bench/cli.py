@@ -54,8 +54,14 @@ from harness.config import (
 )
 from harness.gpu import GpuProfile, load_profiles, profile_of
 from harness.results import load_results
-from machine import run_log, runpod
-from machine.components import CheckResult, check_all, components_for, install_missing
+from machine import run_log, runpod, stored_references
+from machine.components import (
+    CheckResult,
+    Component,
+    check_all,
+    components_for,
+    install_missing,
+)
 from machine.display import OutputLog, log, show_results
 from machine.remote import RemoteMachine, SshAddress
 from machine.runpod import RunPod
@@ -99,6 +105,19 @@ class Selection:
                     f"engine {engine.name!r} only runs on {engine.architecture}, "
                     f"and {profile.name} is {profile.architecture}"
                 )
+
+    def components(self, profile: GpuProfile) -> list[Component]:
+        """What the machine needs, given the reference tokens that this laptop has."""
+        return components_for(
+            self.catalog, self.engines, self.models, profile, self.stored_references
+        )
+
+    @property
+    def stored_references(self) -> list[str]:
+        """The models whose reference tokens need not be generated. None if no engine is checked."""
+        if not any(e.is_checked for e in self.engines):
+            return []
+        return stored_references.stored_models(self.models, self.catalog)
 
     @property
     def uses_obelisk(self) -> bool:
@@ -285,12 +304,7 @@ def cmd_check(args: argparse.Namespace) -> None:
     with _recorded(LOGS / f"{_now()}-check.md"), reach_machine(args) as machine:
         profile = expected_gpu(args, machine)
         selection.check_gpu(profile)
-        results = check_all(
-            machine,
-            components_for(
-                selection.catalog, selection.engines, selection.models, profile
-            ),
-        )
+        results = check_all(machine, selection.components(profile))
         _fail_if_missing(results)
 
 
@@ -308,10 +322,14 @@ def _set_up(
     selection.check_gpu(profile)
     # The install scripts and the generator of the reference tokens are part of the harness.
     machine.upload([(BENCH_DIR / "harness", "harness"), (CONFIGS, "configs")])
-    return install_missing(
-        machine,
-        components_for(selection.catalog, selection.engines, selection.models, profile),
-    )
+    stored_references.upload(machine, selection.stored_references, selection.catalog)
+    results = install_missing(machine, selection.components(profile))
+    # Before the run, so that they are not lost with the pod if it fails.
+    for model in stored_references.fetch_new(
+        machine, selection.models, selection.catalog, results
+    ):
+        log(f"stored the reference tokens of {model} for the next machine")
+    return results
 
 
 def _fail_if_missing(results: Sequence[CheckResult]) -> None:
@@ -426,9 +444,7 @@ def _dry_run(args: argparse.Namespace, selection: Selection, run_id: str) -> Non
         print("\ncompile here:", shlex.join(compile_command(selection)))
     if not args.local:
         print("\ncheck there, and install if missing:")
-        for c in components_for(
-            selection.catalog, selection.engines, selection.models, profile
-        ):
+        for c in selection.components(profile):
             print(
                 f"  {c.name}: {c.shown_as or c.needed}"
                 + ("" if c.install else " (cannot be installed)")

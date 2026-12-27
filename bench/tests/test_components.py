@@ -99,13 +99,14 @@ class InstallTests(LocalMachineTestCase):
 
 
 class SelectionTests(LocalMachineTestCase):
-    def names(self, *engines: str) -> list[str]:
+    def names(self, *engines: str, stored: tuple[str, ...] = ()) -> list[str]:
         catalog = EngineCatalog.load(CONFIGS / "engines.toml")
         found = components_for(
             catalog,
             catalog.select(list(engines)),
-            ["Qwen/Qwen3-8B"],
+            ["Qwen/Qwen3-1.7B", "Qwen/Qwen3-8B"],
             load_profiles()["h100"],
+            stored,
         )
         self.assertEqual(
             {c.name for c in found if "{" in c.needed}, set(), "unfilled placeholder"
@@ -122,14 +123,23 @@ class SelectionTests(LocalMachineTestCase):
         """Without it there are no tokens to check against. It comes before they are generated."""
         names = self.names("obelisk", "obelisk-separate")
         self.assertEqual(
-            names[-4:],
+            names[-6:],
             [
                 "venv obelisk",
                 "venv torch",
+                "checkpoint Qwen--Qwen3-1.7B",
+                "reference tokens Qwen--Qwen3-1.7B",
                 "checkpoint Qwen--Qwen3-8B",
                 "reference tokens Qwen--Qwen3-8B",
             ],
         )
+
+    def test_stored_tokens_replace_the_reference_venv(self) -> None:
+        """Only if no other model needs it, and not if it is the venv of an engine that runs."""
+        both = ("Qwen/Qwen3-1.7B", "Qwen/Qwen3-8B")
+        self.assertNotIn("venv torch", self.names("obelisk", stored=both))
+        self.assertIn("venv torch", self.names("obelisk", stored=both[:1]))
+        self.assertIn("venv torch", self.names("obelisk", "torch-eager", stored=both))
 
 
 class DeclarationTests(LocalMachineTestCase):
