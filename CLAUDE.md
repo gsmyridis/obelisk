@@ -181,6 +181,10 @@ leave it out.
 - **Comments say what holds now and why**, not how the code got there. An interface is described
   without its implementation, and a comment does not explain a distant component. Use the terms of
   `CONTEXT.md` instead of inventing new ones.
+- **Keep the docs up to date.** A change and the docs that describe it go into the same commit. Search
+  `README.md`, `CLAUDE.md`, `CONTEXT.md`, `docs/`, `compiler/dialects/*/docs/`, `bench/*.md` and the
+  crate maps in `lib.rs` for what you changed, also for statements that it makes wrong ("planned",
+  "today", "not yet"). Take what you fixed off `docs/Improvements.md`, and add the gaps you leave.
 - **Claim only what was measured.** A passing test says nothing about speed. A performance claim
   needs a benchmark, and a claim about generated code needs a look at the PTX.
 - **Keep mechanical changes apart** from changes of behaviour, in commits of their own. A commit

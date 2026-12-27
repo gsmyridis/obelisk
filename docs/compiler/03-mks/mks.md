@@ -5,7 +5,7 @@ target-agnostic schedule of tasks on the different SMs.
 `TargetSpec` or an autotuner supplies numeric tile sizes, while the IR and all analyses remain **target-neutral** shared across every GPU architecture.
 How the tiles have been chosen is not important in this context.
 
-## Declarative Schedule, Axis Partition, & Split-K
+## Declarative Schedule & Axis Partition
 
 ```text
 mks.schedule <

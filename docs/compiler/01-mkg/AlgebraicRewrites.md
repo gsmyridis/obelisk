@@ -632,7 +632,7 @@ Two facts fit together:
 1. **SMEM capacity forces streaming over $K$.** A single $X$ tile ($B_m \times B_k = 128 \times 64$ in bf16) is only **$16\text{ KiB}$** and fits easily in an SMEM ring buffer, whereas the full row strip $X[m_0 : m_0 + B_m,\; 0 : 4096]$ is **$1\text{ MiB}$** and does not fit in SMEM (~228 KiB on H100). Each tile must be used and discarded before the next arrives.
 2. **RMSNorm is fiberwise over rows.** Row $m$'s scale $r_m$ depends only on row $m$ across $K$ — never on other rows. Because the MatMul Task already touches 100% of $X[m_0 : m_0 + B_m,\; 0 : K]$, piggybacking `ss[m] += x^2` onto the same $X$-tiles gives the Task its exact normalization factors **for free** (zero extra HBM reads of $X$, zero communication with Tasks owning other rows).
 
-> **Split-K bonus:** even in decode when $B$ is tiny and the scheduler splits $K$ across multiple SMs (so each SM only sees a slice of each row), AR1 still works. Both `acc` and `ss` are additive reductions, so each Split-K Task emits a partial `(acc_part, ss_part)`, and the final reduction Task sums both and applies `rsqrt(ss / K + eps)` once at the end.
+> **Split-K bonus:** even in decode when $B$ is tiny and the compiler splits $K$ across multiple SMs (so each SM only sees a slice of each row), AR1 still works. Both `acc` and `ss` are additive reductions, so each Split-K Task emits a partial `(acc_part, ss_part)`, and the final reduction Task sums both and applies `rsqrt(ss / K + eps)` once at the end.
 
 ### 11.2 Inside an SM: TMA, warp specialization, and pipe overlap (`mkt` Stage B)
 

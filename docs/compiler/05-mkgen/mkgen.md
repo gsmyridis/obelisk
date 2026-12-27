@@ -296,4 +296,3 @@ The difference between the two is the gain from running everything in one progra
 
 - **Blackwell.** Its tensor cores accumulate into a memory of their own instead of registers, and pairs of SMs can cooperate on one tile. The task graph should not change, only its translation.
 - **Buffer reuse.** The emitted program allocates every intermediate tensor separately. Sharing them needs release Events, which `mkt` will insert.
-- **Splits in the schedule**, as described above.

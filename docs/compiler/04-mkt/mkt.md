@@ -70,3 +70,24 @@ mkt.tasks @k0 (x, w1, r, ev_r) <grid = [1, 32]> {
 In `mkt.tasks`'s grid and inputs, `mkt.coord` tells each SM which output tile `(ti, tj)` of the grid it is running.
 
 In `mkt.for`, `mkt.coord` is a loop variable that iterates from 0 till the upper limit.
+
+### Pass 2: `WarpSpecialize`
+
+The second stage divides the body of each Task among a loader, a consumer and a storer, and connects them with channels of SMEM pages.
+Transfers and matrix products become asynchronous, so all three can work at once.
+[The Compiler Pipeline](../Pipeline.md) shows the result for an example.
+Tasks that are one whole operation, such as attention, have no roles and stay as they are.
+
+### Pass 3: `split_reductions`
+
+With a small batch, a grid can have fewer Tasks than the GPU has SMs.
+This pass shares the reduction of such a Task among several SMs.
+One grid of Tasks becomes two:
+
+- the **Partial Tasks**, with one more grid dimension for the part, each store a partial result and signal an Event,
+- the **merging Tasks** wait until all parts of their tile are there, add them in a fixed order, and finish the Task.
+
+The partial results are an ordinary buffer, and the Event is an ordinary Event.
+So the verifier, which runs after every pass, also proves that no merge reads a part too early.
+The number of SMs comes from the target, but the IR still names no hardware.
+[mkgen](../05-mkgen/mkgen.md) explains when a split pays off.

@@ -181,7 +181,7 @@ It is an input of the main graph like any other, but the user does not provide i
 The user loads the weights that the checkpoint contains, and does not notice the difference.
 
 Both rewrites change how the results round, so each has a switch.
-They are on by default, except that the scale is not moved past a product in `f16`, whose small range could overflow.
+They are on by default, except that the scale is not moved if the scaled values are rounded to `f16` on the way to the product: without the scale, they could overflow its small range.
 The mathematics is in [AlgebraicRewrites](../compiler/01-mkg/AlgebraicRewrites.md).
 
 ## State

@@ -47,7 +47,6 @@ These appear in IR text or in saved files, so changing them breaks existing file
 ## Open points in the documents
 
 - `mkg.md` says that inputs are never changed, but attention updates its caches.
-- `AlgebraicRewrites.md`, section 11, gives Split-K to the scheduler. The pass `split_reductions` of `mkt` does it.
 - `StructuralFusions.md` calls the rules F1 to F3, the code SF1 to SF3.
 - The numbers of the `mks` rules S1 and S4 were reconstructed. Only S2, S3 and S5 were written down.
 - `docs/assets/TopologicalOrder.tiff` has 13 MB, and browsers do not show it.

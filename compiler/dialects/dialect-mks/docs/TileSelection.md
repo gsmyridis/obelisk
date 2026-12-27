@@ -39,8 +39,8 @@ Two rules decide where an axis may go before any size is picked:
 - **S2: every reduction axis is in `stream`.** With `d2` of a matrix product in `grid`, several SMs would add
   partial sums to one output tile. That needs atomics between SMs, whose order is not deterministic, and it
   breaks a fused epilogue, because $\text{relu}(s_0 + s_1) \neq \text{relu}(s_0) + \text{relu}(s_1)$. For more
-  parallelism than the free axes give, [`Design.md` §2](Design.md#2-declarative-schedule--axis-partition) plans
-  to split the reduction into two kernels.
+  parallelism than the free axes give, a later pass on `mkt` shares a Task among several SMs and merges the
+  parts in a fixed order ([`Design.md` §2](Design.md#2-declarative-schedule--axis-partition)).
 - **S3: every grid axis is in every output.** If a kernel yields `y {d0, d1}` and `row_sum {d0}`, then `d1` in
   `grid` would let all Tasks `(ti, *)` write the same `row_sum[ti]`.
 
