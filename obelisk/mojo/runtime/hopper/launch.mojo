@@ -19,6 +19,8 @@ from std.os import abort
 from std.sys import size_of
 from max.gpu.host import DeviceAttribute, DeviceBuffer, DeviceContext
 
+from .records import record_words
+
 comptime DESCRIPTOR_BYTES = 128
 """The size of a TMA descriptor. The hardware wants them at multiples of 64 bytes, which a
 packed table that starts at the beginning of a device buffer gives."""
@@ -72,6 +74,9 @@ struct LaunchState(Movable):
     """Counters of `events` handed out so far."""
     var num_ctas: Int
     """CTAs to launch: one per SM, up to the number the graph was compiled for."""
+    var records: DeviceBuffer[.uint64]
+    """Task records, one part per CTA. Empty unless the graph was emitted with `profile`, and then
+    emitted code zeroes them before each launch."""
 
     def __init__(
         out self,
@@ -100,6 +105,7 @@ struct LaunchState(Movable):
         self.arena_used = 0
         self.event_starts = List[Int]()
         self.counters_used = 0
+        self.records = ctx.enqueue_create_buffer[.uint64](0)
         # Tasks are striped over CTAs and waiters spin, so every CTA must be resident at once.
         self.num_ctas = min(
             max_ctas, ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
@@ -123,6 +129,16 @@ struct LaunchState(Movable):
     def event_address(self, family: Int) -> UInt64:
         """The address of the first counter of the `family`-th `add_events`."""
         return device_address(self.events, self.event_starts[family])
+
+    def reserve_records(mut self, ctx: DeviceContext, tasks_per_sm: Int) raises:
+        """Allocates the Task records of CTAs that run at most `tasks_per_sm` Tasks each."""
+        self.records = ctx.enqueue_create_buffer[.uint64](
+            self.num_ctas * record_words(tasks_per_sm)
+        )
+
+    def words_per_sm(self) -> Int:
+        """The size of one CTA's part of `records`."""
+        return len(self.records) // self.num_ctas
 
     # On the GPU a buffer is only an address, so nothing there would notice a tensor or a counter
     # outside of what was allocated. Too small a size is a mistake of the emitter, not of the caller,

@@ -35,6 +35,7 @@ import numpy as np
 
 from .artifact import RUNTIME_DIR, BufferRole, BufferSpec, EmittedMojo, runtime_digest
 from .dtype import DType
+from .timeline import Timeline
 
 if TYPE_CHECKING:
     from .graph import Graph
@@ -183,6 +184,7 @@ class Model:
         self._dim_sizes = dict(dim_sizes)
         self._separate_kernels = separate_kernels
         self._buffers = emitted.buffers
+        self._task_families = emitted.task_families
         self._index = {spec.name: i for i, spec in enumerate(emitted.buffers)}
 
         by_role = {
@@ -260,6 +262,21 @@ class Model:
                 self._separate_kernels
             )
         ]
+
+    def timeline(self) -> Timeline:
+        """Copies from the GPU what each SM did when during the last :meth:`execute`.
+
+        Returns:
+            The timeline.
+
+        Raises:
+            Exception: If the graph was emitted without ``profile=True``.
+        """
+        num_sms, num_words = self._program.records_shape()
+        words = np.empty((int(num_sms), int(num_words)), np.uint64)
+        self._program.read_records(words.ctypes.data)
+        self._program.synchronize()
+        return Timeline.from_words(words, self._task_families)
 
     def _read(self, specs: Sequence[BufferSpec]) -> list[np.ndarray]:
         arrays = [

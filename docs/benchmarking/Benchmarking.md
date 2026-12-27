@@ -197,3 +197,32 @@ A step of the megakernel takes 5 to 8% less time.
 
 The more interesting number is the other half: at 50% of the roofline, the memory delivers only half of what it could.
 Such a comparison, of one engine with itself and one change, is how that half can be found.
+
+## Where does the rest of the time go?
+
+A decode step is as fast as it can be if HBM delivers weights at full speed from beginning to end.
+Whatever keeps it from that is a **bubble**.
+To find them, a megakernel can be emitted that records when each of its Tasks ran, and one step becomes a timeline with a row per SM.
+
+The time of every SM is divided completely into these parts:
+
+| Part | The SM | What would help |
+| --- | --- | --- |
+| compute | has what it needs | |
+| waiting for input | waits for Tasks of other SMs | finer Events, or loading weights before the input is there |
+| no task | has nothing to do in this kernel | more Tasks, by smaller tiles or a split |
+| first load | has its input, but the first pages are still on their way | loading for the next Task during the current one |
+| waiting for pages | computes faster than pages arrive | nothing, if HBM is at its limit |
+| store | has its result, but other SMs cannot see it yet | |
+| switch, launch | is between two Tasks, or has not started | |
+
+An idle SM is not a loss by itself.
+If the other SMs keep HBM busy, the step takes as long as it would without the idle one.
+So these parts are read next to two numbers about HBM: how long the weights take at the peak bandwidth, and for how long no SM was loading weights at all.
+The second is lost time, whoever caused it.
+
+Three limits of the picture:
+
+- **Recording costs time.** The recorded megakernel is benchmarked next to the ordinary one, and the difference is what recording costs.
+- **The bandwidth is an estimate.** Single loads are not recorded. The bytes of a Task are spread evenly from the moment its input is ready to its last page. KV caches are not counted.
+- **Attention is one block.** Its loads and its arithmetic are not told apart, and both count as compute.

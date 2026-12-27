@@ -4,6 +4,7 @@ use super::{
     super::{
         events::{emit_if_events, emit_signals, emit_task_waits, same_for_row},
         family::LoweredFamily,
+        recording,
     },
     channels::{PlacedChannel, sides, streamed},
     stream::{emit_accumulation, emit_load_step, emit_prefetches},
@@ -46,6 +47,7 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
 }
 
 fn emit_task(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
+    recording::emit_start_task(w, family, "task");
     w.blank();
     emit!(w, "# Initialize channel mbarriers cleanly for this Task.");
     w.block("if tid == 0:", |w| {
@@ -82,9 +84,11 @@ fn emit_task(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
             emit_accumulation(w, family, t, &mojo::bound(&t.num_steps));
             w.blank();
             emit_epilogue(w, family, t);
+            recording::emit_computed(w, family);
         });
     });
     emit!(w, "barrier()");
+    recording::emit_end_task(w, family);
     emit!(w, "task += num_sms");
 }
 
@@ -95,6 +99,7 @@ fn tracks_row(family: &LoweredFamily, t: &GemmTask) -> bool {
 
 fn emit_loader(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     emit_prefetches(w, family);
+    recording::emit_event_timer(w, family);
     emit_if_events(w, |w| {
         if same_for_row(&family.task.task_waits) {
             w.block("if ti != prev_ti:", |w| emit_task_waits(w, family));
@@ -112,6 +117,7 @@ fn emit_loader(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     w.block(&header, |w| {
         emit_load_step(w, family, t, same_for_row(&t.step_waits));
     });
+    recording::emit_event_waits(w, family);
     if tracks_row(family, t) {
         emit_if_events(w, |w| emit!(w, "prev_ti = ti"));
     }

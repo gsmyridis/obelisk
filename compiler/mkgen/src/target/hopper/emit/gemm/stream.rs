@@ -7,6 +7,7 @@ use super::{
     super::{
         events::{emit_if_events, emit_step_waits},
         family::LoweredFamily,
+        recording::{self, PAGE_WAITS},
     },
     channels::streamed,
 };
@@ -64,10 +65,13 @@ pub fn emit_accumulation(
     for channel in channels.clone() {
         channel.emit_cursor(w, 0);
     }
+    recording::emit_page_timer(w, family);
     w.block(&format!("for _ in range({num_steps}):"), |w| {
-        for channel in channels.clone() {
-            emit!(w, "{}.wait({}_phase)", channel.full(), channel.label);
-        }
+        recording::emit_timed(w, family, PAGE_WAITS, |w| {
+            for channel in channels.clone() {
+                emit!(w, "{}.wait({}_phase)", channel.full(), channel.label);
+            }
+        });
         for channel in channels.clone() {
             channel.emit_tile(w);
         }
@@ -90,6 +94,7 @@ pub fn emit_accumulation(
             channel.emit_advance(w);
         }
     });
+    recording::emit_page_waits(w, family);
 }
 
 /// Emits this step's share of the row sums. WGMMA runs asynchronously, so the warps read the

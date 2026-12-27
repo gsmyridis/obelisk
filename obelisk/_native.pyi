@@ -164,6 +164,7 @@ class NativeContext:
         group_m: int = 8,
         emit_baseline: bool = True,
         emit_checks: bool = False,
+        profile: bool = False,
     ) -> tuple[
         str,
         str,
@@ -173,7 +174,7 @@ class NativeContext:
         int,
         int,
         int,
-        int,
+        list[tuple[str, str, int, int | None]],
         int,
     ]:
         """Returns the fields of :class:`~obelisk.artifact.EmittedMojo`, in order."""

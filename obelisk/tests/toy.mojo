@@ -12,6 +12,7 @@ from runtime.host import (
     Buffers,
     GraphProgram,
     KernelResources,
+    TaskRecords,
     buffer_as,
     python_module,
     read_as_f32,
@@ -61,6 +62,11 @@ struct Program(GraphProgram):
     def kernels(ctx: DeviceContext, separate: Bool) raises -> List[KernelResources]:
         # Only the driver of an NVIDIA GPU can tell.
         return []
+
+    @staticmethod
+    def records(prepared: Buffers) raises -> TaskRecords:
+        # The state, as if two SMs had written it.
+        return TaskRecords(buffer_as[DType.uint64](prepared, 3), num_sms=2)
 
 
 @export

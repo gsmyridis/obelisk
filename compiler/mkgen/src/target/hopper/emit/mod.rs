@@ -16,6 +16,8 @@
 //! and a repeated run of them, such as the layers of a model, becomes a loop (`sharing.rs`). So
 //! kernel parameters have a fixed size and code size does not grow with depth.
 //!
+//! With `profile`, the Tasks also record when they go through their stages (`recording.rs`).
+//!
 //! The baseline kernels call the same `k<id>_tasks` as the megakernel, so comparing the two
 //! measures the megakernel itself and not a different implementation (Criterion 8 in
 //! `CLAUDE.md`).
@@ -29,11 +31,12 @@ mod header;
 mod kernels;
 mod launch;
 mod python_module;
+mod recording;
 mod reference;
 mod sharing;
 mod structured;
 
-use self::sharing::FamilySet;
+use self::{family::LoweredFamily, sharing::FamilySet};
 use super::{config::HopperConfig, cta::CtaLayout};
 use crate::{
     BufferAccess, BufferSpec, CodegenErr, EmittedMojo,
@@ -65,7 +68,7 @@ pub fn emit_source(
 ) -> Result<EmittedMojo, CodegenErr> {
     let e = Emission {
         plan,
-        families: FamilySet::new(plan)?,
+        families: FamilySet::new(plan, config.profile)?,
         cta,
         config,
     };
@@ -108,7 +111,7 @@ pub fn emit_source(
         smem_bytes: cta.smem_bytes,
         threads_per_cta: cta.threads(),
         register_budget_per_cta: cta.regs(),
-        num_task_families: plan.tasks.len(),
+        task_families: e.families.all.iter().map(LoweredFamily::info).collect(),
         num_event_families: plan.events.len(),
     })
 }

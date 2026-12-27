@@ -27,16 +27,16 @@ pub struct FamilySet<'a> {
 }
 
 impl<'a> FamilySet<'a> {
-    pub fn new(plan: &'a MegakernelPlan) -> Result<Self, CodegenErr> {
+    pub fn new(plan: &'a MegakernelPlan, profile: bool) -> Result<Self, CodegenErr> {
         // Families are compared by the code they would have under the same id.
         let mut firsts: Vec<(String, usize)> = Vec::new();
         let mut all = Vec::with_capacity(plan.tasks.len());
         let mut code = BTreeMap::new();
         for task in &plan.tasks {
-            let probe = LoweredFamily::new(plan, task, 0).code()?;
+            let probe = LoweredFamily::new(plan, task, 0, profile).code()?;
             let known = firsts.iter().find(|(first, _)| *first == probe);
             let id = known.map_or(task.index, |&(_, id)| id);
-            let family = LoweredFamily::new(plan, task, id);
+            let family = LoweredFamily::new(plan, task, id, profile);
             if id == task.index {
                 firsts.push((probe, id));
                 code.insert(id, family.code()?);

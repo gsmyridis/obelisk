@@ -276,7 +276,8 @@ leave it out.
 - `compiler/mkgen/src/plan.rs` is the vocabulary between `mkt` and a target: `extract/` fills a
   `MegakernelPlan`, and only `target/hopper/` turns it into Mojo.
 - The Python front-end is `obelisk/`: `graph/` (values and ops), `functional.py`, `nn/` (modules),
-  `pipelines/architectures/` (whole models), `compiler.py`, `artifact.py` and `engine.py`.
+  `pipelines/architectures/` (whole models), `compiler.py`, `artifact.py`,
+  `engine.py` and `timeline.py`.
 - `CONTEXT.md` is the vocabulary. Name types after its terms. Errors are `<Subject>Err`.
 - `docs/` explains ideas and algorithms, and `compiler/dialects/*/docs/` specifies the IRs.
 - **Emit code only if it depends on the graph.** Everything else is the Mojo package `runtime`
@@ -284,6 +285,8 @@ leave it out.
   `host/` (buffers and the Python module of a graph) and `testing/` (CPU references, PTX audit).
 - Megakernels run from Python through `obelisk.engine.InferenceSession`. `obelisk.engine` and
   `obelisk.artifact` must not import the compiler, because GPU machines do not have it.
+- To see where a step loses time, benchmark the engine `obelisk-profile` (`bench/README.md`). Kernels
+  emitted without `profile` must contain nothing of the recording.
 - `bench/cli.py` sets up a GPU machine, benchmarks on it and fetches the results. What it installs,
   runs and measures is declared in `bench/configs/`; `bench/METRICS.md` defines the metrics.
 - A refactoring must leave the emitted kernels as they are. `obelisk/tests/test_hopper.py --emit`

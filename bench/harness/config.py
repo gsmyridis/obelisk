@@ -120,12 +120,22 @@ class ObeliskOptions:
     launch: str
     check_margin: float
     request_timeout_s: float
+    profile: bool = False
+    """Whether the megakernel records when its Tasks run. That costs time."""
 
     def __post_init__(self) -> None:
         _check(
             self.launch in ("megakernel", "separate"),
             'obelisk: `launch` must be "megakernel" or "separate"',
         )
+        _check(
+            not (self.profile and self.launch == "separate"),
+            "obelisk: only a megakernel has a `profile`",
+        )
+
+    def artifact(self, batch: int) -> str:
+        """The directory of the megakernel for a batch size, among those of its model."""
+        return f"b{batch}-profile" if self.profile else f"b{batch}"
 
 
 @dataclass(frozen=True)

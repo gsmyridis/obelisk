@@ -232,6 +232,7 @@ class Graph:
         group_m: int = 8,
         emit_baseline: bool = True,
         emit_checks: bool = False,
+        profile: bool = False,
         rewrites: Rewrites = Rewrites(),
     ) -> EmittedMojo:
         """Compiles the graph and generates Mojo source for NVIDIA Hopper.
@@ -255,6 +256,9 @@ class Graph:
                 for comparison.
             emit_checks: Whether to also generate a CPU reference and a check of the
                 kernels' PTX, for tests.
+            profile: Whether the megakernel records when each of its tasks runs, for
+                :meth:`obelisk.engine.Model.timeline`. Recording costs time, so measure
+                speed without it. It leaves out the separate kernels.
             rewrites: The algebraic rewrites to apply.
 
         Returns:
@@ -268,6 +272,7 @@ class Graph:
             group_m=group_m,
             emit_baseline=emit_baseline,
             emit_checks=emit_checks,
+            profile=profile,
         )
 
     def dump_stages(

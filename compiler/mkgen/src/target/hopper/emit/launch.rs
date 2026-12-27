@@ -11,6 +11,7 @@ use common::DType;
 use super::{
     Emission, emit_title,
     family::{Address, LoweredFamily},
+    recording,
 };
 use crate::{
     mojo,
@@ -22,7 +23,7 @@ use crate::{
 pub fn emit_launchers(w: &mut SourceWriter, e: &Emission) {
     emit_title(w, "Host Launchers");
     emit_prepare(w, e);
-    emit_launch_megakernel(w, e.plan);
+    emit_launch_megakernel(w, e);
     if e.config.emit_baseline {
         emit_launch_baseline(w, e);
     }
@@ -41,21 +42,37 @@ fn kernel_syms(plan: &MegakernelPlan) -> String {
     mojo::trailing(syms.map(|s| format!("Int64({})", mojo::sym(s))))
 }
 
-fn emit_launch_megakernel(w: &mut SourceWriter, plan: &MegakernelPlan) {
+fn emit_launch_megakernel(w: &mut SourceWriter, e: &Emission) {
+    let plan = e.plan;
+    let (clear_records, records) = if e.config.profile {
+        (
+            "prepared.records.enqueue_fill(UInt64(0))",
+            ", prepared.records.unsafe_ptr(), Int64(prepared.words_per_sm())",
+        )
+    } else {
+        ("", "")
+    };
     emit!(
         w,
         r#"
         def launch_{name}_megakernel(ctx: DeviceContext, mut prepared: LaunchState{params}) raises:
             """Starts one run. `prepared` and the buffers it was built from must outlive it."""
             prepared.events.enqueue_fill(UInt32(0))
-            ctx.enqueue_function[{name}_megakernel](prepared.descs.unsafe_ptr(), prepared.addresses.unsafe_ptr(){syms}, {LAUNCH_SIZE})
-
-
         "#,
         name = plan.graph_name,
         params = mojo::sym_params(&plan.sym_dims),
-        syms = kernel_syms(plan),
     );
+    w.indented(|w| {
+        w.append(clear_records);
+        emit!(
+            w,
+            "ctx.enqueue_function[{name}_megakernel](prepared.descs.unsafe_ptr(), prepared.addresses.unsafe_ptr(){records}{syms}, {LAUNCH_SIZE})",
+            name = plan.graph_name,
+            syms = kernel_syms(plan),
+        );
+    });
+    w.blank();
+    w.blank();
 }
 
 fn emit_launch_baseline(w: &mut SourceWriter, e: &Emission) {
@@ -125,6 +142,9 @@ fn emit_prepare(w: &mut SourceWriter, e: &Emission) {
             emit!(w, "prepared.add_events({})", mojo::num_events(events));
         }
         emit_tables(w, e, &lists);
+        if e.config.profile {
+            recording::emit_reservation(w, &e.families.all);
+        }
         emit!(w, "errors.raise_if_any()");
         emit!(w, "return prepared^");
     });

@@ -4,12 +4,12 @@ use super::{Emission, emit_title};
 use crate::{
     plan::{GemmTask, TaskFamily},
     source::{SourceWriter, emit},
-    target::hopper::cta::SERVICE_WGS,
+    target::hopper::{HopperConfig, cta::SERVICE_WGS},
 };
 
 pub fn emit_header(w: &mut SourceWriter, e: &Emission) {
     emit_summary(w, e);
-    emit_imports(w, e.config.emit_checks);
+    emit_imports(w, e.config);
     emit_cta_constants(w, e);
 }
 
@@ -43,8 +43,8 @@ fn emit_summary(w: &mut SourceWriter, e: &Emission) {
     );
 }
 
-/// Emits the same imports for every graph; Mojo allows unused ones.
-fn emit_imports(w: &mut SourceWriter, with_checks: bool) {
+/// Emits the same imports for every graph with the same `config`; Mojo allows unused ones.
+fn emit_imports(w: &mut SourceWriter, config: &HopperConfig) {
     w.template(
         r#"
         from std.math import ceildiv, rsqrt
@@ -100,7 +100,15 @@ fn emit_imports(w: &mut SourceWriter, with_checks: bool) {
         from runtime.scalar import relu, round_to, silu
         "#,
     );
-    if with_checks {
+    if config.profile {
+        w.template(
+            r#"
+            from runtime.hopper import RecordField, TaskRecorder, WaitTimer
+            from runtime.host import TaskRecords
+            "#,
+        );
+    }
+    if config.emit_checks {
         w.template(
             r#"
             from std.compile import compile_info

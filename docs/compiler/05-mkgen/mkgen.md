@@ -292,6 +292,32 @@ This is the baseline for the question whether a megakernel is worth the trouble.
 The difference between the two is the gain from running everything in one program, and nothing else.
 [Benchmarking](../../benchmarking/Benchmarking.md) explains how it is measured.
 
+## Recording when each Task runs
+
+The time of a whole step says that something is slow, but not what.
+So `mkgen` can emit a megakernel in which every Task notes when it started, when its input was ready, when its first and last page arrived, when its result was computed and stored, and when it ended.
+Each SM writes these times to its own part of a buffer in HBM, so SMs need not coordinate.
+Without this option, the emitted program contains no trace of it.
+
+The difficulty is the clock.
+An SM has a counter that advances with every cycle and is cheap to read, but each SM's counter starts at another value.
+The GPU also has a timer that all SMs share, but it advances in steps, and how large they are depends on the GPU.
+We use both.
+Tasks read the counter of their SM.
+At the start and at the end of the megakernel, each SM waits for the shared timer to advance and reads its counter at that moment.
+Two such points give a line that converts cycles to shared time:
+
+```text
+shared time = t0 + (cycles - c0) * (t1 - t0) / (c1 - c0)
+```
+
+This assumes that the clock rate of the GPU does not change during one run.
+There is a check: a merge cannot start before its parts are done, so if it seems to, the conversion is off by at least that much.
+
+Recording takes time as well.
+A recorded megakernel shows where time goes, and the ordinary one shows how much there is.
+[Benchmarking](../../benchmarking/Benchmarking.md) explains how to read the result.
+
 ## What is planned
 
 - **Blackwell.** Its tensor cores accumulate into a memory of their own instead of registers, and pairs of SMs can cooperate on one tile. The task graph should not change, only its translation.

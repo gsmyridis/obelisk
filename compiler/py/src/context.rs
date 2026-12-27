@@ -546,7 +546,8 @@ impl NativeContext {
         num_sms=132,
         group_m=8,
         emit_baseline=true,
-        emit_checks=false
+        emit_checks=false,
+        profile=false
     ))]
     fn emit_hopper_mojo(
         &mut self,
@@ -555,6 +556,7 @@ impl NativeContext {
         group_m: u32,
         emit_baseline: bool,
         emit_checks: bool,
+        profile: bool,
     ) -> PyResult<RawEmittedMojo> {
         let StageGraph::Mkt(graph) = self.graphs.get(graph_handle)? else {
             return Err(CompileError::new_err(
@@ -566,6 +568,7 @@ impl NativeContext {
             group_m,
             emit_baseline,
             emit_checks,
+            profile,
             ..HopperConfig::default()
         };
         let init = self.inits.get(&graph_handle);

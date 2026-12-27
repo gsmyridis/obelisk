@@ -44,7 +44,14 @@ from pathlib import Path
 
 from harness import report
 from harness import run as harness_run
-from harness.config import BENCH_DIR, CONFIGS, EngineCatalog, EngineConfig, Workload
+from harness.config import (
+    BENCH_DIR,
+    CONFIGS,
+    EngineCatalog,
+    EngineConfig,
+    ObeliskOptions,
+    Workload,
+)
 from harness.gpu import GpuProfile, load_profiles, profile_of
 from harness.results import load_results
 from machine import run_log, runpod
@@ -97,6 +104,13 @@ class Selection:
     def uses_obelisk(self) -> bool:
         return any(e.kind == "obelisk" for e in self.engines)
 
+    @property
+    def profiles(self) -> bool:
+        return any(
+            isinstance(e.options, ObeliskOptions) and e.options.profile
+            for e in self.engines
+        )
+
     def harness_command(self, python: str, run_id: str) -> list[str]:
         """How to run the harness, from the directory of the benchmark."""
         engines = [e.name for e in self.engines]
@@ -136,6 +150,7 @@ def compile_command(selection: Selection) -> list[str]:
             "--out",
             str(ARTIFACTS),
         ),
+        *(["--profile"] if selection.profiles else []),
     ]
 
 

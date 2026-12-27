@@ -7,6 +7,7 @@
 
     <out>/<model>/manifest.json   the hyperparameters and options it was compiled with
     <out>/<model>/b<B>/           the megakernel, as `EmittedMojo.save` writes it
+    <out>/<model>/b<B>-profile/   the same with timestamps, if `--profile` is given
     <out>/tests/<graph>/          the small graphs that `obelisk.tests.test_hopper` runs
 
 Compiling here keeps Rust off the GPU machine: that only runs `mojo build`.
@@ -37,8 +38,11 @@ MODELS = {
 }
 
 
-def compile_model(model: str, batches: list[int], max_seq_len: int, out: Path) -> None:
-    """Compiles one model for every batch size into `out`."""
+def compile_model(
+    model: str, batches: list[int], max_seq_len: int, out: Path, *, profile: bool
+) -> None:
+    """Compiles one model for every batch size into `out`, and with `profile` also a megakernel
+    that records when its Tasks run."""
     module = MODELS[model]
     kernels = {}
     for batch in batches:
@@ -47,6 +51,8 @@ def compile_model(model: str, batches: list[int], max_seq_len: int, out: Path) -
         graph = module.trace_decode(batch_size=batch, max_seq_len=max_seq_len)
         emitted = graph.emit_mojo()
         emitted.save(out / f"b{batch}")
+        if profile:
+            graph.emit_mojo(profile=True).save(out / f"b{batch}-profile")
         kernels[str(batch)] = {
             "task_families": emitted.num_task_families,
             "event_families": emitted.num_event_families,
@@ -88,6 +94,7 @@ def main() -> None:
     parser.add_argument("--models", nargs="+", required=True)
     parser.add_argument("--batches", nargs="+", type=int, required=True)
     parser.add_argument("--max-seq-len", type=int, required=True)
+    parser.add_argument("--profile", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if unknown := [m for m in args.models if m not in MODELS]:
@@ -99,7 +106,11 @@ def main() -> None:
         test_hopper.emit(graph).save(args.out / "tests" / graph)
     for model in args.models:
         compile_model(
-            model, args.batches, args.max_seq_len, args.out / model.replace("/", "--")
+            model,
+            args.batches,
+            args.max_seq_len,
+            args.out / model.replace("/", "--"),
+            profile=args.profile,
         )
 
 

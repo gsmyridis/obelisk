@@ -132,6 +132,17 @@ class EmittedMojoTests(unittest.TestCase):
                 compiled = session.compile(emitted, target_accelerator="sm_90")
                 self.assertTrue(compiled.library.is_file())
 
+    def test_profile_compiles_for_hopper(self) -> None:
+        """Catches recording code that does not compile or that makes accumulators spill, and
+        any of it in a megakernel that did not ask for it, which would slow that down."""
+        graph = Qwen3ForCausalLM(QWEN3).trace_decode(max_seq_len=MAX_SEQ_LEN)
+        emitted = graph.emit_mojo(emit_checks=True, profile=True)
+        self.assertNotIn("Recorder", graph.emit_mojo().source)
+        audit_ptx(emitted, self.dir)
+        session = InferenceSession(cache_dir=self.dir)
+        compiled = session.compile(emitted, target_accelerator="sm_90")
+        self.assertTrue(compiled.library.is_file())
+
     def test_structured_kernels_match_the_reference_on_a_gpu(self) -> None:
         """Catches races between warps and wrong tiling in the attention, argmax and gather
         kernels, which neither the CPU reference nor the PTX audit can see."""

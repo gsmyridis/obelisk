@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING
 
-from .artifact import BufferRole, BufferSpec, EmittedMojo
+from .artifact import BufferRole, BufferSpec, EmittedMojo, TaskFamilySpec
 from .dtype import DType
 
 if TYPE_CHECKING:
@@ -173,6 +173,7 @@ class LoweredGraph:
         group_m: int = 8,
         emit_baseline: bool = True,
         emit_checks: bool = False,
+        profile: bool = False,
     ) -> EmittedMojo:
         """Generates Mojo source for NVIDIA Hopper.
 
@@ -185,6 +186,9 @@ class LoweredGraph:
                 for comparison.
             emit_checks: Whether to also generate a CPU reference and a check of the
                 kernels' PTX, for tests.
+            profile: Whether the megakernel records when each of its tasks runs, for
+                :meth:`obelisk.engine.Model.timeline`. Recording costs time, so measure
+                speed without it. It leaves out the separate kernels.
 
         Returns:
             The generated source and its static resource use.
@@ -193,14 +197,24 @@ class LoweredGraph:
             CompileError: If this graph is not at :attr:`Stage.MKT_STAGE_B`, or does not
                 fit the hardware.
         """
-        source, graph_name, buffers, init_buffers, dims, *resources = (
-            self._native.emit_hopper_mojo(
-                self._handle,
-                num_sms=num_sms,
-                group_m=group_m,
-                emit_baseline=emit_baseline,
-                emit_checks=emit_checks,
-            )
+        (
+            source,
+            graph_name,
+            buffers,
+            init_buffers,
+            dims,
+            smem_bytes,
+            threads_per_cta,
+            register_budget,
+            families,
+            events,
+        ) = self._native.emit_hopper_mojo(
+            self._handle,
+            num_sms=num_sms,
+            group_m=group_m,
+            emit_baseline=emit_baseline and not profile,
+            emit_checks=emit_checks,
+            profile=profile,
         )
         init_inputs = self.init.inputs if self.init is not None else ()
         return EmittedMojo(
@@ -209,7 +223,11 @@ class LoweredGraph:
             _buffer_specs(buffers, self.inputs),
             _buffer_specs(init_buffers, init_inputs),
             tuple(dims),
-            *resources,
+            smem_bytes,
+            threads_per_cta,
+            register_budget,
+            tuple(TaskFamilySpec(*family) for family in families),
+            events,
         )
 
     def __str__(self) -> str:

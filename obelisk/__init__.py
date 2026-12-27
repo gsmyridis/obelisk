@@ -23,6 +23,7 @@ The package has one module per concern:
 - :mod:`obelisk.compiler`: compilation stages, rewrites and lowered graphs.
 - :mod:`obelisk.artifact`: what the compiler emits, and how to move it between machines.
 - :mod:`obelisk.engine`: builds emitted megakernels and runs them on the GPU.
+- :mod:`obelisk.timeline`: where the time of a run went, for graphs that record it.
 - :mod:`obelisk.dtype`: element types.
 - :mod:`obelisk.errors`: exceptions.
 

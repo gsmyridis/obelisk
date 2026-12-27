@@ -15,7 +15,14 @@ from typing import Any
 
 from .dtype import DType
 
-__all__ = ["RUNTIME_DIR", "BufferRole", "BufferSpec", "EmittedMojo", "runtime_digest"]
+__all__ = [
+    "RUNTIME_DIR",
+    "BufferRole",
+    "BufferSpec",
+    "EmittedMojo",
+    "TaskFamilySpec",
+    "runtime_digest",
+]
 
 RUNTIME_DIR = Path(__file__).resolve().parent / "mojo"
 """The directory of the Mojo package ``runtime``, which emitted source imports."""
@@ -60,6 +67,24 @@ class BufferSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class TaskFamilySpec:
+    """What a profile needs to know about the tasks of one kernel."""
+
+    name: str
+    """Its name in the task graph."""
+
+    kind: str
+    """``"gemm"``, ``"attention"``, ``"gather"`` or ``"argmax"``."""
+
+    code: int
+    """The index of the first family with the same code. The layers of a model share theirs."""
+
+    weight_bytes: int | None
+    """The size of the right operands of its matrix products, which its tasks read from HBM.
+    For a model these are the weights. It is ``None`` if it depends on a symbolic dimension."""
+
+
+@dataclass(frozen=True, slots=True)
 class EmittedMojo:
     """Mojo source for NVIDIA Hopper (``sm_90a``), and what is needed to run it."""
 
@@ -87,11 +112,16 @@ class EmittedMojo:
     register_budget_per_cta: int
     """The registers that its roles may use together on each SM."""
 
-    num_task_families: int
-    """The number of task families, one per kernel."""
+    task_families: tuple[TaskFamilySpec, ...]
+    """The task families, one per kernel, in the order in which each SM runs them."""
 
     num_event_families: int
     """The number of event families, which order tasks across SMs."""
+
+    @property
+    def num_task_families(self) -> int:
+        """The number of task families."""
+        return len(self.task_families)
 
     def save(self, directory: str | Path) -> Path:
         """Writes the megakernel to ``directory``, for :meth:`load` on another machine.
@@ -140,6 +170,9 @@ class EmittedMojo:
                 )
                 for b in manifest[name]
             )
+        manifest["task_families"] = tuple(
+            TaskFamilySpec(**family) for family in manifest["task_families"]
+        )
         manifest["symbolic_dims"] = tuple(manifest["symbolic_dims"])
         source = (path / f"{manifest['graph_name']}.mojo").read_text(encoding="utf-8")
         return cls(source=source, **manifest)

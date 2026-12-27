@@ -9,8 +9,11 @@ use dialect_mkt::BoundExpr;
 
 use super::{
     super::{
-        events::{emit_cta_signals, emit_if_events, emit_task_waits},
+        events::{
+            emit_cta_signals, emit_if_events, emit_part_signal, emit_parts_wait, emit_task_waits,
+        },
         family::{Address, LoweredFamily, address_pointer},
+        recording,
     },
     channels::streamed,
     stream::{emit_accumulation, emit_load_step, emit_prefetches},
@@ -104,6 +107,7 @@ fn emit_partial_row_sums(w: &mut SourceWriter, t: &GemmTask) {
 // =======================================================================
 
 fn emit_part(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num_steps: i64) {
+    recording::emit_start_task(w, family, "task");
     w.blank();
     w.block("if tid == 0:", |w| {
         for channel in &family.channels {
@@ -125,26 +129,22 @@ fn emit_part(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num_ste
         let header = format!("if cons_wg < K{}_CONSUMER_WGS:", family.id);
         w.block(&header, |w| {
             emit_accumulation(w, family, t, &num_steps.to_string());
+            recording::emit_computed(w, family);
             emit_store_products(w, family, t);
             if !t.row_sums.is_empty() {
                 emit_store_row_sums(w, family, t);
             }
         });
     });
-    emit!(
-        w,
-        r#"
-        barrier()
-        if tid == 0:
-            event_signal_release({counters}, tile_idx)
-        task += num_sms
-        "#,
-        counters = address_pointer(DType::UI32, family.part_counter_entry()),
-    );
+    emit!(w, "barrier()");
+    emit_part_signal(w, family);
+    recording::emit_end_task(w, family);
+    emit!(w, "task += num_sms");
 }
 
 fn emit_part_loader(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num_steps: i64) {
     emit_prefetches(w, family);
+    recording::emit_event_timer(w, family);
     emit_if_events(w, |w| emit_task_waits(w, family));
     for channel in streamed(&family.channels) {
         channel.emit_cursor(w, 1);
@@ -153,6 +153,7 @@ fn emit_part_loader(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, 
         emit!(w, "var k = k_start + k_off");
         emit_load_step(w, family, t, false);
     });
+    recording::emit_event_waits(w, family);
 }
 
 fn emit_store_products(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
@@ -213,21 +214,20 @@ fn emit_store_row_sums(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTas
 // =======================================================================
 
 fn emit_merge(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
-    let (id, split) = (family.id, family.split);
+    let id = family.id;
+    recording::emit_start_merge(w, family);
+    emit_parts_wait(w, family);
     emit!(
         w,
         r#"
-        if tid == 0:
-            event_wait_acquire({counters}, mtask, UInt32({split}))
-        barrier()
         var worker = tid - SERVICE_WARPS * 32
         if worker >= 0 and worker < K{id}_CONSUMER_THREADS:
-        "#,
-        counters = address_pointer(DType::UI32, family.part_counter_entry()),
+        "#
     );
     w.indented(|w| emit_merge_elements(w, family, t));
     emit!(w, "barrier()");
     emit_cta_signals(w, family);
+    recording::emit_end_task(w, family);
     emit!(w, "mtask += num_sms");
 }
 

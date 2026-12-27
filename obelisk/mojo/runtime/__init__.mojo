@@ -6,7 +6,8 @@ imports everything else from this package.
 | Package   | Runs on        | Holds                                                               |
 |-----------|----------------|---------------------------------------------------------------------|
 | `hopper`  | GPU, host      | The parts of Tasks on `sm_90a`: Events, tiles, kernels without a    |
-|           |                | GEMM. Also `launch`, host code that fills the tables they read.     |
+|           |                | GEMM, Task records. Also `launch`, host code that fills the tables  |
+|           |                | they read.                                                          |
 | `scalar`  | GPU, host      | Elementwise functions, shared so that both round alike.             |
 | `host`    | host           | Checks and converts buffers. Makes the graph a Python module.       |
 | `testing` | host           | CPU references and checks of the PTX. Nothing here runs in          |

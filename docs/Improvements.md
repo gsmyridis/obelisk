@@ -12,11 +12,13 @@ Each entry says how sure we are.
 2. **The mkt verifier cannot tell a graph input from an output** (suspected), so it accepts an in-place update of an output. The signature of `mkt.graph` would have to say which is which.
 3. **The thresholds of the benchmark's check are estimates.** It fails if a predicted token's logit is more than 2.0 below HuggingFace's best one, or if more than 0.5% of the positions miss the margin. Both numbers need a run on a GPU to be calibrated (`bench/harness/reference_tokens.py`).
 4. **Llama 3.2 has not run on a GPU.** Its kernels compile for Hopper, and the attention kernel was tested by itself with its shape. The whole megakernel, the converted checkpoint and the benchmark's check still need an H100.
-5. **The benchmark does not record clocks or throttling**, and its warm-up has a fixed length instead of lasting until the times are stable.
+5. **Task records have not been read on a GPU.** The profiled megakernel compiles for Hopper and the analysis was tested on records written by hand. Open are how much recording slows a step down, and how well the clocks of the SMs can be aligned.
+   In a Task with two consumer warpgroups only the first is recorded, and the loads of attention are not told apart from its arithmetic.
+6. **The benchmark does not record clocks or throttling**, and its warm-up has a fixed length instead of lasting until the times are stable.
 
 ## Performance
 
-None of this is measured. The first group is about SMs or bandwidth, and is where a gain is most likely.
+None of this is measured. A timeline (engine `obelisk-profile` of the benchmark) is the way to find out which of it matters. The first group is about SMs or bandwidth, and is where a gain is most likely.
 
 1. **The gate-and-up kernel of the MLP of Qwen3-1.7B leaves 36 SMs idle.** It has 96 Tasks for 132 SMs and is not split, because 132 / 96 rounds down to 1.
    The same happens to the QKV kernel of Llama-3.2-3B at batch 1, which has 80 Tasks and leaves 52 SMs idle.

@@ -22,11 +22,24 @@ pub struct EmittedMojo {
     pub threads_per_cta: u32,
     /// Registers of one CTA, summed over its threads' budgets.
     pub register_budget_per_cta: u32,
-    /// Number of Task families in the megakernel.
-    pub num_task_families: usize,
+    /// The Task families, in the order in which the megakernel runs them.
+    pub task_families: Vec<TaskFamilyInfo>,
     /// Number of cross-SM Event families, including those between the parts of a Task that several
     /// SMs share and its merge.
     pub num_event_families: usize,
+}
+
+/// What a reader of a profile needs to know about one Task family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskFamilyInfo {
+    pub name: String,
+    /// `"gemm"`, `"attention"`, `"gather"` or `"argmax"`.
+    pub kind: &'static str,
+    /// Index of the first family with the same code. The layers of a model share theirs.
+    pub code: usize,
+    /// Size of the right operands of its matrix products, which its Tasks read from HBM. For a
+    /// model these are the weights. `None` if a size is symbolic, and 0 for other kinds.
+    pub weight_bytes: Option<u64>,
 }
 
 /// A buffer that the megakernel's caller provides.

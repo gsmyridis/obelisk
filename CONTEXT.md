@@ -243,6 +243,14 @@ Time to first token: from sending a request until its first output token arrives
 **TPOT**:
 Time per output token, without the first one.
 
+**Task record**:
+The times at which one Task went through its stages, written by the SM that ran it. Only a megakernel
+that was emitted for profiling has them.
+_Avoid_: trace, event (which is what Tasks wait for)
+
+**Timeline**:
+The Task records of all SMs in one run, on a common clock.
+
 **Bandwidth limit**:
 The shortest time a decode step can take if HBM is read at full speed and all else is free.
 _Avoid_: roofline (without saying which limit)

@@ -8,8 +8,9 @@ use common::DType;
 
 use super::{
     bool_literal,
-    events::{emit_cta_signals, emit_cta_waits},
+    events::{emit_cta_signals, emit_cta_waits, emit_part_signal, emit_parts_wait},
     family::{Address, LoweredFamily, address_pointer},
+    recording,
     structured::emit_task_loop,
 };
 use crate::{
@@ -139,7 +140,6 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
     let grid_m = mojo::bound(&a.grid_m);
     let grid_n = a.config.num_kv_heads;
     let partials = address_pointer(DType::F32, family.part_counter_entry() - 1);
-    let counters = address_pointer(DType::UI32, family.part_counter_entry());
     emit!(
         w,
         r#"
@@ -154,6 +154,7 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
         "#
     );
     w.indented(|w| {
+        recording::emit_start_task(w, family, "task");
         emit_cta_waits(w, family);
         emit!(
             w,
@@ -165,11 +166,11 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
                 pages.unsafe_bitcast[Float32](), ti, {max_tokens}, tj, tile_idx, split_idx,
                 {scalars}, tid,
             )
-            if tid == 0:
-                event_signal_release({counters}, tile_idx)
-            task += num_sms
             "#
         );
+        emit_part_signal(w, family);
+        recording::emit_end_task(w, family);
+        emit!(w, "task += num_sms");
     });
     emit!(
         w,
@@ -178,16 +179,21 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
         while mtask < base_tasks:
             var ti = mtask // {grid_n}
             var tj = mtask % {grid_n}
-            if tid == 0:
-                event_wait_acquire({counters}, mtask, UInt32({split}))
-            barrier()
-            decode_attention_merge[{shape}, STRUCTURED_FIRST_WARP, {split}](
-                {partials}, {out}, ti, tj, mtask, tid,
-            )
         "#
     );
     w.indented(|w| {
+        recording::emit_start_merge(w, family);
+        emit_parts_wait(w, family);
+        emit!(
+            w,
+            r#"
+            decode_attention_merge[{shape}, STRUCTURED_FIRST_WARP, {split}](
+                {partials}, {out}, ti, tj, mtask, tid,
+            )
+            "#
+        );
         emit_cta_signals(w, family);
+        recording::emit_end_task(w, family);
         emit!(w, "mtask += num_sms");
     });
 }

@@ -4,15 +4,15 @@
 //! SMEM, and which addresses of the launch tables the family uses. The kernel templates and the host code both read it, so they agree on the layout of
 //! the tables.
 
-use common::DType;
+use common::{DType, Dim};
 
 use super::{
     attention,
     gemm::{self, channels::PlacedChannel},
-    structured,
+    recording, structured,
 };
 use crate::{
-    CodegenErr, mojo,
+    CodegenErr, TaskFamilyInfo, mojo,
     plan::{BufferId, EventRef, MegakernelPlan, TaskFamily, TaskKind},
     source::{SourceWriter, emit},
 };
@@ -32,6 +32,8 @@ pub struct LoweredFamily<'a> {
     /// The family's part of the address table: first buffers, then the counters of finished parts
     /// if the Tasks are split, then one Event per wait and signal.
     pub addresses: Vec<Address>,
+    /// Whether the Tasks write records. See [`recording`](super::recording).
+    pub profile: bool,
 }
 
 /// One 64-bit entry of the address table: an address in HBM.
@@ -43,7 +45,7 @@ pub enum Address {
 }
 
 impl<'a> LoweredFamily<'a> {
-    pub fn new(plan: &'a MegakernelPlan, task: &'a TaskFamily, id: usize) -> Self {
+    pub fn new(plan: &'a MegakernelPlan, task: &'a TaskFamily, id: usize, profile: bool) -> Self {
         let split = task.split.as_ref();
         let (channels, mut addresses) = match &task.kind {
             TaskKind::Gemm(g) => (
@@ -68,6 +70,7 @@ impl<'a> LoweredFamily<'a> {
             split: split.map_or(1, |split| split.num_parts),
             channels,
             addresses,
+            profile,
         }
     }
 
@@ -134,11 +137,12 @@ impl<'a> LoweredFamily<'a> {
                 mbars: MutPointer[SharedMemBarrier, MutAnyOrigin, address_space=AddressSpace.shared],
                 sm_id: Int,
                 num_sms: Int,
-                tid: Int{syms},
+                tid: Int{syms}{recorder},
             ):
             "#,
             id = self.id,
             syms = mojo::sym_params(&self.plan.sym_dims),
+            recorder = recording::parameter(self),
         );
         w.indented(|w| match &self.task.kind {
             TaskKind::Gemm(g) if self.split > 1 => gemm::split_k::emit_loops(w, self, g),
@@ -150,12 +154,39 @@ impl<'a> LoweredFamily<'a> {
         });
     }
 
+    /// What the emitted artifact says about the family.
+    pub fn info(&self) -> TaskFamilyInfo {
+        let kind = match &self.task.kind {
+            TaskKind::Gemm(_) => "gemm",
+            TaskKind::Attention(_) => "attention",
+            TaskKind::Gather(_) => "gather",
+            TaskKind::Argmax(_) => "argmax",
+        };
+        let rhs = self.task.as_gemm().map_or(&[][..], |g| &g.b);
+        let bytes = rhs.iter().map(|b| {
+            let buffer = self.plan.buffer(b.load.buffer);
+            let elems = buffer.shape.iter().map(|dim| match dim {
+                Dim::Static(n) => Some(*n as u64),
+                Dim::Symbolic(_) => None,
+            });
+            let elems = elems.product::<Option<u64>>()?;
+            Some(elems * buffer.dtype.size_bytes() as u64)
+        });
+        TaskFamilyInfo {
+            name: self.task.name.clone(),
+            kind,
+            code: self.id,
+            weight_bytes: bytes.sum(),
+        }
+    }
+
     /// The statement that calls `k<id>_tasks`.
     pub fn call(&self, with_events: &str) -> String {
         format!(
-            "k{}_tasks[{with_events}](descs, addresses, desc_at, address_at, pages, mbars, sm_id, num_sms, tid{})",
+            "k{}_tasks[{with_events}](descs, addresses, desc_at, address_at, pages, mbars, sm_id, num_sms, tid{}{})",
             self.id,
-            mojo::sym_args(&self.plan.sym_dims)
+            mojo::sym_args(&self.plan.sym_dims),
+            recording::argument(self)
         )
     }
 }

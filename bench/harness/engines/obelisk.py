@@ -19,6 +19,7 @@ from pathlib import Path
 
 from obelisk.artifact import EmittedMojo
 from obelisk.engine import InferenceSession
+from obelisk.timeline import Timeline
 
 from .. import reference_tokens
 from ..config import BENCH_DIR, ObeliskOptions, Workload, slug
@@ -56,6 +57,11 @@ class ObeliskDriver(DriverProcess):
     def token_times(self) -> list[float]:
         """When each token of the last request was ready, in seconds after the driver read it."""
         return [float(t) for t in self.ask("times", "times").split()]
+
+    def timeline(self, path: Path) -> Timeline:
+        """That of the last decode step, which is also written to `path`."""
+        self.ask(f"timeline {path}", "timeline")
+        return Timeline.load(path)
 
 
 class ObeliskEngine(CheckedEngine[ObeliskDriver]):
@@ -123,12 +129,14 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
 
     def _build(self, batch: int) -> None:
         """Fills the session's cache, from which the driver loads the megakernel."""
-        InferenceSession().compile(EmittedMojo.load(self._artifacts / f"b{batch}"))
+        InferenceSession().compile(
+            EmittedMojo.load(self._artifacts / self._options.artifact(batch))
+        )
 
     def launch_driver(self, batch: int) -> ObeliskDriver:
         module, artifact = (
             "harness.engines.obelisk_driver",
-            self._artifacts / f"b{batch}",
+            self._artifacts / self._options.artifact(batch),
         )
         return ObeliskDriver(
             [
@@ -156,7 +164,27 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
         driver = self.driver(len(prompts))
         started = time.perf_counter()
         driver.decode(prompts, new_tokens)
-        return BatchTiming(time.perf_counter() - started, [len(p) for p in prompts])
+        elapsed = time.perf_counter() - started
+        if self._options.profile and new_tokens > 1:
+            self._write_timeline(driver, len(prompts), len(prompts[0]))
+        return BatchTiming(elapsed, [len(p) for p in prompts])
+
+    def _write_timeline(
+        self, driver: ObeliskDriver, batch: int, prompt_len: int
+    ) -> None:
+        """Writes the last step of a case to the run directory, over that of an earlier
+        repetition: the raw records, a trace for Perfetto, and a summary."""
+        run_dir = self._log_path.parent.parent
+        name = (
+            f"{self._log_path.name.removesuffix('.driver.log')}-b{batch}-p{prompt_len}"
+        )
+        stem = run_dir / "timelines" / name
+        stem.parent.mkdir(exist_ok=True)
+        timeline = driver.timeline(stem.with_name(f"{name}.npz"))
+        timeline.write_trace(stem.with_name(f"{name}.json.gz"))
+        gpu = json.loads((run_dir / "system.json").read_text())["gpu"]
+        summary = timeline.summary(gpu and gpu["peak_hbm_bw"])
+        stem.with_name(f"{name}.txt").write_text(summary + "\n")
 
     def stream(self, prompts: list[list[int]], new_tokens: int) -> list[RequestTrace]:
         driver = self.driver(len(prompts))

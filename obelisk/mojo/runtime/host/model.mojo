@@ -11,6 +11,9 @@ Python takes is the same for every graph, and lives here: the module has one cla
     graph.prepare()                             runs the init step, builds the launch tables
     graph.write(...); graph.launch(separate); graph.read(...); graph.synchronize()
     graph.kernels(separate)                     what the driver made of the kernels, any time
+    graph.records_shape(); graph.read_records(address); graph.synchronize()
+                                                the Task records of the last launch, if the
+                                                graph was emitted with `profile`
 
 Copies and launches run in the order they were started and only `add_param`, `prepare` and
 `synchronize` wait for them. Host memory is passed as an address, because `engine.py` checks
@@ -20,7 +23,7 @@ the size and dtype of every array before it gets here; nothing here can.
 from std.os import abort
 from std.python import Python, PythonObject
 from std.python.bindings import PythonModuleBuilder
-from max.gpu.host import DeviceContext, DeviceFunction
+from max.gpu.host import DeviceBuffer, DeviceContext, DeviceFunction
 
 from .buffers import Buffers
 
@@ -44,6 +47,15 @@ struct KernelResources(Copyable):
         self.name = name^
         self.registers = kernel.get_attribute(.NUM_REGS)
         self.local_bytes = kernel.get_attribute(.LOCAL_SIZE_BYTES)
+
+
+@fieldwise_init
+struct TaskRecords(Copyable):
+    """The Task records of a run. `runtime.hopper.records` says what they contain."""
+
+    var words: DeviceBuffer[.uint64]
+    var num_sms: Int
+    """`words` has a part of the same size for each of these."""
 
 
 trait GraphProgram:
@@ -74,6 +86,12 @@ trait GraphProgram:
     def kernels(ctx: DeviceContext, separate: Bool) raises -> List[KernelResources]:
         """Returns what each kernel that `launch` starts takes."""
         ...
+
+    @staticmethod
+    def records(prepared: Self.Prepared) raises -> TaskRecords:
+        """Returns the Task records that the last run wrote. Graphs emitted without `profile`
+        have none."""
+        raise Error("emitted without `profile`, so there are no Task records")
 
 
 struct LoadedGraph[Graph: GraphProgram](Movable, Writable):
@@ -176,6 +194,25 @@ struct LoadedGraph[Graph: GraphProgram](Movable, Writable):
         return all
 
     @staticmethod
+    def records_shape(self_ptr: Self.Ptr) raises -> PythonObject:
+        """Returns the number of SMs and of the 64-bit words that each has for records."""
+        var records = Self._records(self_ptr)
+        return Python.tuple(records.num_sms, len(records.words) // records.num_sms)
+
+    @staticmethod
+    def read_records(self_ptr: Self.Ptr, address: PythonObject) raises:
+        """Copies the Task records to host memory, which is valid after the next
+        `synchronize`."""
+        var target = _host_ptr(address).unsafe_bitcast[UInt64]()
+        self_ptr[].ctx.enqueue_copy(target, Self._records(self_ptr).words)
+
+    @staticmethod
+    def _records(self_ptr: Self.Ptr) raises -> TaskRecords:
+        guard case .some(ref prepared) = self_ptr[].prepared else:
+            raise Error("there are no Task records before `prepare`")
+        return Self.Graph.records(prepared)
+
+    @staticmethod
     def synchronize(self_ptr: Self.Ptr) raises:
         """Waits for everything started so far."""
         self_ptr[].ctx.synchronize()
@@ -200,6 +237,8 @@ def python_module[Graph: GraphProgram](name: StaticString) -> PythonObject:
             .def_method[Loaded.prepare]("prepare")
             .def_method[Loaded.launch]("launch")
             .def_method[Loaded.kernels]("kernels")
+            .def_method[Loaded.records_shape]("records_shape")
+            .def_method[Loaded.read_records]("read_records")
             .def_method[Loaded.synchronize]("synchronize")
         )
         return module.finalize()

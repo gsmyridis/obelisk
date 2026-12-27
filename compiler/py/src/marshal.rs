@@ -28,8 +28,7 @@ pub type RawRewrites = (bool, bool, bool);
 pub type RawInputSource = (bool, usize);
 
 /// The fields of an [`EmittedMojo`]: `(source, graph_name, buffers, init_buffers, sym_dims,
-/// smem_bytes, threads_per_cta, register_budget_per_cta, num_task_families,
-/// num_event_families)`.
+/// smem_bytes, threads_per_cta, register_budget_per_cta, task_families, num_event_families)`.
 pub type RawEmittedMojo = (
     String,
     String,
@@ -39,9 +38,12 @@ pub type RawEmittedMojo = (
     usize,
     u32,
     u32,
-    usize,
+    Vec<RawTaskFamily>,
     usize,
 );
+
+/// The fields of a [`TaskFamilyInfo`](mkgen::TaskFamilyInfo): `(name, kind, code, weight_bytes)`.
+pub type RawTaskFamily = (String, &'static str, usize, Option<u64>);
 
 // =======================================================================
 // From Python
@@ -148,7 +150,11 @@ pub fn raw_emitted_mojo(emitted: EmittedMojo) -> RawEmittedMojo {
         emitted.smem_bytes,
         emitted.threads_per_cta,
         emitted.register_budget_per_cta,
-        emitted.num_task_families,
+        emitted
+            .task_families
+            .into_iter()
+            .map(|f| (f.name, f.kind, f.code, f.weight_bytes))
+            .collect(),
         emitted.num_event_families,
     )
 }

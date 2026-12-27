@@ -103,7 +103,7 @@ On the machine everything is in `~/obelisk-bench`, except the caches in `~/hf` (
 
 `results/<run-id>/` holds `summary.md`, `metrics.json` with every statistic, a JSON file per (engine,
 model, round) with the raw samples and versions, `system.json`, the exact `workload.toml` and `engines.toml`,
-`run.log`, and the logs of each worker and server. `log.md` has everything in one file, for finding
+`run.log`, the timelines of `obelisk-profile`, and the logs of each worker and server. `log.md` has everything in one file, for finding
 out what went wrong and for agents: the component tables, the whole output of the compiler, the
 installations and the run, the report, and the logs of the engines (the start and the end of those
 over 200 KB). `check`, `setup` and `compile` write the same kind of file to `logs/`. All of them are
@@ -145,6 +145,25 @@ the working tree. The GPU machine gets the emitted Mojo and the `obelisk` Python
 - **Every step is synchronised**: the host reads each token before it launches the next step.
 - **Hopper only** (H100, H200). The tool refuses other GPUs, and Mojo versions that differ from
   `pixi.lock`.
+
+### Where a step loses time
+
+**`obelisk-profile`** is the megakernel with timestamps. It only runs if it is named:
+
+```sh
+bench/cli.py run --pod last --workload quick --engines obelisk obelisk-profile
+```
+
+For each case it writes the last decode step to `results/<run-id>/timelines/`:
+
+- `*.txt`: how long the SMs computed, waited for input, waited for weights or had no Task, next to the
+  time that reading the weights takes at peak bandwidth.
+- `*.json.gz`: a trace with a row per SM. Open it in <https://ui.perfetto.dev>.
+- `*.npz`: the raw records. `python -m obelisk.timeline FILE.npz` prints the summary again.
+
+Recording costs time, so the TPOT of Obelisk is that of `obelisk`. The difference between the two
+engines is what recording costs. [Benchmarking](../docs/benchmarking/Benchmarking.md) says how to read
+a timeline.
 
 ## MPK
 

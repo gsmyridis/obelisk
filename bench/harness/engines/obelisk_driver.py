@@ -3,13 +3,15 @@
     python -m harness.engines.obelisk_driver ARTIFACT_DIR WEIGHTS_DIR megakernel|separate
 
 Reads one request per line from stdin: the number of new tokens, then the prompts, one sequence
-after another. Answers with a line `tokens ...` in the same order. Two more requests:
+after another. Answers with a line `tokens ...` in the same order. Three more requests:
 
 - `times` is answered with a line `times ...`: when each token of the previous request was ready on
   the host, in seconds after that request was read. It is separate, so that timed requests do not
   pay for printing it.
 - `predict`, followed by sequences instead of prompts, is answered with a line `tokens ...` that has
   the next token after every position of every sequence.
+- `timeline PATH` is answered with a line `timeline`, after writing that of the last decode step
+  to PATH. The megakernel must have been emitted with `profile`.
 """
 
 from __future__ import annotations
@@ -72,6 +74,10 @@ def main(artifact: str, weights: str, launch: str) -> None:
     for line in sys.stdin:
         if line.strip() == "times":
             print("times", *(f"{t:.6f}" for t in times), flush=True)
+            continue
+        if line.startswith("timeline "):
+            model.timeline().save(line.removeprefix("timeline ").strip())
+            print("timeline", flush=True)
             continue
         if line.startswith("predict "):
             given = np.array(line.split()[1:], np.int32).reshape(batch, -1)

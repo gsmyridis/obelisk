@@ -25,6 +25,10 @@ pub struct HopperConfig {
     /// Also emit every Task family as a kernel of its own: the baseline that the megakernel is
     /// measured against.
     pub emit_baseline: bool,
+    /// Emit a megakernel that records when each Task goes through its stages, to see where time is
+    /// lost. Recording takes time itself, so speed is measured without it. Excludes
+    /// `emit_baseline`: separate kernels have no Events and so no waits to look at.
+    pub profile: bool,
     /// Also emit a CPU reference and a PTX audit, for tests.
     pub emit_checks: bool,
 }
@@ -40,6 +44,7 @@ impl Default for HopperConfig {
             max_split_k: 8,
             max_split_kv: 16,
             emit_baseline: true,
+            profile: false,
             emit_checks: false,
         }
     }
@@ -54,6 +59,12 @@ impl HopperConfig {
             ("max_split_k", self.max_split_k),
             ("max_split_kv", self.max_split_kv),
         ];
+        if self.profile && self.emit_baseline {
+            return Err(CodegenErr::InvalidConfig {
+                field: "profile",
+                detail: "only the megakernel records its Tasks, so `emit_baseline` must be off",
+            });
+        }
         match counts.into_iter().find(|&(_, value)| value == 0) {
             Some((field, _)) => Err(CodegenErr::InvalidConfig {
                 field,

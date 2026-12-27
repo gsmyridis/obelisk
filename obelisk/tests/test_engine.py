@@ -17,7 +17,7 @@ from unittest import mock
 import numpy as np
 
 from obelisk import engine
-from obelisk.artifact import BufferRole, BufferSpec, EmittedMojo
+from obelisk.artifact import BufferRole, BufferSpec, EmittedMojo, TaskFamilySpec
 from obelisk.dtype import DType
 from obelisk.engine import BuildError, CompiledModel, InferenceSession
 from obelisk.tests.mojo_host import MOJO, TESTS_DIR, run_mojo
@@ -45,7 +45,7 @@ def toy(source: str) -> EmittedMojo:
         smem_bytes=0,
         threads_per_cta=0,
         register_budget_per_cta=0,
-        num_task_families=1,
+        task_families=(TaskFamilySpec("task_0", "gemm", 0, None),),
         num_event_families=0,
     )
 
@@ -107,6 +107,19 @@ class EngineTests(unittest.TestCase):
         )
         (y,) = model.execute()
         np.testing.assert_array_equal(y, -self.x * self.scaled)
+
+    def test_reads_task_records(self) -> None:
+        """Catches records that are read with SMs and words swapped, or from another place."""
+        model = self.session.init(
+            self.compiled, weights_registry=self.weights, dim_sizes={"N": 4}
+        )
+        model.execute(self.x)
+        with mock.patch.object(engine.Timeline, "from_words") as from_words:
+            model.timeline()
+        words, families = from_words.call_args.args
+        self.assertEqual(words.shape, (2, 1))
+        np.testing.assert_array_equal(words.view(np.float32).ravel(), self.x)
+        self.assertEqual(families, self.compiled.emitted.task_families)
 
     def test_rejects_arrays_that_do_not_match(self) -> None:
         """Catches a missing check: the copy to the GPU would read past the end of the array,

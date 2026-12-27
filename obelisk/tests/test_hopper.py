@@ -33,7 +33,7 @@ from obelisk.tests.reference import from_bf16, to_bf16
 
 type Arrays = Mapping[str, np.ndarray]
 
-GRAPHS = ("mlp", "swiglu", "qwen3", "llama3")
+GRAPHS = ("mlp", "swiglu", "qwen3", "llama3", "qwen3_profile")
 DIM, HIDDEN, VOCAB, MAX_SEQ_LEN, BATCH = 256, 512, 256, 64, 4
 
 
@@ -77,11 +77,12 @@ def emit(name: str) -> EmittedMojo:
     decoders = {
         "qwen3": lambda: Qwen3ForCausalLM(QWEN3, return_logits=True),
         "llama3": lambda: Llama3ForCausalLM(LLAMA3, return_logits=True),
+        "qwen3_profile": lambda: Qwen3ForCausalLM(QWEN3, return_logits=True),
     }
     if name in decoders:
         model = decoders[name]()
         graph = model.trace_decode(batch_size=BATCH, max_seq_len=MAX_SEQ_LEN, name=name)
-        return graph.emit_mojo()
+        return graph.emit_mojo(profile=name == "qwen3_profile")
     block = {
         "mlp": lambda: Sequential(Linear(DIM, HIDDEN), ReLU(), Linear(HIDDEN, DIM)),
         "swiglu": lambda: SwiGLUBlock(DIM, HIDDEN),
@@ -175,6 +176,39 @@ class HopperTests(unittest.TestCase):
     def test_llama3_decode(self) -> None:
         """Attention without normalized heads, which is another kernel, in groups of 3."""
         self.check_decode("llama3", LLAMA3)
+
+    def test_profile(self) -> None:
+        """Catches recording that changes the result, a role that writes to the record of
+        another task, records that are not cleared between runs, and clocks of the SMs that
+        are not aligned."""
+        plain, profiled = emit("qwen3"), emit("qwen3_profile")
+        cos, sin = rope_tables(MAX_SEQ_LEN, QWEN3.head_dim, QWEN3.rope_theta)
+        fixed = {
+            **reference.random_weights(plain, self.rng),
+            "cos": cos,
+            "sin": sin,
+        }
+        args = (np.arange(BATCH, dtype=np.int32), np.zeros(BATCH, np.int32))
+        models = [
+            self.session.init(self.session.compile(emitted), weights_registry=fixed)
+            for emitted in (plain, profiled)
+        ]
+        (expected,), (logits,) = (model.execute(*args) for model in models)
+        np.testing.assert_array_equal(logits, expected)
+        models[1].execute(*args)
+        timeline = models[1].timeline()
+
+        print(timeline.summary())
+        for phase in np.unique(timeline.family * 2 + timeline.is_merge):
+            mine = timeline.family * 2 + timeline.is_merge == phase
+            tasks = np.sort(timeline.task[mine])
+            np.testing.assert_array_equal(tasks, np.arange(len(tasks)))
+        self.assertEqual(set(timeline.family), set(range(profiled.num_task_families)))
+        for activity, time in timeline.activities().items():
+            with self.subTest(activity):
+                self.assertGreaterEqual(time.min(), -1.0)
+        # Only sees clocks that are further apart than an Event takes to arrive.
+        self.assertLess(timeline.clock_error(), 100)
 
 
 if __name__ == "__main__":

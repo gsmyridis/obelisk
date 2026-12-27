@@ -74,6 +74,24 @@ pub fn emit_python_module(
                 if separate:
                     {separate_kernels}
                 return [{megakernel}]
+        "#,
+        num_dims = plan.sym_dims.len(),
+    );
+    if e.config.profile {
+        w.indented(|w| {
+            w.template(
+                r#"
+
+                @staticmethod
+                def records(prepared: LaunchState) raises -> TaskRecords:
+                    return TaskRecords(prepared.records.copy(), prepared.num_ctas)
+                "#,
+            );
+        });
+    }
+    emit!(
+        w,
+        r#"
 
 
         @export
@@ -81,8 +99,7 @@ pub fn emit_python_module(
             return python_module[Program]("{name}")
 
 
-        "#,
-        num_dims = plan.sym_dims.len(),
+        "#
     );
     Ok(())
 }

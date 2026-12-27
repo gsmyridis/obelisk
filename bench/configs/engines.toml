@@ -76,6 +76,21 @@ report_versions = ["mojo", "max"]
 check_margin = 0.5
 request_timeout_s = 600
 
+# The megakernel with timestamps. It writes a timeline of the last decode step of each case to
+# results/RUN_ID/timelines. Its times include the recording, so compare them with `obelisk`.
+[engines.obelisk-profile]
+kind = "obelisk"
+architecture = "sm_90a"
+launch = "megakernel"
+profile = true
+enabled = false          # select it by name, next to `obelisk`
+env = "obelisk"
+packages = ["mojo==1.3.0.dev2026120317", "max==26.8.0.dev2026120317", "numpy"]
+uv_args = ["--index", "https://whl.modular.com/nightly/simple/"]
+report_versions = ["mojo", "max"]
+check_margin = 0.5
+request_timeout_s = 600
+
 # MPK, the closest prior work. `install_script` pins the revision, patches it and builds it.
 [engines.mpk]
 kind = "mpk"

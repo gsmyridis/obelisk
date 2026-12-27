@@ -8,6 +8,7 @@ use dialect_mkt::BoundExpr;
 use super::{
     events::{emit_cta_signals, emit_cta_waits},
     family::{LoweredFamily, address_pointer},
+    recording,
 };
 use crate::{
     mojo,
@@ -41,9 +42,11 @@ pub fn emit_task_loop(
         total_rows = mojo::dim(&result.shape[0]),
     );
     w.indented(|w| {
+        recording::emit_start_task(w, family, "task");
         emit_cta_waits(w, family);
         call(w);
         emit_cta_signals(w, family);
+        recording::emit_end_task(w, family);
         emit!(w, "task += num_sms");
     });
 }

@@ -70,7 +70,7 @@
 //! 4. the kernels that structured Tasks call, in `obelisk/mojo/runtime`.
 
 mod artifact;
-pub use artifact::{BufferAccess, BufferSpec, EmittedMojo};
+pub use artifact::{BufferAccess, BufferSpec, EmittedMojo, TaskFamilyInfo};
 
 mod elementwise;
 
