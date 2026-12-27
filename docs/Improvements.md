@@ -20,11 +20,10 @@ Each entry says how sure we are.
 
 ## Performance
 
-Only the first item is measured. A timeline (engine `obelisk-profile` of the benchmark) is the way to find out which of the others matter. The first group is about SMs or bandwidth, and is where a gain is most likely.
+Only the first item is measured, and only for Qwen3-1.7B. A timeline (engine `obelisk-profile` of the benchmark) is the way to find out which of the others matter. The first group is about SMs or bandwidth, and is where a gain is most likely.
 
-1. **The gate-and-up kernel of the MLP of Qwen3-1.7B leaves 36 SMs idle.** It has 96 Tasks for 132 SMs and is not split, because 132 / 96 rounds down to 1.
-   On an H100 at batch 1, the average SM had no task for 24% of a step. Static Stream-K partitioning across all 132 SMs would close this gap cleanly without wave quantization.
-   The same happens to the QKV kernel of Llama-3.2-3B at batch 1, which has 80 Tasks and leaves 52 SMs idle.
+1. **Weights do not flow between two kernels.** On an H100 at batch 1, HBM is close to its limit while a kernel of Qwen3-1.7B streams, but not from the last page of one kernel to the first page of the next: the epilogue, the store, a merge if there is one, the wait for the input and the latency of the first page follow one another. The next kernel's weights do not depend on that input, so they could be loaded before it is there. The first attempt did not make a step clearly faster.
+   Idle SMs matter less than they seem to: gate-and-up leaves 36 of them without a Task and still reads about 3.1 of 3.35 TB/s ([TileSelection](../compiler/dialects/dialect-mks/docs/TileSelection.md) §3.5). The QKV kernel of Llama-3.2-3B has 80 Tasks with one weight tile per step. By the same estimate that is 5.2 MB on their way where about 7 MB are needed, so there it may matter (suspected).
 2. **Small-batch WGMMA padding (`BM = 64` at `B = 1..16`).** Hopper `m64n64k16` pads 1–16 rows to 64, wasting 75–98% of `smem_a` (64 KB across 4 stages) and tensor-core work. Transposing small-batch GEMMs (`C^T = B^T @ A^T`) to `m64n8k16` / `m64n16k16` (or a warp-specialized TMA GEMV for `B = 1`) would shrink `smem_a` and accumulators by 4–8×.
 3. **Tuning constants that were never swept:** `group_m = 8`, `loads_in_flight = 8`, `max_split_k = 8`, `max_split_kv = 16`, `max_split_argmax = 64`, `min_argmax_cols = 2048`, the budget of 168 registers for small batches, and the pause of 64 ns between polls of an Event. See also issue 23.
 4. **A transpose with two readers that do not fuse is copied through HBM** (suspected). It is folded only into elementwise readers.
@@ -32,6 +31,8 @@ Only the first item is measured. A timeline (engine `obelisk-profile` of the ben
 6. **The tied embedding is held twice**, about 0.62 GB. This costs memory, not time (issue 22).
 7. **Reading a buffer on the host copies it back to the device** (suspected). It affects only the init step.
 8. **A flat kernel loads inputs that it does not use.** Kernels with a stream axis skip them.
+
+9. **The overlap of Tasks, the split of argmax and the single signal per row were measured only together**, not one by one. Without a merge placement, as now, no megakernel has been measured at all.
 
 ## Structure
 
