@@ -25,7 +25,13 @@ It is the only thing launched on the GPU.
 _Avoid_: persistent kernel, kernel (for the launched program)
 
 **Warpgroup**:
-Four warps, 128 threads, that issue one matrix multiplication together.
+Four warps, 128 threads. On Hopper they issue one matrix multiplication together, and on Blackwell
+they read its result together.
+
+**Tensor memory**:
+A memory in each SM of a Blackwell GPU in which matrix products accumulate: 128 rows by 512 columns
+of 32-bit numbers. Threads copy results out of it before they compute with them.
+_Avoid_: TMEM (in prose), accumulator registers
 
 ### The math
 

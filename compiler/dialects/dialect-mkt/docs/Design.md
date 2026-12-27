@@ -279,24 +279,24 @@ With a small batch there are fewer Tasks than SMs. `split_reductions` then turns
 
 ## 4. Hardware Lowering Contract (Criterion 7)
 
-Every `mkt` op is defined by what it does, and has a documented lowering in `mkgen`. `mkgen` targets Hopper
-today. The Blackwell column is the plan.
+Every `mkt` op is defined by what it does, and has a documented lowering in `mkgen`. `mkgen` targets
+both. The Blackwell column has not run on a GPU yet.
 
 | `mkt` construct | Hopper (`sm_90`) lowering | Blackwell (`sm_100`) lowering |
 |---|---|---|
-| `mkt.channel <D, page>` | `D`-slot SMEM ring (or pooled SMEM) + `D` `full_mbar` + `D` `empty_mbar` | Same (+ CTA-pair cluster `mbarrier` if 2-CTA) |
+| `mkt.channel <D, page>` | `D`-slot SMEM ring (or pooled SMEM) + `D` `full_mbar` + `D` `empty_mbar` | Same |
 | `ch_acquire` | `empty_mbar[stage].wait(phase)` | Same |
-| `load_async` + `ch_push_async` | `full_mbar[stage].expect_tx(bytes)` + `cp.async.bulk.tensor` targeting `full_mbar[stage]` | Same (`tcgen05` / TMA) |
+| `load_async` + `ch_push_async` | `full_mbar[stage].expect_tx(bytes)` + `cp.async.bulk.tensor` targeting `full_mbar[stage]` | Same |
 | `ch_pop` | `full_mbar[stage].wait(phase)` | Same |
-| `ch_release` | `empty_mbar[stage].arrive()` | Same |
-| `mma_async` + `wait` | `wgmma.mma_async` + `wgmma.commit_group` + `wgmma.wait_group 0` (accum in RF) | `tcgen05.mma` + `tcgen05.commit` + `mbar.wait` (accum in TMEM) |
-| `read_page` (while an `mma_async` reads the page) | Shared-memory loads between `wgmma.commit_group` and `wgmma.wait_group` | Shared-memory loads |
-| `tile_reduce <op = add, dims = [1]>` | Two lanes sum half a row each; warp shuffles add the halves and pass the sum to the lanes holding that row's products | Target-specific |
-| `write_page` + `ch_push` | RF→SMEM swizzled store + `fence.proxy.async` + `full_mbar.arrive()` | TMEM→RF→SMEM (or `tcgen05.st`) + `full_mbar.arrive()` |
+| `ch_release` | `empty_mbar[stage].arrive()` | `tcgen05.commit` arrives on `empty_mbar[stage]` once the products that read the page are done |
+| `mma_async` + `wait` | `wgmma.mma_async` + `wgmma.commit_group` + `wgmma.wait_group 0` (accum in RF) | `tcgen05.mma` + `tcgen05.commit` + `mbar.wait` (accum in TMEM), issued by one thread of a service warp. The hardware arrives at the `mbarrier` |
+| `read_page` (while an `mma_async` reads the page) | Shared-memory loads between `wgmma.commit_group` and `wgmma.wait_group` | Shared-memory loads. The reading threads arrive on `empty_mbar` too |
+| `tile_reduce <op = add, dims = [1]>` | Two lanes sum half a row each; warp shuffles add the halves and pass the sum to the lanes holding that row's products | The same with 64 rows. With 128, each lane sums the row that it holds products of |
+| `write_page` + `ch_push` | RF→SMEM swizzled store + `fence.proxy.async` + `full_mbar.arrive()` | TMEM→RF (`tcgen05.ld`), 32 columns at a time, then as on Hopper |
 | `store_async` + `wait` | `cp.async.bulk.tensor` SMEM→HBM + `cp.async.bulk.wait_group 0` | Same |
 | `event_signal` / `event_wait` | `atom.add.release.gpu` / `ld.acquire.gpu` spin-wait in HBM/L2 | Same |
 | `decode_attn`, `argmax_rows`, `gather_rows` | Ordinary loads and stores on the consumer warps, with partial results merged through the page pool; one thread waits and signals for the CTA | Same |
-| `mkt.role (warps, regs)` | Warp-group specialization + `setmaxnreg.inc` / `setmaxnreg.dec` | Same |
+| `mkt.role (warps, regs)` | Warp-group specialization + `setmaxnreg.inc` / `setmaxnreg.dec` | Warp-group specialization. All threads get the largest budget, at most 256 |
 
 ---
 

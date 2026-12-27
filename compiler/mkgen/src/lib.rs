@@ -53,6 +53,7 @@
 //! | [`extract`] | Reads the IR into a plan, and refuses what a plan cannot say |
 //! | [`target::nvidia`] | What NVIDIA targets share: limits, checks and templates |
 //! | [`target::hopper`] | The Hopper target: tile sizes, register budgets and WGMMA |
+//! | [`target::blackwell`] | The Blackwell target: tile sizes, `tcgen05` and tensor memory |
 //! | `elementwise` | The math of an epilogue or a row sum, as a list of ops |
 //! | `init` | The host function that computes derived weights |
 //! | `mojo` | How sizes, dtypes and Events are spelled in Mojo |

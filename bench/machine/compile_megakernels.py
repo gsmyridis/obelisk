@@ -103,7 +103,7 @@ def main() -> None:
         )
     for graph in test_megakernels.GRAPHS:
         print(f"compiling the test graph {graph} to Mojo", flush=True)
-        test_megakernels.emit(graph).save(args.out / "tests" / graph)
+        test_megakernels.emit(graph, "hopper").save(args.out / "tests" / graph)
     for model in args.models:
         compile_model(
             model,

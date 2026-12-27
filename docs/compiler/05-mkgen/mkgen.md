@@ -2,7 +2,8 @@
 
 `mkgen` is the last step of the compiler.
 It takes a verified task graph and writes the source code of one GPU program, the **megakernel**, in Mojo.
-It is the only part of Obelisk that knows a specific GPU, which today is NVIDIA Hopper (H100, H200).
+It is the only part of Obelisk that knows a specific GPU, which today is NVIDIA Hopper (H100, H200) or Blackwell for data centers (B200).
+The text describes Hopper first. [Section 6](#6-blackwell) says what is different on Blackwell.
 
 The chapter assumes the hardware terms of [GPUArchitecture](../../preliminaries/GPUArchitecture.md) and the task graph of [mkt](../04-mkt/mkt.md).
 
@@ -272,15 +273,83 @@ The first layer has functions of its own where it reads the embedding, which is 
 In total, the 143 families share 11 functions.
 The size of the program does not grow with the depth of the model.
 
+## 6. Blackwell
+
+The task graph for a B200 looks the same as for an H100, apart from sizes: which Tasks there are, what they load and which Events order them.
+Mapping, splits, tables and Events work as described above, with 148 SMs instead of 132.
+What changes is how a matrix product is computed.
+
+### Tensor memory
+
+On Hopper, 128 threads issue a multiplication together, and the sum stays in their registers.
+On Blackwell, **one thread** issues it for the whole CTA, and the sum stays in **tensor memory**.
+This is a memory of its own on each SM, with 128 rows of 512 numbers.
+Ordinary instructions cannot compute on it, so the result is copied to registers first.
+
+```text
+Hopper      pages ──► tensor cores ◄──► registers of 128 or 256 threads ──► epilogue
+Blackwell   pages ──► tensor cores ◄──► tensor memory ──► registers, 32 columns at a time ──► epilogue
+```
+
+Two things follow.
+
+- **Registers are no longer scarce.** A thread needs them only for the columns that it is working on. So 256 threads are enough, each can have the maximum of 256 registers, and none have to be moved.
+- **The roles divide differently.** The consumer has nothing to do with the multiplication, so a third service warp issues it:
+
+```text
+warp 0        loader    asks the TMA for tiles, waits for Events
+warp 1        storer    asks the TMA to store results, signals Events
+warp 2        products  waits for pages, issues the multiplications
+warp 3        idle in a matrix product
+warps 4..7    consumer  sums rows meanwhile, then reads the products and computes the epilogue
+```
+
+Four consumer warps are not a choice: each warp can only read a quarter of the rows of tensor memory.
+
+### Who says that a page is free?
+
+On Hopper the threads wait until their multiplication is done, and then say that its pages are free.
+On Blackwell nobody has to wait.
+The issuing thread asks the hardware to arrive at an mbarrier when everything issued so far is done:
+
+```text
+for each stream step:
+    wait on "full" of the pages
+    issue the products
+    when they are done, arrive on "empty" of the pages      (tcgen05.commit)
+when all are done, arrive on "products ready"               (tcgen05.commit)
+```
+
+The consumer waits for "products ready" before it reads tensor memory.
+If it also sums the rows of a page, "empty" expects its threads in addition to the hardware.
+
+There is a trap.
+The mbarriers are set up again for each Task, and nothing promises that arrivals come in the order in which they were asked for.
+The results could be ready while the arrival for some page is still on its way.
+It would then count for a page of the next Task.
+So the loader waits at the end of a Task until every page is empty.
+It has nothing else to do at that point.
+
+### Tiles
+
+For large batches a tile has 128 rows, the most that one multiplication computes.
+For small batches it has 64, since more would only be padding.
+One multiplication of 64 rows keeps the tensor cores half busy, but a decode step waits for memory and not for them.
+
+Two products that share their left side need twice the columns, and there are 512.
+`mkgen` refuses a Task that needs more.
+
+None of this has run on a GPU yet, so the sizes are derived and not measured.
+
 ## Checks before anything is emitted
 
 `mkgen` refuses to emit a program that the hardware cannot run as planned:
 
 - the slots of all channels and their mbarriers fit into 227 KB,
 - the CTA has at most 1024 threads and 65,536 registers,
-- register budgets are multiples of 8 between 24 and 256, and the consumers' is not the smaller one,
+- on Hopper, register budgets are multiples of 8 between 24 and 256, and the consumers' is not the smaller one,
 - tiles have a shape that the tensor cores and the TMA accept,
-- the accumulators of a thread fit into its register budget.
+- the accumulators fit: into the register budget of a thread on Hopper, into tensor memory on Blackwell.
 
 A failed check is an error that names the Task family.
 The alternative would be a kernel that spills, hangs or does not start.
@@ -323,5 +392,5 @@ A recorded megakernel shows where time goes, and the ordinary one shows how much
 
 ## What is planned
 
-- **Blackwell.** Its tensor cores accumulate into a memory of their own instead of registers, and pairs of SMs can cooperate on one tile. The task graph should not change, only its translation.
+- **More of Blackwell.** Pairs of SMs can cooperate on one tile, and tensor memory has room for the product of the next Task while the epilogue of the last one still runs. `mkgen` does neither yet.
 - **Buffer reuse.** The emitted program allocates every intermediate tensor separately. Sharing them needs release Events, which `mkt` will insert.

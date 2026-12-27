@@ -1,5 +1,5 @@
 """Checks the attention, argmax and gather kernels on this machine's GPU against the CPU
-reference. They use no Hopper instruction, so any GPU with 32-wide warps will do.
+reference. They use no tensor cores, so any GPU with 32-wide warps will do.
 
 What can go wrong is which warp or lane handles which token, column or element, so the shapes
 below leave some warps, steps or slices with nothing to do. `test_emitted_mojo.py` runs this file.

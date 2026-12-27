@@ -258,7 +258,7 @@ class Graph:
         Args:
             target: The GPU to compile for.
             num_sms: The number of SMs to run on. It must not exceed what the GPU has.
-                Defaults to the 132 of an H100 on Hopper.
+                Defaults to the 132 of an H100 or the 148 of a B200.
             group_m: The height, in tiles, of the groups in which tiles are handed to
                 SMs.
             emit_baseline: Whether to also generate the same math as separate kernels,

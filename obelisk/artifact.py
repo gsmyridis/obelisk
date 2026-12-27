@@ -86,7 +86,7 @@ class TaskFamilySpec:
 
 @dataclass(frozen=True, slots=True)
 class EmittedMojo:
-    """Mojo source for NVIDIA Hopper (``sm_90a``), and what is needed to run it."""
+    """Mojo source for one GPU architecture, and what is needed to run it."""
 
     source: str
     """The source of the megakernel. Built as a shared library, it is a Python module."""

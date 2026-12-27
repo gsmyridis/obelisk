@@ -9,6 +9,13 @@ from runtime.nvidia import (
     half_row_offset,
     row_sum_lane,
     summed_row,
+    cells_per_load,
+    lhs_step_offset,
+    LOAD_COLUMNS,
+    product_coord,
+    rhs_step_offset,
+    shared_row_offset,
+    threads_per_row,
     grouped_task_coord,
     wgmma_fragment_coord,
 )
@@ -20,7 +27,7 @@ from runtime.testing import (
 
 
 # =======================================================================
-# hopper: which Task and which thread computes what
+# nvidia: which Task and which thread computes what
 # =======================================================================
 
 
@@ -90,6 +97,67 @@ def test_row_sums_cover_the_page_and_reach_their_products() raises:
                     assert_equal(summed_row(m_iter, 2, wg, src ^ 1), product_row)
     for n in seen:
         assert_equal(n, 1)
+
+
+# =======================================================================
+# nvidia: tensor memory
+# =======================================================================
+
+
+def check_product_is_read_once[BM: Int]() raises:
+    """Every element of a product must belong to one thread, and the sums that a thread gets must
+    be of the rows it reads."""
+    comptime BN = 64
+    var seen = List[Int](length=BM * BN, fill=0)
+    for tid in range(128):
+        comptime for first_column in range(0, BN, LOAD_COLUMNS):
+            comptime for cell in range(cells_per_load[BM]):
+                var at = product_coord[BM, cell](first_column, tid)
+                seen[at[0] * BN + at[1]] += 1
+                # `row_sum_of_cells` takes the sum of this thread, or for 64 rows of this lane.
+                var src = tid
+                comptime if BM == 64:
+                    src = tid - tid % 32 + row_sum_lane((tid % 32) // 4 + 8 * ((cell >> 1) & 1))
+                assert_equal(src // threads_per_row[BM], at[0])
+    for n in seen:
+        assert_equal(n, 1)
+
+
+def test_products_are_read_from_tensor_memory_once() raises:
+    """A slip would leave out elements of the result or scale a row by the norm of another one."""
+    check_product_is_read_once[64]()
+    check_product_is_read_once[128]()
+
+
+def check_shares_cover_the_page[BM: Int, BK: Int]() raises:
+    comptime PANEL = 64  # bf16 elements in 128 bytes
+    comptime VEC = 8
+    var seen = List[Int](length=BM * BK, fill=0)
+    for tid in range(128):
+        comptime for vec in range(BK // (threads_per_row[BM] * VEC)):
+            var at = shared_row_offset[BM, PANEL, vec](tid)
+            assert_equal((at // PANEL) % BM, tid // threads_per_row[BM])
+            for e in range(VEC):
+                seen[at + e] += 1
+    for n in seen:
+        assert_equal(n, 1)
+
+
+def test_shares_of_row_sums_cover_the_page() raises:
+    """An element that is summed twice, not at all or for another row changes a norm."""
+    check_shares_cover_the_page[64, 128]()
+    check_shares_cover_the_page[128, 64]()
+
+
+def test_steps_of_a_product_start_at_their_columns() raises:
+    """Each `tcgen05.mma` takes 16 columns of A and the same 16 rows of B. A wrong start pairs
+    columns with rows that do not belong together. With 128 of them, A has a second panel."""
+    comptime BM = 64
+    comptime PANEL = 64  # bf16 elements in 128 bytes
+    for step in range(128 // 16):
+        var k = 16 * step
+        assert_equal(lhs_step_offset[BM](step), 2 * ((k // PANEL) * BM * PANEL + k % PANEL))
+        assert_equal(rhs_step_offset(step), 2 * k * PANEL)
 
 
 # =======================================================================

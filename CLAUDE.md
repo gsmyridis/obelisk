@@ -274,14 +274,15 @@ leave it out.
   `mkgen` and `py` (the Python bindings). The `lib.rs` of each starts with a map of the crate:
   what it is for, an example, its passes and rules, and which file holds what. Read it first.
 - `compiler/mkgen/src/plan.rs` is the vocabulary between `mkt` and a target: `extract/` fills a
-  `MegakernelPlan`, and only `target/hopper/` turns it into Mojo.
+  `MegakernelPlan`, and only `target/` turns it into Mojo. `target/nvidia/` holds
+  what GPUs of NVIDIA share, and `target/hopper/` and `target/blackwell/` how each multiplies matrices.
 - The Python front-end is `obelisk/`: `graph/` (values and ops), `functional.py`, `nn/` (modules),
   `pipelines/architectures/` (whole models), `compiler.py`, `artifact.py`,
   `engine.py` and `timeline.py`.
 - `CONTEXT.md` is the vocabulary. Name types after its terms. Errors are `<Subject>Err`.
 - `docs/` explains ideas and algorithms, and `compiler/dialects/*/docs/` specifies the IRs.
 - **Emit code only if it depends on the graph.** Everything else is the Mojo package `runtime`
-  in `obelisk/mojo/`, which emitted source imports: `hopper/` (what kernels are made of),
+  in `obelisk/mojo/`, which emitted source imports: `nvidia/` (what kernels are made of),
   `host/` (buffers and the Python module of a graph) and `testing/` (CPU references, PTX audit).
 - Megakernels run from Python through `obelisk.engine.InferenceSession`. `obelisk.engine` and
   `obelisk.artifact` must not import the compiler, because GPU machines do not have it.
@@ -289,7 +290,7 @@ leave it out.
   emitted without `profile` must contain nothing of the recording.
 - `bench/cli.py` sets up a GPU machine, benchmarks on it and fetches the results. What it installs,
   runs and measures is declared in `bench/configs/`; `bench/METRICS.md` defines the metrics.
-- A refactoring must leave the emitted kernels as they are. `obelisk/tests/test_megakernels.py --emit`
-  writes them, so compare the PTX before and after.
+- A refactoring must leave the emitted kernels as they are. `python -m obelisk.tests.test_megakernels
+  --emit DIR [TARGET]` writes them, so compare the PTX before and after.
 - The Rust toolchain is pinned in `rust-toolchain.toml`. Mojo/MAX nightly is installed through
   pixi: use `pixi run mojo …`.

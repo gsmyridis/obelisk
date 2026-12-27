@@ -3,12 +3,13 @@
 - `events`: signal and wait on Events, the counters that order Tasks across SMs.
 - `tiles`: which Task computes which tile, and which thread holds which element of it.
 - `gather`, `attention`, `argmax`: whole kernels for the ops that are not a GEMM. They use no
-  Hopper instruction, so any GPU with 32-wide warps can run them.
+  tensor cores, so any GPU with 32-wide warps can run them.
 - `launch`: host code that fills the tables of descriptors and addresses that Tasks read.
-- `registers`: the registers that a kernel is launched with.
+- `registers`: the registers that a Hopper kernel is launched with.
+- `tensor_memory`: matrix products on Blackwell, and who reads which element of them.
 - `records`: when each Task went through its stages, for megakernels emitted with `profile`.
 
-GEMMs are not here: their loops depend on the graph, so `compiler/mkgen` emits them.
+The loops of GEMMs are not here: they depend on the graph, so `compiler/mkgen` emits them.
 """
 
 from .argmax import argmax_rows
@@ -48,4 +49,20 @@ from .tiles import (
     share_row_sum,
     grouped_task_coord,
     wgmma_fragment_coord,
+)
+
+from .tensor_memory import (
+    LOAD_COLUMNS,
+    allocate_tensor_memory,
+    cells_per_load,
+    free_tensor_memory,
+    full_row_sum,
+    lhs_step_offset,
+    load_product,
+    multiply_pages,
+    product_coord,
+    rhs_step_offset,
+    row_sum_of_cells,
+    shared_row_offset,
+    threads_per_row,
 )

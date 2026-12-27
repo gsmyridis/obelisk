@@ -1,0 +1,47 @@
+//! What Blackwell refuses that Hopper accepts. `obelisk/tests` compiles what is emitted, and the
+//! tests of [`hopper`](crate::target::hopper) cover the checks that both share.
+
+use dialect_mkt::{GraphOp, RoleBudget, warp_specialize_graph};
+use pliron::{context::Context, operation::Operation, parsable::parse_from_str, result::ExpectOk};
+use rstest::rstest;
+
+use super::{Blackwell, policy::many_row_configs};
+use crate::{
+    extract::extract_plan,
+    plan::{GemmTask, TaskFamily},
+    target::nvidia::generation::Generation,
+};
+
+/// Two chained matrix products. The first Task family has the roles of a Hopper GPU, and the
+/// second has none yet.
+const TWO_LAYER: &str =
+    include_str!("../../../../dialects/dialect-mkt/src/verify/testdata/two_layer.mkt");
+
+/// The second product of [`TWO_LAYER`] with the roles that Blackwell's own policy gives it.
+fn accepted_task() -> GemmTask {
+    let ctx = &mut Context::new();
+    let op = parse_from_str(Operation::top_level_parser(), ctx, TWO_LAYER).expect_ok(ctx);
+    let graph = Operation::get_op::<GraphOp>(op, ctx).expect("mkt.graph");
+    warp_specialize_graph(ctx, graph, &many_row_configs().warps).expect_ok(ctx);
+    let plan = extract_plan(ctx, graph).unwrap();
+    let last = plan.tasks.last().and_then(TaskFamily::as_gemm);
+    last.expect("a product").clone()
+}
+
+/// Each case would compile, and then be wrong on the GPU:
+///
+/// - a second consumer warpgroup arrives for pages that the mbarriers do not expect,
+/// - a product with other rows does not have the layout that the threads read it in,
+/// - columns beyond 512 are never allocated, so the kernel waits for them forever,
+/// - a thread that needs more than 256 registers spills.
+#[rstest]
+#[case::two_consumer_warpgroups(|t: &mut GemmTask| t.consumer.warps = 8)]
+#[case::rows_of_no_mma(|t: &mut GemmTask| t.bm = 256)]
+#[case::more_columns_than_tensor_memory(|t: &mut GemmTask| t.b = vec![t.b[0].clone(); 5])]
+#[case::more_registers_than_a_thread_has(|t: &mut GemmTask| t.loader = RoleBudget::new(1, 264))]
+fn refuses_what_tensor_memory_cannot_do(#[case] change: fn(&mut GemmTask)) {
+    let mut task = accepted_task();
+    Blackwell.check_gemm("second", &task).unwrap();
+    change(&mut task);
+    assert!(Blackwell.check_gemm("second", &task).is_err());
+}

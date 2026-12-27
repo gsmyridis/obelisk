@@ -5,7 +5,7 @@ imports everything else from this package.
 
 | Package   | Runs on        | Holds                                                               |
 |-----------|----------------|---------------------------------------------------------------------|
-| `hopper`  | GPU, host      | The parts of Tasks on `sm_90a`: Events, tiles, kernels without a    |
+| `nvidia`  | GPU, host      | The parts of Tasks: Events, tiles, tensor memory, kernels without a |
 |           |                | GEMM, Task records. Also `launch`, host code that fills the tables  |
 |           |                | they read.                                                          |
 | `scalar`  | GPU, host      | Elementwise functions, shared so that both round alike.             |

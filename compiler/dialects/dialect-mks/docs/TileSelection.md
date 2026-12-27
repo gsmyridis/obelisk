@@ -7,7 +7,7 @@ Terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md), and "Criterion N" r
 [`CLAUDE.md`](../../../../CLAUDE.md). [`Design.md`](Design.md) specifies the schedule attribute and its rules.
 
 **What exists today:** `ScheduleKernels` takes the tile sizes in a `ScheduleConfig` and uses them for every
-kernel. The Python bindings (`hopper_configs` in `compiler/py/src/lib.rs`) pick one of two fixed
+kernel. Each target (`choose_configs` in `compiler/mkgen/src/target/*/policy.rs`) picks one of two fixed
 configurations: `64 × 64 × 128` with `wait = task` for a small static batch, and `128 × 128 × 64` with
 `wait = stream_step` otherwise. The analytical filter and the autotuner of §5 are not written yet.
 
@@ -92,7 +92,9 @@ which leaves about 232 for each consumer thread:
 | `(128, 256)` | 128 | Fits |
 | `(256, 256)` | 256 | Exceeds 255 |
 
-On Blackwell, accumulators live in TMEM instead, which lifts this limit.
+On Blackwell, accumulators live in TMEM instead, which has 128 rows by 512 columns per SM. With $P$ products in
+one kernel the bounds are `BM ≤ 128` and `P × BN ≤ 512`, whatever the register budget. `BM` is 64 or 128, the
+rows of one `tcgen05.mma`, and one consumer warpgroup reads them all.
 
 ### 3.4 SMEM and pipeline depth: an upper bound on `(BM + BN) × BK`
 

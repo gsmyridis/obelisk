@@ -1,9 +1,9 @@
-"""Runs megakernels on an NVIDIA H100 or H200 and compares them with their definition:
+"""Runs megakernels on an NVIDIA H100, H200 or B200 and compares them with their definition:
 
     python -m unittest -v obelisk.tests.test_megakernels
 
 Skipped on any other machine. On a machine without the compiler, set ``OBELISK_ARTIFACTS`` to
-what ``python -m obelisk.tests.test_megakernels --emit DIR`` wrote on one that has it.
+what ``python -m obelisk.tests.test_megakernels --emit DIR [TARGET]`` wrote on one that has it.
 
 Each graph runs both as a megakernel and as separate kernels. If only the megakernel is
 wrong, look at its events; if both are, look at the tiles.
@@ -37,14 +37,18 @@ GRAPHS = ("mlp", "swiglu", "qwen3", "llama3", "qwen3_profile")
 DIM, HIDDEN, VOCAB, MAX_SEQ_LEN, BATCH = 256, 512, 256, 64, 4
 
 
-def is_hopper() -> bool:
-    """Whether this machine has a GPU that emitted megakernels run on."""
+TARGETS = {"H100": "hopper", "H200": "hopper", "B200": "blackwell"}
+"""The target for each GPU, by a part of its name."""
+
+
+def target_of_this_machine() -> str | None:
+    """The target whose megakernels run on this machine's GPU, if there is one."""
     smi = shutil.which("nvidia-smi")
     if smi is None:
-        return False
+        return None
     command = [smi, "--query-gpu=name", "--format=csv,noheader"]
     names = subprocess.run(command, capture_output=True, text=True).stdout
-    return "H100" in names or "H200" in names
+    return next((target for gpu, target in TARGETS.items() if gpu in names), None)
 
 
 QWEN3 = Qwen3Config(
@@ -70,10 +74,19 @@ LLAMA3 = Llama3Config(
 )
 
 
-def emit(name: str) -> EmittedMojo:
-    """Compiles one of ``GRAPHS``, or loads it if ``OBELISK_ARTIFACTS`` is set."""
+def emit(name: str, target: str | None = None) -> EmittedMojo:
+    """Compiles one of ``GRAPHS``, or loads it if ``OBELISK_ARTIFACTS`` is set.
+
+    Args:
+        name: The graph.
+        target: The value of a ``Target``. Defaults to the one of this machine, or Hopper.
+    """
     if artifacts := os.environ.get("OBELISK_ARTIFACTS"):
         return EmittedMojo.load(Path(artifacts) / name)
+    # The compiler, which machines that only load artifacts do not have.
+    from obelisk.compiler import Target
+
+    chosen = Target(target or target_of_this_machine() or Target.HOPPER)
     decoders = {
         "qwen3": lambda: Qwen3ForCausalLM(QWEN3, return_logits=True),
         "llama3": lambda: Llama3ForCausalLM(LLAMA3, return_logits=True),
@@ -82,17 +95,17 @@ def emit(name: str) -> EmittedMojo:
     if name in decoders:
         model = decoders[name]()
         graph = model.trace_decode(batch_size=BATCH, max_seq_len=MAX_SEQ_LEN, name=name)
-        return graph.emit_mojo(profile=name == "qwen3_profile")
+        return graph.emit_mojo(target=chosen, profile=name == "qwen3_profile")
     block = {
         "mlp": lambda: Sequential(Linear(DIM, HIDDEN), ReLU(), Linear(HIDDEN, DIM)),
         "swiglu": lambda: SwiGLUBlock(DIM, HIDDEN),
     }[name]()
     x_type = TensorType(block.dtype, ["B", DIM], device=block.device)
-    return block.trace(x_type, name=name).emit_mojo()
+    return block.trace(x_type, name=name).emit_mojo(target=chosen)
 
 
-@unittest.skipUnless(is_hopper(), "needs an NVIDIA H100 or H200")
-class HopperTests(unittest.TestCase):
+@unittest.skipUnless(target_of_this_machine(), "needs an NVIDIA H100, H200 or B200")
+class MegakernelTests(unittest.TestCase):
     def setUp(self) -> None:
         self.rng = np.random.default_rng(0)
         self.session = InferenceSession()
@@ -215,6 +228,6 @@ class HopperTests(unittest.TestCase):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--emit"]:
         for graph in GRAPHS:
-            emit(graph).save(Path(sys.argv[2]) / graph)
+            emit(graph, *sys.argv[3:4]).save(Path(sys.argv[2]) / graph)
     else:
         unittest.main()

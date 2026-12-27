@@ -36,6 +36,9 @@ class Target(StrEnum):
     HOPPER = "hopper"
     """NVIDIA Hopper (``sm_90a``), such as the H100."""
 
+    BLACKWELL = "blackwell"
+    """NVIDIA Blackwell for data centers (``sm_100a``), such as the B200."""
+
 
 class Stage(IntEnum):
     """The stages of the compiler, in the order a graph goes through them.
@@ -195,7 +198,7 @@ class LoweredGraph:
 
         Args:
             num_sms: The number of SMs to run on. It must not exceed what the GPU has.
-                Defaults to the 132 of an H100 on Hopper.
+                Defaults to the 132 of an H100 or the 148 of a B200.
             group_m: The height, in tiles, of the groups in which tiles are handed to
                 SMs.
             emit_baseline: Whether to also generate the same math as separate kernels,

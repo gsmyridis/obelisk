@@ -1,7 +1,8 @@
 # GPU Architecture
 
 This chapter describes the parts of an NVIDIA GPU that Obelisk makes decisions about, and nothing more.
-The numbers are for the H100 SXM (the Hopper architecture), the only GPU that Obelisk generates code for today.
+The numbers are for the H100 SXM (the Hopper architecture), the GPU that Obelisk has been measured on.
+Obelisk also generates code for Blackwell (B200). [mkgen](../compiler/05-mkgen/mkgen.md) explains what is different there.
 Data hazards and buffer semantics are covered in [Preliminaries](./Preliminaries.md), and signals between SMs in [Runtimes](../runtime/Runtimes.md).
 
 ## The problem: arithmetic is cheap, moving data is not

@@ -1,6 +1,6 @@
 """Builds megakernels and runs them.
 
-On a machine with an NVIDIA H100 or H200, with ``graph`` a :class:`~obelisk.graph.Graph` and
+On a machine with an NVIDIA H100, H200 or B200, with ``graph`` a :class:`~obelisk.graph.Graph` and
 ``weights`` the array of each of its parameters by name::
 
     from obelisk.engine import InferenceSession

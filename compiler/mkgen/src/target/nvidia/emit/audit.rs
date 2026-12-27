@@ -37,9 +37,10 @@ pub fn emit_audit(w: &mut SourceWriter, e: &Emission) {
                 w,
                 r#"
                 var ptx_{i} = compile_info[{name}, target=get_gpu_target["{mojo}"]()]()
-                audit_ptx("{name}", ptx_{i}.asm, expect_events={events}, expect_gemm={gemm}, expect_tma_store={store})
+                audit_ptx("{name}", ptx_{i}.asm, "{ptx}", expect_events={events}, expect_gemm={gemm}, expect_tma_store={store})
                 "#,
                 mojo = arch.mojo,
+                ptx = arch.ptx,
                 name = kernel.name,
                 events = bool_literal(kernel.has_events),
                 gemm = bool_literal(kernel.has_gemm),

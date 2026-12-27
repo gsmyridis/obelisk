@@ -10,8 +10,8 @@ A megakernel is launched once and contains all the work, divided into Tasks.
 A Task starts as soon as the data that it needs is ready, no matter what the rest of the GPU is doing.
 Obelisk plans the tiles, the memory and the dependencies at compile time, and checks in the task graph that no Task reads data too early or waits forever.
 
-It targets NVIDIA Hopper (H100, H200), and can compile a whole decode step of Qwen3 (1.7B and 8B) and Llama 3.2 (1B and 3B).
-It is a research project: there is no prefill, no server, and no other GPU yet.
+It targets NVIDIA Hopper (H100, H200) and Blackwell for data centers (B200), and can compile a whole decode step of Qwen3 (1.7B and 8B) and Llama 3.2 (1B and 3B).
+It is a research project: there is no prefill and no server, and the kernels for Blackwell compile but have not run on a GPU yet.
 
 ## Example
 
@@ -32,6 +32,8 @@ print(emitted.num_task_families, "Task families,", emitted.smem_bytes, "bytes of
 
 The batch size `B` stays symbolic: the emitted program works for any value.
 All of this runs without a GPU.
+
+`graph.emit_mojo(target=Target.BLACKWELL)`, with `Target` from `obelisk.compiler`, emits it for a B200 instead of an H100.
 
 On a machine with an H100 or H200, a session builds the program and runs it:
 
@@ -61,7 +63,7 @@ Python model
     ▼
    mkt     the task graph: Events between SMs, roles and channels inside them
     ▼
-  mkgen    Hopper instructions, one megakernel
+  mkgen    GPU instructions, one megakernel
     ▼
 Mojo source  ──►  mojo build  ──►  GPU
 ```
@@ -87,7 +89,7 @@ pixi run python -m unittest obelisk.tests.test_frontend obelisk.tests.test_engin
 uv run --no-project --python 3.12 --with rich python -m unittest discover -s bench/tests -t bench
 ```
 
-The kernels themselves are tested on an H100 or H200, and the tests are skipped elsewhere:
+The kernels themselves are tested on an H100, H200 or B200, and the tests are skipped elsewhere:
 
 ```sh
 python -m unittest obelisk.tests.test_megakernels
