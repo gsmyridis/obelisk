@@ -74,6 +74,25 @@ _STAMPS = slice(RecordField.STARTED, RecordField.ENDED + 1)
 _DURATIONS = slice(RecordField.EVENT_WAIT, RecordField.COUNT)
 
 
+def _overlaps_previous(
+    sm: np.ndarray,
+    family: np.ndarray,
+    is_merge: np.ndarray,
+    families: Sequence[TaskFamilySpec],
+) -> np.ndarray:
+    """Whether each task may start before the previous one of its SM is done.
+
+    That holds within a matrix product that is not split, whose roles go through all tiles of the
+    SM without waiting for each other. Everywhere else there is a barrier between two tasks.
+    """
+    may_overlap = np.array([spec.kind == "gemm" for spec in families], bool)
+    may_overlap[np.unique(family[is_merge])] = False
+    overlaps = may_overlap[family]
+    overlaps[:1] = False
+    overlaps[1:] &= (sm[1:] == sm[:-1]) & (family[1:] == family[:-1])
+    return overlaps
+
+
 # =======================================================================
 # Timeline
 # =======================================================================
@@ -100,10 +119,11 @@ class Activity(StrEnum):
     """The consumer waited for a later page, so HBM did not keep up with it."""
 
     STORE = "store"
-    """The result was computed but not yet visible to other SMs."""
+    """The result was computed but not yet visible to other SMs, and the SM had not started its
+    next task. A store that runs behind the next task costs the SM nothing."""
 
     SWITCH = "switch"
-    """From the end of one task to the start of the next."""
+    """From the end of one task to the start of the next, if they do not overlap."""
 
     LAUNCH = "launch"
     """Before the first task of the SM: SMs do not start at the same moment, and each reads the
@@ -188,18 +208,23 @@ class Timeline:
         # 4 us earlier than those of other roles from before the barrier, as if thread 0 had read
         # the clock when it got there itself. The barrier comes first in the machine code, and why
         # it does not hold back the clock is not known. What does hold is that a task lasts until
-        # its last stage, and that the SM starts the next one after that.
+        # its last stage, and that after a barrier the SM starts the next one later than that.
         ended = np.nanmax(times[:, _STAMPS], axis=1)
         times[:, RecordField.ENDED] = ended
-        follows = np.flatnonzero(sm[1:] == sm[:-1]) + 1
+        family = ((ids >> np.uint64(40)) & np.uint64(0x3FFFFF)).astype(np.int64)
+        is_merge = ((ids >> np.uint64(32)) & np.uint64(1)).astype(bool)
+        after_barrier = ~_overlaps_previous(sm, family, is_merge, families)
+        after_barrier[:1] = False
+        after_barrier[1:] &= sm[1:] == sm[:-1]
+        follows = np.flatnonzero(after_barrier)
         started = times[:, RecordField.STARTED]
         started[follows] = np.maximum(started[follows], ended[follows - 1])
         return cls(
             words=words,
             families=tuple(families),
             sm=sm,
-            family=((ids >> np.uint64(40)) & np.uint64(0x3FFFFF)).astype(np.int64),
-            is_merge=((ids >> np.uint64(32)) & np.uint64(1)).astype(bool),
+            family=family,
+            is_merge=is_merge,
             task=(ids & np.uint64(0xFFFFFFFF)).astype(np.int64),
             times=times,
             starts=starts,
@@ -239,13 +264,39 @@ class Timeline:
     # What the SMs did
     # -------------------------------------------------------------------
 
-    def activities(self) -> dict[Activity, np.ndarray]:
-        """Returns the time of each task by what its SM did.
+    def turns(self) -> tuple[np.ndarray, np.ndarray]:
+        """Divides the time of each SM among its tasks, so that no two have the same moment.
 
-        The time before a task counts as part of it. What is left of the run after the last
-        task of each SM is not included, see :meth:`idle_tail`.
+        The tiles of a matrix product overlap on their SM: while the consumer finishes one, the
+        loader fetches pages of the next, and the storer writes the last. The consumer is what
+        an SM must keep busy, so the turn of a task follows it. It begins when the task has
+        started and the consumer is done with the one before. It ends when the result is computed
+        and the next task has started, or else when the result is stored.
+
+        Returns:
+            When the turn of each task begins, and when it ends.
         """
         started, ended = self.at(RecordField.STARTED), self.at(RecordField.ENDED)
+        computed = self.at(RecordField.COMPUTED)
+        next_started = np.append(started[1:], np.inf)
+        next_started[np.append(self.sm[1:] != self.sm[:-1], True)] = np.inf
+        # Without a stamp of the consumer, the whole task is its work.
+        computed = np.where(np.isnan(computed), ended, computed)
+        until = np.minimum(ended, np.maximum(computed, next_started))
+        previous = np.where(self._is_first(), -np.inf, np.roll(until, 1))
+        return np.maximum(started, previous), until
+
+    def _is_first(self) -> np.ndarray:
+        """Whether each task is the first of its SM."""
+        return np.diff(self.sm, prepend=-1) != 0
+
+    def activities(self) -> dict[Activity, np.ndarray]:
+        """Returns the time of each task by what its SM did, within the task's turn.
+
+        The time before a turn counts as part of it. What is left of the run after the last
+        task of each SM is not included, see :meth:`idle_tail`.
+        """
+        started, ended = self.turns()
         inputs_ready = self.at(RecordField.INPUTS_READY)
         first_page = self.at(RecordField.FIRST_PAGE)
         computed = self.at(RecordField.COMPUTED)
@@ -266,7 +317,7 @@ class Timeline:
         )
         input_wait = waited_until - started + late_input
 
-        is_first = np.diff(self.sm, prepend=-1) != 0
+        is_first = self._is_first()
         before = started - np.where(is_first, 0.0, np.roll(ended, 1))
         phase = self._phases()
         skipped = (phase - np.where(is_first, -1, np.roll(phase, 1))) > 1
@@ -281,6 +332,22 @@ class Timeline:
             Activity.SWITCH: np.where(is_first, zero, before),
             Activity.LAUNCH: np.where(is_first, before, zero),
         }
+
+    def _begins_work(self) -> np.ndarray:
+        """When each task had what it needs to load its first page, or to start computing."""
+        ready = np.fmax(self.at(RecordField.STARTED), self.at(RecordField.INPUTS_READY))
+        # Later rows of tiles of A may become ready after the first page has arrived.
+        return np.fmin(ready, self.at(RecordField.FIRST_PAGE))
+
+    def span(self, family: int) -> float:
+        """The time from when the first task of a family could begin until its last one ended.
+
+        An SM that has no task in the families before this one arrives early and waits, which is
+        not part of the span.
+        """
+        of_family = self.family == family
+        begin = self._begins_work()[of_family].min()
+        return float(self.at(RecordField.ENDED)[of_family].max() - begin)
 
     def idle_tail(self) -> float:
         """The time of all SMs after their last task, added up."""
@@ -312,10 +379,7 @@ class Timeline:
         tasks = np.bincount(self.family[streams], minlength=len(self.families))
         weight_bytes = np.array([f.weight_bytes or 0 for f in self.families], float)
         size = (weight_bytes / np.maximum(tasks, 1))[self.family][streams]
-        first = np.fmin(
-            np.fmax(self.at(RecordField.STARTED), self.at(RecordField.INPUTS_READY)),
-            self.at(RecordField.FIRST_PAGE),
-        )[streams]
+        first = self._begins_work()[streams]
         last = self.at(RecordField.LAST_PAGE)[streams]
         rate = size / np.maximum(last - first, 1.0) * 1e9
         times, index = np.unique(
@@ -427,8 +491,7 @@ class Timeline:
                 of_family = self.family == family
                 if not of_family.any():
                     continue
-                begin = self.at(RecordField.STARTED)[of_family].min()
-                span.append(self.at(RecordField.ENDED)[of_family].max() - begin)
+                span.append(self.span(family))
                 sms.append(len(np.unique(self.sm[of_family])))
             if not span:
                 continue
@@ -446,27 +509,44 @@ class Timeline:
 
     def write_trace(self, path: str | Path) -> None:
         """Writes a gzip'd trace for https://ui.perfetto.dev, with a row per SM and the
-        estimated bandwidth of the weights."""
+        estimated bandwidth of the weights.
+
+        The row of an SM shows the turns of its tasks (:meth:`turns`). A second row has the stores
+        that run behind the next task."""
         trace = {"displayTimeUnit": "ns", "traceEvents": list(self._trace_events())}
         with gzip.open(path, "wt", encoding="utf-8") as file:
             json.dump(trace, file)
 
     def _trace_events(self) -> Iterator[dict[str, Any]]:
-        def slice_(name: str, sm: int, begin: float, end: float) -> dict[str, Any]:
+        # Slices of one row must contain each other or be apart, and stores behind the next task
+        # are neither.
+        def slice_(
+            name: str, sm: int, begin: float, end: float, behind: bool = False
+        ) -> dict[str, Any]:
             # The format counts in microseconds.
             return {
                 "name": name,
                 "ph": "X",
                 "pid": 0,
-                "tid": sm,
+                "tid": 2 * sm + behind,
                 "ts": round(begin / 1e3, 4),
                 "dur": round((end - begin) / 1e3, 4),
             }
 
         yield {"name": "process_name", "ph": "M", "pid": 0, "args": {"name": "SMs"}}
         for sm in range(self.num_sms):
-            args = {"name": f"SM {sm:03}"}
-            yield {"name": "thread_name", "ph": "M", "pid": 0, "tid": sm, "args": args}
+            for tid, name in (
+                (2 * sm, f"SM {sm:03}"),
+                (2 * sm + 1, f"SM {sm:03} store"),
+            ):
+                args = {"name": name}
+                yield {
+                    "name": "thread_name",
+                    "ph": "M",
+                    "pid": 0,
+                    "tid": tid,
+                    "args": args,
+                }
         times, rates, _ = self.weight_bandwidth()
         for time, rate in zip(times, rates, strict=True):
             yield {
@@ -478,9 +558,11 @@ class Timeline:
             }
 
         activities = self.activities()
-        for i, row in enumerate(self.times):
+        turns = zip(*self.turns(), strict=True)
+        first = self._is_first()
+        stored_until = 0.0
+        for i, (row, (begin, end)) in enumerate(zip(self.times, turns, strict=True)):
             sm, family = int(self.sm[i]), self.families[self.family[i]]
-            begin, end = row[RecordField.STARTED], row[RecordField.ENDED]
             part = " merge" if self.is_merge[i] else ""
             args = {str(a): f"{time[i]:.0f} ns" for a, time in activities.items()}
             args["task"] = str(self.task[i])
@@ -502,6 +584,17 @@ class Timeline:
             for name, stage_begin, stage_end in stages:
                 if name and stage_end > stage_begin:
                     yield slice_(name, sm, stage_begin, stage_end)
+            # The storer writes one page after the other.
+            behind_from = end if first[i] else max(end, stored_until)
+            stored_until = row[RecordField.ENDED]
+            if stored_until > behind_from:
+                yield slice_(
+                    f"{family.name} {Activity.STORE}",
+                    sm,
+                    behind_from,
+                    stored_until,
+                    behind=True,
+                )
 
 
 def main() -> None:
