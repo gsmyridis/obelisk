@@ -25,25 +25,26 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
+from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM  # noqa: E402
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM  # noqa: E402
 from obelisk.tests import test_hopper  # noqa: E402
 
 MODELS = {
-    "Qwen/Qwen3-1.7B": Qwen3Config.qwen3_1_7b,
-    "Qwen/Qwen3-8B": Qwen3Config.qwen3_8b,
+    "Qwen/Qwen3-1.7B": Qwen3ForCausalLM(Qwen3Config.qwen3_1_7b()),
+    "Qwen/Qwen3-8B": Qwen3ForCausalLM(Qwen3Config.qwen3_8b()),
+    "meta-llama/Llama-3.2-1B-Instruct": Llama3ForCausalLM(Llama3Config.llama3_2_1b()),
+    "meta-llama/Llama-3.2-3B-Instruct": Llama3ForCausalLM(Llama3Config.llama3_2_3b()),
 }
 
 
 def compile_model(model: str, batches: list[int], max_seq_len: int, out: Path) -> None:
     """Compiles one model for every batch size into `out`."""
-    config = MODELS[model]()
+    module = MODELS[model]
     kernels = {}
     for batch in batches:
         print(f"compiling the graph of {model} B={batch} to Mojo", flush=True)
         started = time.monotonic()
-        graph = Qwen3ForCausalLM(config).trace_decode(
-            batch_size=batch, max_seq_len=max_seq_len, name="qwen3"
-        )
+        graph = module.trace_decode(batch_size=batch, max_seq_len=max_seq_len)
         emitted = graph.emit_mojo()
         emitted.save(out / f"b{batch}")
         kernels[str(batch)] = {
@@ -61,7 +62,8 @@ def compile_model(model: str, batches: list[int], max_seq_len: int, out: Path) -
     manifest = {
         "model": model,
         "max_seq_len": max_seq_len,
-        "config": dataclasses.asdict(config),
+        "architecture": module.config.architecture,
+        "config": dataclasses.asdict(module.config),
         "kernels": kernels,
         "compiler_revision": compiler_revision(),
     }

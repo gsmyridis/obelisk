@@ -192,6 +192,10 @@ class EngineConfig:
                 "so its output could not be checked",
             )
         if isinstance(self.options, MpkOptions):
+            _check(
+                all("Qwen3" in model for model in workload.models),
+                f"engine {self.name!r} only runs Qwen3; leave it out with --engines",
+            )
             budget = self.options.batched_tokens
             _check(
                 all(budget.get(str(b), 0) >= b for b in workload.batch_sizes),

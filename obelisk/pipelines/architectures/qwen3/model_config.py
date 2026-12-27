@@ -13,13 +13,13 @@ class Qwen3Config(DecoderConfig):
     """Hyperparameters of a dense Qwen3 model."""
 
     architecture: ClassVar[str] = "qwen3"
+    qk_norm: ClassVar[bool] = True
 
     head_dim: int = 128
     vocab_size: int = 151936
     rms_norm_eps: float = 1e-6
     rope_theta: float = 1_000_000.0
     tie_word_embeddings: bool = True
-    qk_norm: bool = True
 
     @classmethod
     def qwen3_1_7b(cls) -> Qwen3Config:

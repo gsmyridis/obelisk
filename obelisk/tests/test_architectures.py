@@ -1,4 +1,4 @@
-"""Tests of the Qwen3 model and of converting its checkpoints:
+"""Tests of the Qwen3 and Llama 3 models and of converting their checkpoints:
 
     pixi run python -m unittest obelisk.tests.test_architectures
 
@@ -22,10 +22,13 @@ from obelisk.dtype import DType
 from obelisk.errors import CompileError, VerificationError
 from obelisk.graph import DeviceRef, Graph, TensorType, ops
 from obelisk.nn import rope_tables
+from obelisk.pipelines.architectures.decoder_common import DecoderConfig
 from obelisk.pipelines.architectures.decoder_common.weight_adapters import (
     convert_state_dict,
 )
+from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
+from obelisk.tests import reference
 
 TINY = Qwen3Config(
     hidden_size=256,
@@ -36,14 +39,24 @@ TINY = Qwen3Config(
     head_dim=64,
     vocab_size=256,
 )
-LLAMA = dataclasses.replace(TINY, tie_word_embeddings=False, qk_norm=False)
+TINY_LLAMA = Llama3Config(
+    hidden_size=256,
+    intermediate_size=512,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    head_dim=64,
+    vocab_size=256,
+    tie_word_embeddings=False,
+)
+MODELS = (Qwen3ForCausalLM(TINY), Llama3ForCausalLM(TINY_LLAMA))
 
 
 class FakeCheckpoint(Mapping[str, np.ndarray]):
     """Random arrays with the names and shapes of a HuggingFace checkpoint, which records
     what is read."""
 
-    def __init__(self, config: Qwen3Config) -> None:
+    def __init__(self, config: DecoderConfig) -> None:
         dim, hidden = config.hidden_size, config.intermediate_size
         heads = config.num_attention_heads * config.head_dim
         shapes: dict[str, tuple[int, ...]] = {
@@ -92,13 +105,14 @@ class CheckpointTests(unittest.TestCase):
         """Catches a module that is renamed or added in the model but not in the conversion, a
         tensor of the checkpoint that is dropped, and a missing transposition. The weights that
         are square would load without an error and give wrong tokens."""
-        for config in (TINY, LLAMA):
+        for model in MODELS:
+            config = model.config
             with self.subTest(config=config):
                 checkpoint = FakeCheckpoint(config)
                 converted = convert_state_dict(checkpoint, config, max_seq_len=64)
                 self.assertEqual(checkpoint.read, [], "conversion must be lazy")
 
-                graph = Qwen3ForCausalLM(config).trace_decode(max_seq_len=64)
+                graph = model.trace_decode(max_seq_len=64)
                 types = {name: value.type for name, value in graph.parameters.items()}
                 types |= {"cos": graph.inputs[2].type, "sin": graph.inputs[3].type}
                 arrays = dict(converted)
@@ -130,6 +144,35 @@ class CheckpointTests(unittest.TestCase):
             with self.subTest(wrong), self.assertRaisesRegex(ValueError, "rope_theta"):
                 TINY.check_checkpoint(theirs | wrong)
 
+    def test_reads_the_rope_scaling_of_a_checkpoint(self) -> None:
+        """Catches a scaling that is ignored, for either layout of `config.json`, and one that
+        is lost on the way to the GPU machine. No shape depends on it."""
+        ours = Llama3Config.llama3_2_1b()
+        theirs = dataclasses.asdict(ours)
+        self.assertEqual(Llama3Config.from_dict(theirs), ours)
+
+        scaling = theirs.pop("rope_scaling") | {"rope_type": "llama3"}
+        ours.check_checkpoint(theirs | {"rope_scaling": scaling})
+        nested = {"rope_theta": theirs["rope_theta"], **scaling}
+        ours.check_checkpoint(theirs | {"rope_parameters": nested})
+        for wrong in (None, scaling | {"factor": 8.0}, scaling | {"rope_type": "yarn"}):
+            with (
+                self.subTest(wrong),
+                self.assertRaisesRegex(ValueError, "rope_scaling"),
+            ):
+                ours.check_checkpoint(theirs | {"rope_scaling": wrong})
+
+    def test_scaled_rope_tables_match_the_definition(self) -> None:
+        """Catches a scaling that slows down the wrong pairs. Every pair of 1B is checked, and
+        they reach all three cases of the definition."""
+        config = Llama3Config.llama3_2_1b()
+        tables = rope_tables(
+            4096, config.head_dim, config.rope_theta, scaling=config.rope_scaling
+        )
+        angles = np.outer(np.arange(4096), reference.rope_frequencies(config))
+        for table, function in zip(tables, (np.cos, np.sin), strict=True):
+            np.testing.assert_allclose(table, function(angles), rtol=0, atol=1e-7)
+
     def test_rope_tables_are_the_rounded_definition(self) -> None:
         """Catches angles computed in float32, which are visibly off at late positions, and a
         change of any bit that kernels were validated with."""
@@ -145,12 +188,13 @@ class CheckpointTests(unittest.TestCase):
             self.assertEqual(table.dtype, np.float32)
 
 
-class Qwen3GraphTests(unittest.TestCase):
+class GraphTests(unittest.TestCase):
     def test_compiles_with_and_without_tied_embeddings_and_qk_norm(self) -> None:
         """Catches layers that no longer fuse, norms that are not folded into the weights, and
         KV caches that the caller would have to pass."""
-        for config in (TINY, LLAMA):
-            graph = Qwen3ForCausalLM(config).trace_decode(max_seq_len=64)
+        for model in MODELS:
+            config = model.config
+            graph = model.trace_decode(max_seq_len=64)
             emitted = graph.emit_mojo(emit_baseline=False)
             # The embedding, the LM head and argmax. Per layer: QKV, attention, O, gate with
             # up, and down.

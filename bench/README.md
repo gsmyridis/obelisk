@@ -88,8 +88,13 @@ tests/                      run on the laptop, see tests/__init__.py for the com
 - **Another kind of engine**: a subclass of `Engine` (`harness/measure.py`) in `harness/engines/`, its
   options in `harness/config.py`, and a case in `harness/engines/__init__.py`.
 - **Another GPU**: a profile in `gpus.toml`.
-- **Another Qwen3 checkpoint for Obelisk**: `MODELS` in `machine/compile_megakernels.py`. Another
-  architecture also needs its weight conversion in `harness/engines/obelisk_weights.py`.
+- **Another checkpoint for Obelisk**: `MODELS` in `machine/compile_megakernels.py` and its revision in
+  `configs/models.toml`. Another architecture also needs its config in `CONFIGS` of
+  `harness/engines/obelisk_weights.py`.
+
+No workload names Llama 3.2, so ask for it with `--models meta-llama/Llama-3.2-1B-Instruct` (or `3B`).
+The repositories are gated: accept the license on HuggingFace and set `HF_TOKEN`. MPK's demo only
+runs Qwen3, so name the other engines with `--engines`.
 
 On the machine everything is in `~/obelisk-bench`, except the caches in `~/hf` (or `$HF_HOME`) and
 `~/.cache/uv`. Every engine has its own venv, because each pins its own torch and CUDA stack.

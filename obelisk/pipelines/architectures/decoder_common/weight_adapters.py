@@ -51,7 +51,9 @@ def convert_state_dict(
     def packed_projection(*modules: str) -> Callable[[], np.ndarray]:
         return lambda: np.concatenate([checkpoint[f"{m}.weight"] for m in modules]).T
 
-    cos, sin = rope_tables(max_seq_len, config.head_dim, config.rope_theta)
+    cos, sin = rope_tables(
+        max_seq_len, config.head_dim, config.rope_theta, scaling=config.rope_scaling
+    )
     arrays: dict[str, Callable[[], np.ndarray]] = {
         "cos": lambda: cos,
         "sin": lambda: sin,

@@ -159,7 +159,8 @@ def _checkpoint(model: str) -> Component:
     revision = pinned_revision(model)
     download = (
         f"uvx --from huggingface_hub hf download {shlex.quote(model)}"
-        f" --revision {revision}"
+        # Llama repositories hold the weights a second time, in Meta's own format.
+        f" --revision {revision} --exclude 'original/*'"
     )
     # A download by commit does not say what `main` is, and engines ask the cache for that.
     name_it = f"mkdir -p {entry}/refs && printf %s {revision} > {entry}/refs/main"

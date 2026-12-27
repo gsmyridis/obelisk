@@ -20,6 +20,8 @@ import numpy as np
 from obelisk.engine import InferenceSession
 from obelisk.graph import TensorType
 from obelisk.nn import SwiGLUBlock, rope_tables
+from obelisk.pipelines.architectures.decoder_common import DecoderForCausalLM
+from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
 from obelisk.tests import reference
 from obelisk.tests.mojo_host import (
@@ -41,6 +43,18 @@ QWEN3 = Qwen3Config(
     num_key_value_heads=2,
     head_dim=64,
     vocab_size=256,
+)
+# Groups of 3 and other head sizes than Qwen3's, as in Llama-3.2-3B.
+LLAMA3 = Llama3Config(
+    hidden_size=DIM,
+    intermediate_size=HIDDEN,
+    num_hidden_layers=1,
+    num_attention_heads=6,
+    num_key_value_heads=2,
+    head_dim=128,
+    vocab_size=256,
+    tie_word_embeddings=True,
+    rope_scaling=Llama3Config.llama3_2_3b().rope_scaling,
 )
 
 
@@ -73,13 +87,23 @@ class EmittedMojoTests(unittest.TestCase):
     def test_qwen3_logits(self) -> None:
         """Catches bugs in gather, QK-norm, RoPE, the write to the KV cache, grouped-query
         attention, residual wiring, weight folding or the transposed embedding as LM head."""
-        model = Qwen3ForCausalLM(QWEN3, return_logits=True)
+        self.check_logits(Qwen3ForCausalLM(QWEN3, return_logits=True))
+
+    def test_llama3_logits(self) -> None:
+        """Catches attention that still normalizes the heads, or that assumes groups of a
+        power of two."""
+        self.check_logits(Llama3ForCausalLM(LLAMA3, return_logits=True))
+
+    def check_logits(self, model: DecoderForCausalLM) -> None:
+        config = model.config
         graph = model.trace_decode(max_seq_len=MAX_SEQ_LEN)
         emitted = graph.emit_mojo(emit_checks=True)
 
         bits = reference.random_weights(emitted, self.rng)
-        cos, sin = rope_tables(MAX_SEQ_LEN, QWEN3.head_dim, QWEN3.rope_theta)
-        tokens = self.rng.integers(0, QWEN3.vocab_size, (1, 4)).astype(np.int32)
+        cos, sin = rope_tables(
+            MAX_SEQ_LEN, config.head_dim, config.rope_theta, scaling=config.rope_scaling
+        )
+        tokens = self.rng.integers(0, config.vocab_size, (1, 4)).astype(np.int32)
         steps = [
             {
                 "token_ids": tokens[:, pos],
@@ -92,19 +116,21 @@ class EmittedMojoTests(unittest.TestCase):
         got = np.stack(run_reference(emitted, self.dir, bits, steps, {}), axis=1)
         # Over five seeds, bf16 rounding was at most 4.4e-2 off, and leaving out the rotation
         # or swapping its tables at least 0.37 off at some position.
-        expected = reference.qwen3_logits(QWEN3, bits, tokens)
+        expected = reference.decoder_logits(config, bits, tokens)
         reference.assert_rows_close(got, expected, 8e-2)
 
-    def test_qwen3_compiles_for_hopper(self) -> None:
+    def test_decode_compiles_for_hopper(self) -> None:
         """Catches kernels that do not compile for Hopper or that spill accumulators, and
         launchers or a Python binding that do not compile. Mojo only instantiates the latter
         for an NVIDIA GPU, so they would first fail on the H100."""
-        graph = Qwen3ForCausalLM(QWEN3).trace_decode(max_seq_len=MAX_SEQ_LEN)
-        emitted = graph.emit_mojo(emit_checks=True)
-        audit_ptx(emitted, self.dir)
-        session = InferenceSession(cache_dir=self.dir)
-        compiled = session.compile(emitted, target_accelerator="sm_90")
-        self.assertTrue(compiled.library.is_file())
+        for model in (Qwen3ForCausalLM(QWEN3), Llama3ForCausalLM(LLAMA3)):
+            with self.subTest(model.config.architecture):
+                graph = model.trace_decode(max_seq_len=MAX_SEQ_LEN)
+                emitted = graph.emit_mojo(emit_checks=True)
+                audit_ptx(emitted, self.dir)
+                session = InferenceSession(cache_dir=self.dir)
+                compiled = session.compile(emitted, target_accelerator="sm_90")
+                self.assertTrue(compiled.library.is_file())
 
     def test_structured_kernels_match_the_reference_on_a_gpu(self) -> None:
         """Catches races between warps and wrong tiling in the attention, argmax and gather

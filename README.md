@@ -10,7 +10,7 @@ A megakernel is launched once and contains all the work, divided into Tasks.
 A Task starts as soon as the data that it needs is ready, no matter what the rest of the GPU is doing.
 Obelisk plans the tiles, the memory and the dependencies at compile time, and checks in the task graph that no Task reads data too early or waits forever.
 
-It targets NVIDIA Hopper (H100, H200), and can compile a whole decode step of Qwen3-1.7B.
+It targets NVIDIA Hopper (H100, H200), and can compile a whole decode step of Qwen3 (1.7B and 8B) and Llama 3.2 (1B and 3B).
 It is a research project: there is no prefill, no server, and no other GPU yet.
 
 ## Example
@@ -109,7 +109,7 @@ Median time per output token for Qwen3-1.7B on an H100 SXM (3.35 TB/s), with pro
 
 Obelisk and the other engines ran on different machines of the same type, between which vLLM varied by 3 to 4%.
 MPK started from prompts of one token and decoded up to the same lengths.
-This is one model.
+This is one model. Llama 3.2 has not run on a GPU yet.
 The time to the first token is not compared, because Obelisk feeds the prompt token by token.
 [Benchmarking](docs/benchmarking/Benchmarking.md) explains the method, and [bench/](bench/README.md) runs it.
 

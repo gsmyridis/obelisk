@@ -257,6 +257,9 @@ def main() raises:
     check_attention[32, 8, 128, True](ctx, 300, [128, 129])
     # Two elements per lane, no QK-norm.
     check_attention[4, 2, 64, False](ctx, 300, [7, 255])
+    # Groups of 3, as in Llama-3.2-3B: neither offsets nor partial results are powers of two.
+    check_attention[24, 8, 128, False](ctx, 300, [128, 255])
+    check_attention[24, 8, 128, False, num_splits=4](ctx, 700, [5, 699])
     # Split-KV: slices that are empty, shorter than the others, and all full.
     check_attention[16, 8, 128, True, num_splits=4](ctx, 700, [0, 5, 256, 699])
     # One vector, which a single lane reads. Less than a step of all warps. Qwen3's vocabulary.

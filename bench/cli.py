@@ -38,7 +38,7 @@ import sys
 import urllib.error
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -77,13 +77,13 @@ class Selection:
     @classmethod
     def of(cls, args: argparse.Namespace) -> Selection:
         workload = Workload.load(CONFIGS / "workloads" / f"{args.workload}.toml")
+        if args.models:
+            workload = replace(workload, models=args.models)
         catalog = EngineCatalog.load(CONFIGS / "engines.toml")
         engines = catalog.select(args.engines or workload.engines)
         for engine in engines:
             engine.check_workload(workload)
-        return cls(
-            args.workload, workload, catalog, engines, args.models or workload.models
-        )
+        return cls(args.workload, workload, catalog, engines, workload.models)
 
     def check_gpu(self, profile: GpuProfile) -> None:
         for engine in self.engines:

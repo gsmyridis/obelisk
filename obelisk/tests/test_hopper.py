@@ -25,13 +25,15 @@ from obelisk.artifact import EmittedMojo
 from obelisk.engine import InferenceSession, Model
 from obelisk.graph import TensorType
 from obelisk.nn import Linear, ReLU, Sequential, SwiGLUBlock, rope_tables
+from obelisk.pipelines.architectures.decoder_common import DecoderConfig
+from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
 from obelisk.tests import reference
 from obelisk.tests.reference import from_bf16, to_bf16
 
 type Arrays = Mapping[str, np.ndarray]
 
-GRAPHS = ("mlp", "swiglu", "qwen3")
+GRAPHS = ("mlp", "swiglu", "qwen3", "llama3")
 DIM, HIDDEN, VOCAB, MAX_SEQ_LEN, BATCH = 256, 512, 256, 64, 4
 
 
@@ -54,14 +56,30 @@ QWEN3 = Qwen3Config(
     head_dim=64,
     vocab_size=VOCAB,
 )
+# Groups of 3 and other head sizes than Qwen3's, as in Llama-3.2-3B.
+LLAMA3 = Llama3Config(
+    hidden_size=DIM,
+    intermediate_size=HIDDEN,
+    num_hidden_layers=2,
+    num_attention_heads=6,
+    num_key_value_heads=2,
+    head_dim=128,
+    vocab_size=VOCAB,
+    tie_word_embeddings=True,
+    rope_scaling=Llama3Config.llama3_2_3b().rope_scaling,
+)
 
 
 def emit(name: str) -> EmittedMojo:
     """Compiles one of ``GRAPHS``, or loads it if ``OBELISK_ARTIFACTS`` is set."""
     if artifacts := os.environ.get("OBELISK_ARTIFACTS"):
         return EmittedMojo.load(Path(artifacts) / name)
-    if name == "qwen3":
-        model = Qwen3ForCausalLM(QWEN3, return_logits=True)
+    decoders = {
+        "qwen3": lambda: Qwen3ForCausalLM(QWEN3, return_logits=True),
+        "llama3": lambda: Llama3ForCausalLM(LLAMA3, return_logits=True),
+    }
+    if name in decoders:
+        model = decoders[name]()
         graph = model.trace_decode(batch_size=BATCH, max_seq_len=MAX_SEQ_LEN, name=name)
         return graph.emit_mojo()
     block = {
@@ -128,14 +146,16 @@ class HopperTests(unittest.TestCase):
 
         self.check_block("swiglu", define)
 
-    def test_qwen3_decode(self) -> None:
+    def check_decode(self, name: str, config: DecoderConfig) -> None:
         """Decodes token by token, against the whole sequence computed at once. That catches
         a wrong KV cache write one step later."""
-        emitted = emit("qwen3")
+        emitted = emit(name)
         bits = reference.random_weights(emitted, self.rng)
         tokens = self.rng.integers(0, VOCAB, (BATCH, 40)).astype(np.int32)
-        expected = reference.qwen3_logits(QWEN3, bits, tokens)
-        cos, sin = rope_tables(MAX_SEQ_LEN, QWEN3.head_dim, QWEN3.rope_theta)
+        expected = reference.decoder_logits(config, bits, tokens)
+        cos, sin = rope_tables(
+            MAX_SEQ_LEN, config.head_dim, config.rope_theta, scaling=config.rope_scaling
+        )
         fixed = {**bits, "cos": cos, "sin": sin}
         for mode, model in self.load(emitted, fixed, {}):
             for pos in range(tokens.shape[1]):
@@ -147,6 +167,14 @@ class HopperTests(unittest.TestCase):
                     reference.assert_rows_close(
                         from_bf16(logits), expected[:, pos], 0.12
                     )
+
+    def test_qwen3_decode(self) -> None:
+        """Adds gather, attention with normalized heads, and KV caches."""
+        self.check_decode("qwen3", QWEN3)
+
+    def test_llama3_decode(self) -> None:
+        """Attention without normalized heads, which is another kernel, in groups of 3."""
+        self.check_decode("llama3", LLAMA3)
 
 
 if __name__ == "__main__":

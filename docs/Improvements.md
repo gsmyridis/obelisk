@@ -11,13 +11,15 @@ Each entry says how sure we are.
    What the driver counts for a kernel that moves registers with `setmaxnreg` has not been looked at on a GPU, so nothing compares that number with the budgets yet.
 2. **The mkt verifier cannot tell a graph input from an output** (suspected), so it accepts an in-place update of an output. The signature of `mkt.graph` would have to say which is which.
 3. **The thresholds of the benchmark's check are estimates.** It fails if a predicted token's logit is more than 2.0 below HuggingFace's best one, or if more than 0.5% of the positions miss the margin. Both numbers need a run on a GPU to be calibrated (`bench/harness/reference_tokens.py`).
-4. **The benchmark does not record clocks or throttling**, and its warm-up has a fixed length instead of lasting until the times are stable.
+4. **Llama 3.2 has not run on a GPU.** Its kernels compile for Hopper, and the attention kernel was tested by itself with its shape. The whole megakernel, the converted checkpoint and the benchmark's check still need an H100.
+5. **The benchmark does not record clocks or throttling**, and its warm-up has a fixed length instead of lasting until the times are stable.
 
 ## Performance
 
 None of this is measured. The first group is about SMs or bandwidth, and is where a gain is most likely.
 
-1. **The gate-and-up kernel of the MLP leaves 36 SMs idle.** It has 96 Tasks for 132 SMs and is not split, because 132 / 96 rounds down to 1.
+1. **The gate-and-up kernel of the MLP of Qwen3-1.7B leaves 36 SMs idle.** It has 96 Tasks for 132 SMs and is not split, because 132 / 96 rounds down to 1.
+   The same happens to the QKV kernel of Llama-3.2-3B at batch 1, which has 80 Tasks and leaves 52 SMs idle.
 2. **Tuning constants that were never swept:** `group_m = 8`, `loads_in_flight = 8`, `max_split_k = 8`, `max_split_kv = 16`, the budget of 168 registers for small batches, and the pause of 64 ns between polls of an Event. See also issue 23.
 3. **Partial results of Split-KV are read and written one float at a time**, because a header of two floats spoils the alignment. A header of four would allow vector access.
 4. **A transpose with two readers that do not fuse is copied through HBM** (suspected). It is folded only into elementwise readers.

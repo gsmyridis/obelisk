@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Self
+
+from obelisk.nn import Llama3RopeScaling
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -17,6 +20,10 @@ class DecoderConfig:
 
     architecture: ClassVar[str]
     """The name of the architecture, which is that of its package."""
+
+    qk_norm: ClassVar[bool]
+    """Whether each query and key head is RMS-normalized. A property of the architecture,
+    which no ``config.json`` mentions."""
 
     hidden_size: int
     """The size of the vector that represents a token between layers."""
@@ -49,9 +56,8 @@ class DecoderConfig:
     tie_word_embeddings: bool
     """Whether the LM head is the transpose of the embedding rather than its own weight."""
 
-    qk_norm: bool
-    """Whether each query and key head is RMS-normalized. HuggingFace implies it by the model
-    class."""
+    rope_scaling: Llama3RopeScaling | None = None
+    """How the rotations are slowed down for long contexts, or ``None`` if they are not."""
 
     max_position_embeddings: int = 4096
     """The length of the KV caches if ``trace_decode`` is not given one. It is not the
@@ -67,6 +73,17 @@ class DecoderConfig:
         """The size of one row of a KV cache."""
         return self.num_key_value_heads * self.head_dim
 
+    @classmethod
+    def from_dict(cls, values: Mapping[str, Any]) -> Self:
+        """Returns the config that :func:`dataclasses.asdict` made ``values`` from."""
+        scaling = values["rope_scaling"]
+        return cls(
+            **{
+                **values,
+                "rope_scaling": scaling and Llama3RopeScaling(**scaling),
+            }
+        )
+
     def check_checkpoint(self, huggingface_config: Mapping[str, Any]) -> None:
         """Checks that a checkpoint has these hyperparameters.
 
@@ -81,7 +98,11 @@ class DecoderConfig:
         """
         # transformers 5 nests `rope_theta` and transformers 4 does not.
         nested = huggingface_config.get("rope_parameters") or {}
-        theirs = {"rope_theta": nested.get("rope_theta"), **huggingface_config}
+        theirs = {
+            "rope_theta": nested.get("rope_theta"),
+            **huggingface_config,
+            "rope_scaling": _rope_scaling(huggingface_config),
+        }
         wrong = {
             name: (getattr(self, name), theirs.get(name))
             for name in (
@@ -94,9 +115,33 @@ class DecoderConfig:
                 "vocab_size",
                 "rms_norm_eps",
                 "rope_theta",
+                "rope_scaling",
                 "tie_word_embeddings",
             )
             if getattr(self, name) != theirs.get(name)
         }
         if wrong:
             raise ValueError(f"(compiled, checkpoint) values differ: {wrong}")
+
+
+def _rope_scaling(
+    huggingface_config: Mapping[str, Any],
+) -> Llama3RopeScaling | dict[str, Any] | None:
+    """The scaling of a ``config.json``, or its raw values if it is unsupported.
+
+    Raw values equal no :class:`~obelisk.nn.Llama3RopeScaling`, so the checkpoint is rejected.
+    """
+    # transformers 4 has `rope_scaling`, and transformers 5 `rope_parameters`.
+    raw = (
+        huggingface_config.get("rope_scaling")
+        or huggingface_config.get("rope_parameters")
+        or {}
+    )
+    # Older checkpoints call it `type`.
+    kind = raw.get("rope_type", raw.get("type", "default"))
+    if kind == "default":
+        return None
+    names = [field.name for field in dataclasses.fields(Llama3RopeScaling)]
+    if kind != "llama3" or not raw.keys() >= set(names):
+        return dict(raw)
+    return Llama3RopeScaling(**{name: raw[name] for name in names})

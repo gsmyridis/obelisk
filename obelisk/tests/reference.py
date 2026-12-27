@@ -1,4 +1,4 @@
-"""SwiGLU and Qwen3 written out from their definitions, in float64 numpy.
+"""SwiGLU, Qwen3 and Llama 3 written out from their definitions, in float64 numpy.
 
 They share nothing with the compiler: no rewrite, no fusion, no KV cache. The tests of emitted
 code compare with them, both on the host and on an H100.
@@ -12,7 +12,7 @@ import numpy as np
 
 from obelisk.artifact import BufferRole, EmittedMojo
 from obelisk.dtype import DType
-from obelisk.pipelines.architectures.qwen3 import Qwen3Config
+from obelisk.pipelines.architectures.decoder_common import DecoderConfig
 
 
 def to_bf16(x: np.ndarray) -> np.ndarray:
@@ -75,8 +75,30 @@ def swiglu_block(
     return x + swiglu(rms_norm(x, from_bf16(bits["norm_weight"]), eps), *parts)
 
 
-def qwen3_logits(
-    config: Qwen3Config, bits: Mapping[str, np.ndarray], tokens: np.ndarray
+def rope_frequencies(config: DecoderConfig) -> np.ndarray:
+    """The angle per position of each pair of a head, by the case distinction that defines
+    the RoPE type ``llama3``."""
+    half = config.head_dim // 2
+    frequencies = config.rope_theta ** (-np.arange(half) / half)
+    if (scaling := config.rope_scaling) is None:
+        return frequencies
+
+    def scaled(frequency: float) -> float:
+        wavelength = 2 * np.pi / frequency
+        context = scaling.original_max_position_embeddings
+        low, high = scaling.low_freq_factor, scaling.high_freq_factor
+        if wavelength < context / high:
+            return frequency
+        if wavelength > context / low:
+            return frequency / scaling.factor
+        smooth = (context / wavelength - low) / (high - low)
+        return (1 - smooth) * frequency / scaling.factor + smooth * frequency
+
+    return np.array([scaled(frequency) for frequency in frequencies])
+
+
+def decoder_logits(
+    config: DecoderConfig, bits: Mapping[str, np.ndarray], tokens: np.ndarray
 ) -> np.ndarray:
     """The logits after every token of ``tokens [batch, length]``, computed all at once."""
     w = {name: from_bf16(value) for name, value in bits.items()}
@@ -88,7 +110,7 @@ def qwen3_logits(
     )
     eps = config.rms_norm_eps
     half = dim // 2
-    angles = np.outer(np.arange(length), config.rope_theta ** (-np.arange(half) / half))
+    angles = np.outer(np.arange(length), rope_frequencies(config))
     cos, sin = np.cos(angles)[:, None], np.sin(angles)[:, None]
 
     def rotate(v: np.ndarray) -> np.ndarray:

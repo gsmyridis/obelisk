@@ -48,7 +48,8 @@ A `Tensor` here never holds numbers.
 It is either the *declaration* of a parameter ("there will be a weight of shape `[2048, 6144]`"), or a *symbol* for the result of an operation in a graph that is being built.
 
 Generic building blocks, such as linear layers and normalizations, live in `obelisk.nn`.
-Complete models, such as Qwen3, live in `obelisk.pipelines.architectures`.
+Complete models, such as Qwen3 and Llama 3, live in `obelisk.pipelines.architectures`.
+Many models are the same decoder with other sizes and small variations, so what they share is written once, and an architecture only says what differs: Qwen3 normalizes the heads of queries and keys, and Llama 3.2 slows down some of the rotations that encode positions.
 
 ## Tracing
 

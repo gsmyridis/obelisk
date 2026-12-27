@@ -16,7 +16,10 @@ from pathlib import Path
 import numpy as np
 from obelisk.nn import rope
 from obelisk.pipelines.architectures.decoder_common import weight_adapters
+from obelisk.pipelines.architectures.llama3 import Llama3Config
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config
+
+CONFIGS = {config.architecture: config for config in (Llama3Config, Qwen3Config)}
 
 
 class SafetensorsCheckpoint(Mapping[str, np.ndarray]):
@@ -82,7 +85,7 @@ def convert(manifest: dict, snapshot: Path, out: Path) -> None:
     want = json.dumps([snapshot.name, max_seq_len, manifest["config"], code])
     if stamp.exists() and stamp.read_text() == want:
         return
-    config = Qwen3Config(**manifest["config"])
+    config = CONFIGS[manifest["architecture"]].from_dict(manifest["config"])
     config.check_checkpoint(json.loads((snapshot / "config.json").read_text()))
     out.mkdir(parents=True, exist_ok=True)
     for stale in [stamp, *out.glob("*.npy")]:

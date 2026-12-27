@@ -13,11 +13,12 @@ class ConfigTests(unittest.TestCase):
             for engine in engines:
                 engine.check_workload(Workload.load(path))
 
-    def test_mpk_needs_room_for_the_workload(self) -> None:
+    def test_mpk_rejects_a_workload_that_it_cannot_run(self) -> None:
         workload = Workload.load(CONFIGS / "workloads" / "decode.toml")
         mpk = EngineCatalog.load(CONFIGS / "engines.toml").engines["mpk"]
         for changed in (
             {"batch_sizes": [2]},
+            {"models": ["meta-llama/Llama-3.2-1B-Instruct"]},
             {"decode_len": 5000, "max_model_len": 8192},
         ):
             with self.subTest(changed), self.assertRaisesRegex(SystemExit, "mpk"):

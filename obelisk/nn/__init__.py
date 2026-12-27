@@ -10,12 +10,13 @@ from .linear import Linear
 from .mlp import SwiGLU, SwiGLUBlock
 from .module import Module
 from .norm import RMSNorm
-from .rope import rope_tables
+from .rope import Llama3RopeScaling, rope_tables
 from .sequential import ModuleList, Sequential
 
 __all__ = [
     "Embedding",
     "Linear",
+    "Llama3RopeScaling",
     "Module",
     "ModuleList",
     "RMSNorm",
