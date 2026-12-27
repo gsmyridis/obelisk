@@ -191,6 +191,9 @@ at launch      128 x 168  +  256 x 168  =  64,512
 afterwards     128 x  40  +  256 x 232  =  64,512
 ```
 
+The kernel has to declare the number at launch (`.maxnreg` in PTX).
+Without the declaration, the assembler ignores the instructions that move registers and picks one number for all threads.
+
 This happens once, not once per Task, since the consumers would otherwise have to wait for registers again and again.
 
 For decoding with small batches the numbers are different: one consumer warpgroup with 232 registers, and a service warpgroup that keeps 168.
@@ -275,7 +278,7 @@ The size of the program does not grow with the depth of the model.
 
 - the slots of all channels and their mbarriers fit into 227 KB,
 - the CTA has at most 1024 threads and 65,536 registers,
-- register budgets are multiples of 8 between 24 and 256,
+- register budgets are multiples of 8 between 24 and 256, and the consumers' is not the smaller one,
 - tiles have a shape that the tensor cores and the TMA accept,
 - the accumulators of a thread fit into its register budget.
 

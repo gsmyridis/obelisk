@@ -37,8 +37,7 @@ struct KernelResources(Copyable):
 
     var name: String
     var registers: Int
-    """What this counts for a kernel that changes its registers with `setmaxnreg` has not been
-    checked on a GPU."""
+    """Per thread at launch, before `setmaxnreg` moves any."""
     var local_bytes: Int
     """Local memory. Emitted kernels declare none, so any of it holds spilled registers."""
 

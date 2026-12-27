@@ -61,8 +61,7 @@ class KernelResources:
     """The name of the kernel."""
 
     registers: int
-    """The registers. What the driver counts for a kernel that changes them while it runs, as
-    megakernels do, has not been checked on a GPU."""
+    """Registers per thread at launch, before `setmaxnreg` moves any."""
 
     spilled_bytes: int
     """Local memory, which emitted kernels use only for registers that did not fit."""

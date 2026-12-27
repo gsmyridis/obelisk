@@ -126,6 +126,19 @@ fn refuses_more_registers_than_an_sm_has() {
     assert!(matches!(err, CodegenErr::RegisterBudgetExceeded { .. }));
 }
 
+/// Catches a service warpgroup that would have to grow, or consumers that would have to shrink:
+/// `setmaxnreg` is undefined then.
+#[test]
+fn refuses_a_larger_budget_for_the_loader_than_for_the_consumer() {
+    let warps = WarpSpecializeConfig {
+        loader: RoleBudget::new(1, 208),
+        consumer: RoleBudget::new(4, 168),
+        ..WarpSpecializeConfig::default()
+    };
+    let err = emit(TWO_LAYER, &warps).unwrap_err();
+    assert!(matches!(err, CodegenErr::Unsupported { .. }), "{err}");
+}
+
 /// Each family fits alone: 128 * 40 + 256 * 232 = 64,512 and 128 * 120 + 256 * 176 = 60,416. One
 /// CTA with the larger budget of each role needs 74,752. Catches blaming the first family.
 #[test]

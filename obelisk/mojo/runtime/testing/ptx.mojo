@@ -72,6 +72,10 @@ def audit_ptx(
             ".maxntid" not in asm,
             String("missing .maxntid, so setmaxnreg has no register pool to draw from"),
         ),
+        (
+            ".maxnreg" not in asm,
+            String("missing .maxnreg, without which the assembler ignores setmaxnreg"),
+        ),
         (spills > 0, String("values live in `.local` memory instead of registers")),
     ]
     for problem in problems:

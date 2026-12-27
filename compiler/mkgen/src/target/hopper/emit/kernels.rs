@@ -4,7 +4,6 @@
 use super::{Emission, emit_title, family::LoweredFamily};
 use crate::{
     mojo,
-    plan::MegakernelPlan,
     source::{SourceWriter, emit},
 };
 
@@ -17,7 +16,7 @@ pub fn emit_megakernel(w: &mut SourceWriter, e: &Emission) {
         &format!("Persistent Warp-Specialized Hopper Megakernel (@{name})"),
     );
     let kernel = format!("{name}_megakernel");
-    emit_kernel_head(w, e.plan, &kernel, &[], e.config.profile);
+    emit_kernel_head(w, e, &kernel, &[], e.config.profile);
     w.indented(|w| {
         if e.config.profile {
             emit!(w, "recorder.start_kernel(tid)");
@@ -51,14 +50,14 @@ pub fn emit_megakernel(w: &mut SourceWriter, e: &Emission) {
 
 /// Emits a kernel that runs one Task family on its own. Kernels run one after another, so it
 /// needs no Events.
-pub fn emit_baseline_kernel(w: &mut SourceWriter, plan: &MegakernelPlan, family: &LoweredFamily) {
+pub fn emit_baseline_kernel(w: &mut SourceWriter, e: &Emission, family: &LoweredFamily) {
     let id = family.id;
     emit_title(
         w,
         &format!("Baseline: Task Family k{id} as a Separate Kernel (no cross-SM events)"),
     );
-    let name = format!("{}_baseline_k{id}", plan.graph_name);
-    emit_kernel_head(w, plan, &name, &["desc_at", "address_at"], false);
+    let name = format!("{}_baseline_k{id}", e.plan.graph_name);
+    emit_kernel_head(w, e, &name, &["desc_at", "address_at"], false);
     w.indented(|w| w.append(&family.call("False")));
     w.blank();
 }
@@ -68,23 +67,29 @@ pub fn emit_baseline_kernel(w: &mut SourceWriter, plan: &MegakernelPlan, family:
 /// and has a `recorder`.
 fn emit_kernel_head(
     w: &mut SourceWriter,
-    plan: &MegakernelPlan,
+    e: &Emission,
     name: &str,
     cursors: &[&str],
     profile: bool,
 ) {
     let cursors = cursors.iter().map(ToString::to_string);
     // A kernel cannot take an `Int`, so each integer arrives as an `Int64`.
-    let ints: Vec<String> = cursors.chain(plan.sym_dims.iter().map(mojo::sym)).collect();
-    // The driver sizes the register pool that `setmaxnreg` draws from by the thread limit.
+    let ints: Vec<String> = cursors
+        .chain(e.plan.sym_dims.iter().map(mojo::sym))
+        .collect();
+    // `setmaxnreg` draws from the registers that all threads together have at launch.
     emit!(
         w,
         r#"
-        @__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(THREADS_PER_CTA)))
+        @__llvm_metadata(
+            MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(THREADS_PER_CTA)),
+            MAX_REGISTERS_METADATA=__mlir_attr.`{launch_regs} : i32`,
+        )
         def {name}(
             desc_table: MutPointer[UInt8, MutAnyOrigin],
             addresses: MutPointer[UInt64, MutAnyOrigin],
-        "#
+        "#,
+        launch_regs = e.cta.launch_regs(),
     );
     w.indented(|w| {
         if profile {

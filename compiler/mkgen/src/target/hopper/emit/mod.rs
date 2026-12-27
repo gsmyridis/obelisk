@@ -78,7 +78,7 @@ pub fn emit_source(
     kernels::emit_megakernel(&mut w, &e);
     if config.emit_baseline {
         for family in e.families.distinct() {
-            kernels::emit_baseline_kernel(&mut w, plan, family);
+            kernels::emit_baseline_kernel(&mut w, &e, family);
         }
     }
     launch::emit_launchers(&mut w, &e);

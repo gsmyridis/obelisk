@@ -8,7 +8,8 @@ Each entry says how sure we are.
 
 1. **The register budget of a role is only checked for spills** (read).
    Criterion 4 asks for a check after the build. `Model.kernels()` asks the driver for the registers and the local memory of each kernel, and the GPU tests fail on a spill.
-   What the driver counts for a kernel that moves registers with `setmaxnreg` has not been looked at on a GPU, so nothing compares that number with the budgets yet.
+   That number is what the kernel is launched with, not what a role needs, so nothing compares it with the budgets yet.
+   In the graphs with a 40-register service warpgroup (MLP and SwiGLU in the tests), `ptxas` reports C7507: it ignores `setmaxnreg`, because the code needs more than 40 registers there. They run without spilling, but every thread keeps the registers it was launched with. The decode graphs are not affected. No test sees such remarks, because they come from the assembler, and only the GPU's driver has one here.
 2. **The mkt verifier cannot tell a graph input from an output** (suspected), so it accepts an in-place update of an output. The signature of `mkt.graph` would have to say which is which.
 3. **The thresholds of the benchmark's check are estimates.** It fails if a predicted token's logit is more than 2.0 below HuggingFace's best one, or if more than 0.5% of the positions miss the margin. Both numbers need a run on a GPU to be calibrated (`bench/harness/reference_tokens.py`).
 4. **Llama 3.2 has not run on a GPU.** Its kernels compile for Hopper, and the attention kernel was tested by itself with its shape. The whole megakernel, the converted checkpoint and the benchmark's check still need an H100.

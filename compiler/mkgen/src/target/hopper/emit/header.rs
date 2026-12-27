@@ -68,6 +68,7 @@ fn emit_imports(w: &mut SourceWriter, config: &HopperConfig) {
         from runtime.hopper import (
             DESCRIPTOR_BYTES,
             LaunchState,
+            MAX_REGISTERS_METADATA,
             device_address,
             dim_trigger_count,
             event_counters,
