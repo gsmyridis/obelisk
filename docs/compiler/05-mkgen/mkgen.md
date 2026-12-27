@@ -152,12 +152,35 @@ For one sequence, 8 Tasks are split 16 ways, which gives 128.
 For 4 sequences there are 32 Tasks and the factor is 4.
 For 16 sequences there are 128 Tasks already, and nothing is split.
 
+### Split-Argmax
+
+The last step of a decoder is to find the largest of about 150,000 scores per sequence.
+For one sequence that is a single Task: one SM reads 300 KB while 131 wait.
+The largest element of a row is the largest of the largest elements of its slices, so this can be split as well.
+Each part stores its best score and the column of it, and the merge picks the winner.
+If two scores are equal, the smaller column wins, in a part as in the merge, so the result does not depend on the split.
+
+Two limits apply here, both settings of the target:
+
+- **A part scans at least 2048 columns**, which is 4 KB. At its share of the HBM bandwidth, an SM reads that in about 0.2 us. The first bytes take longer than that to arrive, so smaller parts would hardly finish sooner.
+- **A row has at most 64 parts**, because the work of the merge grows with their number.
+
+Neither has been swept on a GPU.
+
+### Where the merges run
+
+Merge `i` runs on SM `i`, like any other Task.
+It looks tempting to choose the SM instead, for example one that had no part to compute.
+But a merge cannot start before the last part is stored, and whatever needs the result waits for the merge.
+An SM that is free earlier only waits longer.
+A choice would also have to know which Tasks come next, and would be right for one graph and wrong for another.
+
 ### Where the splits belong
 
 A split changes which Tasks there are, not the instructions, so it is a pass on the task graph: `split_reductions` in `mkt`.
 `mkgen` calls it with the number of SMs before it verifies the graph.
 The scratch buffers and the counters between the two phases are therefore ordinary buffers and Events, and the verifier proves that no merge reads a part too early.
-Both splits require a batch size that is known at compile time.
+All splits require a batch size that is known at compile time.
 
 ## 3. One CTA for the whole program
 

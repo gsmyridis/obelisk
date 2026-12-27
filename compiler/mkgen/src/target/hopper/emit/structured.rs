@@ -135,7 +135,7 @@ pub fn emit_argmax_split(w: &mut SourceWriter, family: &LoweredFamily, a: &Argma
         recording::emit_end_task(w, family);
         emit!(w, "task += num_sms");
     });
-    family.emit_merge_init(w);
+    emit!(w, "var mtask = sm_id");
     emit!(
         w,
         r#"

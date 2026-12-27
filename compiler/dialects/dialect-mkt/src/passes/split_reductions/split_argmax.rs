@@ -22,12 +22,6 @@ use crate::{
     types::HbmBufferType,
 };
 
-/// Minimum columns per part so small vocabularies (and unit tests) stay unsplit while large LLM
-/// vocabularies spread across many SMs.
-const MIN_COLS_PER_PART: i64 = 2048;
-/// Cap on parts per row so the single-warp merge remains tiny.
-const MAX_SPLIT_ARGMAX: i64 = 64;
-
 /// Splits `tasks` if it runs an `mkt.argmax_rows` over a wide row and there are spare SMs.
 /// Returns whether it did. `tasks` itself stays where it is.
 pub(super) fn split(ctx: &mut Context, tasks: TasksOp, config: &SplitConfig) -> Result<bool> {
@@ -45,8 +39,8 @@ pub(super) fn split(ctx: &mut Context, tasks: TasksOp, config: &SplitConfig) -> 
         (logits_ty.shape()[0].clone(), cols, logits_ty.device())
     };
     let parts = sms_per_task
-        .min(cols / MIN_COLS_PER_PART)
-        .min(MAX_SPLIT_ARGMAX);
+        .min(cols / i64::from(config.min_argmax_cols))
+        .min(i64::from(config.max_split_argmax));
     if parts < 2 {
         return Ok(false);
     }

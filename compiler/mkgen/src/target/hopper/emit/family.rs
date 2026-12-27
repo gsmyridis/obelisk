@@ -1,11 +1,10 @@
 //! One Task family, ready to emit.
 //!
 //! [`LoweredFamily`] settles what the plan leaves to the target: where each channel lives in
-//! SMEM, and which addresses of the launch tables the family uses. The kernel templates and the host code both read it, so they agree on the layout of
-//! the tables.
+//! SMEM, and which addresses of the launch tables the family uses. The kernel templates and the
+//! host code both read it, so they agree on the layout of the tables.
 
 use common::{DType, Dim};
-use dialect_mkt::BoundExpr;
 
 use super::{
     attention,
@@ -27,28 +26,18 @@ pub struct LoweredFamily<'a> {
     ///
     /// An SM runs all its parts of a split family first, and then all its merges, as the order of
     /// the two `mkt.tasks` says. So an SM that waits in a merge never holds back a part.
+    ///
+    /// Merge `i` runs on SM `i`, like Task `i` of any family. It would gain nothing elsewhere: a
+    /// Task that reads a tile needs its merge first, so an SM that merges is not late for a Task
+    /// that the others could already run.
     pub split: i64,
     /// The channels of a GEMM, in the order of their TMA descriptors. Empty for other kinds.
     pub channels: Vec<PlacedChannel<'a>>,
     /// The family's part of the address table: first buffers, then the counters of finished parts
     /// if the Tasks are split, then one Event per wait and signal.
     pub addresses: Vec<Address>,
-    /// Where this split family places its merge Tasks across SMs.
-    pub merge_placement: MergePlacement,
     /// Whether the Tasks write records. See [`recording`](super::recording).
     pub profile: bool,
-}
-
-/// How a split family maps `sm_id` to its initial merge Task index `mtask`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum MergePlacement {
-    /// Start at `SM 0` (`mtask = sm_id`).
-    Low,
-    /// Start from the top SM down (`mtask = num_sms - 1 - sm_id`), placing merges onto trailing
-    /// SMs left idle by power-of-two split grids or a following under-subscribed family.
-    High,
-    /// Shift start by `offset` SMs (`SM offset..`) so consecutive `Low` merges hit disjoint SMs.
-    Offset(i64),
 }
 
 /// One 64-bit entry of the address table: an address in HBM.
@@ -86,7 +75,6 @@ impl<'a> LoweredFamily<'a> {
         let steps = task.as_gemm().map_or(&[][..], |g| &g.step_waits);
         let events = task.task_waits.iter().chain(steps).chain(&task.signals);
         addresses.extend(events.map(|event| Address::Events(event.family)));
-        let merge_placement = choose_merge_placement(plan, task);
         Self {
             plan,
             task,
@@ -94,23 +82,7 @@ impl<'a> LoweredFamily<'a> {
             split: split.map_or(1, |split| split.num_parts),
             channels,
             addresses,
-            merge_placement,
             profile,
-        }
-    }
-
-    /// Emits the initial `var mtask = ...` binding for a split family's merge phase.
-    pub fn emit_merge_init(&self, w: &mut SourceWriter) {
-        match self.merge_placement {
-            MergePlacement::Low => emit!(w, "var mtask = sm_id"),
-            MergePlacement::High => emit!(w, "var mtask = num_sms - 1 - sm_id"),
-            MergePlacement::Offset(shift) => emit!(
-                w,
-                r#"
-                var mshift = {shift} if {shift} < num_sms else 0
-                var mtask = sm_id - mshift if sm_id >= mshift else sm_id + num_sms - mshift
-                "#
-            ),
         }
     }
 
@@ -238,69 +210,4 @@ pub fn address_pointer(dtype: DType, i: usize) -> String {
         "pointer_at[{}](addresses, address_at + {i})",
         mojo::dtype(dtype)
     )
-}
-
-/// Static base-task count (before splitting) of `task`, if every grid bound is static.
-fn static_base_tasks(task: &TaskFamily) -> Option<i64> {
-    let bound = |b: &BoundExpr| match b {
-        BoundExpr::Static(n) => Some(*n),
-        BoundExpr::CeilDiv { .. } => None,
-    };
-    match &task.kind {
-        TaskKind::Gemm(g) => Some(bound(&g.grid[0])? * bound(&g.grid[1])?),
-        TaskKind::Attention(a) => Some(bound(&a.grid_m)? * a.config.num_kv_heads),
-        TaskKind::Gather(g) => bound(&g.grid_m),
-        TaskKind::Argmax(a) => bound(&a.grid_m),
-    }
-}
-
-/// Static part count of `task`, if its grid is static.
-fn static_part_tasks(task: &TaskFamily) -> Option<i64> {
-    let base = static_base_tasks(task)?;
-    let split = task.split.as_ref().map_or(1, |s| s.num_parts);
-    Some(base * split)
-}
-
-/// Chooses SM placement for a split family's merge phase without piling consecutive merges onto
-/// the same SMs or waking trailing SMs that do not participate in the split parts (which would
-/// otherwise spin on L2 event counters for tens of microseconds), while keeping identical layers'
-/// placements identical for code sharing.
-fn choose_merge_placement(plan: &MegakernelPlan, task: &TaskFamily) -> MergePlacement {
-    if task.split.is_none() {
-        return MergePlacement::Low;
-    }
-    if matches!(task.kind, TaskKind::Argmax(_)) {
-        return MergePlacement::High;
-    }
-    if matches!(task.kind, TaskKind::Attention(_)) {
-        // Place Split-KV merges on the last `base_tasks` SMs of the split parts (e.g. SM 120..127),
-        // which run the highest (often inactive) splits and do not overlap `Low` GEMM merges.
-        if let (Some(parts), Some(base)) = (static_part_tasks(task), static_base_tasks(task))
-            && parts > base
-        {
-            return MergePlacement::Offset(parts - base);
-        }
-        return MergePlacement::Low;
-    }
-    if let Some(next) = plan.tasks.get(task.index + 1)
-        && let (Some(cur), Some(nxt)) = (static_part_tasks(task), static_part_tasks(next))
-        && nxt < cur
-    {
-        // Hide merges on SMs `nxt..cur` that ran this family's parts and skip the next family
-        // (e.g. `o_merge` on SM 96..127 while SM 0..95 run `gate_up`).
-        return MergePlacement::Offset(nxt);
-    }
-    // If the immediately preceding family also ran a `Low` merge, shift past its SMs so the two
-    // consecutive merges touch disjoint SM ranges instead of stacking lag on SM 0..31.
-    if let Some(prev_idx) = task.index.checked_sub(1) {
-        let prev = &plan.tasks[prev_idx];
-        if prev.split.is_some()
-            && choose_merge_placement(plan, prev) == MergePlacement::Low
-            && let Some(prev_base) = static_base_tasks(prev)
-            && prev_base > 0
-        {
-            return MergePlacement::Offset(prev_base);
-        }
-    }
-    MergePlacement::Low
 }

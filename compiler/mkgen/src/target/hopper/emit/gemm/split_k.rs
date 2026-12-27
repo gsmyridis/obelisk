@@ -69,7 +69,7 @@ pub fn emit_loops(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
         num_products = t.b.len(),
     );
     w.indented(|w| emit_part(w, family, t, steps_per_part));
-    family.emit_merge_init(w);
+    emit!(w, "var mtask = sm_id");
     emit!(
         w,
         r#"
@@ -239,8 +239,8 @@ fn emit_merge(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
 }
 
 /// Emits the loop in which the consumer threads share the elements of the tile, 4 columns at a
-/// time (16-byte aligned in `f32`, since TMA buffers have 16-byte aligned row pitches and `BN` is
-/// a multiple of 64).
+/// time. A row has a multiple of 4 columns, and each group of 4 is aligned, because `check.rs`
+/// only accepts results whose rows take a multiple of 16 bytes.
 fn emit_merge_elements(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let id = family.id;
     let [rows, cols] = result_size(family, t);

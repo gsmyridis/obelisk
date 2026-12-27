@@ -271,6 +271,9 @@ With a small batch there are fewer Tasks than SMs. `split_reductions` then turns
   `f32`, and the epilogue runs in the merge.
 - **Split-KV** shares the cached tokens of `mkt.decode_attn`, as `mkt.decode_attn_part` and
   `mkt.decode_attn_merge`.
+- **Split-Argmax** shares the columns of a row of `mkt.argmax_rows`. Each part stores the value and the column
+  of its largest element, and the merge picks the largest. The smaller column wins a tie, so the result is
+  that of the whole Task. `SplitConfig` limits the number of parts and the columns of each from below.
 - The partial results are an ordinary `mkt.alloca` and the counters an ordinary `mkt.events`, so the verifier
   covers them like everything else.
 - The pass needs the number of SMs, a number of the target. The IR it produces names no hardware.

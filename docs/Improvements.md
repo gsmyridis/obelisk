@@ -26,7 +26,7 @@ Only the first item is measured. A timeline (engine `obelisk-profile` of the ben
    On an H100 at batch 1, the average SM had no task for 24% of a step. Static Stream-K partitioning across all 132 SMs would close this gap cleanly without wave quantization.
    The same happens to the QKV kernel of Llama-3.2-3B at batch 1, which has 80 Tasks and leaves 52 SMs idle.
 2. **Small-batch WGMMA padding (`BM = 64` at `B = 1..16`).** Hopper `m64n64k16` pads 1–16 rows to 64, wasting 75–98% of `smem_a` (64 KB across 4 stages) and tensor-core work. Transposing small-batch GEMMs (`C^T = B^T @ A^T`) to `m64n8k16` / `m64n16k16` (or a warp-specialized TMA GEMV for `B = 1`) would shrink `smem_a` and accumulators by 4–8×.
-3. **Tuning constants that were never swept:** `group_m = 8`, `loads_in_flight = 8`, `max_split_k = 8`, `max_split_kv = 16`, `MAX_SPLIT_ARGMAX = 64`, the budget of 168 registers for small batches, and the pause of 64 ns between polls of an Event. See also issue 23.
+3. **Tuning constants that were never swept:** `group_m = 8`, `loads_in_flight = 8`, `max_split_k = 8`, `max_split_kv = 16`, `max_split_argmax = 64`, `min_argmax_cols = 2048`, the budget of 168 registers for small batches, and the pause of 64 ns between polls of an Event. See also issue 23.
 4. **A transpose with two readers that do not fuse is copied through HBM** (suspected). It is folded only into elementwise readers.
 5. **Two kernels that share only an input are not fused**, so the input is read twice (issue 23).
 6. **The tied embedding is held twice**, about 0.62 GB. This costs memory, not time (issue 22).

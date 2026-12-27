@@ -79,6 +79,10 @@ pub struct SplitConfig {
     pub max_split_k: u32,
     /// The most parts of one attention Task. `1` turns Split-KV off.
     pub max_split_kv: u32,
+    /// The most parts of one argmax Task. `1` turns Split-Argmax off.
+    pub max_split_argmax: u32,
+    /// The fewest columns that a part of an argmax Task scans.
+    pub min_argmax_cols: u32,
 }
 
 /// Reasons why a graph cannot be split.
@@ -94,6 +98,8 @@ impl SplitConfig {
             ("num_sms", self.num_sms),
             ("max_split_k", self.max_split_k),
             ("max_split_kv", self.max_split_kv),
+            ("max_split_argmax", self.max_split_argmax),
+            ("min_argmax_cols", self.min_argmax_cols),
         ];
         match fields.into_iter().find(|&(_, value)| value == 0) {
             Some((field, _)) => input_err_noloc!(SplitReductionsErr::ZeroConfig { field }),

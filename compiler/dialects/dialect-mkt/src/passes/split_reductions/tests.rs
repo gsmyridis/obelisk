@@ -15,6 +15,8 @@ const CONFIG: SplitConfig = SplitConfig {
     num_sms: 132,
     max_split_k: 8,
     max_split_kv: 16,
+    max_split_argmax: 64,
+    min_argmax_cols: 2048,
 };
 
 /// Two products of 8 stream steps on a grid of 1 by 4, the first one with an epilogue.
