@@ -48,6 +48,6 @@ def gather_rows[
             var src = Int(indices[unsafe_offset=r]) * cols
             var c = worker * width
             while c < cols:
-                store_aligned(dst, r * cols + c, load_aligned[width](table, src + c))
+                store_aligned[width](dst, r * cols + c, load_aligned[width](table, src + c))
                 c += num_warps * WARP_SIZE * width
     barrier()

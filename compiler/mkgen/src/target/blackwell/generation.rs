@@ -29,7 +29,7 @@
 
 use super::limits::{MAX_REGS_PER_THREAD, MAX_TENSOR_MEMORY_COLUMNS, MIN_TENSOR_MEMORY_COLUMNS};
 use crate::{
-    CodegenErr,
+    CodegenErr, mojo,
     plan::{GemmTask, MegakernelPlan, TaskFamily},
     source::{SourceWriter, emit},
     target::nvidia::{
@@ -39,8 +39,8 @@ use crate::{
             gemm::channels::{ChannelUse, PlacedChannel, streamed},
             recording::{self, PAGE_WAITS},
         },
-        generation::{Architecture, Element, Generation, SummedRow},
-        limits::WARPS_PER_WG,
+        generation::{Architecture, Element, ElementBody, Generation, ServiceLoop, SummedRow},
+        limits::{THREADS_PER_WARP, WARPS_PER_WG},
     },
 };
 
@@ -142,7 +142,8 @@ impl Generation for Blackwell {
 
     fn emit_constants(&self, w: &mut SourceWriter, plan: &MegakernelPlan, _cta: &CtaLayout) {
         let gemms = plan.tasks.iter().filter_map(TaskFamily::as_gemm);
-        let columns = gemms.map(product_columns).max().unwrap_or(0);
+        let columns = gemms.map(|t| num_slots(t) * product_columns(t));
+        let columns = columns.max().unwrap_or(0);
         let columns = columns.next_power_of_two().max(MIN_TENSOR_MEMORY_COLUMNS);
         emit!(w, "comptime TENSOR_MEMORY_COLUMNS = {columns}");
     }
@@ -178,13 +179,25 @@ impl Generation for Blackwell {
 
     fn emit_gemm_constants(&self, _w: &mut SourceWriter, _family: &LoweredFamily, _t: &GemmTask) {}
 
-    /// The mbarrier that says that the products can be read.
-    fn extra_mbarriers(&self) -> u32 {
-        1
+    /// For every slot of tensor memory, one mbarrier that says that its products can be read and
+    /// one that says that they were.
+    fn extra_mbarriers(&self, t: &GemmTask) -> u32 {
+        2 * num_slots(t)
     }
 
     fn emit_extra_mbarrier_init(&self, w: &mut SourceWriter, t: &GemmTask) {
-        emit!(w, "{}.init(1)", products_done(t));
+        emit!(
+            w,
+            r#"
+            comptime for slot in range({slots}):
+                {done}.init(1)
+                {read}.init({threads})
+            "#,
+            slots = num_slots(t),
+            done = products_done(t, "slot"),
+            read = products_read(t, "slot"),
+            threads = t.consumer.warps * THREADS_PER_WARP,
+        );
     }
 
     /// The commit arrives once. For the row sums, every consumer thread reads the pages of A too.
@@ -201,12 +214,21 @@ impl Generation for Blackwell {
         w: &mut SourceWriter,
         family: &LoweredFamily,
         t: &GemmTask,
-        num_steps: &str,
+        emit_loop: &ServiceLoop,
     ) {
         w.block("elif wid == 2:", |w| {
             emit!(w, "# Issues the products (SMEM -> tensor memory)");
             w.block("if elect_one_sync():", |w| {
-                emit_products(w, family, t, num_steps);
+                emit_loop(
+                    w,
+                    &|w| {
+                        for channel in streamed(&family.channels) {
+                            channel.emit_cursor(w, 0);
+                        }
+                        emit_slot_cursor(w, 1);
+                    },
+                    &|w, num_steps| emit_products(w, family, t, num_steps),
+                );
             });
         });
     }
@@ -214,7 +236,7 @@ impl Generation for Blackwell {
     fn emit_loader_end(&self, w: &mut SourceWriter, family: &LoweredFamily) {
         emit!(
             w,
-            "# The next Task reuses the mbarriers, so wait for the arrivals still on their way."
+            "# The next family reuses the mbarriers, so wait for the arrivals still on their way."
         );
         for channel in streamed(&family.channels) {
             let depth = format!("K{}_DEPTH_{}", channel.id, channel.upper());
@@ -225,6 +247,22 @@ impl Generation for Blackwell {
         }
     }
 
+    fn emit_consumer_start(
+        &self,
+        w: &mut SourceWriter,
+        family: &LoweredFamily,
+        t: &GemmTask,
+        keep_row_sums: bool,
+    ) {
+        emit_slot_cursor(w, 0);
+        if !t.row_sums.is_empty() {
+            family.channels[0].emit_cursor(w, 0);
+        }
+        if keep_row_sums {
+            emit_row_shares(w, t);
+        }
+    }
+
     /// Leaves the row sums in `row_share<i>`. The products stay in tensor memory.
     fn emit_accumulation(
         &self,
@@ -232,11 +270,12 @@ impl Generation for Blackwell {
         family: &LoweredFamily,
         t: &GemmTask,
         num_steps: &str,
+        reuse_row_sums: Option<&str>,
     ) {
         if !t.row_sums.is_empty() {
-            emit_row_sums(w, family, t, num_steps);
+            emit_row_sums(w, family, t, num_steps, reuse_row_sums);
         }
-        emit!(w, "{}.wait(0)", products_done(t));
+        emit!(w, "{}.wait(slot_phase)", products_done(t, "slot"));
         emit!(w, "tcgen05_fence_after()");
     }
 
@@ -245,23 +284,28 @@ impl Generation for Blackwell {
         w: &mut SourceWriter,
         family: &LoweredFamily,
         t: &GemmTask,
-        with_row_sums: bool,
-        body: &dyn Fn(&mut SourceWriter, &Element),
+        body: &dyn ElementBody,
     ) {
         let id = family.id;
-        let num_row_sums = if with_row_sums { t.row_sums.len() } else { 0 };
+        let num_row_sums = if body.uses_row_sums() {
+            t.row_sums.len()
+        } else {
+            0
+        };
         for i in 0..num_row_sums {
             emit!(
                 w,
                 "var row_sum{i} = row_sum_of_cells[K{id}_BM](row_share{i}, tid_in_wg)"
             );
         }
+        let product = |i: usize| match body.width() {
+            1 => format!("product{i}[cell]"),
+            _ => format!("SIMD[DType.float32, 2](product{i}[cell], product{i}[cell + 1])"),
+        };
         let element = Element {
-            products: (0..t.b.len())
-                .map(|i| format!("product{i}[cell]"))
-                .collect(),
+            products: (0..t.b.len()).map(product).collect(),
             row_sums: (0..num_row_sums)
-                .map(|i| format!("row_sum{i}[(cell >> 1) & 1]"))
+                .map(|i| format!("row_sum{i}[row_half]"))
                 .collect(),
         };
         let header = format!("comptime for first_column in range(0, K{id}_BN, LOAD_COLUMNS):");
@@ -270,21 +314,38 @@ impl Generation for Blackwell {
                 emit!(
                     w,
                     "var product{i} = load_product[K{id}_BM]({}, first_column, tid_in_wg)",
-                    product_address(id, i)
+                    product_address(id, t, i)
                 );
             }
             emit!(w, "tcgen05_load_wait()");
-            let header = format!("comptime for cell in range(cells_per_load[K{id}_BM]):");
+            // With 64 rows a thread holds two of them, and its cells take turns between the rows
+            // in pairs. See `product_coord`.
+            let header = format!("comptime for row_half in range(threads_per_row[K{id}_BM]):");
             w.block(&header, |w| {
                 emit!(
                     w,
-                    "var at = product_coord[K{id}_BM, cell](first_column, tid_in_wg)"
+                    "var row_at = product_coord[K{id}_BM, row_half * 2](first_column, tid_in_wg)[0]"
                 );
-                body(w, &element);
+                body.emit_row(w, &mut |w| {
+                    emit!(
+                        w,
+                        r#"
+                        comptime rows_held = threads_per_row[K{id}_BM]
+                        comptime for pair in range(cells_per_load[K{id}_BM] // (2 * rows_held)):
+                            comptime for p in range(0, 2, {width}):
+                                comptime cell = (pair * rows_held + row_half) * 2 + p
+                                var at = product_coord[K{id}_BM, cell](first_column, tid_in_wg)
+                        "#,
+                        width = body.width(),
+                    );
+                    w.indented(|w| w.indented(|w| body.emit_element(w, &element)));
+                });
             });
         });
-        // The next Task overwrites the products after the barrier that ends this one.
+        // The products that come next in this slot must not overtake the reads.
         emit!(w, "tcgen05_fence_before()");
+        emit!(w, "_ = {}.arrive()", products_read(t, "slot"));
+        emit_slot_advance(w, t);
     }
 
     fn emit_for_summed_rows(
@@ -312,25 +373,63 @@ fn product_columns(t: &GemmTask) -> u32 {
     t.b.len() as u32 * t.bn as u32
 }
 
-/// Where product `i` of family `id` is in tensor memory.
-fn product_address(id: usize, i: usize) -> String {
-    format!("tensor_memory + UInt32({i} * K{id}_BN)")
+/// How many Tasks have products in tensor memory at the same time.
+///
+/// With two slots the products of the next Task run while the epilogue reads those of this one. A
+/// part of a split Task has no next Task, because its threads meet at a barrier.
+fn num_slots(t: &GemmTask) -> u32 {
+    if t.storer.is_none() {
+        1
+    } else {
+        (MAX_TENSOR_MEMORY_COLUMNS / product_columns(t).max(1)).clamp(1, 2)
+    }
 }
 
-/// The mbarrier on which the consumer waits for the products.
-fn products_done(t: &GemmTask) -> String {
-    format!("mbars[unsafe_offset={}]", t.num_page_mbarriers())
+/// Where product `i` of the current slot of family `id` is in tensor memory.
+fn product_address(id: usize, t: &GemmTask, i: usize) -> String {
+    let products = t.b.len();
+    format!("tensor_memory + UInt32((slot * {products} + {i}) * K{id}_BN)")
 }
 
-/// Emits the stream loop of the thread that issues the products.
+/// The mbarrier on which the consumer waits for the products in a slot.
+fn products_done(t: &GemmTask, slot: &str) -> String {
+    format!("mbars[unsafe_offset={} + {slot}]", t.num_page_mbarriers())
+}
+
+/// The mbarrier on which the products wait until the consumer has read what was in the slot.
+fn products_read(t: &GemmTask, slot: &str) -> String {
+    let first = t.num_page_mbarriers() + num_slots(t);
+    format!("mbars[unsafe_offset={first} + {slot}]")
+}
+
+/// Emits a cursor over the slots, which works as that of a channel's pages.
+fn emit_slot_cursor(w: &mut SourceWriter, phase: u32) {
+    emit!(w, "var slot = 0");
+    emit!(w, "var slot_phase: UInt32 = {phase}");
+}
+
+fn emit_slot_advance(w: &mut SourceWriter, t: &GemmTask) {
+    emit!(
+        w,
+        r#"
+        slot += 1
+        if slot == {}:
+            slot = 0
+            slot_phase ^= 1
+        "#,
+        num_slots(t)
+    );
+}
+
+/// Emits the products of one Task, for the thread that issues them.
 fn emit_products(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num_steps: &str) {
     let id = family.id;
     let channels = streamed(&family.channels);
-    let page = |channel: &PlacedChannel| format!("pages.unsafe_offset({})", channel.page_offset());
-    for channel in channels.clone() {
-        channel.emit_cursor(w, 0);
-    }
-    // The Task before has read its products, which this one overwrites.
+    let page = |channel: &PlacedChannel| {
+        let stage = format!("{}_stage", channel.label);
+        format!("pages.unsafe_offset({})", channel.page_offset_at(&stage))
+    };
+    emit!(w, "{}.wait(slot_phase)", products_read(t, "slot"));
     emit!(w, "tcgen05_fence_after()");
     recording::emit_page_timer(w, family);
     w.block(&format!("for step in range({num_steps}):"), |w| {
@@ -350,7 +449,7 @@ fn emit_products(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num
                 "#,
                 a = page(a),
                 b = page(b),
-                product = product_address(id, i),
+                product = product_address(id, t, i),
                 empty = b.empty(),
             );
         }
@@ -359,36 +458,63 @@ fn emit_products(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num
             channel.emit_advance(w);
         }
     });
-    emit!(w, "mma_arrive[1](Pointer(to={}))", products_done(t));
+    emit!(w, "mma_arrive[1](Pointer(to={}))", products_done(t, "slot"));
+    emit_slot_advance(w, t);
     recording::emit_page_waits(w, family);
 }
 
-/// Emits the stream loop of the consumer threads, which sum the rows of A from the pages that
-/// the products read at the same time.
-fn emit_row_sums(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num_steps: &str) {
-    let id = family.id;
-    let a = &family.channels[0];
-    emit!(w, "# Row sums of A, computed while the products run.");
+fn emit_row_shares(w: &mut SourceWriter, t: &GemmTask) {
     for i in 0..t.row_sums.len() {
         emit!(w, "var row_share{i} = Float32(0)");
     }
-    a.emit_cursor(w, 0);
+}
+
+/// Emits the stream loop of the consumer threads, which sum the rows of A from the pages that
+/// the products read at the same time. Rows that are only padding are left out.
+///
+/// The threads go through the pages even if they reuse the sums of the Task before, because each
+/// page waits for their arrival before it is filled again.
+fn emit_row_sums(
+    w: &mut SourceWriter,
+    family: &LoweredFamily,
+    t: &GemmTask,
+    num_steps: &str,
+    reuse: Option<&str>,
+) {
+    let id = family.id;
+    let a = &family.channels[0];
+    let total_rows = mojo::dim(&family.plan.buffer(t.store.buffer).shape[0]);
+    emit!(w, "# Row sums of A, computed while the products run.");
+    let in_bounds =
+        format!("ti * K{id}_BM + tid_in_wg // threads_per_row[K{id}_BM] < {total_rows}");
+    if let Some(reuse) = reuse {
+        w.block(&format!("if not {reuse}:"), |w| {
+            for i in 0..t.row_sums.len() {
+                emit!(w, "row_share{i} = Float32(0)");
+            }
+        });
+        emit!(w, "var sums_row = not {reuse} and {in_bounds}");
+    } else {
+        emit_row_shares(w, t);
+        emit!(w, "var sums_row = {in_bounds}");
+    }
     w.block(&format!("for _ in range({num_steps}):"), |w| {
         emit!(
             w,
             r#"
             {full}.wait(a_phase)
-            var a_elems = pages.unsafe_offset({offset}).unsafe_bitcast[Scalar[K{id}_A_DTYPE]]()
-            comptime for vec in range(K{id}_BK // (threads_per_row[K{id}_BM] * K{id}_VEC_ELEMS)):
-                var a_vec = a_elems.unsafe_load[width=K{id}_VEC_ELEMS, alignment=16](shared_row_offset[K{id}_BM, K{id}_PANEL_ELEMS, vec](tid_in_wg)).cast[DType.float32]()
+            if sums_row:
+                var a_elems = pages.unsafe_offset({offset}).unsafe_bitcast[Scalar[K{id}_A_DTYPE]]()
+                comptime for vec in range(K{id}_BK // (threads_per_row[K{id}_BM] * K{id}_VEC_ELEMS)):
+                    var a_vec = a_elems.unsafe_load[width=K{id}_VEC_ELEMS, alignment=16](shared_row_offset[K{id}_BM, K{id}_PANEL_ELEMS, vec](tid_in_wg)).cast[DType.float32]()
             "#,
             full = a.full(),
-            offset = a.page_offset(),
+            offset = a.page_offset_at("a_stage"),
         );
         for i in 0..t.row_sums.len() {
             emit!(
                 w,
-                "    row_share{i} += k{id}_row_sum{i}[K{id}_VEC_ELEMS](a_vec).reduce_add()"
+                "        row_share{i} += k{id}_row_sum{i}[K{id}_VEC_ELEMS](a_vec).reduce_add()"
             );
         }
         emit!(w, "_ = {}.arrive()", a.empty());

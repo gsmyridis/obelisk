@@ -19,7 +19,7 @@ pub enum ChannelUse {
     Lhs,
     /// Right operand of one product: MN-major, one page per stream step.
     Rhs,
-    /// Row-major tile for the epilogue, loaded once before the stream.
+    /// Row-major tile for the epilogue, loaded once per Task, after the stream.
     Side,
     /// Row-major tile of the result.
     Out,
@@ -106,13 +106,12 @@ impl PlacedChannel<'_> {
         matches!(self.usage, ChannelUse::Lhs | ChannelUse::Rhs)
     }
 
-    /// Where its current page starts in the pool. Only streamed channels use more than one page.
-    pub fn page_offset(&self) -> String {
+    /// Where its current page starts in the pool, given an explicit stage expression.
+    pub fn page_offset_at(&self, stage: &str) -> String {
         if self.is_streamed() {
             format!(
-                "{} + {}_stage * K{}_PAGE_{}_BYTES",
+                "{} + {stage} * K{}_PAGE_{}_BYTES",
                 self.pool_offset,
-                self.label,
                 self.id,
                 self.upper()
             )
@@ -136,9 +135,19 @@ impl PlacedChannel<'_> {
         self.mbarrier(self.first_full)
     }
 
+    /// The "full" mbarrier at an explicit stage expression.
+    pub fn full_at(&self, stage: &str) -> String {
+        format!("mbars[unsafe_offset={} + {stage}]", self.first_full)
+    }
+
     /// The "empty" mbarrier of its current page.
     pub fn empty(&self) -> String {
         self.mbarrier(self.first_empty)
+    }
+
+    /// The "empty" mbarrier of an explicit stage expression (used when pipelining WGMMA releases).
+    pub fn empty_at(&self, stage: &str) -> String {
+        format!("mbars[unsafe_offset={} + {stage}]", self.first_empty)
     }
 
     fn mbarrier(&self, first: u32) -> String {
@@ -193,21 +202,39 @@ impl PlacedChannel<'_> {
     /// waiting for 1 returns at once, as it must for a producer that finds every page empty.
     pub fn emit_cursor(&self, w: &mut SourceWriter, phase: u32) {
         let label = &self.label;
-        emit!(w, "var {label}_stage = 0");
+        if self.is_streamed() {
+            emit!(w, "var {label}_stage = 0");
+        }
         emit!(w, "var {label}_phase: UInt32 = {phase}");
     }
 
-    /// Emits the step of the cursor to the next page.
+    /// Emits the step of the cursor to the next page (or phase flip for single-page channels).
     pub fn emit_advance(&self, w: &mut SourceWriter) {
+        if self.is_streamed() {
+            emit!(
+                w,
+                r#"
+                {label}_stage += 1
+                if {label}_stage == K{id}_DEPTH_{up}:
+                    {label}_stage = 0
+                    {label}_phase ^= 1
+                "#,
+                label = self.label,
+                id = self.id,
+                up = self.upper(),
+            );
+        } else {
+            emit!(w, "{}_phase ^= 1", self.label);
+        }
+    }
+
+    /// Emits `smem_<label>`, its page at an explicit stage expression, as a tile.
+    pub fn emit_tile_at(&self, w: &mut SourceWriter, stage: &str) {
         emit!(
             w,
-            r#"
-            {label}_stage += 1
-            if {label}_stage == K{id}_DEPTH_{up}:
-                {label}_stage = 0
-                {label}_phase ^= 1
-            "#,
+            "var smem_{label} = TileTensor(pages.unsafe_offset({offset}).unsafe_bitcast[Scalar[K{id}_{up}_DTYPE]](), K{id}_{up}_SMEM_LAYOUT)",
             label = self.label,
+            offset = self.page_offset_at(stage),
             id = self.id,
             up = self.upper(),
         );
@@ -215,25 +242,13 @@ impl PlacedChannel<'_> {
 
     /// Emits `smem_<label>`, its current page as a tile.
     pub fn emit_tile(&self, w: &mut SourceWriter) {
-        emit!(
-            w,
-            "var smem_{label} = TileTensor(pages.unsafe_offset({offset}).unsafe_bitcast[Scalar[K{id}_{up}_DTYPE]](), K{id}_{up}_SMEM_LAYOUT)",
-            label = self.label,
-            offset = self.page_offset(),
-            id = self.id,
-            up = self.upper(),
-        );
+        self.emit_tile_at(w, &format!("{}_stage", self.label));
     }
 
     /// Emits the load of one page: `ch_acquire`, `load_async` and `ch_push_async`. TMA itself
     /// completes the "full" mbarrier when the last byte arrives.
     pub fn emit_load(&self, w: &mut SourceWriter) {
-        let phase = if self.is_streamed() {
-            format!("{}_phase", self.label)
-        } else {
-            "1".to_string()
-        };
-        emit!(w, "{}.wait({phase})", self.empty());
+        emit!(w, "{}.wait({}_phase)", self.empty(), self.label);
         self.emit_tile(w);
         emit!(
             w,
@@ -248,8 +263,6 @@ impl PlacedChannel<'_> {
             label = self.label,
             at = self.tma_coords(),
         );
-        if self.is_streamed() {
-            self.emit_advance(w);
-        }
+        self.emit_advance(w);
     }
 }

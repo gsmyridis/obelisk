@@ -21,7 +21,7 @@ pub fn emit_megakernel(w: &mut SourceWriter, e: &Emission) {
     emit_kernel_head(w, e, &kernel, &[], e.config.profile, has_gemms);
     w.indented(|w| {
         if e.config.profile {
-            emit!(w, "recorder.start_kernel(tid)");
+            emit!(w, "recorder.start_kernel(read_thread_id())");
         }
         emit!(w, "var desc_at = 0");
         emit!(w, "var address_at = 0");
@@ -44,7 +44,7 @@ pub fn emit_megakernel(w: &mut SourceWriter, e: &Emission) {
             }
         }
         if e.config.profile {
-            emit!(w, "recorder.end_kernel(tid)");
+            emit!(w, "recorder.end_kernel(read_thread_id())");
         }
         e.generation.emit_kernel_end(w, has_gemms);
     });
@@ -75,7 +75,7 @@ pub fn emit_baseline_kernel(w: &mut SourceWriter, e: &Emission, family: &Lowered
     w.blank();
 }
 
-/// Emits a kernel's signature, thread coordinates and shared memory. `cursors` are extra
+/// Emits a kernel's signature and shared memory. `cursors` are extra
 /// parameters after the tables. With `profile`, the kernel also takes the buffer of the Task records
 /// and has a `recorder`. `has_gemms` says whether it runs GEMM Tasks.
 fn emit_kernel_head(
@@ -126,9 +126,6 @@ fn emit_kernel_head(
         w.template(
             r#"
             var descs = desc_table.unsafe_bitcast[TMADescriptor]()
-            var tid = Int(thread_idx.x)
-            var sm_id = Int(block_idx.x)
-            var num_sms = Int(grid_dim.x)
 
             # One pool of SMEM pages, shared by every Task family.
             var pages = external_memory[UInt8, address_space=AddressSpace.shared, alignment=128]()
@@ -140,7 +137,7 @@ fn emit_kernel_head(
         if profile {
             emit!(
                 w,
-                "var recorder = TaskRecorder(records, sm_id, Int(words_per_sm))"
+                "var recorder = TaskRecorder(records, read_sm_id(), Int(words_per_sm))"
             );
         }
     });

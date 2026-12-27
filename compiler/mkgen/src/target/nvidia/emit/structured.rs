@@ -6,7 +6,7 @@ use common::{DType, Dim};
 use dialect_mkt::BoundExpr;
 
 use super::{
-    events::{emit_cta_signals, emit_cta_waits},
+    events::{emit_cta_signals, emit_cta_waits, emit_part_signal, emit_parts_wait},
     family::{LoweredFamily, address_pointer},
     recording,
 };
@@ -90,6 +90,74 @@ pub fn emit_argmax(w: &mut SourceWriter, family: &LoweredFamily, a: &ArgmaxTask)
             out = address_pointer(DType::SI32, 1),
             logits = address_pointer(logits.dtype, 0),
         );
+    });
+}
+
+/// Emits both phases of Split-Argmax: parts scanning slices of each row across SMs, then merges.
+pub fn emit_argmax_split(w: &mut SourceWriter, family: &LoweredFamily, a: &ArgmaxTask) {
+    let logits = family.plan.buffer(a.logits);
+    let dtype = mojo::dtype(logits.dtype);
+    let width = vector_width(logits.dtype, &logits.shape[1]);
+    let cols = mojo::dim(&logits.shape[1]);
+    let split = family.split;
+    let grid_m = mojo::bound(&a.grid_m);
+    let logits_ptr = address_pointer(logits.dtype, 0);
+    let out_ptr = address_pointer(DType::SI32, 1);
+    let pvals = address_pointer(DType::F32, 2);
+    let pidxs = address_pointer(DType::SI32, 3);
+    emit!(
+        w,
+        r#"
+        # Split-Argmax: base=[{grid_m}], split={split}
+        var base_tasks = {grid_m}
+        var task = sm_id
+        while task < base_tasks * {split}:
+            var tile_idx = Int(UInt(task) % UInt(base_tasks))
+            var split_idx = Int(UInt(task) // UInt(base_tasks))
+            var ti = tile_idx
+            var tj = 0
+        "#
+    );
+    w.indented(|w| {
+        recording::emit_start_task(w, family, "task");
+        emit_cta_waits(w, family);
+        emit!(
+            w,
+            r#"
+            argmax_rows_split[{dtype}, {width}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, LOADS_IN_FLIGHT, {split}](
+                {logits_ptr}, {pvals}, {pidxs},
+                pages.unsafe_bitcast[Float32](), pages.unsafe_offset(STRUCTURED_WARPS * 4).unsafe_bitcast[Int32](),
+                ti, {cols}, split_idx, tid,
+            )
+            "#
+        );
+        emit_part_signal(w, family);
+        recording::emit_end_task(w, family);
+        emit!(w, "task += num_sms");
+    });
+    emit!(w, "var mtask = sm_id");
+    emit!(
+        w,
+        r#"
+        while mtask < base_tasks:
+            var ti = mtask
+            var tj = 0
+        "#
+    );
+    w.indented(|w| {
+        recording::emit_start_merge(w, family);
+        emit_parts_wait(w, family);
+        emit!(
+            w,
+            r#"
+            argmax_rows_merge[STRUCTURED_FIRST_WARP, {split}](
+                {pvals}, {pidxs}, {out_ptr}, ti, tid,
+            )
+            "#
+        );
+        emit_cta_signals(w, family);
+        recording::emit_end_task(w, family);
+        emit!(w, "mtask += num_sms");
     });
 }
 

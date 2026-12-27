@@ -101,7 +101,7 @@
 //! | [`ops`] | One file per group of ops |
 //! | [`passes::lower_mks`] | Buffers, Events, and one file each for the Tasks of kernels and of structured ops |
 //! | [`passes::warp_specialize`] | Taking a Stage A body apart, choosing channels, writing roles |
-//! | [`mod@passes::split_reductions`] | One file each for matrix products (Split-K) and attention (Split-KV) |
+//! | [`mod@passes::split_reductions`] | One file each for matrix products (Split-K), attention (Split-KV), and argmax |
 //! | [`verify`] | T1 to T4, with one file for each of T2, T3 and T4. T5 is checked by types, attributes and ops |
 //!
 //! `docs/Design.md` is the specification, with the contract that `mkgen` lowers each op by.
@@ -115,13 +115,14 @@ pub use attributes::{
 
 pub mod ops;
 pub use ops::{
-    AllocBufferOp, ArgmaxRowsOp, AttentionMergeOp, AttentionPartOp, ChannelAcquireOp, ChannelOp,
-    ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp, ChannelReleaseOp, DecodeAttentionOp,
-    DimFootprint, EventSignalOp, EventWaitOp, EventsOp, ForOp, GatherRowsOp, GraphOp, HbmAccess,
-    HbmAccessKind, LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, PartStepOp, ReadPageOp, RoleEndOp,
-    RoleOp, StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TasksOp, TileAddOp,
-    TileBroadcastOp, TileCastOp, TileConstOp, TileMathOpInterface, TileMulOp, TileReduceOp,
-    TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
+    AllocBufferOp, ArgmaxMergeOp, ArgmaxPartOp, ArgmaxRowsOp, AttentionMergeOp, AttentionPartOp,
+    ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp, ChannelReleaseOp,
+    DecodeAttentionOp, DimFootprint, EventSignalOp, EventWaitOp, EventsOp, ForOp, GatherRowsOp,
+    GraphOp, HbmAccess, HbmAccessKind, LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, PartStepOp,
+    ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TasksOp,
+    TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMathOpInterface, TileMulOp,
+    TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp, WaitOp, WritePageOp, YieldOp,
+    is_tile_math,
 };
 
 pub mod passes;

@@ -87,6 +87,7 @@ One grid of Tasks becomes two:
 - the **Partial Tasks**, with one more grid dimension for the part, each store a partial result and signal an Event,
 - the **merging Tasks** wait until all parts of their tile are there, add them in a fixed order, and finish the Task.
 
+This works for matrix products, for attention over a cache, and for the search for the largest element of a row.
 The partial results are an ordinary buffer, and the Event is an ordinary Event.
 So the verifier, which runs after every pass, also proves that no merge reads a part too early.
 The number of SMs comes from the target, but the IR still names no hardware.

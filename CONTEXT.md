@@ -165,6 +165,9 @@ Cutting the reduction axis of a matrix multiplication into Partial Tasks.
 **Split-KV**:
 Cutting the cached tokens of one attention Task into Partial Tasks.
 
+**Split-Argmax**:
+Cutting the columns of a row, whose largest element is wanted, into Partial Tasks.
+
 **Footprint**:
 The region of each tensor that one Task reads or writes (before scheduling, an unscheduled kernel
 spans the whole tensor). Under projected-permutation access maps, every Task's footprint is an

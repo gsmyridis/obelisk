@@ -153,12 +153,35 @@ For one sequence, 8 Tasks are split 16 ways, which gives 128.
 For 4 sequences there are 32 Tasks and the factor is 4.
 For 16 sequences there are 128 Tasks already, and nothing is split.
 
+### Split-Argmax
+
+The last step of a decoder is to find the largest of about 150,000 scores per sequence.
+For one sequence that is a single Task: one SM reads 300 KB while 131 wait.
+The largest element of a row is the largest of the largest elements of its slices, so this can be split as well.
+Each part stores its best score and the column of it, and the merge picks the winner.
+If two scores are equal, the smaller column wins, in a part as in the merge, so the result does not depend on the split.
+
+Two limits apply here, both settings of the target:
+
+- **A part scans at least 2048 columns**, which is 4 KB. At its share of the HBM bandwidth, an SM reads that in about 0.2 us. The first bytes take longer than that to arrive, so smaller parts would hardly finish sooner.
+- **A row has at most 64 parts**, because the work of the merge grows with their number.
+
+Neither has been swept on a GPU.
+
+### Where the merges run
+
+Merge `i` runs on SM `i`, like any other Task.
+It looks tempting to choose the SM instead, for example one that had no part to compute.
+But a merge cannot start before the last part is stored, and whatever needs the result waits for the merge.
+An SM that is free earlier only waits longer.
+A choice would also have to know which Tasks come next, and would be right for one graph and wrong for another.
+
 ### Where the splits belong
 
 A split changes which Tasks there are, not the instructions, so it is a pass on the task graph: `split_reductions` in `mkt`.
 `mkgen` calls it with the number of SMs before it verifies the graph.
 The scratch buffers and the counters between the two phases are therefore ordinary buffers and Events, and the verifier proves that no merge reads a part too early.
-Both splits require a batch size that is known at compile time.
+All splits require a batch size that is known at compile time.
 
 ## 3. One CTA for the whole program
 
@@ -201,6 +224,22 @@ For decoding with small batches the numbers are different: one consumer warpgrou
 Attention and the final search for the best token do not use the tensor cores, and there the service warps should help with the arithmetic.
 With only 40 registers they would spill.
 
+### Keeping values out of registers
+
+The budget is shared by everything that is alive at the same time, and in a megakernel that is more than one kernel's values.
+All layers run in one loop.
+What a family computes from the number of its SM or thread is the same in every round, so the compiler below us computes it once, before the loop.
+For a single value that is a good idea.
+For all families together it occupied up to 74 registers for the whole run, counted in the PTX, and Llama-3.2-3B and Qwen3-8B spilled at batch size 1, although none of their kernels spills when compiled alone.
+
+So each family reads these numbers from the hardware again, in a way that the compiler may not move.
+That costs a few cycles per family, next to about a microsecond for one load from HBM.
+At most 51 registers now stay occupied, and none of the graphs we compile spills.
+
+The same reasoning decides what a consumer may keep between two Tasks.
+Registers are scarcest in the stream loop, where the accumulators are.
+A value that is alive there anyway, such as the sum over a row that the next Task needs too, can be kept through the epilogue without raising the peak.
+
 ### SMEM as a pool
 
 Task families do not run at the same time on one SM, so they can use the same SMEM one after the other.
@@ -211,6 +250,23 @@ In the two-layer example of [Pipeline](../Pipeline.md):
 0 KB             64 KB            128 KB       160 KB
 │ x   4 x 16 KB  │ w   4 x 16 KB  │ out 1 x 32 │
 ```
+
+### Overlapping the Tasks of a family
+
+A pipeline that stops after every Task pays for it: the first page of the next one takes 1 to 2 microseconds to arrive, and the tensor cores wait.
+So within a family of whole matrix products, each role has its own loop over the Tasks of the SM.
+The loader already fills slots for the next tile while the consumer finishes this one and the storer writes it back.
+Nothing new is needed to make this safe: the channels between the roles already say which slot is free and which is full.
+
+It decides the order in which the loader works, though.
+A tile that the epilogue reads, such as a residual, has a single slot, and the epilogue of the current Task still uses it.
+A loader that waited for that slot first would leave the slots for the weights empty.
+So it loads the weights first and this tile last.
+More slots for it would only take SMEM from the weights: the consumer needs the tile after all stream steps, which leaves enough time for it to arrive.
+
+Storing overlaps too.
+If all Tasks of a row signal the same Event, an SM signals once for all of its Tasks in that row, which saves fences and atomic operations.
+Parts and merges of a split Task do not overlap, because an SM rarely has two of them.
 
 ## 4. From abstract operations to instructions
 
@@ -324,11 +380,25 @@ The consumer waits for "products ready" before it reads tensor memory.
 If it also sums the rows of a page, "empty" expects its threads in addition to the hardware.
 
 There is a trap.
-The mbarriers are set up again for each Task, and nothing promises that arrivals come in the order in which they were asked for.
+The mbarriers are set up again for each Task family, and nothing promises that arrivals come in the order in which they were asked for.
 The results could be ready while the arrival for some page is still on its way.
-It would then count for a page of the next Task.
-So the loader waits at the end of a Task until every page is empty.
+It would then count for a page of the next family.
+So the loader waits after its last Task until every page is empty.
 It has nothing else to do at that point.
+
+### Two Tasks at once
+
+The epilogue reads a product from tensor memory, and the next product must not overwrite it meanwhile.
+But there is room for two in most Tasks, so tensor memory is divided into two **slots**, and Tasks take turns:
+
+```text
+products   | Task 0 in slot 0 | Task 1 in slot 1 | Task 2 in slot 0 |
+consumer                      | epilogue 0       | epilogue 1       |
+```
+
+A slot works like a page.
+It has one mbarrier for "products ready" and one for "products read", on which the issuing thread waits before it starts the next product there.
+If two Tasks do not fit, there is one slot, and the products of a Task wait for the epilogue of the one before.
 
 ### Tiles
 
@@ -386,11 +456,12 @@ shared time = t0 + (cycles - c0) * (t1 - t0) / (c1 - c0)
 This assumes that the clock rate of the GPU does not change during one run.
 There is a check: a merge cannot start before its parts are done, so if it seems to, the conversion is off by at least that much.
 
-Recording takes time as well.
+Recording takes time as well: 2.5 to 6.6% of a step of Qwen3-1.7B on an H100.
+It used to be less than 1%, before the Tasks of an SM overlapped.
 A recorded megakernel shows where time goes, and the ordinary one shows how much there is.
 [Benchmarking](../../benchmarking/Benchmarking.md) explains how to read the result.
 
 ## What is planned
 
-- **More of Blackwell.** Pairs of SMs can cooperate on one tile, and tensor memory has room for the product of the next Task while the epilogue of the last one still runs. `mkgen` does neither yet.
+- **More of Blackwell.** Pairs of SMs can cooperate on one tile. `mkgen` does not do that yet.
 - **Buffer reuse.** The emitted program allocates every intermediate tensor separately. Sharing them needs release Events, which `mkt` will insert.

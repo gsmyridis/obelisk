@@ -75,7 +75,7 @@ struct WholeTask {
     loader: RoleOp,
     /// The waits before the stream loop.
     waits: Vec<Ptr<Operation>>,
-    /// The loads before the stream loop, by channel.
+    /// The loads outside of the stream loop, by channel.
     once: HashMap<Ptr<Operation>, LoadAsyncOp>,
     loader_loop: ForOp,
 
@@ -128,13 +128,14 @@ impl WholeTask {
         }
 
         let (before_loop, loader_loop, after_loop) = around_loop(ctx, loader)?;
-        let is_end = |op: &Ptr<Operation>| Operation::is_op::<RoleEndOp>(*op, ctx);
-        if !after_loop.iter().all(is_end) {
+        // A part waits before its steps, so a wait after them would be lost.
+        let is_wait = |op: &Ptr<Operation>| Operation::is_op::<EventWaitOp>(*op, ctx);
+        if after_loop.iter().any(is_wait) {
             return None;
         }
         let mut waits = Vec::new();
         let mut once = HashMap::new();
-        for op in before_loop {
+        for op in before_loop.into_iter().chain(after_loop) {
             if Operation::is_op::<EventWaitOp>(op, ctx) {
                 waits.push(op);
             } else if let Some(load) = Operation::get_op::<LoadAsyncOp>(op, ctx) {
@@ -143,7 +144,8 @@ impl WholeTask {
                 let channel = outer.get(&acquire.get_operand_tx(ctx))?.defining_op()?;
                 once.insert(channel, load);
             } else if !(Operation::is_op::<ChannelAcquireOp>(op, ctx)
-                || Operation::is_op::<ChannelPushAsyncOp>(op, ctx))
+                || Operation::is_op::<ChannelPushAsyncOp>(op, ctx)
+                || Operation::is_op::<RoleEndOp>(op, ctx))
             {
                 return None;
             }

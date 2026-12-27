@@ -114,7 +114,7 @@ fn check_gemm(
 /// The mbarriers of a GEMM Task: for every page one that says it is full and one that says it is
 /// empty, and then those of the generation.
 pub fn num_mbarriers(generation: &dyn Generation, t: &GemmTask) -> u32 {
-    t.num_page_mbarriers() + generation.extra_mbarriers()
+    t.num_page_mbarriers() + generation.extra_mbarriers(t)
 }
 
 fn check_dtypes(

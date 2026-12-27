@@ -7,8 +7,9 @@ is called.
     records of one SM    [ header | Task | Task | Task | ... | zeros ]
     a Task record        [ id | started | inputs_ready | ... | page_wait ]
 
-Every SM writes only its own part, in the order in which it runs its Tasks, so no atomic
-operation is needed. Within a Task the roles stamp different fields of the same record.
+Every SM writes only its own part, in the order in which it starts its Tasks, so no atomic
+operation is needed. The roles of a Task stamp different fields of the same record. They may run
+ahead of each other, so the records of an SM's consecutive Tasks can overlap in time.
 
 **Clocks.** Stamps are values of `%clock64`, the cycle counter of the SM. Reading it is cheap,
 but every SM counts from another start. `%globaltimer` is shared by all SMs, but it only advances
@@ -59,8 +60,8 @@ struct RecordField:
     comptime STORED = 6
     """The result was visible to other SMs, right before the signals."""
     comptime ENDED = 7
-    """All roles were done. It can be too early, by the time that thread 0 waited for the others.
-    The host corrects it with the other stamps."""
+    """All roles were done. It can be too early, by the time that the thread that stamps it waited
+    for the others. The host corrects it with the other stamps."""
     comptime EVENT_WAIT = 8
     """A duration: how long the Task waited for Events."""
     comptime PAGE_WAIT = 9
@@ -138,9 +139,11 @@ struct WaitTimer[counts_first: Bool](TrivialRegisterPassable):
 struct TaskRecorder(TrivialRegisterPassable):
     """Writes the Task records of one SM.
 
-    Every thread holds the same recorder and calls `start_task`, `end_task` and `end_family`, so
-    that all agree on the current record. Anything else is called by one thread of the role that
-    knows it.
+    Every thread has a copy, and the copies must be at the same record when a Task family starts.
+    In a family whose threads meet after each Task, all of them call `start_task` and `end_task`. In
+    a family whose roles run ahead, each role moves a copy of its own with `advance`, and afterwards
+    all threads `advance` by the number of Tasks. Stamps come from one thread of the role that
+    knows the time.
     """
 
     var words: MutPointer[UInt64, MutUntrackedOrigin]
@@ -196,6 +199,11 @@ struct TaskRecorder(TrivialRegisterPassable):
         if tid == 0:
             self.stamp[RecordField.ENDED]()
         self.record += RecordField.COUNT
+
+    @inline(.always)
+    def advance(mut self, count: Int = 1):
+        """Moves forward by `count` Task records without stamping."""
+        self.record += count * RecordField.COUNT
 
     @inline(.always)
     def end_family(mut self):

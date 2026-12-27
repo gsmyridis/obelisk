@@ -30,14 +30,14 @@ def grouped_task_coord[group_m: Int](task_idx: Int, grid_m: Int, grid_n: Int) ->
         1 3 5
         6 7 8
     """
-    var num_in_group = group_m * grid_n
-    var group_id = task_idx // num_in_group
+    var num_in_group = UInt(group_m * grid_n)
+    var group_id = Int(UInt(task_idx) // num_in_group)
     var first_m = group_id * group_m
     var rem_m = grid_m - first_m
-    var cur_group_m = group_m if rem_m >= group_m else rem_m
-    var in_group = task_idx - group_id * num_in_group
-    var ti = first_m + (in_group % cur_group_m)
-    var tj = in_group // cur_group_m
+    var cur_group_m = UInt(group_m if rem_m >= group_m else rem_m)
+    var in_group = UInt(task_idx) - UInt(group_id) * num_in_group
+    var ti = first_m + Int(in_group % cur_group_m)
+    var tj = Int(in_group // cur_group_m)
     return (ti, tj)
 
 

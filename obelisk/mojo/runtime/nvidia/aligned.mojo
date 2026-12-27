@@ -10,19 +10,22 @@ is there.
 """
 
 from std.sys import size_of
+from max.gpu.memory import AddressSpace
 
 
 @inline(.always)
 def load_aligned[
     dtype: DType, //, width: Int
-](ptr: MutPointer[Scalar[dtype], _], at: Int) -> SIMD[dtype, width]:
+](ptr: MutPointer[Scalar[dtype], _, address_space=_], at: Int) -> SIMD[dtype, width]:
     """Loads `width` elements from element `at` of `ptr`."""
-    return ptr.unsafe_load[width=width, alignment=width * size_of[dtype]()](at)
+    comptime align = min(width * size_of[dtype](), 16)
+    return ptr.unsafe_load[width=width, alignment=align](at)
 
 
 @inline(.always)
 def store_aligned[
-    dtype: DType, width: Int, //
-](ptr: MutPointer[Scalar[dtype], _], at: Int, value: SIMD[dtype, width]):
+    dtype: DType, //, width: Int
+](ptr: MutPointer[Scalar[dtype], _, address_space=_], at: Int, value: SIMD[dtype, width],):
     """Stores `value` from element `at` of `ptr` on."""
-    ptr.unsafe_store[width=width, alignment=width * size_of[dtype]()](at, value)
+    comptime align = min(width * size_of[dtype](), 16)
+    ptr.unsafe_store[width=width, alignment=align](at, value)

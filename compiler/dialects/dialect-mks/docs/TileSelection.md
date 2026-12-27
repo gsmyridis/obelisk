@@ -114,9 +114,18 @@ whole number of pages. With pages of `16 KB`:
 
 ### 3.5 SM utilization and alignment between kernels
 
-- **Enough Tasks for all SMs.** A kernel has $\lceil M / BM \rceil \cdot \lceil N / BN \rceil$ Tasks. If the tiles are
-  too large, SMs stay idle. A small batch needs a smaller `BM`. If the batch size is symbolic, the host could
+- **Enough Tasks to keep HBM or the MMA units busy.** A kernel has
+  $\lceil M / BM \rceil \cdot \lceil N / BN \rceil$ Tasks. If the tiles are too large, SMs stay idle. A small batch needs a smaller `BM`. If the batch size is symbolic, the host could
   choose between two compiled schedules, which keeps the branch off the GPU (Criterion 6).
+- **Not necessarily a Task for every SM.** With few rows, reading the weights takes longer than multiplying
+  them, so the time is set by HBM. HBM is busy as long as enough bytes are on their way:
+
+  $$\text{SMs} \cdot D \cdot \text{weight bytes per step} \ge \text{bandwidth} \cdot \text{latency}$$
+
+  On an H100 the right side is `3.35 TB/s · 2 us`, about 7 MB, where 2 us is how long the first page of a
+  Task takes when all SMs start to load at once. The gate and up projections of Qwen3-1.7B have 96 Tasks,
+  each with two weight tiles of 16 KB per step and `D = 4`. That is 12.6 MB, although 36 SMs are idle. In
+  recorded runs these 96 SMs read about 3.1 TB/s, so narrower tiles could gain little there.
 - **Alignment.** The output tile of one kernel feeds the input tile of the next, so their sizes cannot be
   chosen separately. To get a trigger count of 1 on `MatMul1 → MatMul2` ([`Design.md`](Design.md) §5):
   - along `B`, `BM` of `MatMul1` must be a multiple of `BM` of `MatMul2`,

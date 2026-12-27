@@ -61,6 +61,8 @@ fn split_and_extract(
         num_sms: config.num_sms,
         max_split_k: config.max_split_k,
         max_split_kv: config.max_split_kv,
+        max_split_argmax: config.max_split_argmax,
+        min_argmax_cols: config.min_argmax_cols,
     };
     split_reductions(ctx, graph, &split).map_err(|e| CodegenErr::VerifyFailed {
         message: e.disp(ctx).to_string(),

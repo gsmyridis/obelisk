@@ -15,6 +15,8 @@ const CONFIG: SplitConfig = SplitConfig {
     num_sms: 132,
     max_split_k: 8,
     max_split_kv: 16,
+    max_split_argmax: 64,
+    min_argmax_cols: 2048,
 };
 
 /// Two products of 8 stream steps on a grid of 1 by 4, the first one with an epilogue.
@@ -179,4 +181,38 @@ fn rejects_a_grid_with_more_parts_than_partial_results() {
         text.replace("uniform(16)", "uniform(32)")
     });
     assert!(matches!(err, GraphVerifyErr::StoreNotAPartition), "{err}");
+}
+
+/// Catches broken Split-Argmax verification/round-trip printing on wide vocabularies, or
+/// over-splitting tiny vocabularies.
+#[test]
+fn splits_wide_argmax_and_leaves_narrow_unsplit() {
+    let argmax_ir = |cols: i64| {
+        format!(
+            "mkt.graph @g
+{{
+  ^entry(logits: mkt.gbuffer <[1, {cols}], bf16, gpu:0>, out: mkt.gbuffer <[1], si32, gpu:0>):
+    mkt.tasks @am (logits, out) <grid = [1]>
+    {{
+      ^body(r: mkt.coord , l_: mkt.gbuffer <[1, {cols}], bf16, gpu:0>, o_: mkt.gbuffer <[1], si32, gpu:0>):
+        mkt.argmax_rows (l_, o_, r) <tile_m = 1>;
+        mkt.yield ()
+    }}
+}}"
+        )
+    };
+
+    let ctx = &mut Context::new();
+    let (wide, status) = split_text(ctx, &argmax_ir(151_936), &CONFIG);
+    assert_eq!(status, IRStatus::Changed);
+    let wide = reparse(ctx, wide);
+    assert_eq!(
+        families(ctx, wide),
+        [family("am_parts", &[1, 1, 64]), family("am_merge", &[1, 1])]
+    );
+
+    let ctx = &mut Context::new();
+    let (narrow, status) = split_text(ctx, &argmax_ir(256), &CONFIG);
+    assert_eq!(status, IRStatus::Unchanged);
+    assert_eq!(families(ctx, narrow), [family("am", &[1])]);
 }

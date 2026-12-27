@@ -210,11 +210,15 @@ The time of every SM is divided completely into these parts:
 | --- | --- | --- |
 | compute | has what it needs | |
 | waiting for input | waits for Tasks of other SMs | finer Events, or loading weights before the input is there |
-| no task | has nothing to do in this kernel | more Tasks, by smaller tiles or a split |
+| no task | has nothing to do in this kernel | more Tasks, if HBM is not busy without it |
 | first load | has its input, but the first pages are still on their way | loading for the next Task during the current one |
 | waiting for pages | computes faster than pages arrive | nothing, if HBM is at its limit |
-| store | has its result, but other SMs cannot see it yet | |
+| store | has its result, but other SMs cannot see it yet, and its next Task has not started | |
 | switch, launch | is between two Tasks, or has not started | |
+
+The Tasks of an SM can overlap: it loads for the next one while it computes and stores the current one.
+Each moment is then counted once, for the Task whose result is being computed.
+A store that happens behind the next Task therefore costs nothing.
 
 An idle SM is not a loss by itself.
 If the other SMs keep HBM busy, the step takes as long as it would without the idle one.
@@ -223,6 +227,6 @@ The second is lost time, whoever caused it.
 
 Three limits of the picture:
 
-- **Recording costs time.** The recorded megakernel is benchmarked next to the ordinary one, and the difference is what recording costs.
+- **Recording costs time.** The recorded megakernel is benchmarked next to the ordinary one, and the difference is what recording costs. For Qwen3-1.7B that was 2.5 to 6.6%.
 - **The bandwidth is an estimate.** Single loads are not recorded. The bytes of a Task are spread evenly from the moment its input is ready to its last page. KV caches are not counted.
 - **Attention is one block.** Its loads and its arithmetic are not told apart, and both count as compute.

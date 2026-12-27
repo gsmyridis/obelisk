@@ -15,10 +15,12 @@ such Tasks than SMs, so Split-KV cuts the cached tokens into `num_splits` slices
 `decode_attention_split` Task attends to one slice and writes its softmax to HBM, and a
 `decode_attention_merge` Task merges them once an Event says that all slices are done.
 
-A `_RunningSoftmax` takes `head_dim + 2` floats per query head. In memory it is kept in
+A `_RunningSoftmax` takes `head_dim + 4` floats per query head (two metadata floats plus two
+padding floats so the weighted sum starts on a 16-byte boundary for vector loads and stores).
+In memory it is kept in
 
-    smem     [num_warps, group, head_dim + 2]                    one CTA, warps -> warp 0
-    partial  [num_tiles * num_splits, group, head_dim + 2]       HBM, slices -> merge
+    smem     [num_warps, group, head_dim + 4]                    one CTA, warps -> head warps
+    partial  [num_tiles * num_splits, group, head_dim + 4]       HBM, slices -> merge
 
 where `group = num_heads / num_kv_heads` is the number of query heads per KV head.
 """
@@ -98,7 +100,7 @@ def decode_attention[
         q_norm: The RMSNorm weight of the queries, `[head_dim]`.
         k_norm: The RMSNorm weight of the keys, `[head_dim]`.
         dst: The result, `[rows, num_heads, head_dim]`.
-        smem: Room for `num_warps * group * (head_dim + 2)` floats.
+        smem: Room for `num_warps * group * (head_dim + 4)` floats.
         row_start: The first row of this Task.
         row_end: The end of its rows, exclusive.
         s_max: How many tokens the cache holds per row.
@@ -122,7 +124,6 @@ def decode_attention[
             var p = Int(pos[unsafe_offset=r])
             var row = qkv.unsafe_offset(r * qkv_stride + lane * E)
             var cache_at = (r * s_max) * kv_stride + h_kv * head_dim + lane * E
-
             var q = _load_queries[E, group, has_qk_norm](row, h_kv, q_norm, cos, sin, p, lane, eps)
             var state = State()
             if w == 0:
@@ -148,10 +149,11 @@ def decode_attention[
             comptime for g in range(group):
                 state.store_head[g](smem.unsafe_offset((w * group + g) * State.num_floats), lane)
         barrier()
-        if active and w == 0:
+        if active:
             comptime for g in range(group):
-                var merged = State.merge_head[num_warps](smem, 0, g, lane)
-                _store_result[num_heads, head_dim](dst, r, h_kv * group + g, lane, merged)
+                if w == g % num_warps:
+                    var merged = State.merge_head[num_warps](smem, 0, g, lane)
+                    _store_result[num_heads, head_dim](dst, r, h_kv * group + g, lane, merged)
         barrier()
 
 
@@ -196,7 +198,7 @@ def decode_attention_split[
         num_splits: How many slices the cached tokens of a row are cut into.
 
     Args:
-        partial: The result: `[num_tiles * num_splits, group, head_dim + 2]` floats.
+        partial: The result: `[num_tiles * num_splits, group, head_dim + 4]` floats.
         r: The row of this Task.
         tile_idx: The number of the pair `(r, h_kv)`, which places the result in `partial`.
         split_idx: The slice of this Task.
@@ -215,7 +217,6 @@ def decode_attention_split[
         var p = Int(pos[unsafe_offset=r])
         var row = qkv.unsafe_offset(r * qkv_stride + lane * E)
         var cache_at = (r * s_max) * kv_stride + h_kv * head_dim + lane * E
-
         var q = _load_queries[E, group, has_qk_norm](row, h_kv, q_norm, cos, sin, p, lane, eps)
         var state = State()
         if split_idx == 0 and w == 0:
@@ -235,8 +236,6 @@ def decode_attention_split[
                 eps,
                 scale_log2,
             )
-        # Rounded up, so the last slices can be shorter or empty. `ceildiv` would also handle a
-        # negative `p`, and costs more instructions for it.
         var slice_len = (p + num_splits - 1) // num_splits
         var start = split_idx * slice_len
         var end = min(start + slice_len, p)
@@ -246,11 +245,12 @@ def decode_attention_split[
         comptime for g in range(group):
             state.store_head[g](smem.unsafe_offset((w * group + g) * State.num_floats), lane)
     barrier()
-    if active and w == 0:
+    if active:
         comptime for g in range(group):
-            var merged = State.merge_head[num_warps](smem, 0, g, lane)
-            var at = (tile_idx * num_splits + split_idx) * group + g
-            merged.store_head[0](partial.unsafe_offset(at * State.num_floats), lane)
+            if w == g % num_warps:
+                var merged = State.merge_head[num_warps](smem, 0, g, lane)
+                var at = (tile_idx * num_splits + split_idx) * group + g
+                merged.store_head[0](partial.unsafe_offset(at * State.num_floats), lane)
     barrier()
 
 
@@ -260,11 +260,13 @@ def decode_attention_merge[
     num_heads: Int,
     num_kv_heads: Int,
     head_dim: Int,
+    num_warps: Int,
     first_warp: Int,
     num_splits: Int,
 ](
     partial: MutPointer[Float32, _],
     dst: MutPointer[Scalar[dtype], _],
+    smem: MutPointer[Float32, _, address_space=AddressSpace.shared],
     r: Int,
     h_kv: Int,
     tile_idx: Int,
@@ -276,11 +278,13 @@ def decode_attention_merge[
     and it ends with a `barrier()`. What is not listed here is as in `decode_attention`.
 
     Parameters:
-        first_warp: The warp that merges.
+        num_warps: How many warps compute.
+        first_warp: The first of them.
         num_splits: How many slices the cached tokens of a row are cut into.
 
     Args:
         partial: What `decode_attention_split` wrote.
+        smem: Room for `num_warps * group * (head_dim + 4)` floats.
         r: The row of this Task.
         tile_idx: The number of the pair `(r, h_kv)`.
     """
@@ -288,10 +292,13 @@ def decode_attention_merge[
     comptime State = _RunningSoftmax[head_dim // WARP_SIZE, group]
 
     var lane = tid % WARP_SIZE
-    if tid // WARP_SIZE == first_warp:
+    var w = tid // WARP_SIZE - first_warp
+    var active = w >= 0 and w < num_warps
+    if active:
         comptime for g in range(group):
-            var merged = State.merge_head[num_splits](partial, tile_idx * num_splits, g, lane)
-            _store_result[num_heads, head_dim](dst, r, h_kv * group + g, lane, merged)
+            if w == g % num_warps:
+                var merged = State.merge_head[num_splits](partial, tile_idx * num_splits, g, lane)
+                _store_result[num_heads, head_dim](dst, r, h_kv * group + g, lane, merged)
     barrier()
 
 
@@ -312,11 +319,13 @@ struct _RunningSoftmax[E: Int, num_heads: Int](TrivialRegisterPassable):
     so the result is `weighted_sum / total`. Scaling by the peak keeps every `exp2` at most 1.
     A head without tokens has a peak so low that its weight in a merge is zero.
 
-    In memory a head takes `num_floats` floats: `peak`, `total`, then the `weighted_sum` of all
-    lanes. The heads of one state follow each other.
+    In memory a head takes `num_floats` floats: `peak`, `total`, two padding floats (for 16-byte
+    vector alignment), then the `weighted_sum` of all lanes. The heads of one state follow each
+    other.
     """
 
-    comptime num_floats = Self.E * WARP_SIZE + 2
+    comptime HEADER_FLOATS = 4
+    comptime num_floats = Self.E * WARP_SIZE + Self.HEADER_FLOATS
     """The size of one head in memory."""
 
     var peak: StaticTuple[Float32, Self.num_heads]
@@ -355,9 +364,7 @@ struct _RunningSoftmax[E: Int, num_heads: Int](TrivialRegisterPassable):
         if lane == 0:
             dst[unsafe_offset=0] = self.peak[g]
             dst[unsafe_offset=1] = self.total[g]
-        # One element at a time: after two floats, no vector of four is aligned.
-        comptime for e in range(Self.E):
-            dst[unsafe_offset=2 + lane * Self.E + e] = self.weighted_sum[g][e]
+        store_aligned[Self.E](dst, Self.HEADER_FLOATS + lane * Self.E, self.weighted_sum[g])
 
     @staticmethod
     @inline(.always)
@@ -367,7 +374,7 @@ struct _RunningSoftmax[E: Int, num_heads: Int](TrivialRegisterPassable):
         states: MutPointer[Float32, _, address_space=_], first: Int, g: Int, lane: Int
     ) -> _RunningSoftmax[Self.E, 1]:
         """The softmax of head `g` over the tokens of `count` states in memory, from state
-        `first` on."""
+        `first` on. Fully unrolled and branchless so HBM loads pipeline across splits."""
         var merged = _RunningSoftmax[Self.E, 1]()
         comptime for i in range(count):
             var head = states.unsafe_offset(((first + i) * Self.num_heads + g) * Self.num_floats)
@@ -376,8 +383,8 @@ struct _RunningSoftmax[E: Int, num_heads: Int](TrivialRegisterPassable):
             var head = states.unsafe_offset(((first + i) * Self.num_heads + g) * Self.num_floats)
             var weight = exp2(head[unsafe_offset=0] - merged.peak[0])
             merged.total[0] += head[unsafe_offset=1] * weight
-            comptime for e in range(Self.E):
-                merged.weighted_sum[0][e] += head[unsafe_offset=2 + lane * Self.E + e] * weight
+            var vec = load_aligned[Self.E](head, Self.HEADER_FLOATS + lane * Self.E)
+            merged.weighted_sum[0] += vec * weight
         return merged
 
 
@@ -402,9 +409,9 @@ def _load_queries[
     lane: Int,
     eps: Float32,
 ) -> StaticTuple[SIMD[.float32, E], group]:
-    """The queries of the heads that share KV head `h_kv`, ready for dot products."""
+    """Loads, normalizes and rotates every query head of KV head `h_kv` directly in registers."""
     comptime head_dim = E * WARP_SIZE
-    var q = StaticTuple[SIMD[.float32, E], group]()
+    var q = StaticTuple[SIMD[.float32, E], group](fill=SIMD[.float32, E](0.0))
     comptime for g in range(group):
         q[g] = _load_rotated[E, has_qk_norm](
             row, (h_kv * group + g) * head_dim, q_norm, cos, sin, p, lane, eps
@@ -442,8 +449,8 @@ def _add_new_token[
         row, (num_heads + h_kv) * head_dim, k_norm, cos, sin, p, lane, eps
     )
     var v = load_aligned[E](row, (num_heads + num_kv_heads + h_kv) * head_dim)
-    store_aligned(k_cache, cache_at + p * kv_stride, k.cast[dtype]())
-    store_aligned(v_cache, cache_at + p * kv_stride, v)
+    store_aligned[E](k_cache, cache_at + p * kv_stride, k.cast[dtype]())
+    store_aligned[E](v_cache, cache_at + p * kv_stride, v)
     state.add_token(q, k, v.cast[.float32](), scale_log2)
 
 
@@ -545,4 +552,4 @@ def _store_result[
 ](dst: MutPointer[Scalar[dtype], _], r: Int, head: Int, lane: Int, softmax: _RunningSoftmax[E, 1],):
     """Writes this lane's elements of the attention of query head `head` in row `r`."""
     var at = r * num_heads * head_dim + head * head_dim + lane * E
-    store_aligned(dst, at, (softmax.weighted_sum[0] / softmax.total[0]).cast[dtype]())
+    store_aligned[E](dst, at, (softmax.weighted_sum[0] / softmax.total[0]).cast[dtype]())

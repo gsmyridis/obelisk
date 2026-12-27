@@ -45,8 +45,8 @@ pub use role::{RoleEndOp, RoleErr, RoleOp};
 
 mod structured;
 pub use structured::{
-    ArgmaxRowsOp, DimFootprint, GatherRowsErr, GatherRowsOp, HbmAccess, HbmAccessKind,
-    StructuredTaskOpInterface,
+    ArgmaxMergeOp, ArgmaxPartOp, ArgmaxRowsOp, DimFootprint, GatherRowsErr, GatherRowsOp,
+    HbmAccess, HbmAccessKind, StructuredTaskOpInterface,
 };
 
 mod transfer;

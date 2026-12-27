@@ -28,13 +28,40 @@ pub struct Architecture {
     pub mma: &'static str,
 }
 
-/// Mojo expressions for one element of the tile. See [`Generation::emit_for_elements`].
+/// Mojo expressions for the element at `row_at`, `at[1]` of the tile, or for a vector of
+/// elements from there on.
 pub struct Element {
     /// Its value in each product, as `Float32`.
     pub products: Vec<String>,
-    /// The row sums of its row. Empty if they were not asked for.
+    /// The row sums of its row. Empty if [`ElementBody::uses_row_sums`] is false.
     pub row_sums: Vec<String>,
 }
+
+/// What [`Generation::emit_for_elements`] does with the elements that a thread holds. They lie on
+/// one or two rows of the tile, and in consecutive pairs of columns.
+pub trait ElementBody {
+    /// Consecutive columns per element: 1 or 2.
+    fn width(&self) -> usize;
+
+    fn uses_row_sums(&self) -> bool {
+        false
+    }
+
+    /// Emits what holds for a whole row, such as a test of its number, and `elements` inside of
+    /// it. The row in the tile is in the variable `row_at`.
+    ///
+    /// A row beyond the end of the result is then skipped with one test, and not with one for
+    /// each of its elements.
+    fn emit_row(&self, w: &mut SourceWriter, elements: &mut dyn FnMut(&mut SourceWriter));
+
+    fn emit_element(&self, w: &mut SourceWriter, element: &Element);
+}
+
+/// Emits the loop over Tasks, or nothing but the one part of a split Task, around what a service
+/// warp does. The first argument runs before the loop, the second for every Task, given the number
+/// of its stream steps.
+pub type ServiceLoop<'a> =
+    dyn Fn(&mut SourceWriter, &dyn Fn(&mut SourceWriter), &dyn Fn(&mut SourceWriter, &str)) + 'a;
 
 /// Mojo expressions for one row of the tile. See [`Generation::emit_for_summed_rows`].
 pub struct SummedRow {
@@ -102,7 +129,7 @@ pub trait Generation {
     fn emit_gemm_constants(&self, w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask);
 
     /// Mbarriers of a GEMM besides the two of every page. They come after those.
-    fn extra_mbarriers(&self) -> u32 {
+    fn extra_mbarriers(&self, _t: &GemmTask) -> u32 {
         0
     }
 
@@ -120,32 +147,44 @@ pub trait Generation {
         _w: &mut SourceWriter,
         _family: &LoweredFamily,
         _t: &GemmTask,
-        _num_steps: &str,
+        _emit_loop: &ServiceLoop,
     ) {
     }
 
-    /// Emits what `@loader` does after its last page.
+    /// Emits what `@loader` does after the last page of the family, or of a split Task's part.
     fn emit_loader_end(&self, _w: &mut SourceWriter, _family: &LoweredFamily) {}
+
+    /// Emits what the consumer threads keep from one Task to the next. With `keep_row_sums` that
+    /// includes the row sums.
+    fn emit_consumer_start(
+        &self,
+        w: &mut SourceWriter,
+        family: &LoweredFamily,
+        t: &GemmTask,
+        keep_row_sums: bool,
+    );
 
     /// Emits what the consumer threads do while the `num_steps` steps of the stream go by. After
     /// it, they can read the products and the row sums.
+    ///
+    /// `reuse_row_sums` is a condition under which the kept row sums are still right, because the
+    /// Task before had the same rows. Without it the sums are computed anew.
     fn emit_accumulation(
         &self,
         w: &mut SourceWriter,
         family: &LoweredFamily,
         t: &GemmTask,
         num_steps: &str,
+        reuse_row_sums: Option<&str>,
     );
 
     /// Emits loops over the elements of the tile that this consumer thread holds, around `body`.
-    /// There, `at` is the element's row and column in the tile.
     fn emit_for_elements(
         &self,
         w: &mut SourceWriter,
         family: &LoweredFamily,
         t: &GemmTask,
-        with_row_sums: bool,
-        body: &dyn Fn(&mut SourceWriter, &Element),
+        body: &dyn ElementBody,
     );
 
     /// Emits a loop over the rows of the tile that this consumer thread sums, around `body`.

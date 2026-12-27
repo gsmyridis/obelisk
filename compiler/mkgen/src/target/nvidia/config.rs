@@ -21,6 +21,14 @@ pub struct MegakernelConfig {
     /// Most SMs that may share the cached tokens of one attention Task (Split-KV). `1` disables
     /// it.
     pub max_split_kv: u32,
+    /// Most SMs that may share one row in the search for its largest element (Split-Argmax). `1`
+    /// disables it. One warp merges the parts, so its work grows with their number.
+    pub max_split_argmax: u32,
+    /// Fewest columns that such a part scans. The default of 2048 `bf16` elements is 4 KB, which
+    /// an SM reads in about 0.2 us at its share of the bandwidth of HBM (3.35 TB/s over 132 SMs).
+    /// A smaller part would spend most of its time waiting for the first bytes, and not finish
+    /// much sooner.
+    pub min_argmax_cols: u32,
     /// Also emit every Task family as a kernel of its own: the baseline that the megakernel is
     /// measured against.
     pub emit_baseline: bool,
@@ -43,6 +51,8 @@ impl MegakernelConfig {
             loads_in_flight: 8,
             max_split_k: 8,
             max_split_kv: 16,
+            max_split_argmax: 64,
+            min_argmax_cols: 2048,
             emit_baseline: true,
             profile: false,
             emit_checks: false,
@@ -56,6 +66,8 @@ impl MegakernelConfig {
             ("loads_in_flight", self.loads_in_flight),
             ("max_split_k", self.max_split_k),
             ("max_split_kv", self.max_split_kv),
+            ("max_split_argmax", self.max_split_argmax),
+            ("min_argmax_cols", self.min_argmax_cols),
         ];
         if self.profile && self.emit_baseline {
             return Err(CodegenErr::InvalidConfig {

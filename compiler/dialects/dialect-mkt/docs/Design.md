@@ -240,7 +240,10 @@ wait (t1, b1', up');  wait (t2, a3, b2', gate')
 ```
 
 - **Side inputs.** A tile the epilogue needs, such as the residual `x`, has its own channel of depth 1.
-  The loader fills it before the stream starts, so it arrives while the products run.
+  The loader fills it after its last stream load. The consumer then still has the steps in the stream
+  channels to do, which hides the latency. Filling it first would be worse on a target whose loader runs
+  ahead into the next Task: that page is in use until the epilogue is done, and the loader would wait for it
+  with the stream channels empty.
 - **`WarpSpecializeConfig::smem_budget`.** Many deep channels can exceed SMEM. With a budget, each Task gets
   the deepest stream channels whose pages fit, up to the configured depth. If depth 1 does not fit either,
   `WarpSpecialize` fails. The driver passes the size of the target's page pool, and `None` means no limit.
@@ -271,6 +274,9 @@ With a small batch there are fewer Tasks than SMs. `split_reductions` then turns
   `f32`, and the epilogue runs in the merge.
 - **Split-KV** shares the cached tokens of `mkt.decode_attn`, as `mkt.decode_attn_part` and
   `mkt.decode_attn_merge`.
+- **Split-Argmax** shares the columns of a row of `mkt.argmax_rows`. Each part stores the value and the column
+  of its largest element, and the merge picks the largest. The smaller column wins a tie, so the result is
+  that of the whole Task. `SplitConfig` limits the number of parts and the columns of each from below.
 - The partial results are an ordinary `mkt.alloca` and the counters an ordinary `mkt.events`, so the verifier
   covers them like everything else.
 - The pass needs the number of SMs, a number of the target. The IR it produces names no hardware.

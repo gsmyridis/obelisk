@@ -235,8 +235,8 @@ pub fn read_shell(
 // Loader
 // =======================================================================
 
-/// What `@loader` does, in the order of its template: everything outside the stream loop comes
-/// before it.
+/// What `@loader` does, in the order of its template: the waits of the Task, the stream loop, and
+/// then the loads that run once per Task.
 #[derive(Default)]
 pub struct Loader {
     pub task_waits: Vec<EventRef>,
@@ -266,9 +266,9 @@ pub fn read_loader(
         if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {
             set_once(&mut stream, for_op, "mkt.for in @loader", task_name)?;
         } else if !Operation::is_op::<RoleEndOp>(op, ctx) {
-            if stream.is_some() {
+            if Operation::is_op::<EventWaitOp>(op, ctx) == stream.is_some() {
                 return Err(CodegenErr::unsupported(format!(
-                    "@loader of `@{task_name}` does work after its mkt.for"
+                    "@loader of `@{task_name}` must wait before its mkt.for and load once-per-Task tiles after it"
                 )));
             }
             loader.read_op(ctx, task_name, op, &bindings, false)?;

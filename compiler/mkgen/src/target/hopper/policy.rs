@@ -60,9 +60,9 @@ fn few_row_configs() -> StageConfigs {
             tile_n: 64,
             // A weight tile of `128 * 64` f16 elements is one 16 KB load.
             tile_k: 128,
-            // A wait per step would let a consumer overlap its producer. Here Split-K and
-            // Split-KV already keep most SMs busy, so each step would pay for a fence and gain
-            // nothing.
+            // Wait once per Task (`enable_stream_step_wait: false`): waiting per stream step runs
+            // `event_wait_acquire` + `fence.proxy.async.global` inside the K-loop, draining
+            // Hopper's TMA async proxy on every step.
             enable_stream_step_wait: false,
             ..ScheduleConfig::default()
         },

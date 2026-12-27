@@ -28,6 +28,10 @@ pub struct LoweredFamily<'a> {
     ///
     /// An SM runs all its parts of a split family first, and then all its merges, as the order of
     /// the two `mkt.tasks` says. So an SM that waits in a merge never holds back a part.
+    ///
+    /// Merge `i` runs on SM `i`, like Task `i` of any family. It would gain nothing elsewhere: a
+    /// Task that reads a tile needs its merge first, so an SM that merges is not late for a Task
+    /// that the others could already run.
     pub split: i64,
     /// The channels of a GEMM, in the order of their TMA descriptors. Empty for other kinds.
     pub channels: Vec<PlacedChannel<'a>>,
@@ -65,7 +69,15 @@ impl<'a> LoweredFamily<'a> {
                 Vec::new(),
                 [g.table, g.indices, g.out].map(Address::Buffer).into(),
             ),
-            TaskKind::Argmax(a) => (Vec::new(), [a.logits, a.out].map(Address::Buffer).into()),
+            TaskKind::Argmax(a) => {
+                let partials = split.into_iter().flat_map(|s| &s.partials).copied();
+                let addrs = [a.logits, a.out]
+                    .into_iter()
+                    .chain(partials)
+                    .map(Address::Buffer)
+                    .collect();
+                (Vec::new(), addrs)
+            }
         };
         addresses.extend(split.map(|split| Address::Events(split.finished_parts)));
         let steps = task.as_gemm().map_or(&[][..], |g| &g.step_waits);
@@ -171,6 +183,7 @@ impl<'a> LoweredFamily<'a> {
             TaskKind::Attention(a) if self.split > 1 => attention::emit_split_loops(w, self, a),
             TaskKind::Attention(a) => attention::emit_loop(w, self, a),
             TaskKind::Gather(g) => structured::emit_gather(w, self, g),
+            TaskKind::Argmax(a) if self.split > 1 => structured::emit_argmax_split(w, self, a),
             TaskKind::Argmax(a) => structured::emit_argmax(w, self, a),
         });
     }
@@ -201,10 +214,11 @@ impl<'a> LoweredFamily<'a> {
         }
     }
 
-    /// The statement that calls `k<id>_tasks`.
+    /// The statement that calls `k<id>_tasks`. The family reads its position in the grid anew, so
+    /// that what it computes from it occupies no registers while other families run.
     pub fn call(&self, with_events: &str) -> String {
         format!(
-            "k{}_tasks[{with_events}](descs, addresses, desc_at, address_at, pages, mbars, sm_id, num_sms, tid{}{}{})",
+            "k{}_tasks[{with_events}](descs, addresses, desc_at, address_at, pages, mbars, read_sm_id(), read_num_sms(), read_thread_id(){}{}{})",
             self.id,
             self.generation_parameter()
                 .map_or(String::new(), |(name, _)| format!(", {name}")),

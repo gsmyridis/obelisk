@@ -6,7 +6,7 @@
 
 use super::limits::{SETMAXNREG_RANGE, SETMAXNREG_STEP, WGMMA_ROWS};
 use crate::{
-    CodegenErr,
+    CodegenErr, mojo,
     plan::{GemmTask, MegakernelPlan},
     source::{SourceWriter, emit},
     target::nvidia::{
@@ -16,7 +16,7 @@ use crate::{
             gemm::channels::{PlacedChannel, streamed},
             recording::{self, PAGE_WAITS},
         },
-        generation::{Architecture, Element, Generation, SummedRow},
+        generation::{Architecture, Element, ElementBody, Generation, SummedRow},
         limits::{THREADS_PER_WG, WARPS_PER_WG},
     },
 };
@@ -190,6 +190,26 @@ impl Generation for Hopper {
         format!("K{}_CONSUMER_THREADS", channel.id)
     }
 
+    fn emit_consumer_start(
+        &self,
+        w: &mut SourceWriter,
+        family: &LoweredFamily,
+        t: &GemmTask,
+        keep_row_sums: bool,
+    ) {
+        if shared_stream_depth(family).is_some() {
+            emit!(w, "var cons_stage = 0");
+            emit!(w, "var cons_phase: UInt32 = 0");
+        } else {
+            for channel in streamed(&family.channels) {
+                channel.emit_cursor(w, 0);
+            }
+        }
+        if keep_row_sums {
+            emit_row_sum_registers(w, family, t);
+        }
+    }
+
     /// Leaves the products in the registers `product<i>` and the row sums in `half_sum<i>`.
     fn emit_accumulation(
         &self,
@@ -197,34 +217,60 @@ impl Generation for Hopper {
         family: &LoweredFamily,
         t: &GemmTask,
         num_steps: &str,
+        reuse_row_sums: Option<&str>,
     ) {
         let id = family.id;
-        let zeros = |layout: &str| {
-            format!(
-                "stack_allocation[DType.float32, address_space=AddressSpace.local](K{id}_{layout}).fill(0)"
-            )
-        };
         for i in 0..t.b.len() {
-            emit!(w, "var product{i} = {}", zeros("C_REG_LAYOUT"));
+            emit!(
+                w,
+                "var product{i} = {}",
+                zeroed_registers(id, "C_REG_LAYOUT")
+            );
             emit!(w, "comptime assert product{i}.flat_rank == 2");
         }
-        for i in 0..t.row_sums.len() {
-            emit!(w, "var half_sum{i} = {}", zeros("ROW_SUM_LAYOUT"));
-            emit!(w, "comptime assert half_sum{i}.flat_rank == 1");
+        match reuse_row_sums {
+            Some(reuse) => w.block(&format!("if not {reuse}:"), |w| {
+                for i in 0..t.row_sums.len() {
+                    emit!(w, "half_sum{i} = half_sum{i}.fill(0)");
+                }
+            }),
+            None => emit_row_sum_registers(w, family, t),
         }
         let channels = streamed(&family.channels);
-        for channel in channels.clone() {
-            channel.emit_cursor(w, 0);
-        }
+        let shared_depth = shared_stream_depth(family);
+        let pipelined = channels.clone().all(|c| c.channel.depth >= 2);
+        let stage_of = |c: &PlacedChannel| -> String {
+            if shared_depth.is_some() {
+                "cons_stage".to_string()
+            } else {
+                format!("{}_stage", c.label)
+            }
+        };
+        let phase_of = |c: &PlacedChannel| -> String {
+            if shared_depth.is_some() {
+                "cons_phase".to_string()
+            } else {
+                format!("{}_phase", c.label)
+            }
+        };
+        let prev_stage_expr = |c: &PlacedChannel| -> String {
+            let s = stage_of(c);
+            let d = c.channel.depth;
+            format!("({s} - 1 if {s} > 0 else {})", d - 1)
+        };
         recording::emit_page_timer(w, family);
-        w.block(&format!("for _ in range({num_steps}):"), |w| {
+        let loop_var = if pipelined { "step_idx" } else { "_" };
+        w.block(&format!("for {loop_var} in range({num_steps}):"), |w| {
             recording::emit_timed(w, family, PAGE_WAITS, |w| {
                 for channel in channels.clone() {
-                    emit!(w, "{}.wait({}_phase)", channel.full(), channel.label);
+                    let s = stage_of(channel);
+                    let p = phase_of(channel);
+                    emit!(w, "{}.wait({p})", channel.full_at(&s));
                 }
             });
             for channel in channels.clone() {
-                channel.emit_tile(w);
+                let s = stage_of(channel);
+                channel.emit_tile_at(w, &s);
             }
             emit!(w, "K{id}_WGMMA.arrive()");
             for i in 0..t.b.len() {
@@ -235,16 +281,61 @@ impl Generation for Hopper {
             }
             emit!(w, "K{id}_WGMMA.commit_group()");
             if !t.row_sums.is_empty() {
-                emit_row_sums(w, family, t);
+                let a_stage = stage_of(&family.channels[0]);
+                if let Some(flag) = reuse_row_sums {
+                    w.block(&format!("if not {flag}:"), |w| {
+                        emit_row_sums(w, family, t, &a_stage)
+                    });
+                } else {
+                    emit_row_sums(w, family, t, &a_stage);
+                }
             }
-            emit!(w, "K{id}_WGMMA.wait_group[0]()");
-            for channel in channels.clone() {
-                emit!(w, "_ = {}.arrive()", channel.empty());
+            if pipelined {
+                // Keep one WGMMA group in flight across K-steps; compute the previous ring slot on
+                // the fly so no extra live registers are held across WGMMA.
+                w.block("if step_idx > 0:", |w| {
+                    emit!(w, "K{id}_WGMMA.wait_group[1]()");
+                    for channel in channels.clone() {
+                        emit!(
+                            w,
+                            "_ = {}.arrive()",
+                            channel.empty_at(&prev_stage_expr(channel))
+                        );
+                    }
+                });
+            } else {
+                emit!(w, "K{id}_WGMMA.wait_group[0]()");
+                for channel in channels.clone() {
+                    let s = stage_of(channel);
+                    emit!(w, "_ = {}.arrive()", channel.empty_at(&s));
+                }
             }
-            for channel in channels {
-                channel.emit_advance(w);
+            if let Some(depth) = shared_depth {
+                emit!(
+                    w,
+                    r#"
+                    cons_stage += 1
+                    if cons_stage == {depth}:
+                        cons_stage = 0
+                        cons_phase ^= 1
+                    "#
+                );
+            } else {
+                for channel in channels.clone() {
+                    channel.emit_advance(w);
+                }
             }
         });
+        if pipelined {
+            emit!(w, "K{id}_WGMMA.wait_group[0]()");
+            for channel in channels {
+                emit!(
+                    w,
+                    "_ = {}.arrive()",
+                    channel.empty_at(&prev_stage_expr(channel))
+                );
+            }
+        }
         recording::emit_consumer_page_waits(w, family);
     }
 
@@ -253,17 +344,24 @@ impl Generation for Hopper {
         w: &mut SourceWriter,
         family: &LoweredFamily,
         t: &GemmTask,
-        with_row_sums: bool,
-        body: &dyn Fn(&mut SourceWriter, &Element),
+        body: &dyn ElementBody,
     ) {
         let id = family.id;
-        let num_row_sums = if with_row_sums { t.row_sums.len() } else { 0 };
+        let num_row_sums = if body.uses_row_sums() {
+            t.row_sums.len()
+        } else {
+            0
+        };
+        let product = |i: usize| match body.width() {
+            1 => format!("rebind[Float32](product{i}[m_iter, frag])"),
+            _ => format!(
+                "SIMD[DType.float32, 2](rebind[Float32](product{i}[m_iter, frag]), rebind[Float32](product{i}[m_iter, frag + 1]))"
+            ),
+        };
         let element = Element {
-            products: (0..t.b.len())
-                .map(|i| format!("rebind[Float32](product{i}[m_iter, frag])"))
-                .collect(),
+            products: (0..t.b.len()).map(product).collect(),
             row_sums: (0..num_row_sums)
-                .map(|i| format!("row_sum{i}[(frag >> 1) & 1]"))
+                .map(|i| format!("row_sum{i}[row_half]"))
                 .collect(),
         };
         let header = format!("comptime for m_iter in range(K{id}_NUM_M_MMAS):");
@@ -274,12 +372,25 @@ impl Generation for Hopper {
                     "var row_sum{i} = share_row_sum(rebind[Float32](half_sum{i}[m_iter]), tid_in_wg)"
                 );
             }
-            w.block(&format!("comptime for frag in range(K{id}_C_FRAG_SIZE):"), |w| {
+            // The two rows that a thread holds are 8 apart.
+            w.block("comptime for row_half in range(2):", |w| {
                 emit!(
                     w,
-                    "var at = wgmma_fragment_coord[frag](m_iter, K{id}_CONSUMER_WGS, cons_wg, tid_in_wg)"
+                    "var row_at = wgmma_fragment_coord[row_half * 2](m_iter, K{id}_CONSUMER_WGS, cons_wg, tid_in_wg)[0]"
                 );
-                body(w, &element);
+                body.emit_row(w, &mut |w| {
+                    emit!(
+                        w,
+                        r#"
+                        comptime for c_group in range(K{id}_C_FRAG_SIZE // 4):
+                            comptime for p in range(0, 2, {width}):
+                                comptime frag = c_group * 4 + row_half * 2 + p
+                                var at = wgmma_fragment_coord[frag](m_iter, K{id}_CONSUMER_WGS, cons_wg, tid_in_wg)
+                        "#,
+                        width = body.width(),
+                    );
+                    w.indented(|w| w.indented(|w| body.emit_element(w, &element)));
+                });
             });
         });
     }
@@ -317,10 +428,40 @@ fn fragment_size(t: &GemmTask) -> i64 {
     WGMMA_ROWS * t.bn / i64::from(THREADS_PER_WG)
 }
 
+/// Whether all streamed channels have the same ring depth, so the consumer can share one
+/// `(cons_stage, cons_phase)` cursor instead of keeping a pair per channel.
+fn shared_stream_depth(family: &LoweredFamily) -> Option<u32> {
+    let mut depths = streamed(&family.channels).map(|c| c.channel.depth);
+    let first = depths.next()?;
+    depths.all(|d| d == first).then_some(first)
+}
+
+/// Registers of a thread, set to zero, with the layout `K<id>_<layout>`.
+fn zeroed_registers(id: usize, layout: &str) -> String {
+    format!(
+        "stack_allocation[DType.float32, address_space=AddressSpace.local](K{id}_{layout}).fill(0)"
+    )
+}
+
+fn emit_row_sum_registers(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
+    for i in 0..t.row_sums.len() {
+        emit!(
+            w,
+            "var half_sum{i} = {}",
+            zeroed_registers(family.id, "ROW_SUM_LAYOUT")
+        );
+        emit!(w, "comptime assert half_sum{i}.flat_rank == 1");
+    }
+}
+
 /// Emits this step's share of the row sums. WGMMA runs asynchronously, so the warps read the
 /// same page while it multiplies. Two threads share a row, and each sums half of it.
-fn emit_row_sums(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
+///
+/// Out-of-bounds padded rows are skipped so inactive warps do not contend for SMEM ports with
+/// WGMMA during small-batch decode.
+fn emit_row_sums(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, a_stage: &str) {
     let id = family.id;
+    let total_rows = mojo::dim(&family.plan.buffer(t.store.buffer).shape[0]);
     if family.split == 1 {
         emit!(w, "# Row sums of A, computed while the products run.");
     }
@@ -330,15 +471,16 @@ fn emit_row_sums(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
         var a_elems = pages.unsafe_offset({offset}).unsafe_bitcast[Scalar[K{id}_A_DTYPE]]()
         comptime for m_iter in range(K{id}_NUM_M_MMAS):
             var row = summed_row(m_iter, K{id}_CONSUMER_WGS, cons_wg, tid_in_wg)
-            comptime for vec in range(K{id}_BK // (2 * K{id}_VEC_ELEMS)):
-                var a_vec = a_elems.unsafe_load[width=K{id}_VEC_ELEMS, alignment=16](half_row_offset[K{id}_BM, K{id}_PANEL_ELEMS, vec](row, tid_in_wg)).cast[DType.float32]()
+            if ti * K{id}_BM + row < {total_rows}:
+                comptime for vec in range(K{id}_BK // (2 * K{id}_VEC_ELEMS)):
+                    var a_vec = a_elems.unsafe_load[width=K{id}_VEC_ELEMS, alignment=16](half_row_offset[K{id}_BM, K{id}_PANEL_ELEMS, vec](row, tid_in_wg)).cast[DType.float32]()
         "#,
-        offset = family.channels[0].page_offset(),
+        offset = family.channels[0].page_offset_at(a_stage),
     );
     for i in 0..t.row_sums.len() {
         emit!(
             w,
-            "        half_sum{i}[m_iter] += k{id}_row_sum{i}[K{id}_VEC_ELEMS](a_vec).reduce_add()"
+            "            half_sum{i}[m_iter] += k{id}_row_sum{i}[K{id}_VEC_ELEMS](a_vec).reduce_add()"
         );
     }
 }

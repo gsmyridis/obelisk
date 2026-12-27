@@ -136,7 +136,7 @@ pub struct Split {
     pub num_parts: i64,
     /// Where the parts write their `f32` partial results: `[num_parts, rows, cols]` for each product
     /// of a GEMM, then `[num_parts, grid[0], grid[1], bm]` for each of its row sums.
-    /// Attention has a single buffer `[rows, kv_heads, num_parts, group, head_dim + 2]`.
+    /// Attention has a single buffer `[rows, kv_heads, num_parts, group, head_dim + 4]`.
     pub partials: Vec<BufferId>,
     /// The Event family that counts the finished parts. Its grid is that of the Tasks, with a third
     /// dimension of size 1.
@@ -194,7 +194,7 @@ pub struct GemmTask {
     pub a: TileInput,
     /// Right operands `[bk, bn]`, one per product, loaded once per stream step.
     pub b: Vec<TileInput>,
-    /// Tiles `[bm, bn]` the epilogue reads, loaded once before the stream starts.
+    /// Tiles `[bm, bn]` the epilogue reads, loaded once per Task, after the loads of the stream.
     pub side: Vec<TileInput>,
     /// `consumer -> storer` channel.
     ///

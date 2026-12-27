@@ -18,13 +18,15 @@
 //!
 //! What is shared depends on the Task. For a matrix product it is the stream loop over the summed
 //! axis (Split-K, `split_k.rs`). For decode attention it is the cached tokens (Split-KV,
-//! `split_kv.rs`). Tasks of any other form stay whole.
+//! `split_kv.rs`). For wide argmax rows it is the columns (`split_argmax.rs`). Tasks of any other
+//! form stay whole.
 //!
 //! **Requires** a graph that passes [`verify_mkt_graph`], with matrix products in Stage B.
 //! **Guarantees** that the result passes it too, so races between parts and merges are ruled out
 //! like all others. `@k_merge` directly follows `@k_parts`, and is in Stage A: it reads and writes
 //! HBM without SMEM pages.
 
+mod split_argmax;
 mod split_k;
 mod split_kv;
 
@@ -77,6 +79,10 @@ pub struct SplitConfig {
     pub max_split_k: u32,
     /// The most parts of one attention Task. `1` turns Split-KV off.
     pub max_split_kv: u32,
+    /// The most parts of one argmax Task. `1` turns Split-Argmax off.
+    pub max_split_argmax: u32,
+    /// The fewest columns that a part of an argmax Task scans.
+    pub min_argmax_cols: u32,
 }
 
 /// Reasons why a graph cannot be split.
@@ -92,6 +98,8 @@ impl SplitConfig {
             ("num_sms", self.num_sms),
             ("max_split_k", self.max_split_k),
             ("max_split_kv", self.max_split_kv),
+            ("max_split_argmax", self.max_split_argmax),
+            ("min_argmax_cols", self.min_argmax_cols),
         ];
         match fields.into_iter().find(|&(_, value)| value == 0) {
             Some((field, _)) => input_err_noloc!(SplitReductionsErr::ZeroConfig { field }),
@@ -136,7 +144,10 @@ pub fn split_reductions(
         .collect();
     let mut status = IRStatus::Unchanged;
     for tasks in all_tasks {
-        if split_k::split(ctx, tasks, config)? || split_kv::split(ctx, tasks, config)? {
+        if split_k::split(ctx, tasks, config)?
+            || split_kv::split(ctx, tasks, config)?
+            || split_argmax::split(ctx, tasks, config)?
+        {
             Operation::erase(tasks.get_operation(), ctx);
             status = IRStatus::Changed;
         }

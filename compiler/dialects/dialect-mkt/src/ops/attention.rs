@@ -394,14 +394,15 @@ impl Verify for DecodeAttentionOp {
 
 /// One part of an `mkt.decode_attn` with `tile_m = 1`: it attends to a slice of the cached tokens.
 ///
-/// If `partials` is `[rows, kv_heads, parts, group, head_dim + 2]`, part `part_coord` takes the
+/// If `partials` is `[rows, kv_heads, parts, group, head_dim + 4]`, part `part_coord` takes the
 /// slice with that number out of `parts` slices of the positions `0..pos`. Part 0 also does what
 /// concerns the new token: it writes its key and value to position `pos` of the caches and attends
 /// to it. So the parts touch different positions, although each position is only known at run
 /// time.
 ///
-/// For each query head of the group the part writes `head_dim + 2` numbers: its largest score, the
-/// sum of its weights relative to that score, and the weighted sum of the values.
+/// For each query head of the group the part writes `head_dim + 4` numbers: its largest score, the
+/// sum of its weights relative to that score, two padding floats for 16-byte vector alignment, and
+/// the weighted sum of the values.
 ///
 /// The operands are those of `mkt.decode_attn`, with `partials` instead of `out` and `part_coord`
 /// after `hkv_coord`.
@@ -511,14 +512,14 @@ impl Verify for AttentionPartOp {
     }
 }
 
-/// The shape of the buffer that the parts write: `[rows, kv_heads, parts, group, head_dim + 2]`.
+/// The shape of the buffer that the parts write: `[rows, kv_heads, parts, group, head_dim + 4]`.
 pub(crate) fn partials_shape(rows: Dim, parts: Dim, config: AttentionConfig) -> Vec<Dim> {
     vec![
         rows,
         Dim::Static(config.num_kv_heads),
         parts,
         Dim::Static(config.group_size()),
-        Dim::Static(config.head_dim + 2),
+        Dim::Static(config.head_dim + 4),
     ]
 }
 
