@@ -56,6 +56,13 @@ pub fn emit_start_task(w: &mut SourceWriter, family: &LoweredFamily, task: &str)
     }
 }
 
+/// Emits advancing the shared `recorder` by `count` Tasks after a persistent role loop finishes.
+pub fn emit_advance_by(w: &mut SourceWriter, family: &LoweredFamily, count: &str) {
+    if family.profile {
+        emit!(w, "recorder.advance({count})");
+    }
+}
+
 /// Emits the start of a merge, whose number is in `mtask`.
 pub fn emit_start_merge(w: &mut SourceWriter, family: &LoweredFamily) {
     if family.profile {

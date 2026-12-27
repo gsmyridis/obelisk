@@ -182,3 +182,28 @@ fn refuses_ir_the_templates_cannot_express(#[case] from: &str, #[case] to: &str)
     .unwrap_err();
     assert!(matches!(err, CodegenErr::Unsupported { .. }), "{err}");
 }
+
+/// Catches regressions where mbarriers are re-initialized inside the per-tile loop of a whole
+/// GEMM, or where row-wide signals stop coalescing into one atomic add per row per SM.
+#[test]
+fn whole_gemm_is_persistent_and_coalesces_row_signals() {
+    let emitted = emit(&two_layer_task_wait(), &WarpSpecializeConfig::default()).unwrap();
+    let k0 = emitted
+        .source
+        .split("def k0_tasks[with_events: Bool]")
+        .nth(1)
+        .and_then(|s| s.split("def k1_tasks[with_events: Bool]").next())
+        .expect("first family emitted as k0_tasks");
+    let init_at = k0.find("mbars[unsafe_offset=").expect("mbarrier init");
+    let loop_at = k0
+        .find("while task < total_tasks:")
+        .expect("persistent loop");
+    assert!(
+        init_at < loop_at,
+        "mbarriers must be initialized outside while loop"
+    );
+    assert!(
+        k0.contains("wait_store_read()") && k0.contains("event_signal_release_add("),
+        "row-wide signals should coalesce across waves:\n{k0}"
+    );
+}

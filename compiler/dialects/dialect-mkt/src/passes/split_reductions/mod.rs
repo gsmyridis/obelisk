@@ -18,13 +18,15 @@
 //!
 //! What is shared depends on the Task. For a matrix product it is the stream loop over the summed
 //! axis (Split-K, `split_k.rs`). For decode attention it is the cached tokens (Split-KV,
-//! `split_kv.rs`). Tasks of any other form stay whole.
+//! `split_kv.rs`). For wide argmax rows it is the columns (`split_argmax.rs`). Tasks of any other
+//! form stay whole.
 //!
 //! **Requires** a graph that passes [`verify_mkt_graph`], with matrix products in Stage B.
 //! **Guarantees** that the result passes it too, so races between parts and merges are ruled out
 //! like all others. `@k_merge` directly follows `@k_parts`, and is in Stage A: it reads and writes
 //! HBM without SMEM pages.
 
+mod split_argmax;
 mod split_k;
 mod split_kv;
 
@@ -136,7 +138,10 @@ pub fn split_reductions(
         .collect();
     let mut status = IRStatus::Unchanged;
     for tasks in all_tasks {
-        if split_k::split(ctx, tasks, config)? || split_kv::split(ctx, tasks, config)? {
+        if split_k::split(ctx, tasks, config)?
+            || split_kv::split(ctx, tasks, config)?
+            || split_argmax::split(ctx, tasks, config)?
+        {
             Operation::erase(tasks.get_operation(), ctx);
             status = IRStatus::Changed;
         }

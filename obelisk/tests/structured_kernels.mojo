@@ -13,6 +13,8 @@ from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.memory import AddressSpace, external_memory
 from runtime.hopper import (
     argmax_rows,
+    argmax_rows_merge,
+    argmax_rows_split,
     decode_attention,
     decode_attention_merge,
     decode_attention_split,
@@ -75,8 +77,23 @@ def attention[
     decode_attention[
         BF16, num_heads, num_kv_heads, head_dim, has_qk_norm, NUM_WARPS, FIRST_WARP, TOKENS_PER_STEP
     ](
-        qkv, k_cache, v_cache, cos, sin, pos, q_norm, k_norm, dst, shared_memory(zero),
-        row, row + 1, Int(s_max), block_idx.x % num_kv_heads, SCALE, EPS, thread_idx.x,
+        qkv,
+        k_cache,
+        v_cache,
+        cos,
+        sin,
+        pos,
+        q_norm,
+        k_norm,
+        dst,
+        shared_memory(zero),
+        row,
+        row + 1,
+        Int(s_max),
+        block_idx.x % num_kv_heads,
+        SCALE,
+        EPS,
+        thread_idx.x,
     )
 
 
@@ -97,21 +114,51 @@ def attention_split[
 ):
     var tile = block_idx.x // num_splits
     decode_attention_split[
-        BF16, num_heads, num_kv_heads, head_dim, has_qk_norm, NUM_WARPS, FIRST_WARP,
-        TOKENS_PER_STEP, num_splits,
+        BF16,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        has_qk_norm,
+        NUM_WARPS,
+        FIRST_WARP,
+        TOKENS_PER_STEP,
+        num_splits,
     ](
-        qkv, k_cache, v_cache, cos, sin, pos, q_norm, k_norm, partial, shared_memory(zero),
-        tile // num_kv_heads, Int(s_max), tile % num_kv_heads, tile, block_idx.x % num_splits,
-        SCALE, EPS, thread_idx.x,
+        qkv,
+        k_cache,
+        v_cache,
+        cos,
+        sin,
+        pos,
+        q_norm,
+        k_norm,
+        partial,
+        shared_memory(zero),
+        tile // num_kv_heads,
+        Int(s_max),
+        tile % num_kv_heads,
+        tile,
+        block_idx.x % num_splits,
+        SCALE,
+        EPS,
+        thread_idx.x,
     )
 
 
 def attention_merge[
     num_heads: Int, num_kv_heads: Int, head_dim: Int, num_splits: Int
-](partial: F32Ptr, dst: BF16Ptr):
+](partial: F32Ptr, dst: BF16Ptr, zero: Int64):
     var tile = block_idx.x
-    decode_attention_merge[BF16, num_heads, num_kv_heads, head_dim, FIRST_WARP, num_splits](
-        partial, dst, tile // num_kv_heads, tile % num_kv_heads, tile, thread_idx.x
+    decode_attention_merge[
+        BF16, num_heads, num_kv_heads, head_dim, NUM_WARPS, FIRST_WARP, num_splits
+    ](
+        partial,
+        dst,
+        shared_memory(zero),
+        tile // num_kv_heads,
+        tile % num_kv_heads,
+        tile,
+        thread_idx.x,
     )
 
 
@@ -119,9 +166,38 @@ def argmax(logits: BF16Ptr, dst: I32Ptr, cols: Int64, zero: Int64):
     var smem = shared_memory(zero)
     var row = block_idx.x
     argmax_rows[BF16, 8, NUM_WARPS, FIRST_WARP, 4](
-        logits, dst, smem, smem.unsafe_offset(64).unsafe_bitcast[Int32](),
-        row, row + 1, Int(cols), thread_idx.x,
+        logits,
+        dst,
+        smem,
+        smem.unsafe_offset(64).unsafe_bitcast[Int32](),
+        row,
+        row + 1,
+        Int(cols),
+        thread_idx.x,
     )
+
+
+def argmax_split[
+    num_splits: Int
+](logits: BF16Ptr, pvals: F32Ptr, pidxs: I32Ptr, cols: Int64, zero: Int64):
+    var smem = shared_memory(zero)
+    var row = block_idx.x // num_splits
+    var split_idx = block_idx.x % num_splits
+    argmax_rows_split[BF16, 8, NUM_WARPS, FIRST_WARP, 4, num_splits](
+        logits,
+        pvals,
+        pidxs,
+        smem,
+        smem.unsafe_offset(64).unsafe_bitcast[Int32](),
+        row,
+        Int(cols),
+        split_idx,
+        thread_idx.x,
+    )
+
+
+def argmax_merge[num_splits: Int](pvals: F32Ptr, pidxs: I32Ptr, dst: I32Ptr):
+    argmax_rows_merge[FIRST_WARP, num_splits](pvals, pidxs, dst, block_idx.x, thread_idx.x)
 
 
 def gather(table: BF16Ptr, indices: I32Ptr, dst: BF16Ptr, cols: Int64):
@@ -158,40 +234,84 @@ def check_attention[
     var expected_k_cache = read_as_f32(k_cache)
     var expected_v_cache = read_as_f32(v_cache)
     var expected = reference_decode_attn[BF16](
-        read_as_f32(qkv), expected_k_cache, expected_v_cache, read_as_f32(cos), read_as_f32(sin),
-        read_as_f32(pos), read_as_f32(q_norm), read_as_f32(k_norm), has_qk_norm,
-        num_rows, s_max, num_heads, num_kv_heads, head_dim, SCALE, EPS,
+        read_as_f32(qkv),
+        expected_k_cache,
+        expected_v_cache,
+        read_as_f32(cos),
+        read_as_f32(sin),
+        read_as_f32(pos),
+        read_as_f32(q_norm),
+        read_as_f32(k_norm),
+        has_qk_norm,
+        num_rows,
+        s_max,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        SCALE,
+        EPS,
     )
 
     var num_tiles = num_rows * num_kv_heads
     comptime if num_splits == 1:
         comptime kernel = attention[num_heads, num_kv_heads, head_dim, has_qk_norm]
         ctx.enqueue_function[kernel](
-            qkv, k_cache, v_cache, cos, sin, pos, q_norm, k_norm, dst, Int64(s_max), Int64(0),
-            grid_dim=num_tiles, block_dim=THREADS_PER_CTA, shared_mem_bytes=32768,
+            qkv,
+            k_cache,
+            v_cache,
+            cos,
+            sin,
+            pos,
+            q_norm,
+            k_norm,
+            dst,
+            Int64(s_max),
+            Int64(0),
+            grid_dim=num_tiles,
+            block_dim=THREADS_PER_CTA,
+            shared_mem_bytes=32768,
         )
     else:
         comptime group = num_heads // num_kv_heads
         var partial = ctx.enqueue_create_buffer[.float32](
-            num_tiles * num_splits * group * (head_dim + 2)
+            num_tiles * num_splits * group * (head_dim + 4)
         )
-        comptime split = attention_split[
-            num_heads, num_kv_heads, head_dim, has_qk_norm, num_splits
-        ]
+        comptime split = attention_split[num_heads, num_kv_heads, head_dim, has_qk_norm, num_splits]
         ctx.enqueue_function[split](
-            qkv, k_cache, v_cache, cos, sin, pos, q_norm, k_norm, partial, Int64(s_max), Int64(0),
-            grid_dim=num_tiles * num_splits, block_dim=THREADS_PER_CTA, shared_mem_bytes=32768,
+            qkv,
+            k_cache,
+            v_cache,
+            cos,
+            sin,
+            pos,
+            q_norm,
+            k_norm,
+            partial,
+            Int64(s_max),
+            Int64(0),
+            grid_dim=num_tiles * num_splits,
+            block_dim=THREADS_PER_CTA,
+            shared_mem_bytes=32768,
         )
         comptime merge = attention_merge[num_heads, num_kv_heads, head_dim, num_splits]
         ctx.enqueue_function[merge](
-            partial, dst, grid_dim=num_tiles, block_dim=THREADS_PER_CTA
+            partial,
+            dst,
+            Int64(0),
+            grid_dim=num_tiles,
+            block_dim=THREADS_PER_CTA,
+            shared_mem_bytes=32768,
         )
     ctx.synchronize()
 
     var cache_rows = [r for r in range(num_rows * s_max)]
     assert_rows_close(
-        "attention", read_as_f32(dst), expected, num_heads * head_dim,
-        [r for r in range(num_rows)], 4e-2,
+        "attention",
+        read_as_f32(dst),
+        expected,
+        num_heads * head_dim,
+        [r for r in range(num_rows)],
+        4e-2,
     )
     var got_k_cache = read_as_f32(k_cache)
     var got_v_cache = read_as_f32(v_cache)
@@ -205,12 +325,47 @@ def check_argmax(ctx: DeviceContext, cols: Int) raises:
     var logits = random_buffer(ctx, NUM_ROWS * cols, 4.0)
     var dst = ctx.enqueue_create_buffer[.int32](NUM_ROWS)
     ctx.enqueue_function[argmax](
-        logits, dst, Int64(cols), Int64(0),
-        grid_dim=NUM_ROWS, block_dim=THREADS_PER_CTA, shared_mem_bytes=1024,
+        logits,
+        dst,
+        Int64(cols),
+        Int64(0),
+        grid_dim=NUM_ROWS,
+        block_dim=THREADS_PER_CTA,
+        shared_mem_bytes=1024,
     )
     ctx.synchronize()
     assert_equal(read_as_f32(dst), reference_argmax_rows(read_as_f32(logits), NUM_ROWS, cols))
     print("ok argmax", cols)
+
+
+def check_argmax_split[num_splits: Int](ctx: DeviceContext, cols: Int) raises:
+    comptime NUM_ROWS = 2
+    var logits = random_buffer(ctx, NUM_ROWS * cols, 4.0)
+    var pvals = ctx.enqueue_create_buffer[.float32](NUM_ROWS * num_splits)
+    var pidxs = ctx.enqueue_create_buffer[.int32](NUM_ROWS * num_splits)
+    var dst = ctx.enqueue_create_buffer[.int32](NUM_ROWS)
+    comptime split_k = argmax_split[num_splits]
+    comptime merge_k = argmax_merge[num_splits]
+    ctx.enqueue_function[split_k](
+        logits,
+        pvals,
+        pidxs,
+        Int64(cols),
+        Int64(0),
+        grid_dim=NUM_ROWS * num_splits,
+        block_dim=THREADS_PER_CTA,
+        shared_mem_bytes=1024,
+    )
+    ctx.enqueue_function[merge_k](
+        pvals,
+        pidxs,
+        dst,
+        grid_dim=NUM_ROWS,
+        block_dim=THREADS_PER_CTA,
+    )
+    ctx.synchronize()
+    assert_equal(read_as_f32(dst), reference_argmax_rows(read_as_f32(logits), NUM_ROWS, cols))
+    print("ok argmax_split", cols, "splits", num_splits)
 
 
 def check_gather(ctx: DeviceContext) raises:
@@ -260,9 +415,13 @@ def main() raises:
     # Groups of 3, as in Llama-3.2-3B: neither offsets nor partial results are powers of two.
     check_attention[24, 8, 128, False](ctx, 300, [128, 255])
     check_attention[24, 8, 128, False, num_splits=4](ctx, 700, [5, 699])
-    # Split-KV: slices that are empty, shorter than the others, and all full.
+    # Split-KV: slices that are empty, shorter than the others, all full, and > NUM_WARPS splits.
     check_attention[16, 8, 128, True, num_splits=4](ctx, 700, [0, 5, 256, 699])
+    check_attention[16, 8, 128, True, num_splits=16](ctx, 700, [0, 128, 699])
     # One vector, which a single lane reads. Less than a step of all warps. Qwen3's vocabulary.
     for cols in [8, 8000, 151936]:
         check_argmax(ctx, cols)
+    # Split-Argmax: empty slices (64 cols / 16 splits) and Qwen3's full vocabulary (64 splits).
+    check_argmax_split[16](ctx, 64)
+    check_argmax_split[64](ctx, 151936)
     check_gather(ctx)

@@ -198,6 +198,11 @@ struct TaskRecorder(TrivialRegisterPassable):
         self.record += RecordField.COUNT
 
     @inline(.always)
+    def advance(mut self, count: Int = 1):
+        """Moves forward by `count` Task records without stamping."""
+        self.record += count * RecordField.COUNT
+
+    @inline(.always)
     def end_family(mut self):
         """Moves on to the next Task family."""
         self.family += 1

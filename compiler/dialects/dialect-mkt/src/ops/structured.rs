@@ -287,3 +287,201 @@ impl Verify for ArgmaxRowsOp {
         Ok(())
     }
 }
+
+// =======================================================================
+// ArgmaxPartOp (`mkt.argmax_part`)
+// =======================================================================
+
+/// One part of an `mkt.argmax_rows` with `tile_m = 1`: scans a slice of a row's columns and writes
+/// its best value and column index to `partial_vals[b, part]` and `partial_idxs[b, part]`.
+#[pliron_op(
+    name = "mkt.argmax_part",
+    format = "`(` $0 `, ` $1 `, ` $2 `, ` $3 `, ` $4 `)`",
+    operands = (
+        logits: HbmBufferType,
+        partial_vals: HbmBufferType,
+        partial_idxs: HbmBufferType,
+        b_coord: CoordType,
+        part_coord: CoordType
+    ),
+    interfaces = [NOpdsInterface<5>, NResultsInterface<0>],
+)]
+#[derive(Debug)]
+pub struct ArgmaxPartOp;
+
+#[op_interface_impl]
+impl StructuredTaskOpInterface for ArgmaxPartOp {
+    fn hbm_accesses(&self, ctx: &Context) -> Vec<HbmAccess> {
+        let row = DimFootprint::Tile {
+            coord: self.get_operand_b_coord(ctx),
+            size: 1,
+        };
+        let part = self.get_operand_part_coord(ctx);
+        let one_part = DimFootprint::Tile {
+            coord: part,
+            size: 1,
+        };
+        vec![
+            HbmAccess {
+                kind: HbmAccessKind::Load,
+                buffer: self.get_operand_logits(ctx),
+                dims: vec![row, DimFootprint::Slice { coord: part }],
+            },
+            HbmAccess {
+                kind: HbmAccessKind::Store,
+                buffer: self.get_operand_partial_vals(ctx),
+                dims: vec![row, one_part],
+            },
+            HbmAccess {
+                kind: HbmAccessKind::Store,
+                buffer: self.get_operand_partial_idxs(ctx),
+                dims: vec![row, one_part],
+            },
+        ]
+    }
+}
+
+impl ArgmaxPartOp {
+    /// Creates the op and verifies its buffer shapes and dtypes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the buffer shapes or dtypes do not match.
+    pub fn new(
+        ctx: &mut Context,
+        logits: Value,
+        partial_vals: Value,
+        partial_idxs: Value,
+        b_coord: Value,
+        part_coord: Value,
+    ) -> Result<Self> {
+        let info = Self::get_concrete_op_info();
+        let op = Operation::new(
+            ctx,
+            info,
+            vec![],
+            vec![logits, partial_vals, partial_idxs, b_coord, part_coord],
+            vec![],
+            0,
+        );
+        let this = Self { op };
+        this.verify(ctx)?;
+        Ok(this)
+    }
+}
+
+impl Verify for ArgmaxPartOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
+        let logits = HbmBufferType::of_value(ctx, self.get_operand_logits(ctx))?;
+        let vals = HbmBufferType::of_value(ctx, self.get_operand_partial_vals(ctx))?;
+        let idxs = HbmBufferType::of_value(ctx, self.get_operand_partial_idxs(ctx))?;
+        let _ = CoordType::of_value(ctx, self.get_operand_b_coord(ctx))?;
+        let _ = CoordType::of_value(ctx, self.get_operand_part_coord(ctx))?;
+        if logits.shape().len() != 2
+            || vals.shape().len() != 2
+            || idxs.shape() != vals.shape()
+            || vals.shape()[0] != logits.shape()[0]
+            || vals.dtype() != DType::F32
+            || idxs.dtype() != DType::SI32
+        {
+            return verify_err!(loc, "mkt.argmax_part buffer shape/dtype mismatch");
+        }
+        Ok(())
+    }
+}
+
+// =======================================================================
+// ArgmaxMergeOp (`mkt.argmax_merge`)
+// =======================================================================
+
+/// Combines the partial `(value, index)` results of an `mkt.argmax_part` family for one row into
+/// `out[b]`, breaking ties toward the lower column index.
+#[pliron_op(
+    name = "mkt.argmax_merge",
+    format = "`(` $0 `, ` $1 `, ` $2 `, ` $3 `)`",
+    operands = (
+        partial_vals: HbmBufferType,
+        partial_idxs: HbmBufferType,
+        out: HbmBufferType,
+        b_coord: CoordType
+    ),
+    interfaces = [NOpdsInterface<4>, NResultsInterface<0>],
+)]
+#[derive(Debug)]
+pub struct ArgmaxMergeOp;
+
+#[op_interface_impl]
+impl StructuredTaskOpInterface for ArgmaxMergeOp {
+    fn hbm_accesses(&self, ctx: &Context) -> Vec<HbmAccess> {
+        let row = DimFootprint::Tile {
+            coord: self.get_operand_b_coord(ctx),
+            size: 1,
+        };
+        vec![
+            HbmAccess {
+                kind: HbmAccessKind::Load,
+                buffer: self.get_operand_partial_vals(ctx),
+                dims: vec![row, DimFootprint::Whole],
+            },
+            HbmAccess {
+                kind: HbmAccessKind::Load,
+                buffer: self.get_operand_partial_idxs(ctx),
+                dims: vec![row, DimFootprint::Whole],
+            },
+            HbmAccess {
+                kind: HbmAccessKind::Store,
+                buffer: self.get_operand_out(ctx),
+                dims: vec![row],
+            },
+        ]
+    }
+}
+
+impl ArgmaxMergeOp {
+    /// Creates the op and verifies its buffer shapes and dtypes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the buffer shapes or dtypes do not match.
+    pub fn new(
+        ctx: &mut Context,
+        partial_vals: Value,
+        partial_idxs: Value,
+        out: Value,
+        b_coord: Value,
+    ) -> Result<Self> {
+        let info = Self::get_concrete_op_info();
+        let op = Operation::new(
+            ctx,
+            info,
+            vec![],
+            vec![partial_vals, partial_idxs, out, b_coord],
+            vec![],
+            0,
+        );
+        let this = Self { op };
+        this.verify(ctx)?;
+        Ok(this)
+    }
+}
+
+impl Verify for ArgmaxMergeOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
+        let vals = HbmBufferType::of_value(ctx, self.get_operand_partial_vals(ctx))?;
+        let idxs = HbmBufferType::of_value(ctx, self.get_operand_partial_idxs(ctx))?;
+        let out = HbmBufferType::of_value(ctx, self.get_operand_out(ctx))?;
+        let _ = CoordType::of_value(ctx, self.get_operand_b_coord(ctx))?;
+        if vals.shape().len() != 2
+            || idxs.shape() != vals.shape()
+            || out.shape() != [vals.shape()[0].clone()]
+            || vals.dtype() != DType::F32
+            || idxs.dtype() != DType::SI32
+            || out.dtype() != DType::SI32
+        {
+            return verify_err!(loc, "mkt.argmax_merge buffer shape/dtype mismatch");
+        }
+        Ok(())
+    }
+}

@@ -11,7 +11,9 @@
 GEMMs are not here: their loops depend on the graph, so `compiler/mkgen` emits them.
 """
 
-from .argmax import argmax_rows
+from .aligned import load_aligned, store_aligned
+
+from .argmax import argmax_rows, argmax_rows_merge, argmax_rows_split
 
 from .attention import (
     decode_attention,
@@ -22,7 +24,9 @@ from .attention import (
 from .events import (
     dim_trigger_count,
     event_signal_release,
+    event_signal_release_add,
     event_wait_acquire,
+    wait_store_read,
     wait_store_visible,
 )
 

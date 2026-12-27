@@ -23,16 +23,15 @@ Each entry says how sure we are.
 Only the first item is measured. A timeline (engine `obelisk-profile` of the benchmark) is the way to find out which of the others matter. The first group is about SMs or bandwidth, and is where a gain is most likely.
 
 1. **The gate-and-up kernel of the MLP of Qwen3-1.7B leaves 36 SMs idle.** It has 96 Tasks for 132 SMs and is not split, because 132 / 96 rounds down to 1.
-   On an H100 at batch 1, the average SM has no task for 24% of a step. The SMs that this kernel uses have none for 11%, and the 32 that only it leaves out for 51%. Four more SMs only run the output layer, because every other kernel has at most 128 Tasks.
+   On an H100 at batch 1, the average SM had no task for 24% of a step. Static Stream-K partitioning across all 132 SMs would close this gap cleanly without wave quantization.
    The same happens to the QKV kernel of Llama-3.2-3B at batch 1, which has 80 Tasks and leaves 52 SMs idle.
-2. **Tuning constants that were never swept:** `group_m = 8`, `loads_in_flight = 8`, `max_split_k = 8`, `max_split_kv = 16`, the budget of 168 registers for small batches, and the pause of 64 ns between polls of an Event. See also issue 23.
-3. **Partial results of Split-KV are read and written one float at a time**, because a header of two floats spoils the alignment. A header of four would allow vector access.
+2. **Small-batch WGMMA padding (`BM = 64` at `B = 1..16`).** Hopper `m64n64k16` pads 1–16 rows to 64, wasting 75–98% of `smem_a` (64 KB across 4 stages) and tensor-core work. Transposing small-batch GEMMs (`C^T = B^T @ A^T`) to `m64n8k16` / `m64n16k16` (or a warp-specialized TMA GEMV for `B = 1`) would shrink `smem_a` and accumulators by 4–8×.
+3. **Tuning constants that were never swept:** `group_m = 8`, `loads_in_flight = 8`, `max_split_k = 8`, `max_split_kv = 16`, `MAX_SPLIT_ARGMAX = 64`, the budget of 168 registers for small batches, and the pause of 64 ns between polls of an Event. See also issue 23.
 4. **A transpose with two readers that do not fuse is copied through HBM** (suspected). It is folded only into elementwise readers.
 5. **Two kernels that share only an input are not fused**, so the input is read twice (issue 23).
 6. **The tied embedding is held twice**, about 0.62 GB. This costs memory, not time (issue 22).
-7. **Signed `//` and `%` in kernels** cost extra instructions. In one case we counted 7 more in PTX.
-8. **Reading a buffer on the host copies it back to the device** (suspected). It affects only the init step.
-9. **A flat kernel loads inputs that it does not use.** Kernels with a stream axis skip them.
+7. **Reading a buffer on the host copies it back to the device** (suspected). It affects only the init step.
+8. **A flat kernel loads inputs that it does not use.** Kernels with a stream axis skip them.
 
 ## Structure
 

@@ -147,10 +147,10 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
         var base_tasks = {grid_m} * {grid_n}
         var task = sm_id
         while task < base_tasks * {split}:
-            var tile_idx = task % base_tasks
-            var split_idx = task // base_tasks
-            var ti = tile_idx // {grid_n}
-            var tj = tile_idx % {grid_n}
+            var tile_idx = Int(UInt(task) % UInt(base_tasks))
+            var split_idx = Int(UInt(task) // UInt(base_tasks))
+            var ti = Int(UInt(tile_idx) // UInt({grid_n}))
+            var tj = Int(UInt(tile_idx) % UInt({grid_n}))
         "#
     );
     w.indented(|w| {
@@ -172,13 +172,13 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
         recording::emit_end_task(w, family);
         emit!(w, "task += num_sms");
     });
+    family.emit_merge_init(w);
     emit!(
         w,
         r#"
-        var mtask = sm_id
         while mtask < base_tasks:
-            var ti = mtask // {grid_n}
-            var tj = mtask % {grid_n}
+            var ti = Int(UInt(mtask) // UInt({grid_n}))
+            var tj = Int(UInt(mtask) % UInt({grid_n}))
         "#
     );
     w.indented(|w| {
@@ -187,8 +187,8 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
         emit!(
             w,
             r#"
-            decode_attention_merge[{shape}, STRUCTURED_FIRST_WARP, {split}](
-                {partials}, {out}, ti, tj, mtask, tid,
+            decode_attention_merge[{shape}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {split}](
+                {partials}, {out}, pages.unsafe_bitcast[Float32](), ti, tj, mtask, tid,
             )
             "#
         );

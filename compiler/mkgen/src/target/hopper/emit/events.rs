@@ -79,6 +79,19 @@ pub fn emit_signals(w: &mut SourceWriter, family: &LoweredFamily) {
     }
 }
 
+/// Emits coalesced row-wide signals adding `delta` to each Event counter. The caller must have
+/// called `wait_store_visible()` after the last TMA store of row `ti`.
+pub fn emit_signals_add(w: &mut SourceWriter, family: &LoweredFamily, delta: &str) {
+    for (i, event) in family.task.signals.iter().enumerate() {
+        emit!(
+            w,
+            "event_signal_release_add({}, {}, {delta})",
+            address_pointer(DType::UI32, family.signal_entry() + i),
+            mojo::event_index(&family.plan.events[event.family], event)
+        );
+    }
+}
+
 /// Whether Tasks of the same grid row wait for the same Events, so that an SM need not repeat
 /// them.
 pub fn same_for_row(waits: &[EventRef]) -> bool {

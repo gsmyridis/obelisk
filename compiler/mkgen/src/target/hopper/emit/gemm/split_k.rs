@@ -16,7 +16,7 @@ use super::{
         recording,
     },
     channels::streamed,
-    stream::{emit_accumulation, emit_load_step, emit_prefetches},
+    stream::{emit_accumulation, emit_consumer_cursors, emit_load_step, emit_prefetches},
 };
 use crate::{
     mojo,
@@ -60,22 +60,22 @@ pub fn emit_loops(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
         var base_tasks = grid_m * grid_n
         var task = sm_id
         while task < base_tasks * {split}:
-            var tile_idx = task % base_tasks
-            var s = task // base_tasks
-            var ti = tile_idx // grid_n
-            var tj = tile_idx % grid_n
+            var tile_idx = Int(UInt(task) % UInt(base_tasks))
+            var s = Int(UInt(task) // UInt(base_tasks))
+            var ti = Int(UInt(tile_idx) // UInt(grid_n))
+            var tj = Int(UInt(tile_idx) % UInt(grid_n))
             var k_start = s * {steps_per_part}
         "#,
         num_products = t.b.len(),
     );
     w.indented(|w| emit_part(w, family, t, steps_per_part));
+    family.emit_merge_init(w);
     emit!(
         w,
         r#"
-        var mtask = sm_id
         while mtask < base_tasks:
-            var ti = mtask // grid_n
-            var tj = mtask % grid_n
+            var ti = Int(UInt(mtask) // UInt(grid_n))
+            var tj = Int(UInt(mtask) % UInt(grid_n))
         "#
     );
     w.indented(|w| emit_merge(w, family, t));
@@ -128,7 +128,8 @@ fn emit_part(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num_ste
         emit!(w, "var tid_in_wg = tid & 127");
         let header = format!("if cons_wg < K{}_CONSUMER_WGS:", family.id);
         w.block(&header, |w| {
-            emit_accumulation(w, family, t, &num_steps.to_string());
+            emit_consumer_cursors(w, family);
+            emit_accumulation(w, family, t, &num_steps.to_string(), None);
             recording::emit_computed(w, family);
             emit_store_products(w, family, t);
             if !t.row_sums.is_empty() {
@@ -144,11 +145,11 @@ fn emit_part(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num_ste
 
 fn emit_part_loader(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, num_steps: i64) {
     emit_prefetches(w, family);
-    recording::emit_event_timer(w, family);
-    emit_if_events(w, |w| emit_task_waits(w, family));
     for channel in streamed(&family.channels) {
         channel.emit_cursor(w, 1);
     }
+    recording::emit_event_timer(w, family);
+    emit_if_events(w, |w| emit_task_waits(w, family));
     w.block(&format!("for k_off in range({num_steps}):"), |w| {
         emit!(w, "var k = k_start + k_off");
         emit_load_step(w, family, t, false);
@@ -159,23 +160,29 @@ fn emit_part_loader(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, 
 fn emit_store_products(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let [rows, cols] = result_size(family, t);
     emit_partial_products(w, t);
+    // Each thread's fragments lie on two rows (`row_half` 0 and 1) and come in contiguous even
+    // column pairs `(gc, gc + 1)`. Testing row bounds once per row and writing `float2` pairs
+    // halves partial store instructions and avoids per-fragment branches.
     emit!(
         w,
         r#"
         comptime for m_iter in range(K{id}_NUM_M_MMAS):
-            comptime for frag in range(K{id}_C_FRAG_SIZE):
-                var at = wgmma_fragment_coord[frag](m_iter, K{id}_CONSUMER_WGS, cons_wg, tid_in_wg)
-                var gr = ti * K{id}_BM + at[0]
-                var gc = tj * K{id}_BN + at[1]
-                if gr < {rows} and gc < {cols}:
-                    var off = (s * {rows} + gr) * {cols} + gc
+            comptime for row_half in range(2):
+                var row_at = wgmma_fragment_coord[row_half * 2](m_iter, K{id}_CONSUMER_WGS, cons_wg, tid_in_wg)[0]
+                var gr = ti * K{id}_BM + row_at
+                if gr < {rows}:
+                    var row_off = (s * {rows} + gr) * {cols}
+                    comptime for c_group in range(K{id}_C_FRAG_SIZE // 4):
+                        comptime frag = c_group * 4 + row_half * 2
+                        var gc = tj * K{id}_BN + wgmma_fragment_coord[frag](m_iter, K{id}_CONSUMER_WGS, cons_wg, tid_in_wg)[1]
+                        if gc < {cols}:
         "#,
         id = family.id,
     );
     for i in 0..t.b.len() {
         emit!(
             w,
-            "            pprod{i}[unsafe_offset=off] = rebind[Float32](product{i}[m_iter, frag])"
+            "                    store_aligned[2](pprod{i}, row_off + gc, SIMD[DType.float32, 2](rebind[Float32](product{i}[m_iter, frag]), rebind[Float32](product{i}[m_iter, frag + 1])))"
         );
     }
 }
@@ -231,10 +238,16 @@ fn emit_merge(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     emit!(w, "mtask += num_sms");
 }
 
-/// Emits the loop in which the consumer threads share the elements of the tile.
+/// Emits the loop in which the consumer threads share the elements of the tile, 4 columns at a
+/// time (16-byte aligned in `f32`, since TMA buffers have 16-byte aligned row pitches and `BN` is
+/// a multiple of 64).
 fn emit_merge_elements(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let id = family.id;
     let [rows, cols] = result_size(family, t);
+    let single_row = matches!(
+        family.plan.buffer(t.store.buffer).shape[0],
+        common::Dim::Static(1)
+    );
     let side_entry = t.b.len() + t.row_sums.len();
     emit_partial_products(w, t);
     emit_partial_row_sums(w, t);
@@ -250,21 +263,44 @@ fn emit_merge_elements(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTas
         var col0 = tj * K{id}_BN
         var active_rows = min(K{id}_BM, {rows} - row0)
         var active_cols = min(K{id}_BN, {cols} - col0)
-        var total_elems = active_rows * active_cols
+        var vec_cols = active_cols >> 2
+        var total_vecs = active_rows * vec_cols
         var idx = worker
-        while idx < total_elems:
-            var lr = idx // active_cols
-            var lc = idx % active_cols
-            var gr = row0 + lr
-            var gc = col0 + lc
-            var goff = gr * {cols} + gc
+        while idx < total_vecs:
         "#,
         out = address_pointer(t.out.dtype, side_entry + t.side.len()),
     );
-    w.indented(|w| emit_merge_element(w, family, t));
+    w.indented(|w| {
+        if single_row {
+            emit!(
+                w,
+                r#"
+                var lr = 0
+                var lc = idx << 2
+                "#
+            );
+        } else {
+            emit!(
+                w,
+                r#"
+                var lr = Int(UInt(idx) // UInt(vec_cols))
+                var lc = Int(UInt(idx) % UInt(vec_cols)) << 2
+                "#
+            );
+        }
+        emit!(
+            w,
+            r#"
+            var gr = row0 + lr
+            var gc = col0 + lc
+            var goff = gr * {cols} + gc
+            "#
+        );
+        emit_merge_element(w, family, t);
+    });
 }
 
-/// Emits the sums over the parts and the epilogue for the element `(gr, gc)`.
+/// Emits the vectorized sums over the parts and the epilogue for 4 contiguous elements at `(gr, gc)`.
 fn emit_merge_element(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let (id, split) = (family.id, family.split);
     let [rows, cols] = result_size(family, t);
@@ -274,9 +310,9 @@ fn emit_merge_element(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
         emit!(
             w,
             r#"
-            var acc{i} = Float32(0.0)
+            var acc{i} = SIMD[DType.float32, 4](0.0)
             comptime for sp in range({split}):
-                acc{i} += pprod{i}[unsafe_offset=(sp * {rows} + gr) * {cols} + gc]
+                acc{i} += load_aligned[4](pprod{i}, (sp * {rows} + gr) * {cols} + gc)
             "#
         );
         args.push(format!("acc{i}"));
@@ -290,20 +326,20 @@ fn emit_merge_element(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
                 rsum{i} += prsum{i}[unsafe_offset=(sp * base_tasks + mtask) * K{id}_BM + lr]
             "#
         );
-        args.push(format!("rsum{i}"));
+        args.push(format!("SIMD[DType.float32, 4](rsum{i})"));
     }
     for i in 0..t.side.len() {
         emit!(
             w,
-            "var side{i} = side_ptr{i}[unsafe_offset=goff].cast[DType.float32]()"
+            "var side{i} = load_aligned[4](side_ptr{i}, goff).cast[DType.float32]()"
         );
         args.push(format!("side{i}"));
     }
     emit!(
         w,
         r#"
-        var value = k{id}_epilogue[1]({args})
-        out_ptr[unsafe_offset=goff] = value.cast[K{id}_OUT_DTYPE]()
+        var value = k{id}_epilogue[4]({args})
+        store_aligned[4](out_ptr, goff, value.cast[K{id}_OUT_DTYPE]())
         idx += K{id}_CONSUMER_THREADS
         "#,
         args = args.join(", "),

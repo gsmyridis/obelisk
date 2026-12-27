@@ -157,10 +157,10 @@ impl CtaLayout {
         match &task.kind {
             TaskKind::Gemm(g) => g.page_bytes(),
             TaskKind::Gather(_) => 0,
-            // For each warp and query head: the peak score, the total weight and the weighted sum.
+            // For each warp and query head: peak, total, two alignment floats, and weighted sum.
             TaskKind::Attention(a) => {
                 let group = a.config.num_heads / a.config.num_kv_heads;
-                warps * (group * (a.config.head_dim + 2)) as usize * size_of::<f32>()
+                warps * (group * (a.config.head_dim + 4)) as usize * size_of::<f32>()
             }
             // For each warp: its best value and where it is.
             TaskKind::Argmax(_) => warps * (size_of::<f32>() + size_of::<i32>()),

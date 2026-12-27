@@ -38,12 +38,18 @@ def event_signal_release(counters: MutPointer[UInt32, _], idx: Int):
     One thread per Task calls this. Stores of other threads count as before if a `barrier()`
     came in between. TMA stores do not: call `wait_store_visible` first.
     """
+    event_signal_release_add(counters, idx, UInt32(1))
+
+
+@inline(.always)
+def event_signal_release_add(counters: MutPointer[UInt32, _], idx: Int, delta: UInt32):
+    """Adds `delta` to `counters[idx]`, after everything this CTA stored before is visible."""
     _ = inlined_assembly[
         "atom.add.release.gpu.u32 $0, [$1], $2;",
         UInt32,
         constraints="=r,l,r",
         has_side_effect=True,
-    ](counters.unsafe_offset(idx), UInt32(1))
+    ](counters.unsafe_offset(idx), delta)
 
 
 @inline(.always)
@@ -69,6 +75,13 @@ def event_wait_acquire(counters: MutPointer[UInt32, _], idx: Int, trigger: UInt3
             has_side_effect=True,
         ](_POLL_INTERVAL_NS)
     _fence_async_global()
+
+
+@inline(.always)
+def wait_store_read():
+    """Blocks until this thread's committed TMA stores have read their SMEM source, so the SMEM
+    page can be reused without waiting for global memory visibility or a proxy fence."""
+    cp_async_bulk_wait_group[0, read=True]()
 
 
 @inline(.always)

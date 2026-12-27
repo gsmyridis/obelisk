@@ -8,9 +8,9 @@
 
 use common::{DType, Dim, TypeExt};
 use dialect_mkt::{
-    AttentionMergeOp, AttentionPartOp, BoundExpr, DimTileOffset, EventSignalOp, EventWaitOp, ForOp,
-    LoadTileOp, PadFill, RoleEndOp, StoreTileOp, TasksOp, TileAddOp, TileOffsetAttr, TileType,
-    TileZeroOp, YieldOp, is_task_structured, is_tile_math,
+    ArgmaxMergeOp, ArgmaxPartOp, AttentionMergeOp, AttentionPartOp, BoundExpr, DimTileOffset,
+    EventSignalOp, EventWaitOp, ForOp, LoadTileOp, PadFill, RoleEndOp, StoreTileOp, TasksOp,
+    TileAddOp, TileOffsetAttr, TileType, TileZeroOp, YieldOp, is_task_structured, is_tile_math,
 };
 use pliron::{
     builtin::op_interfaces::SymbolOpInterface,
@@ -35,8 +35,8 @@ use crate::{
     CodegenErr,
     elementwise::{ElementwiseFn, ElementwiseScope},
     plan::{
-        AttentionTask, Buffer, BufferId, Channel, EventFamily, EventRef, GemmTask, Split,
-        TaskCoord, TaskFamily, TaskKind, TileInput, TileTransfer,
+        ArgmaxTask, AttentionTask, Buffer, BufferId, Channel, EventFamily, EventRef, GemmTask,
+        Split, TaskCoord, TaskFamily, TaskKind, TileInput, TileTransfer,
     },
 };
 
@@ -74,7 +74,18 @@ impl SplitTasks<'_> {
         let grid = [m.clone(), n.clone()];
         let is_structured = [self.parts, self.merge].map(|tasks| is_task_structured(ctx, tasks));
         let halves = match is_structured {
-            [true, true] => self.read_attention(ctx, name, grid, &parts, &merge)?,
+            [true, true] => {
+                let has_argmax = self
+                    .parts
+                    .get_body_block(ctx)
+                    .iter(ctx)
+                    .any(|op| Operation::is_op::<ArgmaxPartOp>(op, ctx));
+                if has_argmax {
+                    self.read_argmax(ctx, name, grid, &parts, &merge)?
+                } else {
+                    self.read_attention(ctx, name, grid, &parts, &merge)?
+                }
+            }
             [false, false] => self.read_gemm(ctx, name, grid, num_parts, parts, merge)?,
             _ => return Err(unsupported(name, "mixes the parts of one op with another")),
         };
@@ -207,6 +218,51 @@ impl SplitTasks<'_> {
             }),
             grid,
             partials: vec![partials],
+            part_waits,
+            part_signals,
+            merge_waits,
+            merge_signals,
+        })
+    }
+
+    fn read_argmax(
+        &self,
+        ctx: &Context,
+        name: &str,
+        grid: [BoundExpr; 2],
+        parts: &Bindings,
+        merge: &Bindings,
+    ) -> Result<Halves, CodegenErr> {
+        if grid[1] != BoundExpr::Static(1) {
+            return Err(unsupported(name, "must have grid column bound 1"));
+        }
+        let (part_waits, part_op, part_signals) =
+            read_structured::<ArgmaxPartOp>(ctx, name, self.parts, parts)?;
+        let (merge_waits, merge_op, merge_signals) =
+            read_structured::<ArgmaxMergeOp>(ctx, name, self.merge, merge)?;
+
+        if parts.coord(part_op.get_operand_b_coord(ctx)) != Ok(TaskCoord::GridRow)
+            || !parts.is_part(part_op.get_operand_part_coord(ctx))
+            || merge.coord(merge_op.get_operand_b_coord(ctx)) != Ok(TaskCoord::GridRow)
+        {
+            return Err(unsupported(name, "must run one row per Task"));
+        }
+        let partial_vals = parts.buffer(part_op.get_operand_partial_vals(ctx))?;
+        let partial_idxs = parts.buffer(part_op.get_operand_partial_idxs(ctx))?;
+        if merge.buffer(merge_op.get_operand_partial_vals(ctx))? != partial_vals
+            || merge.buffer(merge_op.get_operand_partial_idxs(ctx))? != partial_idxs
+        {
+            return Err(unsupported(name, "merges something else than its parts"));
+        }
+        Ok(Halves {
+            kind: TaskKind::Argmax(ArgmaxTask {
+                grid_m: grid[0].clone(),
+                tile_m: 1,
+                logits: parts.buffer(part_op.get_operand_logits(ctx))?,
+                out: merge.buffer(merge_op.get_operand_out(ctx))?,
+            }),
+            grid,
+            partials: vec![partial_vals, partial_idxs],
             part_waits,
             part_signals,
             merge_waits,
