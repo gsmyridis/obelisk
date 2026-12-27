@@ -113,18 +113,20 @@ Obelisk and the other engines ran on different machines of the same type, betwee
 MPK started from prompts of one token and decoded up to the same lengths.
 This is one model.
 
-The same workload on one B200 (8 TB/s), on 27 December 2026. All engines ran on the same machine, once:
+The same workload on a B200 (8 TB/s).
+The other engines ran once on one machine on 27 December 2026, and Obelisk on another one a night later, with fewer repetitions.
+On that second machine, which has a slower CPU, SGLang took 1.583, 1.623 and 1.714 ms for Qwen3-1.7B, so differences of a few percent say little:
 
 | Batch size | 1 | 4 | 16 |
 | --- | --- | --- | --- |
 | **Qwen3-1.7B**, limit set by the memory bandwidth | 0.438 ms | 0.463 ms | 0.562 ms |
-| Obelisk | 1.862 ms | 2.101 ms | 2.717 ms |
+| Obelisk | 1.271 ms | 1.373 ms | 1.522 ms |
 | SGLang 1.0.1 | 1.280 ms | 1.347 ms | 1.448 ms |
 | vLLM 0.35.0 | 1.493 ms | 1.698 ms | 1.933 ms |
 | MPK | 2.109 ms | 2.114 ms | 2.548 ms |
 | PyTorch 2.16, compiled | 2.196 ms | 2.624 ms | 3.961 ms |
 | **Llama 3.2 1B**, limit set by the memory bandwidth | 0.311 ms | 0.318 ms | 0.347 ms |
-| Obelisk | 1.179 ms | 1.200 ms | 1.537 ms |
+| Obelisk | 0.824 ms | 0.868 ms | 0.949 ms |
 | SGLang 1.0.1 | 1.260 ms | 1.295 ms | 1.332 ms |
 | vLLM 0.35.0 | 1.455 ms | 1.495 ms | 1.692 ms |
 | PyTorch 2.16, compiled | 1.338 ms | 1.654 ms | 2.437 ms |
