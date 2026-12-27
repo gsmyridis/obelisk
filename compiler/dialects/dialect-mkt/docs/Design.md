@@ -240,7 +240,10 @@ wait (t1, b1', up');  wait (t2, a3, b2', gate')
 ```
 
 - **Side inputs.** A tile the epilogue needs, such as the residual `x`, has its own channel of depth 1.
-  The loader fills it before the stream starts, so it arrives while the products run.
+  The loader fills it after its last stream load. The consumer then still has the steps in the stream
+  channels to do, which hides the latency. Filling it first would be worse on a target whose loader runs
+  ahead into the next Task: that page is in use until the epilogue is done, and the loader would wait for it
+  with the stream channels empty.
 - **`WarpSpecializeConfig::smem_budget`.** Many deep channels can exceed SMEM. With a budget, each Task gets
   the deepest stream channels whose pages fit, up to the configured depth. If depth 1 does not fit either,
   `WarpSpecialize` fails. The driver passes the size of the target's page pool, and `None` means no limit.

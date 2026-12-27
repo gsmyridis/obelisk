@@ -122,13 +122,15 @@ fn emit_loader_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) 
         if family.profile && t.step_waits.is_empty() {
             emit!(w, "role_rec.event_waits(event_waits)");
         }
-        for channel in sides(&family.channels) {
-            channel.emit_load(w);
-        }
         let header = format!("for k in range({num_steps}):");
         w.block(&header, |w| {
             emit_load_step(w, family, t, same_for_row(&t.step_waits));
         });
+        // Waiting for the one page of a side tile before the stream would hold back the stream
+        // until the epilogue of the last tile is done.
+        for channel in sides(&family.channels) {
+            channel.emit_load(w);
+        }
         if family.profile {
             if !t.step_waits.is_empty() {
                 emit!(w, "role_rec.event_waits(event_waits)");

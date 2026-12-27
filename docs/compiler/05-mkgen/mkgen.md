@@ -250,6 +250,23 @@ In the two-layer example of [Pipeline](../Pipeline.md):
 │ x   4 x 16 KB  │ w   4 x 16 KB  │ out 1 x 32 │
 ```
 
+### Overlapping the Tasks of a family
+
+A pipeline that stops after every Task pays for it: the first page of the next one takes 1 to 2 microseconds to arrive, and the tensor cores wait.
+So within a family of whole matrix products, each role has its own loop over the Tasks of the SM.
+The loader already fills slots for the next tile while the consumer finishes this one and the storer writes it back.
+Nothing new is needed to make this safe: the channels between the roles already say which slot is free and which is full.
+
+It decides the order in which the loader works, though.
+A tile that the epilogue reads, such as a residual, has a single slot, and the epilogue of the current Task still uses it.
+A loader that waited for that slot first would leave the slots for the weights empty.
+So it loads the weights first and this tile last.
+More slots for it would only take SMEM from the weights: the consumer needs the tile after all stream steps, which leaves enough time for it to arrive.
+
+Storing overlaps too.
+If all Tasks of a row signal the same Event, an SM signals once for all of its Tasks in that row, which saves fences and atomic operations.
+Parts and merges of a split Task do not overlap, because an SM rarely has two of them.
+
 ## 4. From abstract operations to instructions
 
 | In the task graph                   | On Hopper                                                         |

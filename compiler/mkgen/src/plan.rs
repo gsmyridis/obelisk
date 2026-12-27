@@ -194,7 +194,7 @@ pub struct GemmTask {
     pub a: TileInput,
     /// Right operands `[bk, bn]`, one per product, loaded once per stream step.
     pub b: Vec<TileInput>,
-    /// Tiles `[bm, bn]` the epilogue reads, loaded once before the stream starts.
+    /// Tiles `[bm, bn]` the epilogue reads, loaded once per Task, after the loads of the stream.
     pub side: Vec<TileInput>,
     /// `consumer -> storer` channel.
     ///

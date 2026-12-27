@@ -5,14 +5,14 @@
 //! ```text
 //! loader                     consumer                         storer
 //! event_wait                 acc = tile_zero                  p = ch_pop out
-//! p = ch_acquire once        for {                            store_async p; wait
-//! load_async p                 a = ch_pop step                ch_release p
-//! ch_push_async p              mma_async a, ..., acc          event_signal
-//! for {                        tile math
-//!   p = ch_acquire step        wait; ch_release a
-//!   load_async p             }
-//!   ch_push_async p          s = ch_pop once; read_page s
-//! }                          tile math
+//! for {                      for {                            store_async p; wait
+//!   p = ch_acquire step        a = ch_pop step                ch_release p
+//!   load_async p               mma_async a, ..., acc          event_signal
+//!   ch_push_async p            tile math
+//! }                            wait; ch_release a
+//! p = ch_acquire once        }
+//! load_async p               s = ch_pop once; read_page s
+//! ch_push_async p            tile math
 //!                            q = ch_acquire out
 //!                            write_page q; ch_push q
 //!                            ch_release s
@@ -153,12 +153,6 @@ pub(super) fn emit_loader(
     for wait in &task.waits {
         role.copy(ctx, entry, wait.get_operation())?;
     }
-    // Start the once-per-Task transfers first. The consumer needs those pages last, so they have
-    // the whole loop to arrive.
-    for (load, &tx) in task.loads.iter().zip(&once_txs) {
-        emit_load(ctx, &role, entry, load, tx)?;
-    }
-
     let bound = task.stream.bound(ctx);
     let for_op = ForOp::new(ctx, bound, vec![])?;
     for_op.get_operation().insert_at_back(entry, ctx);
@@ -172,6 +166,15 @@ pub(super) fn emit_loader(
     }
     let end = YieldOp::new(ctx, vec![]);
     end.get_operation().insert_at_back(body, ctx);
+
+    // The once-per-Task transfers start last. If a target lets the loader run ahead into the next
+    // Task, their single page is still in use by the epilogue of this one, and a loader that
+    // waited for it first would leave the stream channels empty meanwhile. The consumer has all
+    // steps that are still in those channels to do before it needs these pages, which hides their
+    // latency.
+    for (load, &tx) in task.loads.iter().zip(&once_txs) {
+        emit_load(ctx, &role, entry, load, tx)?;
+    }
     role.finish(ctx);
     Ok(())
 }

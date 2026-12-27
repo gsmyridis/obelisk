@@ -18,7 +18,7 @@ pub enum ChannelUse {
     Lhs,
     /// Right operand of one product: MN-major, one page per stream step.
     Rhs,
-    /// Row-major tile for the epilogue, loaded once before the stream.
+    /// Row-major tile for the epilogue, loaded once per Task, after the stream.
     Side,
     /// Row-major tile of the result.
     Out,

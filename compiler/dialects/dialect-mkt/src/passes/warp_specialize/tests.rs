@@ -2,6 +2,8 @@ use pliron::result::ExpectOk;
 
 use super::*;
 use crate::{
+    attributes::RoleKind,
+    ops::{ForOp, LoadAsyncOp, RoleOp},
     test_util::{TWO_LAYER, cause, ops_of_kind, parse_mkt_graph, reparse},
     types::ChannelTxType,
 };
@@ -83,4 +85,35 @@ fn swiglu_fits_the_smem_budget() {
         .collect();
     // Three 16 KB pages per step only fit three deep next to 64 KB of output.
     assert_eq!(depths, [vec![3, 3, 3, 2], vec![4, 4, 1, 2]]);
+}
+
+/// A side tile has one page, which the epilogue of a Task still uses while the loader may run ahead.
+/// Catches a loader that waits for that page before it fills the stream channels.
+#[test]
+fn loads_side_tiles_after_the_stream() {
+    let ctx = &mut Context::new();
+    let (graph, _) = dialect_mkg::passes::swiglu_fixture(ctx);
+    dialect_mkf::passes::lower_graph(ctx, graph, &Default::default()).expect_ok(ctx);
+    dialect_mkf::passes::fuse_graph(ctx, graph).expect_ok(ctx);
+    dialect_mks::passes::schedule_graph(ctx, graph, &Default::default()).expect_ok(ctx);
+    let graph = crate::lower_mks_to_mkt(ctx, graph).expect_ok(ctx);
+    warp_specialize_graph(ctx, graph, &Default::default()).expect_ok(ctx);
+
+    let mut side_loads = 0;
+    for tasks in ops_of_kind::<TasksOp>(ctx, graph) {
+        let ops = tasks.get_body_block(ctx).deref(ctx).iter(ctx);
+        let loader = ops
+            .filter_map(|op| Operation::get_op::<RoleOp>(op, ctx))
+            .find(|role| role.get_attr_cfg(ctx).unwrap().kind() == RoleKind::Loader)
+            .expect("every Task has a loader");
+        let mut stream_done = false;
+        for op in loader.get_entry_block(ctx).deref(ctx).iter(ctx) {
+            stream_done |= Operation::is_op::<ForOp>(op, ctx);
+            if Operation::is_op::<LoadAsyncOp>(op, ctx) {
+                assert!(stream_done);
+                side_loads += 1;
+            }
+        }
+    }
+    assert!(side_loads > 0, "the fixture has a side input");
 }
