@@ -247,10 +247,10 @@ fn emit_storer_loop(w: &mut SourceWriter, family: &LoweredFamily) {
 fn emit_consumer_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let id = family.id;
     let out = out_channel(family);
-    // Keep `row_sum` cached across tiles of the same row only when accumulator pressure leaves
-    // plenty of registers (e.g. `lm_head` with 32 accum regs, vs 128-reg two-product `128x128`).
-    let accum_regs = (t.b.len() as i64) * (t.bm * t.bn) / (i64::from(t.consumer.warps) * 32);
-    let cache_row_sum = !t.row_sums.is_empty() && accum_regs <= 64;
+    // The next tile of a row has the same row sums. Registers are scarcest in the stream loop,
+    // where the accumulators and the row sums are live in any case. Keeping the sums until the
+    // next tile only makes them live in the epilogue too, where the addresses of the loop are not.
+    let cache_row_sum = !t.row_sums.is_empty();
     emit_consumer_cursors(w, family);
     out.emit_cursor(w, 1);
     if cache_row_sum {

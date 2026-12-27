@@ -223,6 +223,22 @@ For decoding with small batches the numbers are different: one consumer warpgrou
 Attention and the final search for the best token do not use the tensor cores, and there the service warps should help with the arithmetic.
 With only 40 registers they would spill.
 
+### Keeping values out of registers
+
+The budget is shared by everything that is alive at the same time, and in a megakernel that is more than one kernel's values.
+All layers run in one loop.
+What a family computes from the number of its SM or thread is the same in every round, so the compiler below us computes it once, before the loop.
+For a single value that is a good idea.
+For all families together it occupied up to 74 registers for the whole run, counted in the PTX, and Llama-3.2-3B and Qwen3-8B spilled at batch size 1, although none of their kernels spills when compiled alone.
+
+So each family reads these numbers from the hardware again, in a way that the compiler may not move.
+That costs a few cycles per family, next to about a microsecond for one load from HBM.
+At most 51 registers now stay occupied, and none of the graphs we compile spills.
+
+The same reasoning decides what a consumer may keep between two Tasks.
+Registers are scarcest in the stream loop, where the accumulators are.
+A value that is alive there anyway, such as the sum over a row that the next Task needs too, can be kept through the epilogue without raising the peak.
+
 ### SMEM as a pool
 
 Task families do not run at the same time on one SM, so they can use the same SMEM one after the other.

@@ -5,7 +5,7 @@
 - `gather`, `attention`, `argmax`: whole kernels for the ops that are not a GEMM. They use no
   Hopper instruction, so any GPU with 32-wide warps can run them.
 - `launch`: host code that fills the tables of descriptors and addresses that Tasks read.
-- `registers`: the registers that a kernel is launched with.
+- `registers`: the registers that a kernel is launched with, and how to keep few of them occupied.
 - `records`: when each Task went through its stages, for megakernels emitted with `profile`.
 
 GEMMs are not here: their loops depend on the graph, so `compiler/mkgen` emits them.
@@ -41,7 +41,12 @@ from .launch import (
     tensor_bytes,
 )
 
-from .registers import MAX_REGISTERS_METADATA
+from .registers import (
+    MAX_REGISTERS_METADATA,
+    read_num_sms,
+    read_sm_id,
+    read_thread_id,
+)
 
 from .records import RecordField, TaskRecorder, WaitTimer, record_words
 

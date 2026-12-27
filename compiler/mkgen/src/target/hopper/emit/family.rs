@@ -193,10 +193,11 @@ impl<'a> LoweredFamily<'a> {
         }
     }
 
-    /// The statement that calls `k<id>_tasks`.
+    /// The statement that calls `k<id>_tasks`. The family reads its position in the grid anew, so
+    /// that what it computes from it occupies no registers while other families run.
     pub fn call(&self, with_events: &str) -> String {
         format!(
-            "k{}_tasks[{with_events}](descs, addresses, desc_at, address_at, pages, mbars, sm_id, num_sms, tid{}{})",
+            "k{}_tasks[{with_events}](descs, addresses, desc_at, address_at, pages, mbars, read_sm_id(), read_num_sms(), read_thread_id(){}{})",
             self.id,
             mojo::sym_args(&self.plan.sym_dims),
             recording::argument(self)

@@ -51,7 +51,7 @@ fn emit_imports(w: &mut SourceWriter, config: &HopperConfig) {
         from std.memory import stack_allocation as smem_array
         from std.python import PythonObject
         from std.utils.static_tuple import StaticTuple
-        from max.gpu import MAX_THREADS_PER_BLOCK_METADATA, thread_idx, block_idx, grid_dim, warp_id
+        from max.gpu import MAX_THREADS_PER_BLOCK_METADATA, warp_id
         from max.gpu.host import DeviceContext, DeviceBuffer
         from max.gpu.memory import AddressSpace, fence_async_view_proxy, external_memory
         from max.gpu.sync import barrier
@@ -87,6 +87,9 @@ fn emit_imports(w: &mut SourceWriter, config: &HopperConfig) {
             summed_row,
             share_row_sum,
             pointer_at,
+            read_num_sms,
+            read_sm_id,
+            read_thread_id,
             grouped_task_coord,
             store_aligned,
             tensor_bytes,
