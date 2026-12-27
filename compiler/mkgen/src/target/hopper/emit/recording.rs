@@ -6,13 +6,17 @@
 //!
 //! ```text
 //!              whole GEMM              part of a GEMM        merge, structured Task
-//! STARTED      thread 0                thread 0              thread 0
+//! STARTED      loader                  thread 0              thread 0
 //! event waits  loader                  loader                thread 0
 //! page waits   consumer                consumer
 //! COMPUTED     consumer                consumer
 //! STORED       storer                  thread 0              thread 0
-//! ENDED        thread 0                thread 0              thread 0
+//! ENDED        storer                  thread 0              thread 0
 //! ```
+//!
+//! The roles of a whole GEMM each run ahead into the next Task, so at one moment they work on
+//! different records. Each has its own position, [`ROLE_RECORDER`], and moves it by itself. In all
+//! other Tasks the threads meet at a barrier, and share the position of `recorder`.
 //!
 //! One thread stamps for its role. For the consumer that is the first of its threads, so with two
 //! consumer warpgroups the second is not seen.
@@ -28,6 +32,9 @@ use crate::{
 pub const EVENT_WAITS: &str = "event_waits";
 /// The variable of the consumer threads, a `WaitTimer`.
 pub const PAGE_WAITS: &str = "page_waits";
+
+/// The variable of a role that runs ahead of the others: a copy of `recorder` at its own Task.
+const ROLE_RECORDER: &str = "role_rec";
 
 const FIRST_CONSUMER_THREAD: &str = "if cons_wg == 0 and tid_in_wg == 0:";
 
@@ -60,6 +67,28 @@ pub fn emit_start_task(w: &mut SourceWriter, family: &LoweredFamily, task: &str)
 pub fn emit_advance_by(w: &mut SourceWriter, family: &LoweredFamily, count: &str) {
     if family.profile {
         emit!(w, "recorder.advance({count})");
+    }
+}
+
+/// Emits the declaration of [`ROLE_RECORDER`].
+pub fn emit_role_recorder(w: &mut SourceWriter, family: &LoweredFamily) {
+    if family.profile {
+        emit!(w, "var {ROLE_RECORDER} = recorder");
+    }
+}
+
+/// Emits a call of a method of [`ROLE_RECORDER`], such as `advance()`.
+pub fn emit_role_call(w: &mut SourceWriter, family: &LoweredFamily, call: &str) {
+    if family.profile {
+        emit!(w, "{ROLE_RECORDER}.{call}");
+    }
+}
+
+/// Makes the code that follows in this block record at the Task of its role, for templates that
+/// know only `recorder`.
+pub fn emit_use_role_recorder(w: &mut SourceWriter, family: &LoweredFamily) {
+    if family.profile {
+        emit!(w, "var recorder = {ROLE_RECORDER}");
     }
 }
 

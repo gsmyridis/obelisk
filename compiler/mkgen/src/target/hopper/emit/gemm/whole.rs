@@ -94,9 +94,7 @@ fn emit_loader_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) 
     if tracks_row(family, t) {
         emit!(w, "var prev_ti = -1");
     }
-    if family.profile {
-        emit!(w, "var role_rec = recorder");
-    }
+    recording::emit_role_recorder(w, family);
     let num_steps = mojo::bound(&t.num_steps);
     emit!(w, "var task = sm_id");
     w.block("while task < total_tasks:", |w| {
@@ -108,9 +106,7 @@ fn emit_loader_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) 
             var tj = coords[1]
             "#
         );
-        if family.profile {
-            emit!(w, "role_rec.start_task(task, 0)");
-        }
+        recording::emit_role_call(w, family, "start_task(task, 0)");
         recording::emit_event_timer(w, family);
         emit_if_events(w, |w| {
             if same_for_row(&family.task.task_waits) {
@@ -119,8 +115,8 @@ fn emit_loader_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) 
                 emit_task_waits(w, family);
             }
         });
-        if family.profile && t.step_waits.is_empty() {
-            emit!(w, "role_rec.event_waits(event_waits)");
+        if t.step_waits.is_empty() {
+            recording::emit_role_call(w, family, "event_waits(event_waits)");
         }
         let header = format!("for k in range({num_steps}):");
         w.block(&header, |w| {
@@ -131,12 +127,10 @@ fn emit_loader_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) 
         for channel in sides(&family.channels) {
             channel.emit_load(w);
         }
-        if family.profile {
-            if !t.step_waits.is_empty() {
-                emit!(w, "role_rec.event_waits(event_waits)");
-            }
-            emit!(w, "role_rec.advance()");
+        if !t.step_waits.is_empty() {
+            recording::emit_role_call(w, family, "event_waits(event_waits)");
         }
+        recording::emit_role_call(w, family, "advance()");
         if tracks_row(family, t) {
             emit_if_events(w, |w| emit!(w, "prev_ti = ti"));
         }
@@ -163,9 +157,7 @@ fn emit_storer_loop(w: &mut SourceWriter, family: &LoweredFamily) {
         emit!(w, "var prev_sig_ti = -1");
         emit!(w, "var pending_sig: UInt32 = 0");
     }
-    if family.profile {
-        emit!(w, "var role_rec = recorder");
-    }
+    recording::emit_role_recorder(w, family);
     emit!(w, "var task = sm_id");
     w.block("while task < total_tasks:", |w| {
         emit!(
@@ -201,11 +193,7 @@ fn emit_storer_loop(w: &mut SourceWriter, family: &LoweredFamily) {
                 descriptor = out.descriptor_ref(),
                 at = out.tma_coords(),
             );
-            if family.profile {
-                emit!(w, "role_rec.stamp[RecordField.STORED]()");
-                emit!(w, "role_rec.stamp[RecordField.ENDED]()");
-                emit!(w, "role_rec.advance()");
-            }
+            recording::emit_role_call(w, family, "stamp[RecordField.STORED]()");
             emit_if_events(w, |w| {
                 emit!(w, "prev_sig_ti = ti");
                 emit!(w, "pending_sig += 1");
@@ -221,16 +209,11 @@ fn emit_storer_loop(w: &mut SourceWriter, family: &LoweredFamily) {
                 descriptor = out.descriptor_ref(),
                 at = out.tma_coords(),
             );
-            if family.profile {
-                // `emit_signals` stamps `STORED` through `recorder`; shadow it with `role_rec`.
-                emit!(w, "var recorder = role_rec");
-                emit_if_events(w, |w| emit_signals(w, family));
-                emit!(w, "role_rec.stamp[RecordField.ENDED]()");
-                emit!(w, "role_rec.advance()");
-            } else {
-                emit_if_events(w, |w| emit_signals(w, family));
-            }
+            recording::emit_use_role_recorder(w, family);
+            emit_if_events(w, |w| emit_signals(w, family));
         }
+        recording::emit_role_call(w, family, "stamp[RecordField.ENDED]()");
+        recording::emit_role_call(w, family, "advance()");
         emit!(w, "_ = {}.arrive()", out.empty());
         out.emit_advance(w);
         emit!(w, "task += num_sms");
@@ -265,18 +248,14 @@ fn emit_consumer_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
             emit!(w, "comptime assert half_sum{i}.flat_rank == 1");
         }
     }
-    if family.profile {
-        emit!(w, "var role_rec = recorder");
-    }
+    recording::emit_role_recorder(w, family);
     emit!(w, "var task = sm_id");
     w.block("while task < total_tasks:", |w| {
         emit!(
             w,
             "var ti = grouped_task_coord[GROUP_M](task, grid_m, grid_n)[0]"
         );
-        if family.profile {
-            emit!(w, "var recorder = role_rec");
-        }
+        recording::emit_use_role_recorder(w, family);
         let reuse = if cache_row_sum {
             emit!(w, "var reuse_row_sum = (ti == cons_prev_ti)");
             w.block("if not reuse_row_sum:", |w| {
@@ -295,9 +274,7 @@ fn emit_consumer_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
         w.blank();
         emit_epilogue(w, family, t);
         recording::emit_computed(w, family);
-        if family.profile {
-            emit!(w, "role_rec.advance()");
-        }
+        recording::emit_role_call(w, family, "advance()");
         emit!(w, "task += num_sms");
     });
 }

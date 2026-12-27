@@ -373,7 +373,8 @@ shared time = t0 + (cycles - c0) * (t1 - t0) / (c1 - c0)
 This assumes that the clock rate of the GPU does not change during one run.
 There is a check: a merge cannot start before its parts are done, so if it seems to, the conversion is off by at least that much.
 
-Recording takes time as well.
+Recording takes time as well: 2.5 to 6.6% of a step of Qwen3-1.7B on an H100.
+It used to be less than 1%, before the Tasks of an SM overlapped.
 A recorded megakernel shows where time goes, and the ordinary one shows how much there is.
 [Benchmarking](../../benchmarking/Benchmarking.md) explains how to read the result.
 
