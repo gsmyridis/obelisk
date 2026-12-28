@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-use crate::{plan::GemmTask, target::nvidia::limits::WARPS_PER_WG};
+use crate::plan::GemmTask;
 
 /// Why no source could be emitted for an `mkt.graph`.
 ///
@@ -47,14 +47,14 @@ pub enum CodegenErr {
         max_regs: u32,
     },
     #[error(
-        "task family `@{task}` has a tile [{m}, {n}, {k}] that {consumer_wgs} consumer warpgroup(s) cannot compute: {detail}"
+        "task family `@{task}` has a tile [{m}, {n}, {k}] that {consumer_warps} consumer warps cannot compute: {detail}"
     )]
     InvalidMmaShape {
         task: String,
         m: i64,
         n: i64,
         k: i64,
-        consumer_wgs: u32,
+        consumer_warps: u32,
         detail: &'static str,
     },
 }
@@ -72,7 +72,7 @@ impl CodegenErr {
             m: t.bm,
             n: t.bn,
             k: t.bk,
-            consumer_wgs: t.consumer.warps / WARPS_PER_WG,
+            consumer_warps: t.consumer.warps,
             detail,
         }
     }

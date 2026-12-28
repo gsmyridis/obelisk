@@ -58,10 +58,7 @@ impl MegakernelConfig {
             // Attention with heads of 128 `bf16` elements loads K and V, so 8 warps with 8 tokens
             // each have 32 KB on their way, and with 16 tokens 64 KB. Only Blackwell has the
             // registers for the larger number.
-            loads_in_flight: match target {
-                Target::Hopper => 8,
-                Target::Blackwell => 16,
-            },
+            loads_in_flight: target.generation().loads_in_flight(),
             early_weight_loads: true,
             max_split_k: 8,
             max_split_kv: 16,

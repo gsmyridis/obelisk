@@ -27,9 +27,13 @@
 //! simulation with such late arrivals and two Tasks in a row, a third of the runs without the drain
 //! read a wrong page or hung, and none with it did.
 
-use super::limits::{MAX_REGS_PER_THREAD, MAX_TENSOR_MEMORY_COLUMNS, MIN_TENSOR_MEMORY_COLUMNS};
+use super::{
+    limits::{MAX_REGS_PER_THREAD, MAX_TENSOR_MEMORY_COLUMNS, MIN_TENSOR_MEMORY_COLUMNS, NUM_SMS},
+    policy::choose_configs,
+};
 use crate::{
     CodegenErr, mojo,
+    pipeline::ChooseConfigs,
     plan::{GemmTask, MegakernelPlan, TaskFamily},
     source::{SourceWriter, emit},
     target::nvidia::{
@@ -54,6 +58,22 @@ impl Generation for Blackwell {
             mojo: "sm_100a",
             mma: "tcgen05",
         }
+    }
+
+    // =======================================================================
+    // Defaults
+    // =======================================================================
+
+    fn num_sms(&self) -> u32 {
+        NUM_SMS
+    }
+
+    fn choose_configs(&self) -> ChooseConfigs {
+        choose_configs
+    }
+
+    fn loads_in_flight(&self) -> u32 {
+        16
     }
 
     // =======================================================================

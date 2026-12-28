@@ -10,11 +10,11 @@ use dialect_mks::{ManyColumnTiles, ScheduleConfig};
 use dialect_mkt::{RoleBudget, WarpSpecializeConfig};
 use pliron::context::Context;
 
-use super::limits::{NUM_SMS, WGMMA_ROWS};
+use super::limits::NUM_SMS;
 use crate::{
     pipeline::StageConfigs,
     target::nvidia::{
-        limits::PAGE_POOL_BYTES,
+        limits::{MIN_MMA_ROWS, PAGE_POOL_BYTES},
         rows::{few_row_tiles, has_few_rows},
     },
 };
@@ -28,7 +28,7 @@ const MAX_PLAIN_ROWS: i64 = 7;
 
 /// Chooses the schedule and the warp specialization of a graph of fused `mkf.kernel`s.
 pub fn choose_configs(ctx: &Context, graph: GraphOp) -> StageConfigs {
-    if has_few_rows(ctx, graph, WGMMA_ROWS) {
+    if has_few_rows(ctx, graph, MIN_MMA_ROWS) {
         few_row_configs()
     } else {
         many_row_configs()
@@ -54,7 +54,7 @@ fn many_row_configs() -> StageConfigs {
     }
 }
 
-/// For small-batch decode, where every result has at most [`WGMMA_ROWS`] rows: smaller tiles
+/// For small-batch decode, where every result has at most [`MIN_MMA_ROWS`] rows: smaller tiles
 /// and one consumer warpgroup.
 fn few_row_configs() -> StageConfigs {
     // The service warpgroup also runs attention and argmax on all 8 warps, which must not spill.
@@ -64,7 +64,7 @@ fn few_row_configs() -> StageConfigs {
     StageConfigs {
         schedule: ScheduleConfig {
             // The fewest rows one warpgroup can compute. More would only be padding.
-            tile_m: WGMMA_ROWS,
+            tile_m: MIN_MMA_ROWS,
             // The narrowest tile that `check.rs` accepts, which gives the most Tasks. Tiles that
             // are too large leave SMs idle (§3.5 of `TileSelection.md`).
             tile_n: 64,

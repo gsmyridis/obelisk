@@ -4,9 +4,13 @@
 //! the consumer warpgroups issue the products, hold them and need most of the registers, which
 //! `setmaxnreg` takes from the service warpgroup.
 
-use super::limits::{SETMAXNREG_RANGE, SETMAXNREG_STEP, WGMMA_ROWS};
+use super::{
+    limits::{NUM_SMS, SETMAXNREG_RANGE, SETMAXNREG_STEP},
+    policy::choose_configs,
+};
 use crate::{
     CodegenErr, mojo,
+    pipeline::ChooseConfigs,
     plan::{GemmTask, MegakernelPlan},
     source::{SourceWriter, emit},
     target::nvidia::{
@@ -17,7 +21,7 @@ use crate::{
             recording::{self, PAGE_WAITS},
         },
         generation::{Architecture, Element, ElementBody, Generation, SummedRow},
-        limits::{THREADS_PER_WG, WARPS_PER_WG},
+        limits::{MIN_MMA_ROWS, THREADS_PER_WG, WARPS_PER_WG},
     },
 };
 
@@ -31,6 +35,22 @@ impl Generation for Hopper {
             mojo: "sm_90",
             mma: "WGMMA",
         }
+    }
+
+    // =======================================================================
+    // Defaults
+    // =======================================================================
+
+    fn num_sms(&self) -> u32 {
+        NUM_SMS
+    }
+
+    fn choose_configs(&self) -> ChooseConfigs {
+        choose_configs
+    }
+
+    fn loads_in_flight(&self) -> u32 {
+        8
     }
 
     // =======================================================================
@@ -78,7 +98,7 @@ impl Generation for Hopper {
             }
         }
         // The consumer warpgroups split the rows of the tile evenly.
-        let rows_per_mma = i64::from(t.consumer.warps / WARPS_PER_WG) * WGMMA_ROWS;
+        let rows_per_mma = i64::from(t.consumer.warps / WARPS_PER_WG) * MIN_MMA_ROWS;
         if t.bm <= 0 || t.bm % rows_per_mma != 0 {
             return Err(CodegenErr::invalid_mma_shape(
                 task,
@@ -160,7 +180,7 @@ impl Generation for Hopper {
             comptime K{id}_C_FRAG_SIZE = {fragment}
             comptime K{id}_C_REG_LAYOUT = row_major[K{id}_NUM_M_MMAS, K{id}_C_FRAG_SIZE]()
             "#,
-            num_m_mmas = t.bm / (consumer_wgs * WGMMA_ROWS),
+            num_m_mmas = t.bm / (consumer_wgs * MIN_MMA_ROWS),
             fragment = fragment_size(t),
         );
         if !t.row_sums.is_empty() {
@@ -429,7 +449,7 @@ impl Generation for Hopper {
 
 /// Registers in which one thread holds its share of one WGMMA.
 fn fragment_size(t: &GemmTask) -> i64 {
-    WGMMA_ROWS * t.bn / i64::from(THREADS_PER_WG)
+    MIN_MMA_ROWS * t.bn / i64::from(THREADS_PER_WG)
 }
 
 /// Whether all streamed channels have the same ring depth, so the consumer can share one

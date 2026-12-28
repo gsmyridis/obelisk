@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     CodegenErr,
+    pipeline::ChooseConfigs,
     plan::{GemmTask, MegakernelPlan},
     source::SourceWriter,
 };
@@ -74,6 +75,19 @@ pub struct SummedRow {
 /// The limits and templates that depend on the generation.
 pub trait Generation {
     fn architecture(&self) -> Architecture;
+
+    // =======================================================================
+    // Defaults
+    // =======================================================================
+
+    /// SMs of the largest common GPU.
+    fn num_sms(&self) -> u32;
+
+    /// Chooses the parameters of the earlier stages.
+    fn choose_configs(&self) -> ChooseConfigs;
+
+    /// The default of [`MegakernelConfig::loads_in_flight`](super::MegakernelConfig).
+    fn loads_in_flight(&self) -> u32;
 
     // =======================================================================
     // Limits

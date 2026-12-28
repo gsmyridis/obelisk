@@ -12,7 +12,6 @@ pub use generation::Blackwell;
 pub mod limits;
 
 pub mod policy;
-pub use policy::choose_configs;
 
 #[cfg(test)]
 mod tests;

@@ -14,17 +14,14 @@ use super::limits::{MAX_REGS_PER_THREAD, NUM_SMS};
 use crate::{
     pipeline::StageConfigs,
     target::nvidia::{
-        limits::PAGE_POOL_BYTES,
+        limits::{MIN_MMA_ROWS, PAGE_POOL_BYTES},
         rows::{few_row_tiles, has_few_rows},
     },
 };
 
-/// The fewest rows one `tcgen05.mma` computes.
-const MIN_ROWS: i64 = 64;
-
 /// Chooses the schedule and the warp specialization of a graph of fused `mkf.kernel`s.
 pub fn choose_configs(ctx: &Context, graph: GraphOp) -> StageConfigs {
-    if has_few_rows(ctx, graph, MIN_ROWS) {
+    if has_few_rows(ctx, graph, MIN_MMA_ROWS) {
         few_row_configs()
     } else {
         many_row_configs()
@@ -52,14 +49,14 @@ pub(super) fn many_row_configs() -> StageConfigs {
     }
 }
 
-/// For small-batch decode, where every result has at most [`MIN_ROWS`] rows. The memory bandwidth
+/// For small-batch decode, where every result has at most [`MIN_MMA_ROWS`] rows. The memory bandwidth
 /// limits such a graph, not the tensor cores, so the tiles are those that keep the most SMs
 /// loading weights. The reasons are the same as for Hopper.
 fn few_row_configs() -> StageConfigs {
     StageConfigs {
         schedule: ScheduleConfig {
             // More rows would only be padding.
-            tile_m: MIN_ROWS,
+            tile_m: MIN_MMA_ROWS,
             // The narrowest tile that `check.rs` accepts, which gives the most Tasks.
             tile_n: 64,
             // A weight tile of `128 * 64` f16 elements is one 16 KB load.
