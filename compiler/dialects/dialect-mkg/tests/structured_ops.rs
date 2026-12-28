@@ -113,6 +113,17 @@ fn attention_rejects_bad_heads_and_shared_cache() {
     assert!(attention(ctx, &batch, CONFIG).is_err());
 }
 
+/// Catches an error that blames another operand than the one that is no tensor.
+#[test]
+fn attention_names_the_type_that_is_no_tensor() {
+    let ctx = &mut Context::new();
+    let mut types = OPERANDS;
+    types[1] = "builtin.integer i1";
+    let err = attention(ctx, &types, CONFIG).expect_err("a cache must be a tensor");
+    let message = err.disp(ctx).to_string();
+    assert!(message.contains("i1"), "{message}");
+}
+
 /// Text can have any number of operands. Verifying it must not panic.
 #[test]
 fn attention_with_too_few_operands_is_rejected() {

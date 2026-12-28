@@ -13,6 +13,9 @@ use pliron::{
     irfmt::parsers::spaced,
     parsable::{Parsable, ParseResult, StateStream},
 };
+use thiserror::Error;
+
+use crate::{DType, Dim, fmt_shape};
 
 /// Hyperparameters of decode attention with grouped queries and rotary position embedding.
 ///
@@ -103,6 +106,81 @@ impl AttentionConfig {
         }
         Ok(())
     }
+
+    /// Checks the shapes and dtypes of the inputs against the config and each other. They are, in
+    /// order:
+    ///
+    /// | Input     | Shape                                                   | Dtype           |
+    /// | --------- | ------------------------------------------------------- | --------------- |
+    /// | `qkv`     | `[B, qkv_dim]`                                          | floating point  |
+    /// | `k_cache` | `[B, S_max, kv_dim]`, or `[S_max, kv_dim]` if `B` is 1  | that of `qkv`   |
+    /// | `v_cache` | that of `k_cache`                                       | that of `qkv`   |
+    /// | `cos`     | `[S_max, head_dim / 2]`                                 | `f32`           |
+    /// | `sin`     | `[S_max, head_dim / 2]`                                 | `f32`           |
+    /// | `pos`     | `[B]`                                                   | `si32`          |
+    /// | `q_norm`  | `[head_dim]`, optional                                  | that of `qkv`   |
+    /// | `k_norm`  | `[head_dim]`, optional                                  | that of `qkv`   |
+    ///
+    /// Returns `B` and the dtype of `qkv`, which are also those of the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first input that does not fit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are neither 6 nor 8 inputs.
+    pub fn check_inputs(
+        self,
+        inputs: &[(Vec<Dim>, DType)],
+    ) -> Result<(Dim, DType), AttentionInputErr> {
+        let (qkv, k_cache, others) = match inputs {
+            [qkv, k_cache, others @ ..] if matches!(others.len(), 4 | 6) => (qkv, k_cache, others),
+            _ => panic!("attention has 6 or 8 inputs, not {}", inputs.len()),
+        };
+        let mismatch = |name, expected| Err(AttentionInputErr { name, expected });
+
+        let dtype = qkv.1;
+        let batch = match &qkv.0[..] {
+            [batch, cols] if *cols == Dim::Static(self.qkv_dim()) && dtype.is_float() => batch,
+            _ => return mismatch("qkv", format!("[B, {}] float", self.qkv_dim())),
+        };
+        let kv = Dim::Static(self.kv_dim());
+        let s_max = match &k_cache.0[..] {
+            [s_max, cols] if *batch == Dim::ONE && *cols == kv => s_max,
+            [b, s_max, cols] if b == batch && *cols == kv => s_max,
+            _ => return mismatch("k_cache", format!("[{batch}, S_max, {kv}] {dtype}")),
+        };
+
+        // A step reads row `pos` of the rotation tables, so they need a row for every position that
+        // the caches have.
+        let angles = [s_max.clone(), Dim::Static(self.head_dim / 2)];
+        let gain = [Dim::Static(self.head_dim)];
+        let expected: [(&'static str, &[Dim], DType); 7] = [
+            ("k_cache", &k_cache.0, dtype),
+            ("v_cache", &k_cache.0, dtype),
+            ("cos", &angles, DType::F32),
+            ("sin", &angles, DType::F32),
+            ("pos", std::slice::from_ref(batch), DType::SI32),
+            ("q_norm", &gain, dtype),
+            ("k_norm", &gain, dtype),
+        ];
+        let found = std::iter::once(k_cache).chain(others);
+        for ((name, shape, dtype), found) in expected.into_iter().zip(found) {
+            if found.0 != shape || found.1 != dtype {
+                return mismatch(name, format!("{} {dtype}", fmt_shape(shape)));
+            }
+        }
+        Ok((batch.clone(), dtype))
+    }
+}
+
+/// An input of attention that does not fit the config or the other inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("`{name}` must be {expected}")]
+pub struct AttentionInputErr {
+    pub name: &'static str,
+    pub expected: String,
 }
 
 impl PartialEq for AttentionConfig {

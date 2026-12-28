@@ -222,37 +222,14 @@ impl<'a> BufferChecks<'a> {
     /// Checks `inputs`, as [`attention_inputs`] returns them, against `config` and each other.
     /// Returns the number of sequences and the dtype of the activations.
     fn inputs(&self, inputs: &[Value], config: AttentionConfig) -> Result<(Dim, DType)> {
-        let &[qkv, k_cache, v_cache, cos, sin, pos, ref norms @ ..] = inputs else {
-            unreachable!("`operand_count` was checked");
+        let describe = |&input: &Value| {
+            let ty = HbmBufferType::of_value(self.ctx, input)?;
+            Ok((ty.shape().to_vec(), ty.dtype()))
         };
-        let qkv_ty = HbmBufferType::of_value(self.ctx, qkv)?;
-        let dtype = qkv_ty.dtype();
-        let rows = match qkv_ty.shape() {
-            [rows, cols] if *cols == Dim::Static(config.qkv_dim()) && dtype.is_float() => {
-                rows.clone()
-            }
-            _ => return self.mismatch("qkv", format!("[rows, {}] float", config.qkv_dim())),
-        };
-
-        // The kernel reads row `pos` of the rotation tables, so they need a row for every
-        // position that the caches have.
-        let cache_ty = HbmBufferType::of_value(self.ctx, k_cache)?;
-        let kv = Dim::Static(config.kv_dim());
-        let tokens = match cache_ty.shape() {
-            [tokens, cols] if rows == Dim::ONE && *cols == kv => tokens.clone(),
-            [batch, tokens, cols] if *batch == rows && *cols == kv => tokens.clone(),
-            _ => return self.mismatch("k_cache", format!("[{rows}, tokens, {kv}] {dtype}")),
-        };
-        self.check("k_cache", k_cache, cache_ty.shape(), dtype)?;
-        self.check("v_cache", v_cache, cache_ty.shape(), dtype)?;
-        let angles = [tokens, Dim::Static(config.head_dim / 2)];
-        self.check("cos", cos, &angles, DType::F32)?;
-        self.check("sin", sin, &angles, DType::F32)?;
-        self.check("pos", pos, std::slice::from_ref(&rows), DType::SI32)?;
-        for (name, &gain) in ["q_norm", "k_norm"].into_iter().zip(norms) {
-            self.check(name, gain, &[Dim::Static(config.head_dim)], dtype)?;
-        }
-        Ok((rows, dtype))
+        let types: Vec<_> = inputs.iter().map(describe).collect::<Result<_>>()?;
+        config
+            .check_inputs(&types)
+            .or_else(|e| self.mismatch(e.name, e.expected))
     }
 }
 

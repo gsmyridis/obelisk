@@ -89,6 +89,11 @@ impl DType {
         )
     }
 
+    /// Whether elements can be the row numbers of a gather: 32- and 64-bit integers.
+    pub const fn is_index(self) -> bool {
+        matches!(self, DType::SI32 | DType::SI64 | DType::UI32 | DType::UI64)
+    }
+
     /// Storage width of one element in bytes.
     pub const fn size_bytes(self) -> usize {
         match self {

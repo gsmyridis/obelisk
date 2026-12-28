@@ -193,7 +193,7 @@ impl Verify for GatherRowsOp {
             return verify_err!(loc, "mkt.gather_rows buffer shape/dtype mismatch");
         }
         let dtype = indices.dtype();
-        if !matches!(dtype, DType::SI32 | DType::SI64 | DType::UI32 | DType::UI64) {
+        if !dtype.is_index() {
             return verify_err!(loc, GatherRowsErr::IndicesDType { dtype });
         }
         Ok(())

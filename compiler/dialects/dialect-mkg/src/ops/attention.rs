@@ -3,7 +3,7 @@
 //! No `mkf.kernel` can express it: it updates the KV cache in place, and it reads only the first
 //! `pos + 1` rows of the cache, which are known at run time. Access maps can say neither.
 
-use common::{AttentionConfig, DType, Device, Dim, TypeExt, fmt_shape};
+use common::{AttentionConfig, AttentionInputErr, DType, Dim, TypeExt, fmt_shape};
 use pliron::{
     builtin::op_interfaces::OneResultInterface,
     common_traits::Verify,
@@ -39,22 +39,8 @@ pub enum AttentionErr {
         "mkg.attention expects 6 operands (no QK-norm) or 8 operands (with QK-norm), got {found}"
     )]
     OperandCount { found: usize },
-    #[error("mkg.attention qkv must be 2D [B, {expected_cols}] float, got {got}")]
-    InvalidQkv { expected_cols: i64, got: String },
-    #[error("mkg.attention {name} shape/dtype mismatch: expected {expected}")]
-    InvalidCache {
-        name: &'static str,
-        expected: String,
-    },
-    #[error("mkg.attention {name} must be 2D [S_max, {expected_cols}] f32")]
-    InvalidRopeTable {
-        name: &'static str,
-        expected_cols: i64,
-    },
-    #[error("mkg.attention pos must be 1D [B] si32")]
-    InvalidPos,
-    #[error("mkg.attention {name} must be 1D [{head_dim}] with qkv's dtype")]
-    InvalidQkNorm { name: &'static str, head_dim: i64 },
+    #[error("mkg.attention {0}")]
+    InvalidInput(AttentionInputErr),
     #[error("mkg.attention result must be {expected} with qkv's dtype")]
     ResultMismatch { expected: String },
 }
@@ -147,8 +133,9 @@ impl AttentionOp {
             operands.push(kn);
         }
         let res_ty = {
-            let (shape, dtype, device) =
-                validate_operands(ctx, &operands, config).map_err(|e| input_error_noloc!(e))?;
+            let types = shapes_and_dtypes(ctx, &operands)?;
+            let (shape, dtype) = result_type(&types, config).map_err(|e| input_error_noloc!(e))?;
+            let device = TensorType::of_value(ctx, qkv)?.device();
             TensorType::get(ctx, shape, dtype, device)
         };
         let info = Self::get_concrete_op_info();
@@ -219,95 +206,35 @@ impl AttentionOp {
     }
 }
 
-/// Checks the operands against each other and `cfg`. Returns the shape, dtype and device of the
-/// result.
-fn validate_operands(
-    ctx: &Context,
-    operands: &[Value],
-    cfg: AttentionConfig,
-) -> std::result::Result<(Vec<Dim>, DType, Device), AttentionErr> {
-    cfg.validate()
+/// The shapes and dtypes of `operands`.
+///
+/// # Errors
+///
+/// Returns an error if one of them is not a tensor.
+fn shapes_and_dtypes(ctx: &Context, operands: &[Value]) -> Result<Vec<(Vec<Dim>, DType)>> {
+    let describe = |&operand: &Value| {
+        let ty = TensorType::of_value(ctx, operand)?;
+        Ok((ty.shape().to_vec(), ty.dtype()))
+    };
+    operands.iter().map(describe).collect()
+}
+
+/// The shape and dtype of the result, if the operands are legal.
+fn result_type(
+    operands: &[(Vec<Dim>, DType)],
+    config: AttentionConfig,
+) -> std::result::Result<(Vec<Dim>, DType), AttentionErr> {
+    config
+        .validate()
         .map_err(|reason| AttentionErr::InvalidConfig { reason })?;
-    if !matches!(operands.len(), 6 | 8) {
-        return Err(AttentionErr::OperandCount {
-            found: operands.len(),
-        });
+    let found = operands.len();
+    if !matches!(found, 6 | 8) {
+        return Err(AttentionErr::OperandCount { found });
     }
-
-    let tensor = |v: Value| {
-        let t = TensorType::of_value(ctx, v).map_err(|_| AttentionErr::InvalidPos)?;
-        Ok((t.shape().to_vec(), t.dtype(), t.device()))
-    };
-
-    let (qkv_shape, dtype, device) = tensor(operands[0])?;
-    let expected_qkv = cfg.qkv_dim();
-    if qkv_shape.len() != 2 || qkv_shape[1] != Dim::Static(expected_qkv) || !dtype.is_float() {
-        return Err(AttentionErr::InvalidQkv {
-            expected_cols: expected_qkv,
-            got: format!("{} {}", fmt_shape(&qkv_shape), dtype),
-        });
-    }
-    let batch = qkv_shape[0].clone();
-
-    let (kc_shape, kc_dtype, _) = tensor(operands[1])?;
-    let (vc_shape, vc_dtype, _) = tensor(operands[2])?;
-    let expected_kv = Dim::Static(cfg.kv_dim());
-    let s_max = match kc_shape.as_slice() {
-        [s, kv] if batch == Dim::ONE && *kv == expected_kv => s.clone(),
-        [b, s, kv] if *b == batch && *kv == expected_kv => s.clone(),
-        _ => {
-            return Err(AttentionErr::InvalidCache {
-                name: "k_cache",
-                expected: if batch == Dim::ONE {
-                    format!("[S_max, {}] or [1, S_max, {}]", cfg.kv_dim(), cfg.kv_dim())
-                } else {
-                    format!("[{batch}, S_max, {}]", cfg.kv_dim())
-                },
-            });
-        }
-    };
-    if kc_dtype != dtype {
-        return Err(AttentionErr::InvalidCache {
-            name: "k_cache",
-            expected: format!("{dtype}"),
-        });
-    }
-    if vc_shape != kc_shape || vc_dtype != dtype {
-        return Err(AttentionErr::InvalidCache {
-            name: "v_cache",
-            expected: format!("{} {dtype}", fmt_shape(&kc_shape)),
-        });
-    }
-
-    let half_d = cfg.head_dim / 2;
-    for (name, val) in [("cos", operands[3]), ("sin", operands[4])] {
-        let (sh, dt, _) = tensor(val)?;
-        if sh.as_slice() != [s_max.clone(), Dim::Static(half_d)] || dt != DType::F32 {
-            return Err(AttentionErr::InvalidRopeTable {
-                name,
-                expected_cols: half_d,
-            });
-        }
-    }
-
-    let (pos_shape, pos_dtype, _) = tensor(operands[5])?;
-    if pos_shape.as_slice() != [batch.clone()] || pos_dtype != DType::SI32 {
-        return Err(AttentionErr::InvalidPos);
-    }
-
-    if operands.len() == 8 {
-        for (name, val) in [("q_norm", operands[6]), ("k_norm", operands[7])] {
-            let (sh, dt, _) = tensor(val)?;
-            if sh.as_slice() != [Dim::Static(cfg.head_dim)] || dt != dtype {
-                return Err(AttentionErr::InvalidQkNorm {
-                    name,
-                    head_dim: cfg.head_dim,
-                });
-            }
-        }
-    }
-
-    Ok((vec![batch, Dim::Static(cfg.out_dim())], dtype, device))
+    let (batch, dtype) = config
+        .check_inputs(operands)
+        .map_err(AttentionErr::InvalidInput)?;
+    Ok((vec![batch, Dim::Static(config.out_dim())], dtype))
 }
 
 impl Verify for AttentionOp {
@@ -317,9 +244,9 @@ impl Verify for AttentionOp {
             return verify_err!(loc, AttentionErr::MissingConfig);
         };
         let operands: Vec<Value> = self.get_operation().deref(ctx).operands().collect();
-        let (expected_shape, expected_dtype, _) =
-            validate_operands(ctx, &operands, cfg_attr.config())
-                .map_err(|e| verify_error!(loc.clone(), e))?;
+        let types = shapes_and_dtypes(ctx, &operands)?;
+        let (expected_shape, expected_dtype) =
+            result_type(&types, cfg_attr.config()).map_err(|e| verify_error!(loc.clone(), e))?;
         let res = TensorType::of_value(ctx, self.get_result_res(ctx))?;
         if res.shape() != expected_shape.as_slice() || res.dtype() != expected_dtype {
             return verify_err!(

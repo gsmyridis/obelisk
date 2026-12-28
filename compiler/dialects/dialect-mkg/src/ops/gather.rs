@@ -117,10 +117,7 @@ fn result_shape(
             rank: indices.len(),
         });
     }
-    if !matches!(
-        indices_dtype,
-        DType::SI32 | DType::SI64 | DType::UI32 | DType::UI64
-    ) {
+    if !indices_dtype.is_index() {
         return Err(GatherErr::IndicesDType {
             dtype: indices_dtype,
         });
