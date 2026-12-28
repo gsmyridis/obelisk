@@ -90,6 +90,7 @@ The division is where the trade-off lies.
 With 384 threads on the SM, each can have at most 170 registers if they all get the same number.
 If a thread needs more values than it has registers, the compiler **spills** them: it writes them to memory and reads them back.
 A spill inside an inner loop can cost more than the arithmetic it supports.
+[Register Spilling](./RegisterSpilling.md) explains why, and how to find out whether a kernel does it.
 
 Register counts are normally fixed for the whole launch, and equal for all threads.
 Hopper adds an instruction that lets a group of 128 threads give registers back, and another group take them.

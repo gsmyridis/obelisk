@@ -30,7 +30,8 @@ We emit Mojo source instead, for three reasons.
 The price is a loss of control: we ask for a register budget, but the compiler below decides how many registers the code needs.
 So a budget is a request until the final binary has been inspected.
 The tests inspect PTX, the assembly language *before* registers are assigned, which catches values that were placed in memory on purpose but not a spill by the last compiler.
-The last compiler is part of the GPU's driver, so only a machine with the GPU can tell. There, `Model.kernels()` reports the registers and the spilled bytes of each kernel, and the GPU tests fail if anything was spilled.
+The last compiler is the assembler, `ptxas`. It also runs without a GPU, and the tests ask it where it is installed ([Register Spilling](../../preliminaries/RegisterSpilling.md)).
+What really runs is assembled by the GPU's driver. On a machine with the GPU, `Model.kernels()` reports the registers and the spilled bytes of each kernel, and the GPU tests fail if anything was spilled.
 
 Only code that depends on the graph is emitted.
 Everything else, such as how to signal an Event or how to run attention over a cache, is a library that the emitted source imports.
