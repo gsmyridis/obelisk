@@ -132,6 +132,34 @@ fn transpose_folds_into_an_elementwise_reader() {
     }
 }
 
+/// Catches a transpose that is copied through HBM because two kernels read it, so that fusion cannot
+/// put it into either of them.
+#[test]
+fn transpose_folds_into_every_reader() {
+    let ctx = &mut Context::new();
+    let graph = parse_graph(
+        ctx,
+        "mkg.graph @g: builtin.function <(X, W) -> (Y, R)> { ^entry(x: X, w: W):
+            t = mkg.transpose (w) perm [1, 0] : (W) -> (T);
+            y = mkg.matmul (x, t) : (X, T) -> (Y);
+            r = mkg.reduce <add> (t) dims [0] : (T) -> (R);
+            mkg.output (y, r)
+        }",
+        &[
+            ("X", "mkg.tensor <[M, K], f16, gpu:0>"),
+            ("W", "mkg.tensor <[N, K], f16, gpu:0>"),
+            ("T", "mkg.tensor <[K, N], f16, gpu:0>"),
+            ("Y", "mkg.tensor <[M, N], f16, gpu:0>"),
+            ("R", "mkg.tensor <[N], f16, gpu:0>"),
+        ],
+    );
+    let lowered = lower(ctx, graph);
+    let accesses: Vec<_> = lowered.iter().map(|k| k.in_maps(ctx).to_vec()).collect();
+    let expected = ["[[d0, d2], [d1, d2]]", "[[d0, d1]]"]
+        .map(|text| parse_from_str::<AccessesAttr>(ctx, text).expect_ok(ctx));
+    assert_eq!(accesses, expected.map(|attr| attr.accesses().to_vec()));
+}
+
 /// Catches a field without the axis along which every operand is repeated.
 #[test]
 fn elementwise_op_on_repeated_values_only_is_rejected() {

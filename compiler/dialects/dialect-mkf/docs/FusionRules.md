@@ -122,10 +122,16 @@ element. A rule runs only when no earlier one applies anywhere.
 
 - **In front of an elementwise op**, a view gets no kernel. The op's kernel reads the operand of the view,
   with an access map to match: `[d2]` for a gain, `[d0]` for a scale per row, `[d1, d0]` for a transpose. A
-  constant becomes an `mkf.const` in the body. This holds however many readers the view has.
-- **A transpose with another reader**, such as a matmul, or that is a result of the graph, becomes a kernel
-  whose body only yields its argument. Such a kernel is elementwise, so SF1 or SF2 can fuse it.
-- **A broadcast or a constant** in that position is an error (`LowerErr::UnsupportedOp`).
+  constant becomes an `mkf.const` in the body.
+- **In front of a matmul or a reduction**, a transpose gets no kernel either, because it only reorders the
+  access map of the operand.
+- **A transpose that a structured op reads**, or that is a result of the graph, becomes a kernel whose body
+  only yields its argument. Such a kernel is elementwise, so SF1 or SF2 can fuse it.
+- **A broadcast or a constant** that anything but an elementwise op reads is an error
+  (`LowerErr::UnsupportedOp`).
+
+This holds however many readers a view has. Fusion could not do the same for a transpose, because a producer
+with several readers is not fused, and the transposed tensor would be written to HBM.
 
 A general reshape cannot be an access map: its indices are quotients and remainders, and the part of a
 tensor that a Task reads would no longer be a box. There is no such op yet.

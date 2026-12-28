@@ -28,7 +28,7 @@ Only the first item, item 9 and the start of item 10 are measured. A timeline (e
 2. **On Hopper, products with few rows are padded to 64.** WGMMA computes at least 64 rows, so at batch 1 to 16 at least 75% of a page of the left operand and of the tensor cores' work is padding.
    Blackwell no longer does this: tiles with few rows are computed in plain arithmetic, or on tensor cores with the operands swapped ([mkgen](compiler/05-mkgen/mkgen.md) §6). Hopper does not use these tiles yet (`few_rows` is not set in its `policy.rs`), and the rule that chooses between the two ways was fitted to a B200.
 3. **Tuning constants that were never swept:** `group_m = 8`, `loads_in_flight` (8 on Hopper, 16 on Blackwell), `max_split_k = 8`, `max_split_kv = 16`, `max_split_argmax = 64`, `min_argmax_cols = 2048`, the budget of 168 registers for small batches, and the pause of 64 ns between polls of an Event. See also issue 23.
-4. **A transpose with two readers that do not fuse is copied through HBM** (suspected). It is folded only into elementwise readers.
+4. **A matmul cannot read a transposed weight** (reproduced). `mkf` folds the transpose into the access map, but `mkt` accepts only operands laid out as `[M, K]` and `[K, N]`. The tied embedding (next items) needs this.
 5. **Two kernels that share only an input are not fused**, so the input is read twice (issue 23).
 6. **The tied embedding is held twice**, about 0.62 GB. This costs memory, not time (issue 22).
 7. **Reading a buffer on the host copies it back to the device** (suspected). It affects only the init step.

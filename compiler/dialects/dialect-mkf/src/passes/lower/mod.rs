@@ -144,8 +144,8 @@ pub fn lower_graph(ctx: &mut Context, graph: GraphOp, opts: &LowerOptions) -> Re
         }
     }
 
-    // Elementwise kernels now read through the views, so most views are dead. A transpose that
-    // is not feeds an op that cannot fold it, or is an output itself, and gets its own kernel.
+    // The kernels now read through the views, so most views are dead. A transpose that is not feeds
+    // a structured op, or is an output itself, and gets its own kernel.
     remove_dead_ops(ctx, graph)?;
     for op in graph_ops(ctx, graph) {
         if let Some(transpose) = Operation::get_op::<MkgTransposeOp>(op, ctx) {

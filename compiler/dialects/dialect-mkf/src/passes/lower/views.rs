@@ -1,7 +1,8 @@
 //! Views: ops that only say how to read another value, and compute nothing.
 //!
-//! `mkg.broadcast`, `mkg.transpose` and `mkg.const` get no kernel of their own. A kernel that
-//! reads through a view reads the value behind it instead, with a different access map:
+//! `mkg.broadcast`, `mkg.transpose` and `mkg.const` get no kernel of their own. An elementwise kernel
+//! reads through all of them, and any other kernel through transposes. A kernel that reads through a
+//! view reads the value behind it instead, with a different access map:
 //!
 //! ```text
 //! b = mkg.broadcast (v) dims [1] : ([64]) -> ([B, 64])
@@ -43,6 +44,22 @@ pub(super) enum ViewSource {
     Const(f64, DType),
 }
 
+/// Follows `value` back through transposes to the tensor behind them. `entries[i]` is what indexes
+/// dimension `i` of `value`. Returns that tensor, and what indexes its dimensions.
+pub(super) fn resolve_transposes(
+    ctx: &Context,
+    mut value: Value,
+    mut entries: Vec<AccessEntry>,
+) -> (Value, Vec<AccessEntry>) {
+    while let Some(op) = value.defining_op()
+        && let Some(transpose) = Operation::get_op::<TransposeOp>(op, ctx)
+    {
+        entries = entries_before_transpose(&transpose.perm(ctx), &entries);
+        value = transpose.get_operand_input(ctx);
+    }
+    (value, entries)
+}
+
 /// Follows `value` back through views to its source. `entries[i]` is what indexes dimension `i`
 /// of `value`; each view on the way turns them into the entries of its own operand.
 pub(super) fn resolve_views(
@@ -50,13 +67,14 @@ pub(super) fn resolve_views(
     mut value: Value,
     mut entries: Vec<AccessEntry>,
 ) -> Result<ViewSource> {
-    while let Some(op) = value.defining_op() {
+    loop {
+        (value, entries) = resolve_transposes(ctx, value, entries);
+        let Some(op) = value.defining_op() else {
+            break;
+        };
         if let Some(constant) = Operation::get_op::<ConstOp>(op, ctx) {
             let dtype = TensorType::of_value(ctx, value)?.dtype();
             return Ok(ViewSource::Const(constant.value(ctx), dtype));
-        } else if let Some(transpose) = Operation::get_op::<TransposeOp>(op, ctx) {
-            entries = entries_before_transpose(&transpose.perm(ctx), &entries);
-            value = transpose.get_operand_input(ctx);
         } else if let Some(broadcast) = Operation::get_op::<BroadcastOp>(op, ctx) {
             let input = broadcast.get_operand_input(ctx);
             let from = TensorType::of_value(ctx, input)?;
@@ -95,7 +113,8 @@ fn entries_before_transpose(perm: &[usize], entries: &[AccessEntry]) -> Vec<Acce
     before
 }
 
-/// Lowers a transpose that no reader could fold to a kernel that only copies. Its body yields
+/// Lowers a transpose that is still read, by an op without a kernel or by the caller of the graph,
+/// to a kernel that only copies. Its body yields
 /// its argument, and the two access maps differ by the permutation.
 pub(super) fn lower_transpose(ctx: &mut Context, transpose: TransposeOp) -> Result<KernelOp> {
     let input = transpose.get_operand_input(ctx);

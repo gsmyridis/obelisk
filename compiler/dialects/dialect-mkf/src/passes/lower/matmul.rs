@@ -4,7 +4,10 @@ use common::{DType, Dim, TypeExt};
 use dialect_mkg::{ops::MatmulOp as MkgMatmulOp, types::TensorType};
 use pliron::{context::Context, input_err_noloc, op::Op, result::Result, r#type::Typed};
 
-use super::{LowerErr, LowerOptions, first_axes, views::broadcast_entry};
+use super::{
+    LowerErr, LowerOptions, first_axes,
+    views::{broadcast_entry, resolve_transposes},
+};
 use crate::{
     access::{AccessEntry, AccessMap},
     attributes::AccessesAttr,
@@ -89,6 +92,8 @@ pub(super) fn lower_matmul(
     if rhs_ty.rank() >= 2 {
         rhs_map.push(AccessEntry::Axis(matrix[num_matrix_dims - 1]));
     }
+    let (lhs, lhs_map) = resolve_transposes(ctx, lhs, lhs_map);
+    let (rhs, rhs_map) = resolve_transposes(ctx, rhs, rhs_map);
     let res_map = written.iter().copied().map(AccessEntry::Axis).collect();
 
     let kernel = KernelOp::new(
