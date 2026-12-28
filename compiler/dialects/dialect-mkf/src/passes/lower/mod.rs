@@ -47,7 +47,7 @@ mod views;
 #[cfg(test)]
 mod tests;
 
-use elementwise::{ElementwiseKind, lower_elementwise};
+use elementwise::{is_elementwise, lower_elementwise};
 use matmul::lower_matmul;
 use reduce::lower_reduce;
 use views::{is_view, lower_transpose};
@@ -141,8 +141,8 @@ fn lower_op(
         lower_matmul(ctx, matmul, opts).map(Some)
     } else if let Some(reduce) = Operation::get_op::<MkgReduceOp>(op, ctx) {
         lower_reduce(ctx, reduce).map(Some)
-    } else if let Some(kind) = ElementwiseKind::of(ctx, op)? {
-        lower_elementwise(ctx, op, kind).map(Some)
+    } else if is_elementwise(ctx, op) {
+        lower_elementwise(ctx, op).map(Some)
     } else if is_view(ctx, op)
         || op_impls::<dyn StructuredOpInterface>(&*Operation::get_op_dyn(op, ctx))
         || Operation::is_op::<OutputOp>(op, ctx)

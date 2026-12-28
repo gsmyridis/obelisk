@@ -6,16 +6,13 @@
 
 use std::collections::HashMap;
 
-use common::TypeExt;
+use common::{TypeExt, elementwise_kind};
 use dialect_mkf::{
     access::AccessMap,
     axis::{AxisId, AxisSet},
     interfaces::ReduceOpInterface,
     ops::{
-        constant::ConstOp,
-        contract::ContractOp,
-        elementwise::{AddOp, CastOp, MulOp, ReluOp, RsqrtOp, SiluOp},
-        kernel::KernelOp,
+        constant::ConstOp, contract::ContractOp, elementwise::CastOp, kernel::KernelOp,
         reduce::ReduceOp,
     },
     types::FieldType,
@@ -34,10 +31,7 @@ use pliron::{
 
 use super::{LowerMksErr, task::tile_size, unsupported};
 use crate::{
-    ops::{
-        MmaOp, TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMulOp, TileReduceOp,
-        TileReluOp, TileRsqrtOp, TileSiluOp,
-    },
+    ops::{MmaOp, TileBroadcastOp, TileCastOp, TileConstOp, TileReduceOp, build_elementwise},
     types::TileType,
 };
 
@@ -198,16 +192,8 @@ impl FieldTiles {
         let tile_op = if Operation::is_op::<CastOp>(op, ctx) {
             let dtype = FieldType::of_value(ctx, res)?.dtype();
             TileCastOp::new(ctx, args[0], dtype)?.get_operation()
-        } else if Operation::is_op::<ReluOp>(op, ctx) {
-            TileReluOp::new(ctx, args[0])?.get_operation()
-        } else if Operation::is_op::<SiluOp>(op, ctx) {
-            TileSiluOp::new(ctx, args[0])?.get_operation()
-        } else if Operation::is_op::<RsqrtOp>(op, ctx) {
-            TileRsqrtOp::new(ctx, args[0])?.get_operation()
-        } else if Operation::is_op::<AddOp>(op, ctx) {
-            TileAddOp::new(ctx, args[0], args[1])?.get_operation()
-        } else if Operation::is_op::<MulOp>(op, ctx) {
-            TileMulOp::new(ctx, args[0], args[1])?.get_operation()
+        } else if let Some(kind) = elementwise_kind(ctx, op) {
+            build_elementwise(ctx, kind, &args)?
         } else {
             let op_name = Operation::get_opid(op, ctx).to_string();
             return input_err_noloc!(LowerMksErr::UnsupportedOp { op_name });

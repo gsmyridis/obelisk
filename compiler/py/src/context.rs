@@ -5,11 +5,11 @@
 
 use std::{collections::HashMap, path::Path};
 
-use common::{AttentionConfig, TypeExt};
+use common::{AttentionConfig, ElementwiseKind, TypeExt};
 use dialect_mkg::{
     ops::{
-        AddOp, ArgmaxOp, AttentionOp, BroadcastOp, CastOp, ConstOp, GatherOp, GraphOp, MatmulOp,
-        MulOp, ReduceOp, ReluOp, RsqrtOp, SiluOp, TransposeOp,
+        ArgmaxOp, AttentionOp, BroadcastOp, CastOp, ConstOp, GatherOp, GraphOp, MatmulOp, ReduceOp,
+        TransposeOp, build_elementwise,
     },
     passes::InitSplit,
     types::TensorType,
@@ -40,9 +40,9 @@ use crate::{
     },
     handles::Handles,
     marshal::{
-        RawDim, RawEmittedMojo, RawInputSource, RawRewrites, RawTensorType, parse_combiner,
-        parse_device, parse_dtype, parse_identifier, parse_rewrites, parse_shape, parse_target,
-        raw_emitted_mojo, raw_input_sources, raw_tensor_type,
+        RawDim, RawEmittedMojo, RawInputSource, RawRewrites, RawTensorType, parse_binary_kind,
+        parse_combiner, parse_device, parse_dtype, parse_identifier, parse_rewrites, parse_shape,
+        parse_target, parse_unary_kind, raw_emitted_mojo, raw_input_sources, raw_tensor_type,
     },
 };
 
@@ -240,13 +240,10 @@ impl NativeContext {
         loc_name: Option<&str>,
     ) -> PyResult<u32> {
         let x = self.values.get(input_handle)?;
-        let build = match kind {
-            "relu" => |ctx: &mut Context, x| ReluOp::new(ctx, x).map(|o| o.get_operation()),
-            "silu" => |ctx: &mut Context, x| SiluOp::new(ctx, x).map(|o| o.get_operation()),
-            "rsqrt" => |ctx: &mut Context, x| RsqrtOp::new(ctx, x).map(|o| o.get_operation()),
-            _ => return Err(GraphBuildError::new_err(format!("unknown op `{kind}`"))),
-        };
-        self.append(graph_handle, loc_name, |ctx| build(ctx, x))
+        let kind = ElementwiseKind::Unary(parse_unary_kind(kind)?);
+        self.append(graph_handle, loc_name, |ctx| {
+            build_elementwise(ctx, kind, &[x])
+        })
     }
 
     /// Appends the elementwise op `mkg.<kind>(lhs, rhs)` to `graph_handle`.
@@ -259,13 +256,11 @@ impl NativeContext {
         rhs_handle: u32,
         loc_name: Option<&str>,
     ) -> PyResult<u32> {
-        let (l, r) = (self.values.get(lhs_handle)?, self.values.get(rhs_handle)?);
-        let build = match kind {
-            "add" => |ctx: &mut Context, l, r| AddOp::new(ctx, l, r).map(|o| o.get_operation()),
-            "mul" => |ctx: &mut Context, l, r| MulOp::new(ctx, l, r).map(|o| o.get_operation()),
-            _ => return Err(GraphBuildError::new_err(format!("unknown op `{kind}`"))),
-        };
-        self.append(graph_handle, loc_name, |ctx| build(ctx, l, r))
+        let args = [self.values.get(lhs_handle)?, self.values.get(rhs_handle)?];
+        let kind = ElementwiseKind::Binary(parse_binary_kind(kind)?);
+        self.append(graph_handle, loc_name, |ctx| {
+            build_elementwise(ctx, kind, &args)
+        })
     }
 
     /// Appends `mkg.cast(input)` to `graph_handle`.

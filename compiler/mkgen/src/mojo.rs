@@ -1,6 +1,6 @@
 //! How plan values are spelled in Mojo. Knows the language, but no hardware.
 
-use common::{DType, Dim};
+use common::{BinaryKind, DType, Dim};
 use dialect_mkt::{BoundExpr, DimTriggerCount};
 
 use crate::{
@@ -211,11 +211,10 @@ pub fn emit_elementwise_fn(
             }
             ElementwiseOp::Const(c) => format!("{VECTOR}({c:e})"),
             ElementwiseOp::Cast(x) => format!("v{x}"),
-            ElementwiseOp::Relu(x) => format!("relu(v{x})"),
-            ElementwiseOp::Silu(x) => format!("silu(v{x})"),
-            ElementwiseOp::Rsqrt(x) => format!("rsqrt(v{x})"),
-            ElementwiseOp::Add(x, y) => format!("v{x} + v{y}"),
-            ElementwiseOp::Mul(x, y) => format!("v{x} * v{y}"),
+            // `runtime` has a function with the name of each.
+            ElementwiseOp::Unary(kind, x) => format!("{}(v{x})", kind.name()),
+            ElementwiseOp::Binary(BinaryKind::Add, x, y) => format!("v{x} + v{y}"),
+            ElementwiseOp::Binary(BinaryKind::Mul, x, y) => format!("v{x} * v{y}"),
         };
         // An input already is a value of its dtype.
         let is_rounded = typed.dtype == DType::F32 || matches!(typed.op, ElementwiseOp::Input(_));

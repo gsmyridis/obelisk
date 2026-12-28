@@ -7,9 +7,8 @@ use std::collections::HashMap;
 use common::{Combiner, DType, TypeExt};
 use dialect_mkt::{
     BoundExpr, ChannelAcquireOp, ChannelPopOp, ChannelPushOp, ChannelReleaseOp, ForOp, MmaAsyncOp,
-    ReadPageOp, RoleEndOp, RoleOp, TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMulOp,
-    TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileType, TileZeroOp, WaitOp, WritePageOp,
-    YieldOp, is_tile_math,
+    ReadPageOp, RoleEndOp, RoleOp, TileBroadcastOp, TileCastOp, TileConstOp, TileReduceOp,
+    TileType, TileZeroOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
 };
 use pliron::{
     context::{Context, Ptr},
@@ -421,23 +420,12 @@ pub fn define_tile_math(
         let keeps_leading_dims = b.dims(ctx).iter().enumerate().all(|(i, &d)| i == d);
         return keeps_leading_dims.then(|| scope.alias(res, b.get_operand_input(ctx)))?;
     }
-    let arg = |i| scope.get(op.deref(ctx).get_operand(i));
     let math = if let Some(c) = Operation::get_op::<TileConstOp>(op, ctx) {
         ElementwiseOp::Const(c.value(ctx))
     } else if Operation::is_op::<TileCastOp>(op, ctx) {
-        ElementwiseOp::Cast(arg(0)?)
-    } else if Operation::is_op::<TileReluOp>(op, ctx) {
-        ElementwiseOp::Relu(arg(0)?)
-    } else if Operation::is_op::<TileSiluOp>(op, ctx) {
-        ElementwiseOp::Silu(arg(0)?)
-    } else if Operation::is_op::<TileRsqrtOp>(op, ctx) {
-        ElementwiseOp::Rsqrt(arg(0)?)
-    } else if Operation::is_op::<TileAddOp>(op, ctx) {
-        ElementwiseOp::Add(arg(0)?, arg(1)?)
-    } else if Operation::is_op::<TileMulOp>(op, ctx) {
-        ElementwiseOp::Mul(arg(0)?, arg(1)?)
+        ElementwiseOp::Cast(scope.get(op.deref(ctx).get_operand(0))?)
     } else {
-        return None;
+        scope.apply(ctx, op)?
     };
     let dtype = TileType::of_value(ctx, res).ok()?.dtype();
     scope.define(res, math, dtype);

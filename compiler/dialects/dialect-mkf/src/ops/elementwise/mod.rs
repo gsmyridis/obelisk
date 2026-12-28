@@ -13,8 +13,13 @@ pub use binary::{AddOp, MulOp};
 pub mod cast;
 pub use cast::CastOp;
 
-use common::DType;
+use common::{DType, impl_elementwise_ops};
 use thiserror::Error;
+
+impl_elementwise_ops! {
+    Unary { Relu => ReluOp, Silu => SiluOp, Rsqrt => RsqrtOp }
+    Binary { Add => AddOp, Mul => MulOp }
+}
 
 // =======================================================================
 // Errors

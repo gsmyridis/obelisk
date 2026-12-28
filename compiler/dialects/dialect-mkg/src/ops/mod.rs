@@ -12,7 +12,7 @@ pub mod matmul;
 pub use matmul::MatmulOp;
 
 pub mod elementwise;
-pub use elementwise::{AddOp, CastOp, MulOp, ReluOp, RsqrtOp, SiluOp};
+pub use elementwise::{AddOp, CastOp, MulOp, ReluOp, RsqrtOp, SiluOp, build_elementwise};
 
 pub mod constant;
 pub use constant::ConstOp;

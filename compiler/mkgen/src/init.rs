@@ -19,7 +19,7 @@ use dialect_mkf::{
     access::{AccessEntry, AccessMap},
     ops::{
         constant::ConstOp,
-        elementwise::{AddOp, CastOp, MulOp, ReluOp, RsqrtOp, SiluOp},
+        elementwise::CastOp,
         kernel::{KernelOp, YieldOp},
     },
     types::FieldType,
@@ -364,23 +364,12 @@ fn define_field_math(
     scope: &mut ElementwiseScope,
     op: Ptr<Operation>,
 ) -> Option<()> {
-    let arg = |i| scope.get(op.deref(ctx).get_operand(i));
     let math = if let Some(c) = Operation::get_op::<ConstOp>(op, ctx) {
         ElementwiseOp::Const(c.value(ctx))
     } else if Operation::is_op::<CastOp>(op, ctx) {
-        ElementwiseOp::Cast(arg(0)?)
-    } else if Operation::is_op::<ReluOp>(op, ctx) {
-        ElementwiseOp::Relu(arg(0)?)
-    } else if Operation::is_op::<SiluOp>(op, ctx) {
-        ElementwiseOp::Silu(arg(0)?)
-    } else if Operation::is_op::<RsqrtOp>(op, ctx) {
-        ElementwiseOp::Rsqrt(arg(0)?)
-    } else if Operation::is_op::<AddOp>(op, ctx) {
-        ElementwiseOp::Add(arg(0)?, arg(1)?)
-    } else if Operation::is_op::<MulOp>(op, ctx) {
-        ElementwiseOp::Mul(arg(0)?, arg(1)?)
+        ElementwiseOp::Cast(scope.get(op.deref(ctx).get_operand(0))?)
     } else {
-        return None;
+        scope.apply(ctx, op)?
     };
     let res = op.deref(ctx).get_result(0);
     let dtype = FieldType::of_value(ctx, res).ok()?.dtype();

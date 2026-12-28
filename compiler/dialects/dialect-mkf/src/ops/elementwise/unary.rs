@@ -15,83 +15,54 @@ use pliron::{
 
 use crate::{interfaces::ElementwiseOpInterface, types::FieldType};
 
-// =======================================================================
-// ReluOp (`mkf.relu`)
-// =======================================================================
+macro_rules! unary_op {
+    ($(#[$doc:meta])* $op:ident = $name:literal) => {
+        $(#[$doc])*
+        #[pliron_op(
+            name = $name,
+            format = "`(` $0 `) : ` type($0)",
+            operands = (input: FieldType),
+            results = (res: FieldType),
+            interfaces = [
+                OneOpdInterface, OneResultInterface, SameOperandsType, SameResultsType,
+                SameOperandsAndResultType, ElementwiseOpInterface,
+            ],
+            verifier = "succ"
+        )]
+        #[derive(Debug)]
+        pub struct $op;
 
-/// `relu(x) = max(x, 0)`.
-///
-/// ```text
-/// v1 = mkf.relu (v0) : mkf.field <{d0, d1}, f16>
-/// ```
-#[pliron_op(
-    name = "mkf.relu",
-    format = "`(` $0 `) : ` type($0)",
-    operands = (input: FieldType),
-    results = (res: FieldType),
-    interfaces = [
-        OneOpdInterface, OneResultInterface, SameOperandsType, SameResultsType,
-        SameOperandsAndResultType, ElementwiseOpInterface,
-    ],
-    verifier = "succ"
-)]
-#[derive(Debug)]
-pub struct ReluOp;
+        impl_no_side_effects!($op);
+        impl_same_type_unary_op!($op, FieldType);
+    };
+}
 
-impl_no_side_effects!(ReluOp);
-impl_same_type_unary_op!(ReluOp, FieldType);
+unary_op! {
+    /// `relu(x) = max(x, 0)`.
+    ///
+    /// ```text
+    /// v1 = mkf.relu (v0) : mkf.field <{d0, d1}, f16>
+    /// ```
+    ReluOp = "mkf.relu"
+}
 
-// =======================================================================
-// SiluOp (`mkf.silu`)
-// =======================================================================
+unary_op! {
+    /// `silu(x) = x / (1 + exp(-x))`.
+    ///
+    /// ```text
+    /// v1 = mkf.silu (v0) : mkf.field <{d0, d1}, bf16>
+    /// ```
+    SiluOp = "mkf.silu"
+}
 
-/// `silu(x) = x / (1 + exp(-x))`.
-///
-/// ```text
-/// v1 = mkf.silu (v0) : mkf.field <{d0, d1}, bf16>
-/// ```
-#[pliron_op(
-    name = "mkf.silu",
-    format = "`(` $0 `) : ` type($0)",
-    operands = (input: FieldType),
-    results = (res: FieldType),
-    interfaces = [
-        OneOpdInterface, OneResultInterface, SameOperandsType, SameResultsType,
-        SameOperandsAndResultType, ElementwiseOpInterface,
-    ],
-    verifier = "succ"
-)]
-#[derive(Debug)]
-pub struct SiluOp;
-
-impl_no_side_effects!(SiluOp);
-impl_same_type_unary_op!(SiluOp, FieldType);
-
-// =======================================================================
-// RsqrtOp (`mkf.rsqrt`)
-// =======================================================================
-
-/// `rsqrt(x) = 1 / sqrt(x)`.
-///
-/// ```text
-/// v1 = mkf.rsqrt (v0) : mkf.field <{d0}, f32>
-/// ```
-#[pliron_op(
-    name = "mkf.rsqrt",
-    format = "`(` $0 `) : ` type($0)",
-    operands = (input: FieldType),
-    results = (res: FieldType),
-    interfaces = [
-        OneOpdInterface, OneResultInterface, SameOperandsType, SameResultsType,
-        SameOperandsAndResultType, ElementwiseOpInterface,
-    ],
-    verifier = "succ"
-)]
-#[derive(Debug)]
-pub struct RsqrtOp;
-
-impl_no_side_effects!(RsqrtOp);
-impl_same_type_unary_op!(RsqrtOp, FieldType);
+unary_op! {
+    /// `rsqrt(x) = 1 / sqrt(x)`.
+    ///
+    /// ```text
+    /// v1 = mkf.rsqrt (v0) : mkf.field <{d0}, f32>
+    /// ```
+    RsqrtOp = "mkf.rsqrt"
+}
 
 // =======================================================================
 // Tests

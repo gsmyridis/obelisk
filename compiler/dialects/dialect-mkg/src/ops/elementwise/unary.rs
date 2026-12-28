@@ -1,4 +1,10 @@
 //! Elementwise ops on one tensor: `relu`, `silu` and `rsqrt`.
+//!
+//! The result has exactly the operand's type, so the type is printed once. Any shape is accepted,
+//! including rank 0 and symbolic dimensions, and so is any dtype.
+//!
+//! The ops have no hand-written verifier. Their interfaces check everything: one tensor operand, one
+//! tensor result, and both of the same type.
 
 use common::{impl_no_side_effects, impl_same_type_unary_op};
 use pliron::{
@@ -11,95 +17,56 @@ use pliron::{
 
 use crate::{interfaces::SingleDeviceInterface, types::TensorType};
 
-// =======================================================================
-// ReluOp (`mkg.relu`)
-// =======================================================================
+macro_rules! unary_op {
+    ($(#[$doc:meta])* $op:ident = $name:literal) => {
+        $(#[$doc])*
+        #[pliron_op(
+            name = $name,
+            format = "`(` $0 `) : ` type($0)",
+            operands = (input: TensorType),
+            results = (res: TensorType),
+            interfaces = [
+                OneOpdInterface, OneResultInterface, SingleDeviceInterface,
+                SameOperandsType, SameResultsType, SameOperandsAndResultType,
+            ],
+            verifier = "succ"
+        )]
+        #[derive(Debug)]
+        pub struct $op;
 
-/// Rectified linear unit, applied to each element: `relu(x) = max(x, 0)`.
-///
-/// The result has exactly the operand's type: the same shape, dtype and
-/// device. Because the two always agree, the type is printed once:
-///
-/// ```text
-/// v3 = mkg.relu (v2) : mkg.tensor <[B, 4096], f16, gpu:0>
-/// ```
-///
-/// Any shape is accepted, including rank 0 and symbolic dimensions, and so is
-/// any dtype.
-///
-/// The op has no hand-written verifier. Its interfaces check everything: one
-/// tensor operand, one tensor result, and both of the same type.
-#[pliron_op(
-    name = "mkg.relu",
-    format = "`(` $0 `) : ` type($0)",
-    operands = (input: TensorType),
-    results = (res: TensorType),
-    interfaces = [
-        OneOpdInterface, OneResultInterface, SingleDeviceInterface,
-        SameOperandsType, SameResultsType, SameOperandsAndResultType,
-    ],
-    verifier = "succ"
-)]
-#[derive(Debug)]
-pub struct ReluOp;
+        impl_no_side_effects!($op);
+        impl_same_type_unary_op!($op, TensorType);
+    };
+}
 
-impl_no_side_effects!(ReluOp);
-impl_same_type_unary_op!(ReluOp, TensorType);
+unary_op! {
+    /// Rectified linear unit, applied to each element: `relu(x) = max(x, 0)`.
+    ///
+    /// ```text
+    /// v3 = mkg.relu (v2) : mkg.tensor <[B, 4096], f16, gpu:0>
+    /// ```
+    ReluOp = "mkg.relu"
+}
 
-// =======================================================================
-// SiluOp (`mkg.silu`)
-// =======================================================================
+unary_op! {
+    /// Sigmoid linear unit `silu(x) = x * sigmoid(x) = x / (1 + exp(-x))`.
+    ///
+    /// Not homogeneous: `silu(c * x) != c * silu(x)`, so no scale may be moved past it.
+    ///
+    /// ```text
+    /// v1 = mkg.silu (v0) : mkg.tensor <[B, 6144], bf16, gpu:0>
+    /// ```
+    SiluOp = "mkg.silu"
+}
 
-/// Sigmoid linear unit `silu(x) = x * sigmoid(x) = x / (1 + exp(-x))`.
-///
-/// Not homogeneous: `silu(c * x) != c * silu(x)`, so no scale may be moved
-/// past it.
-///
-/// ```text
-/// v1 = mkg.silu (v0) : mkg.tensor <[B, 6144], bf16, gpu:0>
-/// ```
-#[pliron_op(
-    name = "mkg.silu",
-    format = "`(` $0 `) : ` type($0)",
-    operands = (input: TensorType),
-    results = (res: TensorType),
-    interfaces = [
-        OneOpdInterface, OneResultInterface, SingleDeviceInterface,
-        SameOperandsType, SameResultsType, SameOperandsAndResultType,
-    ],
-    verifier = "succ"
-)]
-#[derive(Debug)]
-pub struct SiluOp;
-
-impl_no_side_effects!(SiluOp);
-impl_same_type_unary_op!(SiluOp, TensorType);
-
-// =======================================================================
-// RsqrtOp (`mkg.rsqrt`)
-// =======================================================================
-
-/// Reciprocal square root `1 / sqrt(x)`, applied to each element.
-///
-/// ```text
-/// v1 = mkg.rsqrt (v0) : mkg.tensor <[B], f32, gpu:0>
-/// ```
-#[pliron_op(
-    name = "mkg.rsqrt",
-    format = "`(` $0 `) : ` type($0)",
-    operands = (input: TensorType),
-    results = (res: TensorType),
-    interfaces = [
-        OneOpdInterface, OneResultInterface, SingleDeviceInterface,
-        SameOperandsType, SameResultsType, SameOperandsAndResultType,
-    ],
-    verifier = "succ"
-)]
-#[derive(Debug)]
-pub struct RsqrtOp;
-
-impl_no_side_effects!(RsqrtOp);
-impl_same_type_unary_op!(RsqrtOp, TensorType);
+unary_op! {
+    /// Reciprocal square root `1 / sqrt(x)`, applied to each element.
+    ///
+    /// ```text
+    /// v1 = mkg.rsqrt (v0) : mkg.tensor <[B], f32, gpu:0>
+    /// ```
+    RsqrtOp = "mkg.rsqrt"
+}
 
 // =======================================================================
 // Tests

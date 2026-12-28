@@ -11,6 +11,7 @@
 //! | [`dtype`]     | [`DType`]: element types                                                    |
 //! | [`device`]    | [`Device`]: where a tensor lives                                            |
 //! | [`combiner`]  | [`Combiner`]: how a reduction combines elements                             |
+//! | [`elementwise`] | [`ElementwiseKind`]: the elementwise functions, and which op computes which |
 //! | [`attention`] | [`AttentionConfig`]: the hyperparameters of decode attention                |
 //! | [`type`](mod@type) | [`TypeExt`]: reading an SSA value's type as a concrete IR type         |
 //! | [`math`]      | [`lcm`] and [`ceil_div`]                                                    |
@@ -30,6 +31,9 @@ pub use dtype::DType;
 
 pub mod combiner;
 pub use combiner::Combiner;
+
+pub mod elementwise;
+pub use elementwise::{BinaryKind, ElementwiseKind, UnaryKind, elementwise_kind};
 
 pub mod attention;
 pub use attention::AttentionConfig;
