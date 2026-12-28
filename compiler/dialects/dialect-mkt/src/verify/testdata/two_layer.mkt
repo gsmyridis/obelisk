@@ -1,4 +1,4 @@
-mkt.graph @two_layer
+mkt.graph @two_layer <inputs = 3>
 {
   ^graph(x: mkt.gbuffer <[B, 512], f16, gpu:0>, w1: mkt.gbuffer <[512, 512], f16, gpu:0>, w2: mkt.gbuffer <[512, 512], f16, gpu:0>, y: mkt.gbuffer <[B, 512], f16, gpu:0>):
     h = mkt.alloca : mkt.gbuffer <[B, 512], f16, gpu:0>;

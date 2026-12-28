@@ -112,7 +112,7 @@ The listings leave out the types of some block arguments and results.
 ### Stage A: after `lower_mks_to_mkt`
 
 ```text
-mkt.graph @mlp {
+mkt.graph @mlp <inputs = 3> {
   ^entry(
       x: mkt.gbuffer <[B, 4096], f16, gpu:0>,
       w1: mkt.gbuffer <[4096, 4096], f16, gpu:0>,
@@ -336,9 +336,10 @@ each SM runs its Tasks of one `mkt.tasks` before those of the next, which code g
      found it. By induction this covers every trip count, also a symbolic one.
    - Every channel is empty when all roles have finished.
 4. **T4: Loads from HBM see finished data, and Events fire.**
-   - **One writer:** a buffer has at most one store op, outside of any loop. Its tiles cover the buffer exactly
-     once. An `mkt.tasks` cannot load from a buffer that it stores to, and an `mkt.alloca` that is loaded must
-     be stored.
+   - **One writer:** the caller fills the inputs of the graph, the first `inputs` arguments of `mkt.graph`, and
+     no op stores to them. Any other buffer has at most one store op, outside of any loop, whose tiles cover the
+     buffer exactly once. An output must have one, and so must an `mkt.alloca` that is loaded. An `mkt.tasks`
+     cannot load from a buffer that it stores to.
    - **Events fire:** an `mkt.events` has one signal op, outside of any loop. Its bounds and trigger counts are the
      ones that the grid of the signalling Tasks implies. Those Tasks come before every waiting Task in program
      order, so the earliest unfinished `mkt.tasks` never waits for an unfinished one.
@@ -349,7 +350,7 @@ each SM runs its Tasks of one `mkt.tasks` before those of the next, which code g
      when `r * t == q * s`. A load of a whole dimension needs an Event that counts all of its tiles.
      The same holds for the partial results of a shared Task: the merge reads the slices of all parts, so its
      Event has to count all parts.
-   - **In-place updates:** a buffer that an op updates must be an argument of the graph that nothing else
-     touches, and the Tasks must update disjoint tiles.
+   - **In-place updates:** a buffer that an op updates must be an input of the graph that nothing else
+     touches, and the Tasks must update disjoint tiles. An output would hold garbage where it is not updated.
 5. **T5: Sizes are positive.** This covers the dimensions of tiles and pages, warps and registers of a role,
    and every static bound, stride and divisor. The verifiers of the types, attributes and ops check it.

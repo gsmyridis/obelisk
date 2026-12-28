@@ -7,7 +7,7 @@
 //! | T1 | A Task is wholly in Stage A or wholly in Stage B. Roles share values only through channels, and each end of a channel belongs to one role. | here, and the verifiers of `mkt.tasks` and `mkt.role` |
 //! | T2 | A page or token is used exactly once, in order, and never while a transfer or an MMA still uses it. | `verify/linear.rs` |
 //! | T3 | The roles of a Task always finish and leave their channels empty. | `verify/progress.rs` |
-//! | T4 | A buffer has one writer, every Event fires, and a load waits for every tile that it touches. | `verify/hbm.rs`, on what `verify/accesses.rs` collects |
+//! | T4 | A buffer has one writer, which is the caller for an input and a Task for any other, every Event fires, and a load waits for every tile that it touches. | `verify/hbm.rs`, on what `verify/accesses.rs` collects |
 //! | T5 | Sizes, counts, strides, divisors and budgets are positive. | the verifiers of ops, types and attributes |
 //!
 //! A graph that passes is safe for every positive value of the symbolic sizes. This assumes that
@@ -22,7 +22,7 @@ mod progress;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use common::TypeExt;
 use dialect_mks::DimTriggerCount;
@@ -99,6 +99,10 @@ pub enum GraphVerifyErr {
     ChannelNotDrained { channel: usize },
 
     // -- T4: writes --
+    #[error("T4: a store writes to an input, which may only be read or updated in place")]
+    StoreToInput,
+    #[error("T4: no Task writes output {index} of the graph")]
+    UnwrittenOutput { index: usize },
     #[error("T4: an HBM buffer is written by more than one store")]
     MultipleWriters,
     #[error("T4: store tiles do not cover the buffer exactly once")]
@@ -179,13 +183,13 @@ pub fn verify_mkt_graph(ctx: &Context, graph: GraphOp) -> Result<()> {
     verify_operation(graph.get_operation(), ctx)?;
 
     let mut events: Vec<EventsOp> = Vec::new();
-    let mut allocated: HashSet<Value> = HashSet::new();
     let mut tasks: Vec<TaskAccesses> = Vec::new();
 
     for op in graph.get_entry_block(ctx).deref(ctx).iter(ctx) {
-        if let Some(alloc) = Operation::get_op::<AllocBufferOp>(op, ctx) {
-            allocated.insert(alloc.get_result_buf(ctx));
-        } else if let Some(ev) = Operation::get_op::<EventsOp>(op, ctx) {
+        if Operation::is_op::<AllocBufferOp>(op, ctx) {
+            continue;
+        }
+        if let Some(ev) = Operation::get_op::<EventsOp>(op, ctx) {
             events.push(ev);
         } else if let Some(task) = Operation::get_op::<TasksOp>(op, ctx) {
             tasks.push(verify_task(ctx, task)?);
@@ -198,7 +202,7 @@ pub fn verify_mkt_graph(ctx: &Context, graph: GraphOp) -> Result<()> {
         }
     }
 
-    hbm::verify_hbm(ctx, &events, &allocated, &tasks)
+    hbm::verify_hbm(ctx, graph, &events, &tasks)
 }
 
 // =======================================================================

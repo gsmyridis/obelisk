@@ -15,7 +15,7 @@
 //!   exchange pages through channels.
 //!
 //! ```text
-//! mkt.graph @g {
+//! mkt.graph @g <inputs = 3> {
 //!   ^graph(x: mkt.gbuffer <[B, 512], f16, gpu:0>, ...):
 //!     h  = mkt.alloca : mkt.gbuffer <[B, 512], f16, gpu:0>;
 //!     ev = mkt.events <trigger = [uniform(1), uniform(1)]> : mkt.events <[cdiv(B, 128), 4]>;
@@ -109,8 +109,9 @@
 pub mod attributes;
 pub use attributes::{
     AttentionConfigAttr, AttrErr, BoundExpr, CombinerAttr, DimEventCoord, DimTileOffset,
-    DimTriggerCount, DimsAttr, EventCoordAttr, GridBoundsAttr, PadFill, PadFillAttr, RoleBudget,
-    RoleConfigAttr, RoleKind, TileOffsetAttr, TileSizeAttr, TriggerCountsAttr, TripCountAttr,
+    DimTriggerCount, DimsAttr, EventCoordAttr, GridBoundsAttr, NumInputsAttr, PadFill, PadFillAttr,
+    RoleBudget, RoleConfigAttr, RoleKind, TileOffsetAttr, TileSizeAttr, TriggerCountsAttr,
+    TripCountAttr,
 };
 
 pub mod ops;

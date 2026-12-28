@@ -169,7 +169,7 @@ Now it is a buffer, and somebody has to make sure that it is written before it i
 In the first stage, each kernel becomes a family of Tasks, and each edge between kernels a family of **Events**, counters that a Task advances and others wait for:
 
 ```mlir
-mkt.graph @mlp {
+mkt.graph @mlp <inputs = 3> {
   ^entry(x: mkt.gbuffer <[B, 4096], bf16, gpu:0>, w1: ..., w2: ..., y: ...):
     r  = mkt.alloca : mkt.gbuffer <[B, 4096], bf16, gpu:0>;
     ev = mkt.events <trigger = [uniform(1), uniform(1)]> : mkt.events <[cdiv(B, 128), 32]>;

@@ -192,7 +192,7 @@ fn rejects_a_grid_with_more_parts_than_partial_results() {
 fn splits_wide_argmax_and_leaves_narrow_unsplit() {
     let argmax_ir = |cols: i64| {
         format!(
-            "mkt.graph @g
+            "mkt.graph @g <inputs = 1>
 {{
   ^entry(logits: mkt.gbuffer <[1, {cols}], bf16, gpu:0>, out: mkt.gbuffer <[1], si32, gpu:0>):
     mkt.tasks @am (logits, out) <grid = [1]>

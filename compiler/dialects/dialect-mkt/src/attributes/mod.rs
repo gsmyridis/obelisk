@@ -59,6 +59,29 @@ pub enum AttrErr {
 }
 
 // =======================================================================
+// Parameter of graphs: NumInputsAttr (`mkt.num_inputs`)
+// =======================================================================
+
+/// How many of the arguments of an `mkt.graph` are inputs: `mkt.num_inputs 3`. The op checks it.
+#[pliron_attr(name = "mkt.num_inputs", format = "$count", verifier = "succ")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NumInputsAttr {
+    count: usize,
+}
+
+impl NumInputsAttr {
+    /// Creates the attribute.
+    pub const fn new(count: usize) -> Self {
+        Self { count }
+    }
+
+    /// The number of inputs.
+    pub const fn count(self) -> usize {
+        self.count
+    }
+}
+
+// =======================================================================
 // Parameters of tile math: DimsAttr (`mkt.dims`) and CombinerAttr (`mkt.combiner`)
 // =======================================================================
 
