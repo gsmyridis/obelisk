@@ -3,7 +3,13 @@
 Some mistakes leave a kernel that compiles, and then faults, hangs or is slow on the GPU. The
 ones that show in the instructions are caught here, without a GPU. That the instructions compute
 the right thing is for the references to check.
+
+What the assembler makes of the PTX, such as registers that it spills, does not show in it. If the
+environment has `OBELISK_PTX_DIR`, each kernel is also written there as `<name>.<gpu>.ptx`, so that
+`ptxas` can read it.
 """
+
+from std.os import getenv
 
 
 def audit_ptx(
@@ -27,6 +33,11 @@ def audit_ptx(
         expect_tma_store: Whether its GEMMs store their result with TMA. Those that are split
             along K do not.
     """
+    var directory = getenv("OBELISK_PTX_DIR")
+    if directory:
+        with open(String(t"{directory}/{name}.{gpu}.ptx"), "w") as file:
+            file.write(asm)
+
     var is_hopper = gpu == "sm_90a"
     var has_target = String(t".target {gpu}") in asm
     var mma = "wgmma.mma_async" if is_hopper else "tcgen05.mma"

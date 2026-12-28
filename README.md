@@ -89,6 +89,17 @@ pixi run python -m unittest obelisk.tests.test_frontend obelisk.tests.test_engin
 uv run --no-project --python 3.12 --with rich python -m unittest discover -s bench/tests -t bench
 ```
 
+Two mistakes only show when the kernels are assembled: registers that spill, and a register limit that
+is ignored. If `OBELISK_PTXAS` names the `ptxas` of CUDA, `test_emitted_mojo` checks for both. There is
+no `ptxas` for macOS, but the one for Linux runs in Docker. It is in the PyPI package `nvidia-cuda-nvcc`,
+and the variable then names a script such as this one:
+
+```sh
+#!/bin/sh
+exec docker run --rm --platform linux/amd64 -v "$PWD:/ptx" -w /ptx \
+    -v /path/to/folder/of/ptxas:/cuda:ro ubuntu:24.04 /cuda/ptxas "$@"
+```
+
 The kernels themselves are tested on an H100, H200 or B200, and the tests are skipped elsewhere:
 
 ```sh

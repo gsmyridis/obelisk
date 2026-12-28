@@ -6,6 +6,9 @@ The CPU reference of each graph is compared with its definition in numpy, and th
 cross-compiled for every target. The attention, argmax and gather kernels use no tensor cores,
 so they run on this machine's GPU if it has one. Only `test_megakernels.py`, on an H100 or B200,
 runs whole megakernels.
+
+With `OBELISK_PTXAS=<ptxas>` the kernels are also assembled, which shows spilled registers and
+ignored register limits.
 """
 
 from __future__ import annotations
@@ -92,7 +95,12 @@ class EmittedMojoTests(unittest.TestCase):
 
         for target in Target:
             with self.subTest(target):
-                audit_ptx(graph.emit_mojo(target=target, emit_checks=True), self.dir)
+                # On Hopper the service warpgroup needs more than its 40 registers.
+                audit_ptx(
+                    graph.emit_mojo(target=target, emit_checks=True),
+                    self.dir,
+                    registers_fit=target is not Target.HOPPER,
+                )
 
     def test_qwen3_logits(self) -> None:
         """Catches bugs in gather, QK-norm, RoPE, the write to the KV cache, grouped-query
