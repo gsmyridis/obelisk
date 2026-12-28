@@ -10,7 +10,7 @@ use common::{DType, Device, Dim};
 
 use super::{
     cta::CtaLayout,
-    emit::gemm::few_rows,
+    emit::gemm::few_rows::{self, FewRowProducts},
     generation::Generation,
     limits::{
         MAX_SMEM_BYTES, MBARRIER_BYTES, SWIZZLE_SPAN, THREADS_PER_WARP, TMA_MAX_BOX,
@@ -44,11 +44,10 @@ pub fn check_plan(
             TaskKind::Attention(a) => {
                 check_attention(&task.name, a)?;
                 check_early_loads(&task.name, a, &written)?;
-                written.extend([a.inputs.k_cache, a.inputs.v_cache]);
             }
             TaskKind::Gather(_) | TaskKind::Argmax(_) => {}
         }
-        written.insert(task.output());
+        written.extend(task.written());
     }
     CtaLayout::for_tasks(generation, plan)
 }
@@ -125,8 +124,8 @@ fn check_gemm(
 ) -> Result<(), CodegenErr> {
     check_dtypes(generation, task_name, t)?;
     check_roles(task_name, t)?;
-    if few_rows::applies(t) {
-        few_rows::check(generation, task_name, t, written)?;
+    if let Some(products) = FewRowProducts::of(generation, t) {
+        few_rows::check(products, task_name, t, written)?;
         return CtaLayout::for_gemm(t).check(generation, task_name);
     }
     check_tile(task_name, t)?;
@@ -148,10 +147,10 @@ fn check_gemm(
 /// The mbarriers of a GEMM Task: for every page one that says it is full and one that says it is
 /// empty, and then those of the generation.
 pub fn num_mbarriers(generation: &dyn Generation, t: &GemmTask) -> u32 {
-    if few_rows::applies(t) {
-        return few_rows::num_mbarriers(generation, t);
+    match FewRowProducts::of(generation, t) {
+        Some(products) => few_rows::num_mbarriers(products, t),
+        None => t.num_page_mbarriers() + generation.extra_mbarriers(t),
     }
-    t.num_page_mbarriers() + generation.extra_mbarriers(t)
 }
 
 fn check_dtypes(

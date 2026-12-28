@@ -7,12 +7,12 @@ use dialect_mkt::BoundExpr;
 
 use super::{
     events::{emit_cta_signals, emit_cta_waits, emit_part_signal, emit_parts_wait},
-    family::{LoweredFamily, address_pointer},
+    family::{Address, LoweredFamily, address_pointer},
     recording,
 };
 use crate::{
     mojo,
-    plan::{ArgmaxTask, GatherTask},
+    plan::{ArgmaxTask, GatherTask, Split},
     source::{SourceWriter, emit},
 };
 
@@ -52,6 +52,19 @@ pub fn emit_task_loop(
         recording::emit_end_task(w, family);
         emit!(w, "task += num_sms");
     });
+}
+
+/// The addresses of a row lookup before its Events, in the order in which [`emit_gather`] uses them.
+pub fn gather_addresses(g: &GatherTask) -> Vec<Address> {
+    [g.table, g.indices, g.out].map(Address::Buffer).into()
+}
+
+/// The addresses of an argmax before its Events, in the order in which [`emit_argmax`] and
+/// [`emit_argmax_split`] use them. Split Tasks add their partial results.
+pub fn argmax_addresses(a: &ArgmaxTask, split: Option<&Split>) -> Vec<Address> {
+    let partials = split.into_iter().flat_map(|split| &split.partials);
+    let buffers = [a.logits, a.out].into_iter().chain(partials.copied());
+    buffers.map(Address::Buffer).collect()
 }
 
 pub fn emit_gather(w: &mut SourceWriter, family: &LoweredFamily, g: &GatherTask) {

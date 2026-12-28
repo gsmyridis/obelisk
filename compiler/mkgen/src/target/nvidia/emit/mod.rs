@@ -46,7 +46,7 @@ use super::{config::MegakernelConfig, cta::CtaLayout, generation::Generation};
 use crate::{
     BufferAccess, BufferSpec, CodegenErr, EmittedMojo,
     init::InitFn,
-    plan::{BufferId, MegakernelPlan, TaskKind},
+    plan::{BufferId, MegakernelPlan},
     source::{SourceWriter, emit},
 };
 
@@ -129,15 +129,11 @@ pub fn emit_source(
     })
 }
 
-/// How the megakernel uses a buffer. Only attention updates buffers in place: its KV caches.
+/// How the megakernel uses a buffer.
 fn access(plan: &MegakernelPlan, buffer: BufferId) -> BufferAccess {
-    let is_cache = |kind: &TaskKind| match kind {
-        TaskKind::Attention(a) => [a.inputs.k_cache, a.inputs.v_cache].contains(&buffer),
-        _ => false,
-    };
     if plan.tasks.iter().any(|t| t.output() == buffer) {
         BufferAccess::Write
-    } else if plan.tasks.iter().any(|t| is_cache(&t.kind)) {
+    } else if plan.tasks.iter().any(|t| t.updated().contains(&buffer)) {
         BufferAccess::ReadWrite
     } else {
         BufferAccess::Read

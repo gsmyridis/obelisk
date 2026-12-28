@@ -36,7 +36,7 @@ use self::{
 };
 use crate::{
     CodegenErr,
-    plan::{Buffer, BufferId, EventFamily, MegakernelPlan, TaskFamily, TaskKind},
+    plan::{Buffer, BufferId, EventFamily, MegakernelPlan, TaskFamily},
 };
 
 /// Verifies `graph` and reads it into a plan.
@@ -172,13 +172,12 @@ fn symbols(
         Dim::Symbolic(sym) => Some(sym.to_string()),
         Dim::Static(_) => None,
     });
-    let task_bounds = tasks.iter().flat_map(|task| match &task.kind {
-        TaskKind::Gemm(g) => vec![&g.grid[0], &g.grid[1], &g.num_steps],
-        TaskKind::Gather(g) => vec![&g.grid_m],
-        TaskKind::Attention(a) => vec![&a.grid_m],
-        TaskKind::Argmax(a) => vec![&a.grid_m],
-    });
-    let bounds = events.iter().flat_map(|e| &e.bounds).chain(task_bounds);
+    let steps = tasks.iter().filter_map(TaskFamily::as_gemm);
+    let steps = steps.map(|gemm| gemm.num_steps.clone());
+    let event_bounds = events.iter().flat_map(|e| e.bounds.iter().cloned());
+    let bounds = event_bounds
+        .chain(tasks.iter().flat_map(TaskFamily::grid))
+        .chain(steps);
     let in_bounds = bounds.filter_map(|bound| match bound {
         BoundExpr::CeilDiv { sym, .. } => Some(sym.to_string()),
         BoundExpr::Static(_) => None,

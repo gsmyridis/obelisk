@@ -10,7 +10,7 @@ use common::{DType, Dim};
 
 use super::{
     attention::{self, CacheRing},
-    gemm::{self, channels::PlacedChannel, few_rows},
+    gemm::{self, GemmForm, channels::PlacedChannel, few_rows},
     recording, structured,
 };
 use crate::{
@@ -76,28 +76,19 @@ impl<'a> LoweredFamily<'a> {
     ) -> Self {
         let split = task.split.as_ref();
         let (channels, mut addresses) = match &task.kind {
-            TaskKind::Gemm(g) if few_rows::applies(g) => (
-                few_rows::place_channels(generation, g, id),
-                few_rows::addresses(g),
-            ),
-            TaskKind::Gemm(g) => (
-                gemm::channels::place_channels(g, id),
-                gemm::split_k::addresses(g, split),
-            ),
+            TaskKind::Gemm(g) => match GemmForm::of(generation, task, g) {
+                GemmForm::FewRows(products) => (
+                    few_rows::place_channels(products, g, id),
+                    few_rows::addresses(g),
+                ),
+                GemmForm::Whole | GemmForm::Split => (
+                    gemm::channels::place_channels(g, id),
+                    gemm::split_k::addresses(g, split),
+                ),
+            },
             TaskKind::Attention(a) => (Vec::new(), attention::addresses(a, split)),
-            TaskKind::Gather(g) => (
-                Vec::new(),
-                [g.table, g.indices, g.out].map(Address::Buffer).into(),
-            ),
-            TaskKind::Argmax(a) => {
-                let partials = split.into_iter().flat_map(|s| &s.partials).copied();
-                let addrs = [a.logits, a.out]
-                    .into_iter()
-                    .chain(partials)
-                    .map(Address::Buffer)
-                    .collect();
-                (Vec::new(), addrs)
-            }
+            TaskKind::Gather(g) => (Vec::new(), structured::gather_addresses(g)),
+            TaskKind::Argmax(a) => (Vec::new(), structured::argmax_addresses(a, split)),
         };
         let cache_ring = match &task.kind {
             TaskKind::Attention(a) => {
@@ -232,9 +223,7 @@ impl<'a> LoweredFamily<'a> {
             recorder = recording::parameter(self),
         );
         w.indented(|w| match &self.task.kind {
-            TaskKind::Gemm(g) if few_rows::applies(g) => few_rows::emit_loop(w, self, g),
-            TaskKind::Gemm(g) if self.split > 1 => gemm::split_k::emit_loops(w, self, g),
-            TaskKind::Gemm(g) => gemm::whole::emit_loop(w, self, g),
+            TaskKind::Gemm(g) => gemm::emit_loops(w, self, g),
             TaskKind::Attention(a) if self.split > 1 => attention::emit_split_loops(w, self, a),
             TaskKind::Attention(a) => attention::emit_loop(w, self, a),
             TaskKind::Gather(g) => structured::emit_gather(w, self, g),

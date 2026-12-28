@@ -59,12 +59,7 @@ impl MegakernelPlan {
 
     /// Every buffer that a Task writes, caches included.
     pub fn written_buffers(&self) -> HashSet<BufferId> {
-        let caches = self.tasks.iter().filter_map(|task| match &task.kind {
-            TaskKind::Attention(a) => Some([a.inputs.k_cache, a.inputs.v_cache]),
-            _ => None,
-        });
-        let outputs = self.tasks.iter().map(TaskFamily::output);
-        outputs.chain(caches.flatten()).collect()
+        self.tasks.iter().flat_map(TaskFamily::written).collect()
     }
 }
 
@@ -165,13 +160,38 @@ pub enum TaskKind {
 }
 
 impl TaskFamily {
-    /// Buffer written by this Task family. The KV caches that attention updates are not included.
+    /// The buffer that the family fills. For the KV caches, see [`updated`](Self::updated).
     pub fn output(&self) -> BufferId {
         match &self.kind {
             TaskKind::Gemm(g) => g.store.buffer,
             TaskKind::Gather(g) => g.out,
             TaskKind::Attention(a) => a.out,
             TaskKind::Argmax(a) => a.out,
+        }
+    }
+
+    /// The buffers that the family reads and changes in place: the KV caches of attention.
+    pub fn updated(&self) -> Vec<BufferId> {
+        match &self.kind {
+            TaskKind::Attention(a) => vec![a.inputs.k_cache, a.inputs.v_cache],
+            TaskKind::Gemm(_) | TaskKind::Gather(_) | TaskKind::Argmax(_) => vec![],
+        }
+    }
+
+    /// Every buffer that the family writes.
+    pub fn written(&self) -> impl Iterator<Item = BufferId> {
+        std::iter::once(self.output()).chain(self.updated())
+    }
+
+    /// Tasks along each axis of the grid, before they are split.
+    pub fn grid(&self) -> Vec<BoundExpr> {
+        match &self.kind {
+            TaskKind::Gemm(g) => g.grid.to_vec(),
+            TaskKind::Gather(g) => vec![g.grid_m.clone()],
+            TaskKind::Attention(a) => {
+                vec![a.grid_m.clone(), BoundExpr::Static(a.config.num_kv_heads)]
+            }
+            TaskKind::Argmax(a) => vec![a.grid_m.clone()],
         }
     }
 

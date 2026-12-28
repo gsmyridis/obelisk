@@ -24,7 +24,7 @@
 use super::family::LoweredFamily;
 use crate::{
     mojo,
-    plan::{TaskFamily, TaskKind},
+    plan::TaskFamily,
     source::{SourceWriter, emit},
 };
 
@@ -201,12 +201,6 @@ pub fn emit_reservation(w: &mut SourceWriter, families: &[LoweredFamily]) {
 
 /// The number of Tasks before they are split, as Mojo source.
 fn num_tasks(task: &TaskFamily) -> String {
-    match &task.kind {
-        TaskKind::Gemm(g) => format!("{} * {}", mojo::bound(&g.grid[0]), mojo::bound(&g.grid[1])),
-        TaskKind::Attention(a) => {
-            format!("{} * {}", mojo::bound(&a.grid_m), a.config.num_kv_heads)
-        }
-        TaskKind::Gather(g) => mojo::bound(&g.grid_m),
-        TaskKind::Argmax(a) => mojo::bound(&a.grid_m),
-    }
+    let grid: Vec<String> = task.grid().iter().map(mojo::bound).collect();
+    grid.join(" * ")
 }

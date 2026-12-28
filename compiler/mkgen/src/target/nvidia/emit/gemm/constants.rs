@@ -3,7 +3,8 @@
 use super::{
     super::family::LoweredFamily,
     channels::{ChannelUse, PlacedChannel},
-    few_rows, panel_elems,
+    few_rows::{self, FewRowProducts},
+    panel_elems,
 };
 use crate::{
     mojo,
@@ -29,8 +30,8 @@ pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
         bk = t.bk,
         threads = consumer_wgs * THREADS_PER_WG,
     );
-    let few_rows = few_rows::applies(t);
-    if !t.row_sums.is_empty() && !few_rows {
+    let few_rows = FewRowProducts::of(family.generation, t);
+    if !t.row_sums.is_empty() && few_rows.is_none() {
         let panel = panel_elems(t.a.channel.dtype);
         emit!(
             w,
@@ -43,7 +44,7 @@ pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
         );
     }
     // Each channel defines its dtype below, but these tiles have no channel in a split Task or one with few rows.
-    if family.split > 1 || few_rows {
+    if family.split > 1 || few_rows.is_some() {
         emit!(w, "comptime K{id}_OUT_DTYPE = {}", mojo::dtype(t.out.dtype));
         for (i, s) in t.side.iter().enumerate() {
             let dtype = mojo::dtype(s.channel.dtype);
@@ -53,10 +54,9 @@ pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
     for channel in &family.channels {
         emit_channel_constants(w, id, channel);
     }
-    if few_rows {
-        few_rows::emit_constants(w, family, t);
-    } else {
-        family.generation.emit_gemm_constants(w, family, t);
+    match few_rows {
+        Some(products) => few_rows::emit_constants(w, family, t, products),
+        None => family.generation.emit_gemm_constants(w, family, t),
     }
     w.blank();
 }

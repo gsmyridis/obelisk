@@ -15,7 +15,10 @@
 //! if those have enough registers.
 
 use super::{
-    emit::{attention::CacheRing, gemm::few_rows},
+    emit::{
+        attention::CacheRing,
+        gemm::few_rows::{self, FewRowProducts},
+    },
     generation::Generation,
     limits::{
         MAX_REGS_PER_CTA, MAX_THREADS_PER_CTA, PAGE_POOL_BYTES, THREADS_PER_WG, WARPS_PER_WG,
@@ -149,10 +152,10 @@ impl CtaLayout {
     ) -> usize {
         let warps = self.structured_warps() as usize;
         match &task.kind {
-            TaskKind::Gemm(g) if few_rows::applies(g) => {
-                few_rows::SmemLayout::of(generation, g).total_bytes
-            }
-            TaskKind::Gemm(g) => g.page_bytes(),
+            TaskKind::Gemm(g) => match FewRowProducts::of(generation, g) {
+                Some(products) => few_rows::SmemLayout::of(products, g).total_bytes,
+                None => g.page_bytes(),
+            },
             TaskKind::Gather(_) => 0,
             TaskKind::Attention(a) => {
                 let ring = CacheRing::of(generation, plan, a, task.split.as_ref(), warps);
