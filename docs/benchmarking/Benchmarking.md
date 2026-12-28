@@ -76,7 +76,7 @@ The tensor cores would need 3.5 µs for it, 300 times less than the memory.
 At these batch sizes, decoding is a memory benchmark.
 
 An engine's distance from the roofline is `roofline / measured`.
-No engine that we measured reaches more than 50%, and 100% is out of reach: the peak bandwidth is itself a theoretical number, layers must wait for each other, and at every dependency the memory runs empty for a moment.
+The best that we measured is [62%](./Results.md), and 100% is out of reach: the peak bandwidth is itself a theoretical number, layers must wait for each other, and at every dependency the memory runs empty for a moment.
 But the fraction says how much is left to gain, and it can be compared between batch sizes and GPUs, which milliseconds cannot.
 
 ## Why throughput and latency pull apart

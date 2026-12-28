@@ -31,11 +31,12 @@ For the exact rules of an IR, see the specifications at the end.
 **Results and related work**
 
 14. [Benchmarking](./benchmarking/Benchmarking.md): what is measured, why in this way, and what the numbers do not say.
-15. [MegaKittens](./prior-work/MegaKittens.md): notes on a related system.
+15. [Results](./benchmarking/Results.md): how fast each supported model decodes, next to other engines.
+16. [MegaKittens](./prior-work/MegaKittens.md): notes on a related system.
 
 **What comes next**
 
-16. [Improvements to Make](./Improvements.md): known gaps in correctness and performance.
+17. [Improvements to Make](./Improvements.md): known gaps in correctness and performance.
 
 If you have little time, read 2, 6 and 13.
 

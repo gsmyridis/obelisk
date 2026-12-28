@@ -76,6 +76,7 @@ configs/runpod.toml         the pod
 machine/                    laptop: ssh, RunPod, check and install, their display, compiling megakernels,
                             keeping the reference tokens
 harness/                    GPU machine: engines, timing, metrics, report
+plot_results.py             laptop: draws the graphs of the README from docs/benchmarking/decode.toml
 tests/                      run on the laptop, see tests/__init__.py for the command
 ```
 
