@@ -119,14 +119,14 @@ The dashed line is the limit set by the memory bandwidth: no engine can be faste
 </picture>
 
 All engines ran on the same H100 on 27 December 2026.
-Obelisk's kernels for the H100 have changed since then, and `main` has not been timed on one.
+Obelisk's kernels have become faster since then: on another H100, Qwen3-1.7B took 1.686, 1.837 and 2.257 ms on 28 December.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/decode-b200-dark.svg">
-  <img alt="Bar graph of the time per output token on a B200. On Qwen3-1.7B, Obelisk and SGLang are level at batch size 1, and SGLang is faster at 4 and 16. On Llama 3.2 1B, Obelisk is the fastest engine at every batch size." src="docs/assets/decode-b200-light.svg">
+  <img alt="Bar graph of the time per output token on a B200. On Qwen3-1.7B, Obelisk is ahead of SGLang by 1 to 3%, which is about level. On Llama 3.2 1B, Obelisk is the fastest engine at every batch size." src="docs/assets/decode-b200-light.svg">
 </picture>
 
-On the B200, Obelisk ran on another machine than the other engines and with fewer repetitions, so differences of a few percent say little.
+On the B200, Obelisk and SGLang ran on one machine for Qwen3-1.7B, and the other results come from several machines, so differences of a few percent say little.
 
 [Results](docs/benchmarking/Results.md) has all numbers, for every supported model, and what limits each comparison.
 [Performance Choices](docs/performance/Choices.md) explains why the kernels are built as they are, and [Improvements](docs/Improvements.md#performance) where time is still lost.
