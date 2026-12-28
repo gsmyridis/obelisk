@@ -209,12 +209,14 @@ impl KernelTask<'_> {
         Ok(())
     }
 
-    /// Lowers a kernel without a stream axis: loads every input, then runs `ops`.
+    /// Lowers a kernel without a stream axis: loads every input that the body uses, then runs `ops`.
     fn lower_flat(&mut self, ctx: &mut Context, ops: &[Ptr<Operation>]) -> Result<()> {
         let body = self.task.body;
         let grid_coords = self.task.grid_coords.clone();
         for input in 0..self.in_fields.len() {
-            self.load_input(ctx, body, input, &grid_coords)?;
+            if self.in_fields[input].is_used(ctx) {
+                self.load_input(ctx, body, input, &grid_coords)?;
+            }
         }
         for &op in ops {
             self.tiles.lower_elementwise(ctx, body, op)?;

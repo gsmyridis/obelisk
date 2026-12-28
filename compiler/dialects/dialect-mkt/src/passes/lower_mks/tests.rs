@@ -7,8 +7,8 @@ use rstest::rstest;
 
 use super::*;
 use crate::{
-    ops::TasksOp,
-    test_util::{cause, ops_of_kind, reparse, scheduled_matmuls},
+    ops::{LoadTileOp, TasksOp},
+    test_util::{cause, ops_of_kind, parse_scheduled, reparse, scheduled_matmuls},
     verify::is_task_warp_specialized,
 };
 
@@ -43,6 +43,37 @@ fn lowers_two_matmuls(
     let events_ty = EventsType::of_value(ctx, events.get_result_events(ctx)).unwrap();
     let bounds: Vec<String> = events_ty.bounds().iter().map(|b| b.to_string()).collect();
     assert_eq!(format!("[{}]", bounds.join(", ")), event_grid);
+}
+
+/// A tile that nothing reads would still cost its share of the bandwidth.
+#[test]
+fn flat_kernel_loads_only_what_it_uses() {
+    let ctx = &mut Context::new();
+    let ty = "mkg.tensor <[B, 512], f16, gpu:0>";
+    let field = "mkf.field <{d0, d1}, f16>";
+    let text = format!(
+        "mkg.graph @g: builtin.function <({ty}, {ty}) -> ({ty})>
+        {{
+          ^entry(used: {ty}, unused: {ty}):
+            y = mkf.kernel (used, unused) [in_accesses: mkf.accesses [[d0, d1], [d0, d1]], out_accesses: mkf.accesses [[d0, d1]]] : ({ty}, {ty}) -> ({ty})
+            {{
+              ^body(a: {field}, b: {field}):
+                r = mkf.relu (a) : {field};
+                mkf.yield (r)
+            }};
+            mkg.output (y)
+        }}"
+    );
+    let scheduled = parse_scheduled(ctx, &text, &ScheduleConfig::default());
+    let graph = lower_mks_to_mkt(ctx, scheduled).expect_ok(ctx);
+    let [tasks] = ops_of_kind::<TasksOp>(ctx, graph)[..] else {
+        panic!("one kernel becomes one mkt.tasks");
+    };
+    let body = tasks.get_body_block(ctx).deref(ctx);
+    let loads = body
+        .iter(ctx)
+        .filter(|&op| Operation::is_op::<LoadTileOp>(op, ctx));
+    assert_eq!(loads.count(), 1);
 }
 
 /// Dropping the clause would silently run a schedule that nobody asked for.
