@@ -33,28 +33,29 @@ An idea has to follow from sizes and structure, never from the name of a model.
 ### Overview
 
 The order within a group is by expected gain. The order of work is not decided.
-*MK* marks what we took from [MegaKittens](./prior-work/MegaKittens.md), and *SG* what we took from SGLang and the kernels that it uses.
+Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKittens.md), *SG* is SGLang with the kernels that it uses, and *MAX* is Modular's engine.
+[What SGLang and MAX do](#what-sglang-and-max-do) lists the ideas of these two in one place.
 
 | Idea | Helps | How sure | State |
 | --- | --- | --- | --- |
 | **Between kernels** | | | |
-| [Load weights early on Hopper](#load-weights-early-on-hopper) (MK) | small batches, H100 | loss measured | built, off |
-| [Overlap two kernels on an SM](#overlap-two-kernels-on-an-sm) (MK) | small batches | loss measured | idea |
+| [Load weights early on Hopper](#load-weights-early-on-hopper) (MK, SG, MAX) | small batches, H100 | loss measured | built, off |
+| [Overlap two kernels on an SM](#overlap-two-kernels-on-an-sm) (MK, SG, MAX) | small batches | loss measured | idea |
 | [Shorter handovers on Blackwell](#shorter-handovers-on-blackwell) | small batches, B200 | loss measured | idea |
 | [Events for parts of a split](#events-for-parts-of-a-split) (MK) | split products | suspected | idea |
 | [Let the data say that it is ready](#let-the-data-say-that-it-is-ready) (SG) | every Task that waits | suspected | idea |
 | [Merge parts without HBM](#merge-parts-without-hbm) (SG) | split products and attention | suspected | idea |
 | **Between steps** | | | |
-| [Don't wait for the host](#dont-wait-for-the-host) (SG) | every model, by a fixed time | suspected | idea |
+| [Don't wait for the host](#dont-wait-for-the-host) (SG, MAX) | every model, by a fixed time | suspected | idea |
 | **Tiles** | | | |
 | [Tiles for few rows on Hopper](#tiles-for-few-rows-on-hopper) (MK) | small batches, H100 | estimated | built for Blackwell |
 | [Tiles per kernel](#tiles-per-kernel) | last projection | loss measured | idea |
 | [Keep SMs from idling on Blackwell](#keep-sms-from-idling-on-blackwell) | small batches, B200 | loss measured | idea |
-| [Choose sizes with a cost model](#choose-sizes-with-a-cost-model) | everything | suspected | idea |
+| [Choose sizes with a cost model](#choose-sizes-with-a-cost-model) (SG, MAX) | everything | suspected | idea |
 | [Stream the other axis](#stream-the-other-axis) (MK) | few rows, un-rewritten norms | suspected | idea |
-| [Constants that were never swept](#constants-that-were-never-swept) | everything | suspected | needs a GPU |
+| [Constants that were never swept](#constants-that-were-never-swept) (SG, MAX) | everything | suspected | needs a GPU |
 | [Batch sizes with an upper bound](#batch-sizes-with-an-upper-bound) | batches of changing size | suspected | idea |
-| [Tell L2 not to keep weights](#tell-l2-not-to-keep-weights) (SG) | small batches | suspected | easy to try |
+| [Tell L2 not to keep weights](#tell-l2-not-to-keep-weights) (SG, MAX) | small batches | suspected | easy to try |
 | **Attention** | | | |
 | [Hide the start of streamed attention](#hide-the-start-of-streamed-attention) | batch 16, B200 | measured | blocked by a hang |
 | [Three small savings](#three-small-savings-in-attention) (MK) | attention | others' numbers | idea |
@@ -68,12 +69,37 @@ The order within a group is by expected gain. The order of work is not decided.
 | [Products that read a transposed weight](#products-that-read-a-transposed-weight) | 0.62 GB | reproduced | issue 22 |
 | [Reuse buffers](#reuse-buffers) | memory, perhaps L2 | suspected | planned in `mkt` |
 | **Blackwell hardware** | | | |
-| [Pairs of SMs](#pairs-of-sms) | large tiles, shared loads | suspected | idea |
+| [Pairs of SMs](#pairs-of-sms) (SG, MAX) | large tiles, shared loads | suspected | idea |
 | **Larger projects** | | | |
 | [A graph for the prompt](#a-graph-for-the-prompt) | time to the first token | known gap | design proposed |
-| [Fewer bytes per token](#fewer-bytes-per-token) | the limit itself | estimated | idea |
+| [Fewer bytes per token](#fewer-bytes-per-token) (SG, MAX) | the limit itself | estimated | idea |
 
 One [open question](#llama-32-3b-at-batch-4) and the [order that we suggest](#a-suggested-order) are at the end.
+
+### What SGLang and MAX do
+
+This comes from reading the code of SGLang 1.0.1, FlashInfer 0.7.7 (whose kernels SGLang uses) and MAX (commit `30aec89`, newer than the version we benchmarked).
+We ran none of it for this comparison, and their numbers are for their kernels.
+The order weighs the likely gain for small batches against the effort.
+
+| | What they do | Who | Our entry |
+| --- | --- | --- | --- |
+| 1 | Load weights before the input is ready, but only for shapes where it pays | MAX by shape, SGLang | [Early loads](#load-weights-early-on-hopper) |
+| 2 | Start the next step before the host has read the last token | both | [The host](#dont-wait-for-the-host) |
+| 3 | Let the data itself say that it is ready | SGLang, between GPUs | [Data as signal](#let-the-data-say-that-it-is-ready) |
+| 4 | Merge split sums inside an SM or a cluster | SGLang | [Merges](#merge-parts-without-hbm) |
+| 5 | Choose kernels by measuring them | both | [Cost model](#choose-sizes-with-a-cost-model), [sweeps](#constants-that-were-never-swept) |
+| 6 | Let work of two kernels share an SM | both | [Overlap](#overlap-two-kernels-on-an-sm) |
+| 7 | Compute one tile with a pair of SMs | both | [Pairs](#pairs-of-sms) |
+| 8 | Tell L2 not to keep weights | both | [L2](#tell-l2-not-to-keep-weights) |
+| 9 | Weights and caches in 8 bits | both | [Fewer bytes](#fewer-bytes-per-token) |
+
+Neither has what a megakernel gives us: their next kernel waits until the whole one before is done, and our Tasks wait only for the tiles that they read.
+
+**SGLang's times may hide faster kernels.**
+On a B200 at batch 1 it takes 1.260 ms for Llama 3.2 1B with 16 layers and 1.280 ms for Qwen3-1.7B with 28, and a slower CPU made the latter 1.583 ms.
+So its host is probably the limit, not its kernels.
+*First step:* time only the GPU part of one of its steps, before we conclude anything about whose kernels are faster.
 
 ### Between kernels
 
@@ -98,8 +124,20 @@ Our estimate is at most 0.3 ms of a step of about 2 ms, if the waits were hidden
 The gains of a norm and the tables of rotary embeddings are read-only too, so the rule could cover them.
 
 It may also hurt some products.
-Others report that a last projection got 14% slower on a B200 with early loads, because too many of them compete with the end of the kernel before.
-We have never timed them alone on Blackwell either.
+MAX [records where it pays](https://github.com/modular/modular/blob/30aec897270c00b3b7bc170343e2c6c69153fc2e/max/kernels/src/linalg/gemv.mojo#L1428) for its kernel for one row on a B200:
+
+| Shape of the product | Time with early loads |
+| --- | --- |
+| At least 6144 columns, at most 5120 steps | 2 to 14% more |
+| 128,256 columns and 4096 steps, a last projection | 14% more |
+| Many columns, at least 7168 steps | 3 to 8% less |
+
+Its explanation is that too many loads compete with the end of the kernel before.
+Its kernel for tensor cores [loads at most four groups of tiles early](https://github.com/modular/modular/blob/30aec897270c00b3b7bc170343e2c6c69153fc2e/max/kernels/src/linalg/matmul/gpu/sm100_structured/structured_kernels/config.mojo#L1270), and none where the grid leaves no SM free.
+The gate and up projections and the last projection of Qwen3-1.7B have many columns and only 2048 steps, which is the shape that got slower.
+Our kernels differ, so this is a reason to measure and not a prediction.
+On Blackwell early loads are on for every product that allows them, and we have never timed them alone.
+If the shape matters for us too, the rule should follow from the number of columns and steps.
 
 *First step:* time a step with and without them on both GPUs, and then the products one by one.
 
@@ -173,6 +211,7 @@ The state of attention can be merged in the same way.
 
 After each token, the host waits for the GPU, reads the token and starts the next step.
 The GPU has nothing to do in between.
+[SGLang](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L2490) and [MAX](https://github.com/modular/modular/blob/30aec897270c00b3b7bc170343e2c6c69153fc2e/max/python/max/pipelines/lib/pipeline_variants/overlap_text_generation.py#L13) both start the next step first.
 The next step could take the token from the buffer in which the last one left it, and the host could look at it one step later.
 The price is one wasted step when a sequence ends.
 
@@ -226,7 +265,8 @@ time = max(start + latency of the first page, input ready) + rest of the loads +
 The compiler would list the tiles that the hardware allows, drop those that don't fit into registers or SMEM, and take the fastest.
 It should choose sizes and splits, not SMs, because the [fixed rule](./performance/Choices.md#a-fixed-rule-for-which-sm-runs-which-task) leaves little to win there.
 A short run on the GPU could then try the best few and remember the winner for each shape.
-SGLang picks its kernels for few rows that way when it starts.
+SGLang [times candidate kernels](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/quantization/unquant.py#L677) for few rows that way when it starts.
+MAX ships tables of shapes that were swept, and falls back to a rule for others.
 A table of shapes inside the compiler would be the wrong way, because it only covers the models that were measured.
 
 For small batches, larger tiles don't mean more arithmetic per byte: each weight is used once per row, whatever the tile.
@@ -262,6 +302,9 @@ An RMSNorm that was not moved past its product could then share the kernel too, 
 Sweep them on kernels alone first, which takes seconds, and then the best few on a whole step.
 Starts of the same program differ by up to 3.3%, so a difference smaller than that needs several starts.
 The weights must not be in L2 when a kernel is timed alone, because they never are in a real step.
+
+A number to test against: FlashInfer finds that reads from HBM [stop getting faster at about 96 KB on their way per SM](https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/flashinfer/gemm/kernels/dense_bf16_gemm_warp_splitk.py#L30), and that latency limits them below that.
+This is more than the 54 KB per SM that we computed for a B200 with a latency of 1 us.
 
 #### Tell L2 not to keep weights
 
