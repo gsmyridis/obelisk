@@ -25,14 +25,12 @@
 //! | Clause | Meaning |
 //! | --- | --- |
 //! | `grid` | Axes split between Tasks, with tile sizes |
-//! | `cluster` | How many SMs share one Task, per grid axis (optional) |
 //! | `stream` | Axes a Task walks through, outermost first, with tile sizes |
 //! | `wait` | Whether a gated operand is awaited per `task` (the default) or per `stream_step` |
-//! | `reuse` | Whether an operand that several passes read is loaded again (`reload`) or kept (`retain`) |
 //!
 //! # From a fused graph to `mkt`
 //!
-//! 1. [`schedule_graph`] (pass [`ScheduleKernels`]) attaches a schedule to every op.
+//! 1. [`schedule_graph`] attaches a schedule to every op.
 //! 2. [`verify_scheduled_graph`] checks the rules S1 to S5, listed in [`verify`], and returns the
 //!    [`EventPlan`]: which Events order the Tasks, with trigger counts that are constant for every
 //!    value of the symbolic sizes.
@@ -48,7 +46,7 @@
 //! | [`analysis::events`] | Event spans and trigger counts of each producer-consumer edge |
 //! | [`analysis::phases`] | Prologue, passes, inter-pass phases and epilogue of a Task |
 //! | [`verify`] | The rules S1 to S5 |
-//! | [`passes`] | `ScheduleKernels` |
+//! | [`passes`] | [`schedule_graph`] |
 //!
 //! The specification is `docs/Design.md`. It links to one document per analysis.
 
@@ -60,14 +58,13 @@ pub use analysis::{
 
 pub mod attributes;
 pub use attributes::{
-    ATTR_KEY_SCHEDULE, AxisCluster, AxisPlacement, AxisTile, ReusePolicy, ScheduleAttr,
-    ScheduleAttrErr, WaitGranularity, op_schedule,
+    ATTR_KEY_SCHEDULE, AxisPlacement, AxisTile, ScheduleAttr, ScheduleAttrErr, WaitGranularity,
+    op_schedule,
 };
 
 pub mod passes;
 pub use passes::{
-    FewRowTiles, ManyColumnTiles, ScheduleConfig, ScheduleKernels, ScheduleKernelsErr,
-    schedule_graph,
+    FewRowTiles, ManyColumnTiles, ScheduleConfig, ScheduleKernelsErr, schedule_graph,
 };
 
 pub mod verify;

@@ -2,6 +2,5 @@
 
 pub mod schedule_kernels;
 pub use schedule_kernels::{
-    FewRowTiles, ManyColumnTiles, ScheduleConfig, ScheduleKernels, ScheduleKernelsErr,
-    schedule_graph,
+    FewRowTiles, ManyColumnTiles, ScheduleConfig, ScheduleKernelsErr, schedule_graph,
 };

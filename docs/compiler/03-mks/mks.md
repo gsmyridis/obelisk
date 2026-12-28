@@ -9,11 +9,9 @@ How the tiles have been chosen is not important in this context.
 
 ```text
 mks.schedule <
-  grid    = [d0: 128, d1: 128],
-  cluster = [d0: 2, d1: 1],          // optional; default = 1 per grid axis (single SM)
-  stream  = [d2: 64],
-  wait    = { in 0: stream_step },   // optional; default = task
-  reuse   = { in 0: reload }         // optional for multi-pass: reload | retain
+  grid   = [d0: 128, d1: 128],
+  stream = [d2: 64],
+  wait   = { in 0: stream_step }   // optional; default = task
 >
 ```
 
@@ -28,11 +26,6 @@ The `grid` describes how the kernel is distributed in space (tiled) across tasks
 It contains the axes and the size of the tiles.
 In the example above, each task computes on `128x128` output tile `(ti, tj)`.
 
-### `cluster`
-
-`cluster` (optional, default `1` along every `grid` axis) specifies how many cooperating CTAs/SMs split one logical `grid` tile (for example, Blackwell `tcgen05` 2-CTA cooperative MMA or Hopper TMA multicast).
-Every axis in `cluster` must belong to `grid`, have a positive CTA count, and evenly divide that axis's `grid` tile size (`grid_tile % cluster_size == 0`) so each CTA gets an equal static sub-tile while Event footprints still treat the full `grid` tile as one logical Task.
-
 ### `stream`
 
 The `stream` describes computations iterated through time inside a task.
@@ -45,10 +38,6 @@ A gated operand is a kernel input that is produced (written) by an earlier mkf.k
 Its opposite is an ungated operand: a graph input already sitting in HBM before the megakernel starts, which any Task can read immediately with no Event wait.
 
 `wait` (optional, default `task`): for a gated operand (`in 0`), whether the consumer Task waits once before its stream starts (`task`), or waits per stream-step (`stream_step`) so it can read tiles of `%r` while they are still hot in L2.
-
-### `reuse`
-
-`reuse` (optional): for multi-pass kernels (like uncommuted `RMSNorm → MatMul`, which sweeps `d2` twice), whether an input used in multiple passes is reloaded from HBM or retained in `SMEM`.
 
 ## Footprints
 

@@ -2,7 +2,7 @@
 //! is emitted.
 
 use dialect_mkf::passes::{LowerOptions, fuse_graph, lower_graph};
-use dialect_mkg::passes::swiglu_fixture;
+use dialect_mkg::test::swiglu_fixture;
 use dialect_mks::{ScheduleConfig, passes::schedule_graph};
 use dialect_mkt::{
     GraphOp, RoleBudget, WarpSpecializeConfig, lower_mks_to_mkt, warp_specialize_graph,

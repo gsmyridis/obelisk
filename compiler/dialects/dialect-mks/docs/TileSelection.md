@@ -6,7 +6,7 @@ Hardware limits and the design of the runtime both constrain them.
 Terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md), and "Criterion N" refers to
 [`CLAUDE.md`](../../../../CLAUDE.md). [`Design.md`](Design.md) specifies the schedule attribute and its rules.
 
-**What exists today:** `ScheduleKernels` takes the tile sizes in a `ScheduleConfig` and uses them for every
+**What exists today:** `schedule_graph` takes the tile sizes in a `ScheduleConfig` and uses them for every
 kernel. Each target (`choose_configs` in `compiler/mkgen/src/target/*/policy.rs`) picks one of two fixed
 configurations: `64 × 64 × 128` with `wait = task` for a small static batch, and `128 × 128 × 64` with
 `wait = stream_step` otherwise. With `ScheduleConfig::few_rows`, a product with few rows gets tiles of its own,

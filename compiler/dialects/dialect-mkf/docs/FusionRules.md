@@ -16,8 +16,8 @@ Terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md), the IR in [`Design.
 
 ## Where fusion runs
 
-1. **Lowering** (`LowerMkgToMkf`) turns each `mkg` op into a kernel and folds views (see below).
-2. **Fusion** (`FuseKernels`) applies SF1 to SF3.
+1. **Lowering** (`lower_graph`) turns each `mkg` op into a kernel and folds views (see below).
+2. **Fusion** (`fuse_graph`) applies SF1 to SF3.
 3. **Scheduling** (`mks`) attaches a schedule to each kernel.
 
 Fusion needs lowering first, because `mkf.kernel` is the op that can hold several ops. It runs before

@@ -18,16 +18,13 @@ pub use split_init::{InitSplit, InputSource, split_init};
 
 use pliron::{
     context::{Context, Ptr},
-    input_error_noloc,
     irbuild::IRStatus,
     op::Op,
     operation::Operation,
     opts::dce::dce,
-    parsable::parse_from_str,
-    result::{ExpectOk, Result},
+    result::Result,
     value::Value,
 };
-use thiserror::Error;
 
 use crate::ops::{BroadcastOp, GraphOp, MulOp};
 
@@ -78,49 +75,6 @@ pub fn rewrite_graph(
         changed |= fold_weight_scales(ctx, graph, params)?;
     }
     Ok(changed)
-}
-
-/// Error from running a graph pass on an op that is not an `mkg.graph`.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("pass `{pass}` runs on an mkg.graph, got `{op_name}`")]
-pub struct NotAGraphErr {
-    pub pass: String,
-    pub op_name: String,
-}
-
-/// `op` as the graph that the pass called `pass` runs on.
-///
-/// For the `Pass` impls of `mkg` and of the dialects that keep its graph.
-///
-/// # Errors
-///
-/// Returns [`NotAGraphErr`] if `op` is another op.
-pub fn expect_graph(ctx: &Context, op: Ptr<Operation>, pass: &str) -> Result<GraphOp> {
-    Operation::get_op::<GraphOp>(op, ctx).ok_or_else(|| {
-        input_error_noloc!(NotAGraphErr {
-            pass: pass.to_string(),
-            op_name: Operation::get_opid(op, ctx).to_string(),
-        })
-    })
-}
-
-/// The pre-norm SwiGLU block of Qwen3-1.7B as the front end traces it, after
-/// [`rewrite_graph`] and [`split_init`](fn@split_init): a shared starting point for the tests
-/// of every later stage.
-///
-/// # Panics
-///
-/// Panics if a pass fails.
-pub fn swiglu_fixture(ctx: &mut Context) -> (GraphOp, InitSplit) {
-    let text = include_str!("../../testdata/swiglu.mkg");
-    let op = parse_from_str(Operation::top_level_parser(), ctx, text).expect_ok(ctx);
-    let graph = Operation::get_op::<GraphOp>(op, ctx).expect("an mkg.graph");
-    let params = [false, true, true, true, true];
-    rewrite_graph(ctx, graph, &params, &RewriteOptions::default()).expect_ok(ctx);
-    let split = split_init(ctx, graph, &params)
-        .expect_ok(ctx)
-        .expect("the gain folds into the weights");
-    (graph, split)
 }
 
 /// Inserts `op` before `mark` and gives it the source location of `like`, so

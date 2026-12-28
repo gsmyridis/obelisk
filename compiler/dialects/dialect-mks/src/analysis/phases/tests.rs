@@ -30,15 +30,9 @@ fn describe(body: &PhaseBody, names: &HashMap<OpPtr, String>) -> String {
     format!("{} {{ {} }}", phases.axis, parts.join("; "))
 }
 
-/// Checks the phases of a kernel, and how many passes load each of its inputs.
+/// Checks the phases of a kernel.
 #[track_caller]
-fn check(
-    inputs: &[Boundary],
-    body: &str,
-    clauses: &str,
-    expected_phases: &str,
-    expected_pass_counts: &[usize],
-) {
+fn check(inputs: &[Boundary], body: &str, clauses: &str, expected: &str) {
     let ctx = &mut Context::new();
     let output = match inputs {
         [_] => ("[B, 4096], f16", "d0, d1"),
@@ -51,9 +45,7 @@ fn check(
 
     let schedule = schedule(ctx, clauses);
     let phases = derive_phases(ctx, kernel, &schedule);
-    assert_eq!(describe(&phases, &names), expected_phases);
-    let pass_counts: Vec<usize> = (0..inputs.len()).map(|i| phases.pass_count(i)).collect();
-    assert_eq!(pass_counts, expected_pass_counts);
+    assert_eq!(describe(&phases, &names), expected);
 }
 
 const MATMUL_RELU: &str = "
@@ -69,12 +61,10 @@ fn single_pass_with_epilogue() {
         MATMUL_RELU,
         "grid = [d0: 128, d1: 128], stream = [d2: 64]",
         "d2 { pass(0, 1) [acc]; epilogue [f16, rel] }",
-        &[1, 1],
     );
 }
 
-/// `f16` and `rel` have the stream axis `d1`, but must wait for the inner loop to finish. The
-/// inputs are loaded by one pass per level, which does not add up to two.
+/// `f16` and `rel` have the stream axis `d1`, but must wait for the inner loop to finish.
 #[test]
 fn inner_epilogue_runs_inside_outer_pass() {
     check(
@@ -82,17 +72,16 @@ fn inner_epilogue_runs_inside_outer_pass() {
         MATMUL_RELU,
         "grid = [d0: 128], stream = [d1: 128, d2: 64]",
         "d1 { pass(0, 1) d2 { pass(0, 1) [acc]; epilogue [f16, rel] } }",
-        &[1, 1],
     );
 }
 
 /// Without a reduction, only the output itself asks for a pass.
 #[rstest]
-#[case::no_stream_axis("grid = [d0: 128, d1: 128], stream = []", "[rel]", 0)]
-#[case::streamed_output("grid = [d0: 128], stream = [d1: 64]", "d1 { pass(0) [rel] }", 1)]
-fn elementwise_kernel(#[case] clauses: &str, #[case] phases: &str, #[case] pass_count: usize) {
+#[case::no_stream_axis("grid = [d0: 128, d1: 128], stream = []", "[rel]")]
+#[case::streamed_output("grid = [d0: 128], stream = [d1: 64]", "d1 { pass(0) [rel] }")]
+fn elementwise_kernel(#[case] clauses: &str, #[case] phases: &str) {
     let body = "rel = mkf.relu (in0) : mkf.field <{d0, d1}, f16>; mkf.yield (rel)";
-    check(&[MATMUL_OUT], body, clauses, phases, &[pass_count]);
+    check(&[MATMUL_OUT], body, clauses, phases);
 }
 
 /// A normalisation before a product, which needs a second pass over `d2`:
@@ -121,7 +110,6 @@ fn two_passes_load_only_what_they_use() {
         "grid = [d0: 128, d1: 128], stream = [d2: 64]",
         "d2 { prologue [scale]; pass(0) [xs, ss]; inter-pass [inv]; \
          pass(0, 1) [sx, nx, acc]; epilogue [aux, acc16, biased, out] }",
-        &[2, 1, 0],
     );
 }
 
@@ -139,6 +127,5 @@ fn reduction_without_outer_axis_is_hoisted_with_its_inputs() {
         "grid = [d0: 128], stream = [d1: 128, d2: 64]",
         "d1 { prologue d2 { pass(0) [rel, ss] }; \
          pass(0, 1) d2 { pass(0, 1) [rel, acc]; epilogue [out] } }",
-        &[1, 1],
     );
 }

@@ -1,4 +1,4 @@
-//! `ScheduleKernels`: gives every op of a graph a schedule built from a few numbers.
+//! Gives every op of a graph a schedule built from a few numbers.
 //!
 //! The pass decides which axes go to `grid` and which to `stream`. The tile sizes come from the
 //! caller in a [`ScheduleConfig`], because the best ones depend on the GPU and the batch size.
@@ -22,7 +22,6 @@ use pliron::{
     irbuild::IRStatus,
     op::{Op, op_cast},
     operation::Operation,
-    pass::{AnalysisManager, Pass, PassResult},
     result::Result,
     verify_err, verify_error,
 };
@@ -34,8 +33,7 @@ use crate::{
         footprint::{GatedEdge, reduced_axes, streams_over_producer_tiles},
     },
     attributes::{
-        AxisCluster, AxisTile, ScheduleAttr, WaitGranularity, op_schedule, remove_op_schedule,
-        set_op_schedule,
+        AxisTile, ScheduleAttr, WaitGranularity, op_schedule, remove_op_schedule, set_op_schedule,
     },
     verify::verify_scheduled_graph,
 };
@@ -47,11 +45,9 @@ mod tests;
 // Errors & Configuration
 // =======================================================================
 
-/// Reasons why [`schedule_graph`] and [`ScheduleKernels`] cannot build a schedule.
+/// Reasons why [`schedule_graph`] cannot build a schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ScheduleKernelsErr {
-    #[error("ScheduleKernels expects an mkg.graph op, got `{op_name}`")]
-    NotAGraphOp { op_name: String },
     #[error("op `{op_name}` inside mkg.graph is not a lowered mkf.kernel")]
     UnloweredOpInGraph { op_name: String },
     #[error("mkf.kernel header is malformed (cannot derive axis extents or accesses)")]
@@ -80,10 +76,6 @@ pub struct ScheduleConfig {
     pub tile_row: i64,
     /// Tile size of every stream axis, such as the reduction axis `K` of a matrix product.
     pub tile_k: i64,
-    /// How many SMs split a Task's tile along `M`. 1 means a Task runs on one SM.
-    pub cluster_m: i64,
-    /// How many SMs split a Task's tile along `N`.
-    pub cluster_n: i64,
     /// Whether to wait per stream step wherever the Events allow it. Otherwise each Task waits
     /// once for everything it reads.
     pub enable_stream_step_wait: bool,
@@ -142,7 +134,7 @@ pub struct FewRowTiles {
 }
 
 impl Default for ScheduleConfig {
-    /// `128 × 128` tiles streamed 64 at a time, on one SM.
+    /// `128 × 128` tiles streamed 64 at a time.
     ///
     /// `tile_n` is a multiple of `tile_k`, so a kernel that streams over the columns of another
     /// one waits for a single Task per stream step, whatever the batch size. Both operands of a
@@ -154,8 +146,6 @@ impl Default for ScheduleConfig {
             tile_n: 128,
             tile_row: 1,
             tile_k: 64,
-            cluster_m: 1,
-            cluster_n: 1,
             enable_stream_step_wait: true,
             many_cols: None,
             few_rows: None,
@@ -171,8 +161,6 @@ impl ScheduleConfig {
             ("tile_n", self.tile_n),
             ("tile_row", self.tile_row),
             ("tile_k", self.tile_k),
-            ("cluster_m", self.cluster_m),
-            ("cluster_n", self.cluster_n),
         ]
         .into_iter()
         .chain(self.many_cols.iter().flat_map(|many| {
@@ -209,7 +197,7 @@ impl ScheduleConfig {
 }
 
 // =======================================================================
-// Pass
+// Scheduling a Graph
 // =======================================================================
 
 /// Attaches a schedule to every kernel and structured op of `graph` and verifies the result.
@@ -276,40 +264,6 @@ pub fn schedule_graph(
     })
 }
 
-/// Pass that runs [`schedule_graph`] on an `mkg.graph`. It comes after kernels are fused.
-#[derive(Debug, Default)]
-pub struct ScheduleKernels {
-    pub config: ScheduleConfig,
-}
-
-impl ScheduleKernels {
-    /// Creates the pass with the given sizes.
-    pub const fn new(config: ScheduleConfig) -> Self {
-        Self { config }
-    }
-}
-
-impl Pass for ScheduleKernels {
-    fn name(&self) -> &str {
-        "schedule-mkf-kernels"
-    }
-
-    fn run(
-        &mut self,
-        op: Ptr<Operation>,
-        ctx: &mut Context,
-        _analyses: &mut AnalysisManager,
-    ) -> Result<PassResult> {
-        let Some(graph) = Operation::get_op::<GraphOp>(op, ctx) else {
-            let op_name = Operation::get_opid(op, ctx).to_string();
-            return input_err_noloc!(ScheduleKernelsErr::NotAGraphOp { op_name });
-        };
-        let mut result = PassResult::default();
-        result.ir_changed = schedule_graph(ctx, graph, &self.config)?;
-        Ok(result)
-    }
-}
-
 // =======================================================================
 // Building One Schedule
 // =======================================================================
@@ -354,16 +308,16 @@ fn build_kernel_schedule(
 
     let axes = (0..).take(dims.len());
     let axes = axes.map(|i| AxisId::new(i).expect("a verified kernel has few enough axes"));
-    let (grid_tiles, stream_axes): (Vec<AxisId>, Vec<AxisId>) =
+    let (grid_axes, stream_axes): (Vec<AxisId>, Vec<AxisId>) =
         axes.partition(|&axis| grid_set.contains(axis));
 
     let many_cols = config.many_cols.filter(|many| {
-        matches!(grid_tiles[..], [.., _, n]
+        matches!(grid_axes[..], [.., _, n]
             if matches!(dims[n.index()], Dim::Static(cols) if cols >= many.min_cols))
     });
     if many_cols.is_none()
         && let Some(few) = &config.few_rows
-        && let ([m, n], [k]) = (&grid_tiles[..], &stream_axes[..])
+        && let ([m, n], [k]) = (&grid_axes[..], &stream_axes[..])
         && let Some(tiles) = few_row_tiles(ctx, kernel, [*m, *n, *k], few)
     {
         let [m, n, k] = tiles;
@@ -371,23 +325,19 @@ fn build_kernel_schedule(
     }
 
     let tile_n = many_cols.map_or(config.tile_n, |many| many.tile_n);
-    let mut grid = Vec::with_capacity(grid_tiles.len());
-    let mut cluster = Vec::new();
-    for (i, &axis) in grid_tiles.iter().enumerate() {
-        let (tile, sms) = match grid_tiles.len() - i {
-            1 if i > 0 => (tile_n, config.cluster_n),
-            1 | 2 => (config.tile_m, config.cluster_m),
-            _ => (config.tile_batch, 1),
+    let mut grid = Vec::with_capacity(grid_axes.len());
+    for (i, &axis) in grid_axes.iter().enumerate() {
+        let tile = match grid_axes.len() - i {
+            1 if i > 0 => tile_n,
+            1 | 2 => config.tile_m,
+            _ => config.tile_batch,
         };
         grid.push(AxisTile::new(axis, tile));
-        if sms > 1 {
-            cluster.push(AxisCluster::new(axis, sms));
-        }
     }
     let stream = stream_axes.into_iter();
     let stream = stream.map(|axis| AxisTile::new(axis, config.tile_k));
 
-    Ok(ScheduleAttr::new(grid, stream.collect()).with_cluster(cluster))
+    Ok(ScheduleAttr::new(grid, stream.collect()))
 }
 
 /// The tiles of the axes `[M, N, K]` of `kernel`, if it is a matrix product that `few` applies to.

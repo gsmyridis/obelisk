@@ -71,7 +71,7 @@ In `mkt.tasks`'s grid and inputs, `mkt.coord` tells each SM which output tile `(
 
 In `mkt.for`, `mkt.coord` is a loop variable that iterates from 0 till the upper limit.
 
-### Pass 2: `WarpSpecialize`
+### Pass 2: `warp_specialize_graph`
 
 The second stage divides the body of each Task among a loader, a consumer and a storer, and connects them with channels of SMEM pages.
 Transfers and matrix products become asynchronous, so all three can work at once.

@@ -22,7 +22,6 @@ use dialect_mkg::{
         GraphOp, MatmulOp as MkgMatmulOp, OutputOp, ReduceOp as MkgReduceOp,
         TransposeOp as MkgTransposeOp,
     },
-    passes::expect_graph,
 };
 use pliron::{
     context::{Context, Ptr},
@@ -34,7 +33,6 @@ use pliron::{
     },
     op::{Op, op_impls},
     operation::Operation,
-    pass::{AnalysisManager, Pass, PassResult},
     result::Result,
 };
 use thiserror::Error;
@@ -92,37 +90,6 @@ pub enum LowerErr {
 // =======================================================================
 // The pass
 // =======================================================================
-
-/// The pass that runs [`lower_graph`].
-#[derive(Debug, Default)]
-pub struct LowerMkgToMkf {
-    pub options: LowerOptions,
-}
-
-impl LowerMkgToMkf {
-    /// The pass with explicit options.
-    pub fn new(options: LowerOptions) -> Self {
-        Self { options }
-    }
-}
-
-impl Pass for LowerMkgToMkf {
-    fn name(&self) -> &str {
-        "lower-mkg-to-mkf"
-    }
-
-    fn run(
-        &mut self,
-        op: Ptr<Operation>,
-        ctx: &mut Context,
-        _analyses: &mut AnalysisManager,
-    ) -> Result<PassResult> {
-        let graph = expect_graph(ctx, op, self.name())?;
-        let mut result = PassResult::default();
-        result.ir_changed = lower_graph(ctx, graph, &self.options)?;
-        Ok(result)
-    }
-}
 
 /// Lowers every op of `graph` as the table in the [module docs](self) says.
 ///

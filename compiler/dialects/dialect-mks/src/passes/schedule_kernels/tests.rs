@@ -1,5 +1,5 @@
-use dialect_mkf::passes::{LowerMkgToMkf, LowerOptions, lower_graph};
-use pliron::{pass::Passes, printable::Printable, result::ExpectOk};
+use dialect_mkf::passes::{LowerOptions, lower_graph};
+use pliron::{printable::Printable, result::ExpectOk};
 use rstest::rstest;
 
 use super::*;
@@ -27,13 +27,6 @@ const TASK_WAIT: fn() -> ScheduleConfig = || ScheduleConfig {
     "grid = [d0: 128, d1: 128], stream = [d2: 64]",
     "grid = [d0: 128, d1: 128], stream = [d2: 64]",
     [(EventSpan::Tiled(128), 1), (EventSpan::WholeDim, 32)],
-)]
-// Two SMs share a Task, but it still signals as one.
-#[case::cluster(
-    ScheduleConfig { tile_m: 256, tile_n: 256, cluster_m: 2, ..ScheduleConfig::default() },
-    "grid = [d0: 256, d1: 256], cluster = [d0: 2], stream = [d2: 64]",
-    "grid = [d0: 256, d1: 256], cluster = [d0: 2], stream = [d2: 64], wait = {in 0: stream_step}",
-    [(EventSpan::Tiled(256), 1), (EventSpan::Tiled(256), 1)],
 )]
 fn schedules_two_matmuls(
     #[case] config: ScheduleConfig,
@@ -196,12 +189,7 @@ fn rejected_schedule_is_removed_again() {
             mkg.output (y)
         }",
     );
-    let mut passes = Passes::default();
-    passes.add_pass(LowerMkgToMkf::default());
-    let analyses = &mut AnalysisManager::default();
-    passes
-        .run(graph.get_operation(), ctx, analyses)
-        .expect_ok(ctx);
+    lower_graph(ctx, graph, &LowerOptions::default()).expect_ok(ctx);
 
     // Waiting for all of `h` at once would need a trigger count that depends on `B`.
     schedule_graph(ctx, graph, &TASK_WAIT()).unwrap_err();

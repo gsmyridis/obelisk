@@ -70,6 +70,7 @@
 //! | `ops/elementwise/`  | the elementwise ops                                                 |
 //! | `ops/*.rs`          | one file for each other op                                          |
 //! | `passes/`           | one file for each pass                                              |
+//! | `test.rs`           | a graph that the tests of later stages start from                   |
 //!
 //! `docs/Design.md` records why the level looks like this.
 //!
@@ -84,4 +85,5 @@ pub mod attributes;
 pub mod interfaces;
 pub mod ops;
 pub mod passes;
+pub mod test;
 pub mod types;

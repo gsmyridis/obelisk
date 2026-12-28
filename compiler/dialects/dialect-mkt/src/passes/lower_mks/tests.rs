@@ -76,22 +76,6 @@ fn flat_kernel_loads_only_what_it_uses() {
     assert_eq!(loads.count(), 1);
 }
 
-/// Dropping the clause would silently run a schedule that nobody asked for.
-#[test]
-fn rejects_clusters() {
-    let ctx = &mut Context::new();
-    let config = ScheduleConfig {
-        tile_m: 256,
-        tile_n: 256,
-        tile_k: 64,
-        cluster_m: 2,
-        ..ScheduleConfig::default()
-    };
-    let graph = scheduled_matmuls(ctx, 1, &["y0"], &config);
-    let err = cause(lower_mks_to_mkt(ctx, graph).unwrap_err());
-    assert!(matches!(err, LowerMksErr::UnsupportedStructure { .. }));
-}
-
 /// If one tensor had two buffers, only one would be written, and the caller would read garbage from
 /// the other.
 #[rstest]

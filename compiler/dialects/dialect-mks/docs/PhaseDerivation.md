@@ -123,9 +123,7 @@ ASAP, forward from the inputs                   ALAP, backward from the results
 Working backward has these consequences:
 
 - **No early loads.** `w` appears only in pass 1.
-- **Reuse is visible.** `PhaseBody::pass_count(i)` is the number of passes over one stream axis that load
-  input `i`: 2 for `x`, 1 for `w`, and 0 for an input without a stream axis. Rule S5 allows `reuse` only for
-  inputs with at least 2. For nested axes it is the maximum over the axes, not the product.
+- **Repeated loads are visible.** `x` is in the `demanded_inputs` of both passes, so each loads it.
 - **Recomputing instead of keeping.** An elementwise op with `s` that two passes need runs in both. Keeping
   its result would take SMEM for all tiles of `s`.
 - **No dead ops.** An op that `mkf.yield` does not depend on appears in no phase.
@@ -195,8 +193,7 @@ y = mkf.kernel (x, w, bias) [
   out_accesses: mkf.accesses [[d0, d1]],
   schedule:     mks.schedule <
     grid   = [d0: 128, d1: 128],
-    stream = [d2: 64],
-    reuse  = { in 0: reload }
+    stream = [d2: 64]
   >
 ] {
   ^body(x:    mkf.field <{d0, d2}, f16>,    // in 0
@@ -228,8 +225,6 @@ Stream(d2)
   inter_pass[0]: Flat([ss_f16, inv])
   passes[1]:     demanded_inputs = {0, 1}, body = Flat([nx, acc])
   epilogue:      Flat([acc16, out])
-
-pass_count: 2 for x, 1 for w, 0 for bias
 ```
 
 ### Example 3: a streamed free axis without a reduction

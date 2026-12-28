@@ -364,7 +364,7 @@ With small batches, these tensors are small, and there is little to save.
 Two SMs of a pair can read each other's SMEM and compute one tile together, so that each loads only half of what they share.
 Large tiles would load less.
 With few rows, all that SMs share is a slice of `x`, which is small, so the gain is probably at large batches.
-`mks` can already describe clusters, but `mkt` cannot lower them yet.
+Neither `mks` nor `mkt` can describe such a pair yet.
 
 ### Larger projects
 
@@ -409,7 +409,7 @@ This is a proposal and not a decision.
 - Much of the emitted source is the same for every graph: the head of a kernel, the setup of channels, the loops of the roles, the merge of Split-K, the launch functions and the reference loops. It could move to `runtime`. This changes the emitted source, so it needs its own comparison of the PTX.
 - The choice of schedule for small batches lives in `mkgen`. It belongs with the scheduler.
 - A purely elementwise kernel lowers to Stage A but cannot be specialized for warps.
-- `mks` accepts clusters and several stream axes, which `mkt` cannot lower yet.
+- `mks` accepts several stream axes and several passes over one, which `mkt` cannot lower yet.
 
 ## Names left as they are
 

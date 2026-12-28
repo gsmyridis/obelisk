@@ -1,5 +1,5 @@
 use common::{Dim, viz::provenance};
-use dialect_mkg::passes::swiglu_fixture;
+use dialect_mkg::test::swiglu_fixture;
 use pliron::{
     location::Location, parsable::parse_from_str, printable::Printable, result::ExpectOk,
     value::Value,

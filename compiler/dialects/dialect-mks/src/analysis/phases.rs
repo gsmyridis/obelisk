@@ -83,36 +83,6 @@ impl PhaseBody {
             Self::Stream(_) => None,
         }
     }
-
-    /// How many passes over one stream axis load kernel input `input`.
-    ///
-    /// For nested stream axes this is the maximum over the axes, not the product: one pass inside
-    /// one pass still loads each tile once. It is 0 for an input that is not streamed.
-    pub fn pass_count(&self, input: usize) -> usize {
-        let Self::Stream(phases) = self else {
-            return 0;
-        };
-        let nested = phases.children().map(|body| body.pass_count(input)).max();
-        phases.passes_loading(input).max(nested.unwrap_or(0))
-    }
-}
-
-impl StreamPhases {
-    /// How many passes over this axis load kernel input `input`.
-    pub(crate) fn passes_loading(&self, input: usize) -> usize {
-        self.passes
-            .iter()
-            .filter(|pass| pass.demanded_inputs.contains(&input))
-            .count()
-    }
-
-    /// The body of every phase and every pass.
-    pub(crate) fn children(&self) -> impl Iterator<Item = &PhaseBody> {
-        [&self.prologue, &self.epilogue]
-            .into_iter()
-            .chain(&self.inter_pass)
-            .chain(self.passes.iter().map(|pass| &pass.body))
-    }
 }
 
 // =======================================================================

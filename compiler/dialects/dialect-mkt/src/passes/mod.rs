@@ -13,9 +13,7 @@ pub mod split_reductions;
 pub use split_reductions::{SplitConfig, SplitReductionsErr, split_reductions};
 
 pub mod warp_specialize;
-pub use warp_specialize::{
-    WarpSpecialize, WarpSpecializeConfig, WarpSpecializeErr, warp_specialize_graph,
-};
+pub use warp_specialize::{WarpSpecializeConfig, WarpSpecializeErr, warp_specialize_graph};
 
 /// The operands of an op whose body uses `values`: each value once, in order of first use.
 fn without_repeats(values: Vec<Value>) -> Vec<Value> {

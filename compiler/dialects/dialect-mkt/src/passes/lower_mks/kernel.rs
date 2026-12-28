@@ -48,11 +48,6 @@ pub(super) fn lower_kernel(
     schedule: ScheduleAttr,
     graph: &BuffersAndEvents,
 ) -> Result<()> {
-    if schedule.has_nontrivial_cluster() {
-        return unsupported(
-            "multi-CTA cluster schedules are not yet supported in Stage-A mkt lowering",
-        );
-    }
     let malformed = || input_error_noloc!(LowerMksErr::MalformedKernel);
     let axis_extents = kernel.axis_dims(ctx).ok_or_else(malformed)?;
     let [in_accesses, out_accesses] = [

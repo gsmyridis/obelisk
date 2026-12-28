@@ -21,7 +21,7 @@
 use std::collections::HashSet;
 
 use common::ir::find_producer_in_block;
-use dialect_mkg::{ops::GraphOp, passes::expect_graph};
+use dialect_mkg::ops::GraphOp;
 use pliron::{
     context::{Context, Ptr},
     irbuild::{
@@ -31,7 +31,6 @@ use pliron::{
     },
     op::Op,
     operation::Operation,
-    pass::{AnalysisManager, Pass, PassResult},
     result::Result,
 };
 
@@ -53,28 +52,6 @@ use rules::{Rule, is_fusible_edge, match_epilogue, match_prologue, match_shared_
 /// one that feeds it. There it runs once per result element; in the prologue of
 /// the other it would run again for every tile that reads the element.
 const RULES: [Rule; 3] = [match_epilogue, match_prologue, match_shared_stream];
-
-/// The pass that runs [`fuse_graph`].
-#[derive(Debug, Default)]
-pub struct FuseKernels;
-
-impl Pass for FuseKernels {
-    fn name(&self) -> &str {
-        "fuse-mkf-kernels"
-    }
-
-    fn run(
-        &mut self,
-        op: Ptr<Operation>,
-        ctx: &mut Context,
-        _analyses: &mut AnalysisManager,
-    ) -> Result<PassResult> {
-        let graph = expect_graph(ctx, op, self.name())?;
-        let mut result = PassResult::default();
-        result.ir_changed = fuse_graph(ctx, graph)?;
-        Ok(result)
-    }
-}
 
 /// Applies the fusion rules to `graph`, which must be valid, until none applies.
 ///

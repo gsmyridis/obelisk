@@ -17,7 +17,7 @@ pub enum CodegenErr {
     },
     #[error("mkt.graph verification failed before codegen: {message}")]
     VerifyFailed { message: String },
-    #[error("task family `@{task}` is not warp-specialized (Stage B); run WarpSpecialize first")]
+    #[error("task family `@{task}` is not warp-specialized (Stage B)")]
     NotWarpSpecialized { task: String },
     /// Valid IR that the plan or the target's templates have no form for.
     #[error("unsupported mkt construct: {detail}")]

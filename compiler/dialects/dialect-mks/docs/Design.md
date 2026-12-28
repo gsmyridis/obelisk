@@ -46,18 +46,13 @@ freedom are written once for all targets.
 
 ```text
 mks.schedule <
-  grid    = [d0: 128, d1: 128],
-  cluster = [d0: 2, d1: 1],          // optional, 1 SM per grid axis by default
-  stream  = [d2: 64],
-  wait    = { in 0: stream_step },   // optional, `task` by default
-  reuse   = { in 0: reload }         // optional, for operands that several passes read
+  grid   = [d0: 128, d1: 128],
+  stream = [d2: 64],
+  wait   = { in 0: stream_step }   // optional, `task` by default
 >
 ```
 
 - **Operands by index.** `in 0` is the first kernel input. An attribute cannot refer to an SSA value.
-- **`cluster`** lets several SMs share one Task. Each of its axes is a grid axis, and the count divides
-  the grid tile, so that every SM gets an equal static part. The Task stays one Task for footprints and
-  trigger counts. `mks` represents and verifies clusters, but the lowering to `mkt` rejects them for now.
 - **Only the iteration space.** Warp counts, register budgets, pipeline depth and the assignment of
   Tasks to SMs belong to `mkt` and `mkgen`.
 - **Padded axes are legal.** A size, static or symbolic, need not be a multiple of the tile size. The
@@ -105,7 +100,7 @@ they are and become one `mkt.tasks` each. `StructuredOpInterface` (in `mkg`) tel
 | `updated_operands` | Operands whose buffer the op also writes                                                      |
 
 - **Schedule:** the grid follows from `grid_tiles`. `stream` is empty and every wait is per Task,
-  so `wait` and `reuse` clauses are refused.
+  so a `wait` clause is refused.
   `ScheduleConfig::tile_row` sets the rows per Task, 1 by default, so that a batch spreads over as many
   SMs as it can. A symbolic batch uses `tile_m`, because the next kernel waits for `tile_m` rows at
   once, and with smaller Tasks the trigger count would depend on the symbol (§5).
@@ -213,9 +208,6 @@ kernel and the stream axes of its schedule, so it can never disagree with the ma
   needs it, and otherwise in the **epilogue**.
 - Every phase may contain passes over the remaining, inner stream axes.
 
-If several passes need an operand, `reuse` says whether each loads it again (`reload`) or whether it
-stays in SMEM (`retain`).
-
 [`PhaseDerivation.md`](PhaseDerivation.md) has the algorithm, the simpler rules that fail, and worked
 examples.
 
@@ -279,12 +271,12 @@ structured op has a schedule. [`src/verify.rs`](../src/verify.rs) implements it.
 | **S1** Exact partition | Every axis is in `grid` or in `stream`, once, and no other axis is named. |
 | **S2** Reductions stream | Every axis that an `mkf.contract` or `mkf.reduce` eliminates is in `stream`. |
 | **S3** Disjoint writes | Every grid axis appears in every output. |
-| **S4** Sizes | Static extents, tile sizes and cluster counts are positive. A cluster axis is a grid axis, and its count divides the tile. |
-| **S5** Operand clauses | Every `in <idx>` exists. `wait = stream_step` needs a gated operand and a stream axis over a dimension that the producer splits between Tasks. `reuse` needs an operand that at least two passes read, and `retain` needs static extents along the stream axes for which the operand is kept. |
+| **S4** Sizes | Static extents and tile sizes are positive. |
+| **S5** Operand clauses | Every `in <idx>` exists. `wait = stream_step` needs a gated operand and a stream axis over a dimension that the producer splits between Tasks. |
 
 A **structured op** must have no `stream` axes and one grid axis per result dimension, with the tile size
-that `grid_tiles` asks for. The verifier does not look at its `wait` and `reuse` clauses, which have no
-effect.
+that `grid_tiles` asks for. It has no stream steps, so it must not have a
+`wait` clause either.
 
 After these rules, every gated edge must match a row of the table in §5 that is not rejected. The verifier
 returns the resulting `EventPlan`.

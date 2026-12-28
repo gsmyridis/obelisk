@@ -79,7 +79,7 @@
 //! # Passes, in order
 //!
 //! 1. [`lower_mks_to_mkt`] turns a scheduled `mkg.graph` into Stage A.
-//! 2. [`WarpSpecialize`] turns Stage A into Stage B.
+//! 2. [`warp_specialize_graph`] turns Stage A into Stage B.
 //! 3. [`split_reductions`](mod@passes::split_reductions) lets several SMs share a Task, if there are
 //!    fewer Tasks than SMs. A target runs it, because it needs the number of SMs.
 //!
@@ -128,8 +128,8 @@ pub use ops::{
 
 pub mod passes;
 pub use passes::{
-    LowerMksErr, SplitConfig, SplitReductionsErr, WarpSpecialize, WarpSpecializeConfig,
-    WarpSpecializeErr, lower_mks_to_mkt, split_reductions, warp_specialize_graph,
+    LowerMksErr, SplitConfig, SplitReductionsErr, WarpSpecializeConfig, WarpSpecializeErr,
+    lower_mks_to_mkt, split_reductions, warp_specialize_graph,
 };
 
 #[cfg(test)]

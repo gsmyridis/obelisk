@@ -30,7 +30,7 @@ mks: scheduled mkf.kernels, with their phases and EventPlan
   ▼  planned: buffer reuse
      • buffers whose lifetimes do not overlap share memory, kept safe by release Events
   │
-  ▼  WarpSpecialize                                                 ──► Stage B
+  ▼  warp_specialize_graph                                          ──► Stage B
      • splits each sequential body into a loader, a consumer and a storer
      • connects them by channels of pages, and makes transfers and MMAs asynchronous
   │
@@ -40,14 +40,14 @@ mks: scheduled mkf.kernels, with their phases and EventPlan
   ▼  mkgen: instructions of one GPU, assignment of Tasks to SMs, Mojo source
 ```
 
-`lower_mks_to_mkt`, `WarpSpecialize` and `split_reductions` all run the verifier (§5) on their result.
+`lower_mks_to_mkt`, `warp_specialize_graph` and `split_reductions` all run the verifier (§5) on their result.
 
 **Why two stages, and why in one dialect?**
 
 - **No raising (Criterion 1).** Stage A already has the final Events, buffers and tile accesses. Stage B only
   refines the inside of each `mkt.tasks`.
 - **Buffer reuse is simpler before roles exist.** The planned pass will see plain `load_tile` and `store_tile`
-  ops. A release Event that it adds is placed into the right role by `WarpSpecialize`.
+  ops. A release Event that it adds is placed into the right role by `warp_specialize_graph`.
 - **Specialization is optional per Task.** Structured ops stay in Stage A, and so can small kernels. A graph
   without specialization is also the baseline to measure the pass against (Criterion 8). `mkgen` decides
   which forms it can emit.
@@ -89,7 +89,7 @@ and `mkgen` read them directly and never have to recognize a pattern of scalar o
 ### Tile Math
 
 The math around `mkt.mma` works on tiles. These ops are pure, mean the same in both stages, and
-implement `TileMathOpInterface`, so `WarpSpecialize` moves them into the consumer without a case for each.
+implement `TileMathOpInterface`, so `warp_specialize_graph` moves them into the consumer without a case for each.
 
 | Op | Meaning |
 |---|---|
@@ -161,7 +161,7 @@ mkt.graph @mlp <inputs = 3> {
 }
 ```
 
-### Stage B: after `WarpSpecialize`
+### Stage B: after `warp_specialize_graph`
 
 The sequential body becomes channels and three roles:
 
@@ -246,12 +246,12 @@ wait (t1, b1', up');  wait (t2, a3, b2', gate')
   with the stream channels empty.
 - **`WarpSpecializeConfig::smem_budget`.** Many deep channels can exceed SMEM. With a budget, each Task gets
   the deepest stream channels whose pages fit, up to the configured depth. If depth 1 does not fit either,
-  `WarpSpecialize` fails. The driver passes the size of the target's page pool, and `None` means no limit.
+  `warp_specialize_graph` fails. The driver passes the size of the target's page pool, and `None` means no limit.
 
 ### Structured Tasks
 
 `mkt.gather_rows`, `mkt.decode_attn` and `mkt.argmax_rows` are the whole body of their Task, apart from its
-waits and signals. They read and write HBM buffers directly. `WarpSpecialize` leaves them alone, so they
+waits and signals. They read and write HBM buffers directly. `warp_specialize_graph` leaves them alone, so they
 have no roles, channels or asynchronous loads, and do not overlap with the Task before or after them.
 
 `StructuredTaskOpInterface::hbm_accesses` lists every buffer that the op loads, stores or updates, and which

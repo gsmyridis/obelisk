@@ -43,9 +43,9 @@
 //!
 //! # Passes, in order
 //!
-//! 1. [`LowerMkgToMkf`](passes::LowerMkgToMkf) turns each `mkg` op into a kernel of its own.
+//! 1. [`lower_graph`](passes::lower_graph) turns each `mkg` op into a kernel of its own.
 //!    Broadcasts, transposes and constants disappear into the kernels that read them.
-//! 2. [`FuseKernels`](passes::FuseKernels) fuses kernels by three rules, SF1 to SF3, which
+//! 2. [`fuse_graph`](passes::fuse_graph) fuses kernels by three rules, SF1 to SF3, which
 //!    `docs/FusionRules.md` derives.
 //!
 //! The `mks` crate then attaches a schedule to each kernel, as one more attribute.

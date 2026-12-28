@@ -72,7 +72,7 @@ fn splits_matrix_products() {
 #[test]
 fn splits_a_product_with_row_sums_and_a_side_input() {
     let ctx = &mut Context::new();
-    let (graph, _) = dialect_mkg::passes::swiglu_fixture(ctx);
+    let (graph, _) = dialect_mkg::test::swiglu_fixture(ctx);
     let text = graph.get_operation().disp(ctx).to_string();
     let ctx = &mut Context::new();
     let op = pliron::parsable::parse_from_str(

@@ -16,7 +16,6 @@ use pliron::{
     linked_list::ContainsLinkedList,
     op::Op,
     operation::Operation,
-    pass::{AnalysisManager, Pass, PassResult},
     result::Result,
     value::Value,
 };
@@ -43,8 +42,6 @@ mod tests;
 /// Reasons why a graph cannot be specialized.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WarpSpecializeErr {
-    #[error("WarpSpecialize expects an mkt.graph op, got `{op_name}`")]
-    NotAGraphOp { op_name: String },
     #[error("warp specialization config `{field}` must be > 0")]
     ZeroConfig { field: &'static str },
     #[error("task needs {needed} bytes of SMEM even at input depth 1, budget is {budget}")]
@@ -110,7 +107,7 @@ impl WarpSpecializeConfig {
 }
 
 // =======================================================================
-// Entry Point and Pass
+// Entry Point
 // =======================================================================
 
 /// Specializes every `mkt.tasks` in `graph` that is still in Stage A.
@@ -142,40 +139,6 @@ pub fn warp_specialize_graph(
     } else {
         IRStatus::Changed
     })
-}
-
-/// [`warp_specialize_graph`] as a Pliron [`Pass`].
-#[derive(Debug, Default)]
-pub struct WarpSpecialize {
-    config: WarpSpecializeConfig,
-}
-
-impl WarpSpecialize {
-    /// Creates the pass.
-    pub const fn new(config: WarpSpecializeConfig) -> Self {
-        Self { config }
-    }
-}
-
-impl Pass for WarpSpecialize {
-    fn name(&self) -> &str {
-        "warp-specialize-mkt"
-    }
-
-    fn run(
-        &mut self,
-        op: Ptr<Operation>,
-        ctx: &mut Context,
-        _analyses: &mut AnalysisManager,
-    ) -> Result<PassResult> {
-        let Some(graph) = Operation::get_op::<GraphOp>(op, ctx) else {
-            let op_name = Operation::get_opid(op, ctx).to_string();
-            return input_err_noloc!(WarpSpecializeErr::NotAGraphOp { op_name });
-        };
-        let mut result = PassResult::default();
-        result.ir_changed = warp_specialize_graph(ctx, graph, &self.config)?;
-        Ok(result)
-    }
 }
 
 // =======================================================================
