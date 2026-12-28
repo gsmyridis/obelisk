@@ -8,10 +8,9 @@ use common::{DType, Dim};
 
 use super::{
     bool_literal,
-    events::{emit_cta_signals, emit_cta_waits, emit_part_signal, emit_parts_wait},
+    events::emit_cta_waits,
     family::{Address, LoweredFamily, address_pointer},
-    recording,
-    structured::emit_task_loop,
+    structured::{emit_split_task_loops, emit_task_loop},
 };
 use crate::{
     mojo,
@@ -254,64 +253,43 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
     let max_tokens = max_tokens(family.plan, a);
     let ring = ring_params(family);
     let split = family.split;
-    let grid_m = mojo::bound(&a.grid_m);
-    let grid_n = a.config.num_kv_heads;
+    let grid = (&a.grid_m, a.config.num_kv_heads);
     let partials = address_pointer(DType::F32, family.part_counter_entry() - 1);
-    emit!(
-        w,
-        r#"
-        # Split-KV decode attention: base=[{grid_m}, {grid_n}], split_kv={split}
-        var base_tasks = {grid_m} * {grid_n}
-        var task = sm_id
-        while task < base_tasks * {split}:
-            var tile_idx = Int(UInt(task) % UInt(base_tasks))
-            var split_idx = Int(UInt(task) // UInt(base_tasks))
-            var ti = Int(UInt(tile_idx) // UInt({grid_n}))
-            var tj = Int(UInt(tile_idx) % UInt({grid_n}))
-        "#
+    let header = format!(
+        "Split-KV decode attention: base=[{}, {}], split_kv={split}",
+        mojo::bound(grid.0),
+        grid.1
     );
-    w.indented(|w| {
-        recording::emit_start_task(w, family, "task");
-        emit_wait_fn(w, family);
-        emit!(
-            w,
-            r#"
-            decode_attention_split[{shape}, {has_qk_norm}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {ring}, {split}](
-                {qkv_and_caches},
-                {rope},
-                {gains}, {partials},
-                descs.unsafe_offset(desc_at), mbars,
-                pages.unsafe_bitcast[Float32](), ti, {max_tokens}, tj, tile_idx, split_idx,
-                {scalars}, tid, wait_for_input,
-            )
-            "#
-        );
-        emit_part_signal(w, family);
-        recording::emit_end_task(w, family);
-        emit!(w, "task += num_sms");
-    });
-    emit!(w, "var mtask = sm_id");
-    emit!(
+    emit_split_task_loops(
         w,
-        r#"
-        while mtask < base_tasks:
-            var ti = Int(UInt(mtask) // UInt({grid_n}))
-            var tj = Int(UInt(mtask) % UInt({grid_n}))
-        "#
+        family,
+        &header,
+        grid,
+        |w| {
+            emit_wait_fn(w, family);
+            emit!(
+                w,
+                r#"
+                decode_attention_split[{shape}, {has_qk_norm}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {ring}, {split}](
+                    {qkv_and_caches},
+                    {rope},
+                    {gains}, {partials},
+                    descs.unsafe_offset(desc_at), mbars,
+                    pages.unsafe_bitcast[Float32](), ti, {max_tokens}, tj, tile_idx, split_idx,
+                    {scalars}, tid, wait_for_input,
+                )
+                "#
+            );
+        },
+        |w| {
+            emit!(
+                w,
+                r#"
+                decode_attention_merge[{shape}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {split}](
+                    {partials}, {out}, pages.unsafe_bitcast[Float32](), ti, tj, mtask, tid,
+                )
+                "#
+            );
+        },
     );
-    w.indented(|w| {
-        recording::emit_start_merge(w, family);
-        emit_parts_wait(w, family);
-        emit!(
-            w,
-            r#"
-            decode_attention_merge[{shape}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {split}](
-                {partials}, {out}, pages.unsafe_bitcast[Float32](), ti, tj, mtask, tid,
-            )
-            "#
-        );
-        emit_cta_signals(w, family);
-        recording::emit_end_task(w, family);
-        emit!(w, "mtask += num_sms");
-    });
 }

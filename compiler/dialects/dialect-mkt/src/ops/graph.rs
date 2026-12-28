@@ -207,10 +207,13 @@ impl AllocBufferOp {
 /// The arguments of the body are one [`CoordType`] per grid axis, followed by one argument per
 /// operand, which are HBM buffers and Events. In Stage A the body is one sequential program. In
 /// Stage B it holds channels and roles, and a role is what runs sequentially.
+///
+/// `split_from` names the grid of Tasks that [`split_reductions`](mod@crate::passes::split_reductions)
+/// replaced by this one and another. It is on both, the parts and the merges right after them.
 #[pliron_op(
     name = "mkt.tasks",
-    format = "`@` attr($builtin_sym_name, $IdentifierAttr) ` (` operands(CharSpace(`,`)) `) <grid = ` attr($grid, $GridBoundsAttr) `> ` region($0)",
-    attributes = (grid: GridBoundsAttr),
+    format = "`@` attr($builtin_sym_name, $IdentifierAttr) ` (` operands(CharSpace(`,`)) `) <grid = ` attr($grid, $GridBoundsAttr) `> ` opt_attr($split_from, $IdentifierAttr, label($split_from)) ` ` region($0)",
+    attributes = (grid: GridBoundsAttr, split_from: IdentifierAttr),
     interfaces = [
         OneRegionInterface,
         SingleBlockRegionInterface,

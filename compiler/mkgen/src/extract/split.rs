@@ -1,5 +1,6 @@
 //! Reads the two `mkt.tasks` that [`split_reductions`](mod@dialect_mkt::passes::split_reductions) makes
-//! of one: the parts, which have a third grid axis, and the merges right after them.
+//! of one: the parts, which have a third grid axis, and the merges right after them. Both name the one
+//! that they were `split_from`.
 //!
 //! The plan has a single family for both, whose kernel template fixes everything about the way in
 //! which partial results travel. So most of this file checks that the IR says the same: where each
@@ -13,7 +14,6 @@ use dialect_mkt::{
     TileOffsetAttr, TileType, TileZeroOp, YieldOp, is_task_structured, is_tile_math,
 };
 use pliron::{
-    builtin::op_interfaces::SymbolOpInterface,
     context::{Context, Ptr},
     op::Op,
     operation::Operation,
@@ -54,8 +54,11 @@ pub struct SplitTasks<'a> {
 impl SplitTasks<'_> {
     /// Reads both as the family with this index.
     pub fn read(&self, ctx: &Context, index: usize) -> Result<TaskFamily, CodegenErr> {
-        let parts_name = self.parts.get_symbol_name(ctx).to_string();
-        let name = parts_name.strip_suffix("_parts").unwrap_or(&parts_name);
+        let [whole, whole_of_merge] = [self.parts, self.merge].map(|tasks| split_from(ctx, tasks));
+        let name = whole.as_deref().unwrap_or_default();
+        if whole_of_merge != whole {
+            return Err(unsupported(name, "must be followed by its merge"));
+        }
         let grid = |tasks: TasksOp| {
             let grid = tasks.get_attr_grid(ctx);
             grid.expect("verified TasksOp has grid").bounds().to_vec()
@@ -98,6 +101,12 @@ impl SplitTasks<'_> {
             BufferId::Internal(i) => &self.internal[i],
         }
     }
+}
+
+/// The name of the Tasks that `tasks` is one half of.
+fn split_from(ctx: &Context, tasks: TasksOp) -> Option<String> {
+    let name = tasks.get_attr_split_from(ctx)?;
+    Some(name.as_ref().to_string())
 }
 
 fn unsupported(name: &str, detail: &str) -> CodegenErr {

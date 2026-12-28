@@ -17,18 +17,17 @@
 //! Adding in a fixed order makes the result independent of which part finishes first.
 //!
 //! What is shared depends on the Task. For a matrix product it is the stream loop over the summed
-//! axis (Split-K, `split_k.rs`). For decode attention it is the cached tokens (Split-KV,
-//! `split_kv.rs`). For wide argmax rows it is the columns (`split_argmax.rs`). Tasks of any other
+//! axis (Split-K, `split_k.rs`). For decode attention it is the cached tokens (Split-KV), and for
+//! wide argmax rows the columns (Split-Argmax), both in `split_structured.rs`. Tasks of any other
 //! form stay whole.
 //!
 //! **Requires** a graph that passes [`verify_mkt_graph`], with matrix products in Stage B.
 //! **Guarantees** that the result passes it too, so races between parts and merges are ruled out
-//! like all others. `@k_merge` directly follows `@k_parts`, and is in Stage A: it reads and writes
-//! HBM without SMEM pages.
+//! like all others. `@k_merge` directly follows `@k_parts`, both say that they are `split_from @k`,
+//! and the merge is in Stage A: it reads and writes HBM without SMEM pages.
 
-mod split_argmax;
 mod split_k;
-mod split_kv;
+mod split_structured;
 
 #[cfg(test)]
 mod tests;
@@ -36,7 +35,7 @@ mod tests;
 use common::{DType, Device, Dim};
 use pliron::{
     basic_block::BasicBlock,
-    builtin::op_interfaces::SymbolOpInterface,
+    builtin::{attributes::IdentifierAttr, op_interfaces::SymbolOpInterface},
     context::{Context, Ptr},
     identifier::Identifier,
     input_err_noloc,
@@ -147,10 +146,7 @@ pub fn split_reductions(
         .collect();
     let mut status = IRStatus::Unchanged;
     for tasks in all_tasks {
-        if split_k::split(ctx, tasks, config)?
-            || split_kv::split(ctx, tasks, config)?
-            || split_argmax::split(ctx, tasks, config)?
-        {
+        if split_k::split(ctx, tasks, config)? || split_structured::split(ctx, tasks, config)? {
             Operation::erase(tasks.get_operation(), ctx);
             status = IRStatus::Changed;
         }
@@ -201,11 +197,13 @@ impl NewTasks {
             .filter(|(arg, _)| kept.contains(arg))
             .unzip();
 
-        let name = format!("{}_{suffix}", old.get_symbol_name(ctx));
+        let old_name = old.get_symbol_name(ctx);
+        let name = format!("{old_name}_{suffix}");
         let name = Identifier::try_from(name).expect("a suffix keeps an identifier valid");
         let rank = grid.len();
         let operands = [&kept_operands[..], added].concat();
         let op = TasksOp::new(ctx, name, operands, GridBoundsAttr::new(grid))?;
+        op.set_attr_split_from(ctx, IdentifierAttr::new(old_name));
         op.get_operation().insert_before(ctx, old.get_operation());
 
         let body = op.get_body_block(ctx);

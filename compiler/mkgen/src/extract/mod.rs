@@ -69,8 +69,7 @@ pub fn extract_plan(ctx: &Context, graph: GraphOp) -> Result<MegakernelPlan, Cod
             outer.bind(decl.get_result_events(ctx), Binding::Events(events.len()));
             events.push(read_events(ctx, decl)?);
         } else if let Some(task) = Operation::get_op::<TasksOp>(op, ctx) {
-            let rank = task.get_attr_grid(ctx).map_or(0, |g| g.bounds().len());
-            let family = if rank == 3 {
+            let family = if task.get_attr_split_from(ctx).is_some() {
                 let merge = ops.next();
                 let merge = merge.and_then(|op| Operation::get_op::<TasksOp>(op, ctx));
                 let merge = merge.ok_or_else(|| {

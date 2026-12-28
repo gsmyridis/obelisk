@@ -1,5 +1,5 @@
 //! Structured Task families: each Task is one call of a kernel in `runtime.nvidia`. This file
-//! has the loop around the call, and the calls of the row lookup and of argmax; `attention.rs`
+//! has the loops around the calls, and the calls of the row lookup and of argmax; `attention.rs`
 //! has the third.
 
 use common::{DType, Dim};
@@ -116,61 +116,104 @@ pub fn emit_argmax_split(w: &mut SourceWriter, family: &LoweredFamily, a: &Argma
     let width = vector_width(logits.dtype, &logits.shape[1]);
     let cols = mojo::dim(&logits.shape[1]);
     let split = family.split;
-    let grid_m = mojo::bound(&a.grid_m);
     let logits_ptr = address_pointer(logits.dtype, 0);
     let out_ptr = address_pointer(DType::SI32, 1);
     let pvals = address_pointer(DType::F32, 2);
     let pidxs = address_pointer(DType::SI32, 3);
+    let grid_m = mojo::bound(&a.grid_m);
+    emit_split_task_loops(
+        w,
+        family,
+        &format!("Split-Argmax: base=[{grid_m}], split={split}"),
+        (&a.grid_m, 1),
+        |w| {
+            emit_cta_waits(w, family);
+            emit!(
+                w,
+                r#"
+                argmax_rows_split[{dtype}, {width}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, LOADS_IN_FLIGHT, {split}](
+                    {logits_ptr}, {pvals}, {pidxs},
+                    pages.unsafe_bitcast[Float32](), pages.unsafe_offset(STRUCTURED_WARPS * 4).unsafe_bitcast[Int32](),
+                    ti, {cols}, split_idx, tid,
+                )
+                "#
+            );
+        },
+        |w| {
+            emit!(
+                w,
+                r#"
+                argmax_rows_merge[STRUCTURED_FIRST_WARP, {split}](
+                    {pvals}, {pidxs}, {out_ptr}, ti, tid,
+                )
+                "#
+            );
+        },
+    );
+}
+
+/// Emits both phases of split structured Tasks: the loop over parts, then the loop over merges.
+///
+/// `grid` is that of the whole Tasks. `part` waits for the Events of the Task and computes a part,
+/// and `merge` runs when all parts of its Task are done. Both can use the coordinates `ti` and `tj`.
+/// The number of the Task is `tile_idx` in a part and `mtask` in a merge, and that of the part
+/// `split_idx`.
+pub fn emit_split_task_loops(
+    w: &mut SourceWriter,
+    family: &LoweredFamily,
+    header: &str,
+    (grid_m, grid_n): (&BoundExpr, i64),
+    part: impl FnOnce(&mut SourceWriter),
+    merge: impl FnOnce(&mut SourceWriter),
+) {
+    let grid_m = mojo::bound(grid_m);
+    let coords = |task: &str| match grid_n {
+        1 => (task.to_string(), "0".to_string()),
+        _ => (
+            format!("Int(UInt({task}) // UInt({grid_n}))"),
+            format!("Int(UInt({task}) % UInt({grid_n}))"),
+        ),
+    };
+    let base_tasks = match grid_n {
+        1 => grid_m,
+        _ => format!("{grid_m} * {grid_n}"),
+    };
+    let split = family.split;
+    let (ti, tj) = coords("tile_idx");
     emit!(
         w,
         r#"
-        # Split-Argmax: base=[{grid_m}], split={split}
-        var base_tasks = {grid_m}
+        # {header}
+        var base_tasks = {base_tasks}
         var task = sm_id
         while task < base_tasks * {split}:
             var tile_idx = Int(UInt(task) % UInt(base_tasks))
             var split_idx = Int(UInt(task) // UInt(base_tasks))
-            var ti = tile_idx
-            var tj = 0
+            var ti = {ti}
+            var tj = {tj}
         "#
     );
     w.indented(|w| {
         recording::emit_start_task(w, family, "task");
-        emit_cta_waits(w, family);
-        emit!(
-            w,
-            r#"
-            argmax_rows_split[{dtype}, {width}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, LOADS_IN_FLIGHT, {split}](
-                {logits_ptr}, {pvals}, {pidxs},
-                pages.unsafe_bitcast[Float32](), pages.unsafe_offset(STRUCTURED_WARPS * 4).unsafe_bitcast[Int32](),
-                ti, {cols}, split_idx, tid,
-            )
-            "#
-        );
+        part(w);
         emit_part_signal(w, family);
         recording::emit_end_task(w, family);
         emit!(w, "task += num_sms");
     });
-    emit!(w, "var mtask = sm_id");
+    let (ti, tj) = coords("mtask");
     emit!(
         w,
         r#"
+        var mtask = sm_id
         while mtask < base_tasks:
-            var ti = mtask
-            var tj = 0
+            var ti = {ti}
+            var tj = {tj}
         "#
     );
     w.indented(|w| {
         recording::emit_start_merge(w, family);
         emit_parts_wait(w, family);
-        emit!(
-            w,
-            r#"
-            argmax_rows_merge[STRUCTURED_FIRST_WARP, {split}](
-                {pvals}, {pidxs}, {out_ptr}, ti, tid,
-            )
-            "#
-        );
+        merge(w);
         emit_cta_signals(w, family);
         recording::emit_end_task(w, family);
         emit!(w, "mtask += num_sms");

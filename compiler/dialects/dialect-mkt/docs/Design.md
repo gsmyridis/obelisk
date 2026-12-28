@@ -271,6 +271,8 @@ With a small batch there are fewer Tasks than SMs. `split_reductions` then turns
 @k_merge <grid = [M, N]>       waits for all S parts, adds them in the order 0..S, finishes and signals
 ```
 
+Both halves say `split_from @k`, which is how `mkgen` knows that they belong together.
+
 - **Split-K** shares the stream loop of a matrix product. Part `s` runs steps `s * n .. (s + 1) * n`, and
   `mkt.part_step` computes the step of the whole Task from `s` and the step of the part. Partial results are
   `f32`, and the epilogue runs in the merge.
