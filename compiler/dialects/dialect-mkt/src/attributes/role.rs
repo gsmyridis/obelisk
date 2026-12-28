@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use dialect_mks::attributes::keyword_parser;
+use common::parse::keyword_parser;
 use pliron::{
     combine::Parser,
     common_traits::Verify,

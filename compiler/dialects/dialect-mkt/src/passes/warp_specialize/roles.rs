@@ -36,7 +36,7 @@ use pliron::{
 
 use super::{TaskChannels, stage_a::StageATask, unsupported};
 use crate::{
-    attributes::{PadFill, RoleBudget, RoleConfigAttr, RoleKind},
+    attributes::{RoleBudget, RoleConfigAttr, RoleKind},
     ops::{
         ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp,
         ChannelReleaseOp, ForOp, LoadAsyncOp, LoadTileOp, MmaAsyncOp, ReadPageOp, RoleEndOp,
@@ -192,14 +192,11 @@ fn emit_load(
     let buffer = role.get(load.buffer(ctx))?;
     let coords = role.get_all(load.coord_operands(ctx))?;
     let offset = load.get_attr_offset(ctx).expect("verified LoadTileOp");
-    let pad = load
-        .get_attr_pad(ctx)
-        .map_or(PadFill::Zero, |pad| pad.fill());
 
     let acquire = ChannelAcquireOp::new(ctx, tx)?;
     acquire.get_operation().insert_at_back(block, ctx);
     let page = acquire.get_result_page(ctx);
-    let start = LoadAsyncOp::new(ctx, buffer, page, coords, offset, pad)?;
+    let start = LoadAsyncOp::new(ctx, buffer, page, coords, offset)?;
     start.get_operation().insert_at_back(block, ctx);
     let (page, token) = (start.get_result_page(ctx), start.get_result_token(ctx));
     let push = ChannelPushAsyncOp::new(ctx, tx, page, token)?;

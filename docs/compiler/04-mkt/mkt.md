@@ -51,9 +51,9 @@ mkt.tasks @k0 (x, w1, r, ev_r) <grid = [1, 32]> {
     acc0 = mkt.tile_zero : mkt.tile <[128, 128], f32>
     acc = mkt.for (acc0) <bound = 64> {
       ^loop(k: mkt.coord, a_cur: mkt.tile <[128, 128], f32>):
-        ta = mkt.load_tile (x,  ti, k) <offset = [c0 * 128, c1 * 64], pad = zero>
+        ta = mkt.load_tile (x,  ti, k) <offset = [c0 * 128, c1 * 64]>
              : mkt.tile <[128, 64], f16>
-        tb = mkt.load_tile (w1, k, tj) <offset = [c0 * 64, c1 * 128], pad = zero>
+        tb = mkt.load_tile (w1, k, tj) <offset = [c0 * 64, c1 * 128]>
              : mkt.tile <[64, 128], f16>
         a_nxt = mkt.mma (ta, tb, a_cur) : mkt.tile <[128, 128], f32>
         mkt.yield (a_nxt)

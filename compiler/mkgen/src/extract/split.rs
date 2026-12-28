@@ -9,8 +9,8 @@
 use common::{DType, Dim, TypeExt};
 use dialect_mkt::{
     ArgmaxMergeOp, ArgmaxPartOp, AttentionMergeOp, AttentionPartOp, BoundExpr, DimTileOffset,
-    EventSignalOp, EventWaitOp, ForOp, LoadTileOp, PadFill, RoleEndOp, StoreTileOp, TasksOp,
-    TileAddOp, TileOffsetAttr, TileType, TileZeroOp, YieldOp, is_task_structured, is_tile_math,
+    EventSignalOp, EventWaitOp, ForOp, LoadTileOp, RoleEndOp, StoreTileOp, TasksOp, TileAddOp,
+    TileOffsetAttr, TileType, TileZeroOp, YieldOp, is_task_structured, is_tile_math,
 };
 use pliron::{
     builtin::op_interfaces::SymbolOpInterface,
@@ -513,12 +513,6 @@ fn read_merge(
             define_accums(ctx, &mut scope, stream, for_op);
             set_once(&mut sums, for_op, "loop over its parts", name)?;
         } else if let Some(load) = Operation::get_op::<LoadTileOp>(op, ctx) {
-            if load.get_attr_pad(ctx).map(|pad| pad.fill()) != Some(PadFill::Zero) {
-                return Err(unsupported(
-                    name,
-                    "loads a tile that is not padded with zeros",
-                ));
-            }
             let tile = load.get_result_tile(ctx);
             let input = stream.num_accums() + side.len();
             define_input_tile(ctx, &mut scope, tile, input)

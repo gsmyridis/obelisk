@@ -26,8 +26,8 @@
 //!         sum = mkt.for (zero) <bound = 8> : ... {
 //!           ^loop(k: mkt.coord, acc: mkt.tile <[128, 128], f32>):
 //!             mkt.event_wait (ev_, i, k) <coord = [c0 / 1, c1 / 2]>;
-//!             a = mkt.load_tile (h_, i, k) <offset = [c0 * 128, c1 * 64], pad = zero> : ...;
-//!             b = mkt.load_tile (w2_, k, j) <offset = [c0 * 64, c1 * 128], pad = zero> : ...;
+//!             a = mkt.load_tile (h_, i, k) <offset = [c0 * 128, c1 * 64]> : ...;
+//!             b = mkt.load_tile (w2_, k, j) <offset = [c0 * 64, c1 * 128]> : ...;
 //!             next = mkt.mma (a, b, acc) : mkt.tile <[128, 128], f32>;
 //!             mkt.yield (next)
 //!         };
@@ -109,9 +109,8 @@
 pub mod attributes;
 pub use attributes::{
     AttentionConfigAttr, AttrErr, BoundExpr, CombinerAttr, DimEventCoord, DimTileOffset,
-    DimTriggerCount, DimsAttr, EventCoordAttr, GridBoundsAttr, NumInputsAttr, PadFill, PadFillAttr,
-    RoleBudget, RoleConfigAttr, RoleKind, TileOffsetAttr, TileSizeAttr, TriggerCountsAttr,
-    TripCountAttr,
+    DimTriggerCount, DimsAttr, EventCoordAttr, GridBoundsAttr, NumInputsAttr, RoleBudget,
+    RoleConfigAttr, RoleKind, TileOffsetAttr, TileSizeAttr, TriggerCountsAttr, TripCountAttr,
 };
 
 pub mod ops;

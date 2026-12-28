@@ -2,19 +2,10 @@
 //!
 //! Their verifiers check rule T5: every size, count, stride and budget is positive.
 
-use std::fmt;
-
 use common::{AttentionConfig, Combiner};
-use dialect_mks::attributes::keyword_parser;
 use pliron::{
-    combine::Parser,
-    common_traits::Verify,
-    context::Context,
-    derive::pliron_attr,
-    impl_printable_for_display,
-    parsable::{Parsable, ParseResult, StateStream},
-    result::Result,
-    verify_err_noloc, verify_error_noloc,
+    common_traits::Verify, context::Context, derive::pliron_attr, result::Result, verify_err_noloc,
+    verify_error_noloc,
 };
 use thiserror::Error;
 
@@ -124,75 +115,6 @@ impl CombinerAttr {
     /// The combiner.
     pub const fn combiner(self) -> Combiner {
         self.combiner
-    }
-}
-
-// =======================================================================
-// Parameter of loads: PadFillAttr (`mkt.pad`)
-// =======================================================================
-
-/// What a load puts into the part of a tile that lies outside of the tensor, which happens in the
-/// last tile of a padded axis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PadFill {
-    /// Zeros, which a sum ignores.
-    Zero,
-    /// Negative infinity, which a maximum ignores.
-    NegInf,
-    /// Anything. Nothing may depend on it.
-    Undef,
-}
-
-impl PadFill {
-    const ALL: [Self; 3] = [Self::Zero, Self::NegInf, Self::Undef];
-
-    /// The word for this fill in the textual IR.
-    pub const fn keyword(self) -> &'static str {
-        match self {
-            Self::Zero => "zero",
-            Self::NegInf => "neg_inf",
-            Self::Undef => "undef",
-        }
-    }
-}
-
-impl fmt::Display for PadFill {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.keyword())
-    }
-}
-
-impl_printable_for_display!(PadFill);
-
-impl Parsable for PadFill {
-    type Arg = ();
-    type Parsed = Self;
-
-    fn parse<'a>(state_stream: &mut StateStream<'a>, _arg: ()) -> ParseResult<'a, Self> {
-        keyword_parser("`zero`, `neg_inf` or `undef`", |word| {
-            Self::ALL.into_iter().find(|fill| fill.keyword() == word)
-        })
-        .parse_stream(state_stream)
-        .into()
-    }
-}
-
-/// How a load fills the padding: `mkt.pad zero`.
-#[pliron_attr(name = "mkt.pad", format = "$fill", verifier = "succ")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PadFillAttr {
-    fill: PadFill,
-}
-
-impl PadFillAttr {
-    /// Creates the attribute.
-    pub const fn new(fill: PadFill) -> Self {
-        Self { fill }
-    }
-
-    /// The fill.
-    pub const fn fill(self) -> PadFill {
-        self.fill
     }
 }
 

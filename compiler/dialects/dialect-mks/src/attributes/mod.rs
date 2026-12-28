@@ -17,7 +17,6 @@ mod attach;
 pub use attach::{ATTR_KEY_SCHEDULE, op_schedule, remove_op_schedule, set_op_schedule};
 
 mod syntax;
-pub use syntax::keyword_parser;
 
 #[cfg(test)]
 mod tests;

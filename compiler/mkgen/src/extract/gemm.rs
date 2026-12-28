@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use common::TypeExt;
 use dialect_mkt::{
     BoundExpr, ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelReleaseOp,
-    ChannelTxType, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, PadFill, PartStepOp, RoleBudget,
+    ChannelTxType, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, PartStepOp, RoleBudget,
     RoleEndOp, RoleKind, RoleOp, StoreAsyncOp, TasksOp, WaitOp, YieldOp,
 };
 use pliron::{
@@ -359,10 +359,6 @@ impl Loader {
                 .and_then(|def| Operation::get_op::<ChannelAcquireOp>(def, ctx))
                 .and_then(|acquire| bindings.written_channel(acquire.get_operand_tx(ctx)))
                 .ok_or_else(|| unsupported("load_async uses unknown page"))?;
-            // TMA always fills what lies outside the tensor with zeros.
-            if load.get_attr_pad(ctx).map(|a| a.fill()) != Some(PadFill::Zero) {
-                return Err(unsupported("load_async must fill with zero"));
-            }
             let transfer = bindings.transfer(
                 load.buffer(ctx),
                 &load.coord_operands(ctx),

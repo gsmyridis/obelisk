@@ -76,7 +76,7 @@ fn shared_page(wait1: &str, wait2: &str) -> String {
         .replacen(push, &format!(
             "{push}
              c0 = mkt.ch_acquire (lc) : {PB};
-             c1, c_tok = mkt.load_async (lw, c0, k, lj) <offset = [c0 * 64, c1 * 128], pad = zero> : ({PB}, mkt.token );
+             c1, c_tok = mkt.load_async (lw, c0, k, lj) <offset = [c0 * 64, c1 * 128]> : ({PB}, mkt.token );
              mkt.ch_push_async (lc, c1, c_tok);"
         ), 1)
 }
@@ -191,7 +191,7 @@ fn accepts(#[case] edits: &[(&str, &str)]) {
 )]
 #[case::loader_pushes_two_a_pages_per_step(
     &[(LOAD_B, "c0_ = mkt.ch_acquire (la) : mkt.page <[128, 64], f16>;
-                c1_, c_tok = mkt.load_async (lx, c0_, li, k) <offset = [c0 * 128, c1 * 64], pad = zero> : (mkt.page <[128, 64], f16>, mkt.token );
+                c1_, c_tok = mkt.load_async (lx, c0_, li, k) <offset = [c0 * 128, c1 * 64]> : (mkt.page <[128, 64], f16>, mkt.token );
                 mkt.ch_push_async (la, c1_, c_tok);
                 b0 = mkt.ch_acquire (lb)")],
     "ChannelDeadlock"

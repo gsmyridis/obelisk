@@ -24,14 +24,13 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    attributes::{DimTileOffset, PadFill, PadFillAttr, TileOffsetAttr},
+    attributes::{DimTileOffset, TileOffsetAttr},
     ops::coords::verify_coords,
     types::{HbmBufferType, PageType, TileType, TokenType},
 };
 
 // Shared by the four ops. The op macro would define them once per op.
 pliron::dict_key!(ATTR_KEY_OFFSET, "offset");
-pliron::dict_key!(ATTR_KEY_PAD, "pad");
 
 // =======================================================================
 // Errors
@@ -100,24 +99,6 @@ macro_rules! impl_transfer_accessors {
     };
 }
 
-/// Implements the accessors for the padding of a load.
-macro_rules! impl_pad_accessors {
-    ($op:ident) => {
-        impl $op {
-            /// What to put into the part of the tile that lies outside of the tensor.
-            pub fn get_attr_pad(&self, ctx: &Context) -> Option<PadFillAttr> {
-                let op = self.get_operation().deref(ctx);
-                op.attributes.get(&ATTR_KEY_PAD).cloned()
-            }
-
-            fn set_attr_pad(&self, ctx: &mut Context, pad: PadFillAttr) {
-                let mut op = self.get_operation().deref_mut(ctx);
-                op.attributes.set(ATTR_KEY_PAD.clone(), pad);
-            }
-        }
-    };
-}
-
 /// Checks that a tile of this shape and dtype, at `offset`, fits `buffer`. The tile has one
 /// dimension per entry of `offset` that is not a single element.
 fn verify_buffer_tile(
@@ -181,14 +162,15 @@ fn verify_buffer_tile(
 // Stage A: LoadTileOp (`mkt.load_tile`) and StoreTileOp (`mkt.store_tile`)
 // =======================================================================
 
-/// Loads one tile of an HBM buffer. Operands: buffer, coordinates.
+/// Loads one tile of an HBM buffer. What lies outside of the buffer is filled with zeros. Operands:
+/// buffer, coordinates.
 ///
 /// ```text
-/// a = mkt.load_tile (x, i, k) <offset = [c0 * 128, c1 * 64], pad = zero> : mkt.tile <[128, 64], f16>
+/// a = mkt.load_tile (x, i, k) <offset = [c0 * 128, c1 * 64]> : mkt.tile <[128, 64], f16>
 /// ```
 #[pliron_op(
     name = "mkt.load_tile",
-    format = "`(` operands(CharSpace(`,`)) `) <offset = ` attr($offset, $TileOffsetAttr) `, pad = ` attr($pad, $PadFillAttr) `> : ` type($0)",
+    format = "`(` operands(CharSpace(`,`)) `) <offset = ` attr($offset, $TileOffsetAttr) `> : ` type($0)",
     results = (tile: TileType),
     interfaces = [OneResultInterface],
 )]
@@ -196,7 +178,6 @@ fn verify_buffer_tile(
 pub struct LoadTileOp;
 
 impl_transfer_accessors!(LoadTileOp, buffer = 0, coords = 1);
-impl_pad_accessors!(LoadTileOp);
 
 impl LoadTileOp {
     /// Creates the op.
@@ -209,7 +190,6 @@ impl LoadTileOp {
         buffer: Value,
         coords: Vec<Value>,
         offset: TileOffsetAttr,
-        pad: PadFill,
         tile_ty: TypedHandle<TileType>,
     ) -> Result<Self> {
         let operands = [buffer].into_iter().chain(coords).collect();
@@ -217,7 +197,6 @@ impl LoadTileOp {
         let op = Operation::new(ctx, info, vec![tile_ty.into()], operands, vec![], 0);
         let load = Self { op };
         load.set_attr_offset(ctx, offset);
-        load.set_attr_pad(ctx, PadFillAttr::new(pad));
         load.verify(ctx)?;
         Ok(load)
     }
@@ -310,18 +289,18 @@ impl Verify for StoreTileOp {
 // Stage B: LoadAsyncOp (`mkt.load_async`) and StoreAsyncOp (`mkt.store_async`)
 // =======================================================================
 
-/// Starts loading one tile of an HBM buffer into an SMEM page. Operands: buffer, page,
-/// coordinates.
+/// Starts loading one tile of an HBM buffer into an SMEM page. What lies outside of the buffer is
+/// filled with zeros. Operands: buffer, page, coordinates.
 ///
 /// Returns the page, which is still being written, and the token of the transfer.
 ///
 /// ```text
-/// p1, tok = mkt.load_async (x, p0, i, k) <offset = [c0 * 128, c1 * 64], pad = zero>
+/// p1, tok = mkt.load_async (x, p0, i, k) <offset = [c0 * 128, c1 * 64]>
 ///             : (mkt.page <[128, 64], f16>, mkt.token )
 /// ```
 #[pliron_op(
     name = "mkt.load_async",
-    format = "`(` operands(CharSpace(`,`)) `) <offset = ` attr($offset, $TileOffsetAttr) `, pad = ` attr($pad, $PadFillAttr) `> : (` type($0) `, ` type($1) `)`",
+    format = "`(` operands(CharSpace(`,`)) `) <offset = ` attr($offset, $TileOffsetAttr) `> : (` type($0) `, ` type($1) `)`",
     results = (page: PageType, token: TokenType),
     interfaces = [NResultsInterface<2>],
 )]
@@ -329,7 +308,6 @@ impl Verify for StoreTileOp {
 pub struct LoadAsyncOp;
 
 impl_transfer_accessors!(LoadAsyncOp, buffer = 0, coords = 2);
-impl_pad_accessors!(LoadAsyncOp);
 
 impl LoadAsyncOp {
     /// Creates the op.
@@ -343,7 +321,6 @@ impl LoadAsyncOp {
         page: Value,
         coords: Vec<Value>,
         offset: TileOffsetAttr,
-        pad: PadFill,
     ) -> Result<Self> {
         let results = vec![page.get_type(ctx), TokenType::get(ctx).into()];
         let operands = [buffer, page].into_iter().chain(coords).collect();
@@ -351,7 +328,6 @@ impl LoadAsyncOp {
         let op = Operation::new(ctx, info, results, operands, vec![], 0);
         let load = Self { op };
         load.set_attr_offset(ctx, offset);
-        load.set_attr_pad(ctx, PadFillAttr::new(pad));
         load.verify(ctx)?;
         Ok(load)
     }

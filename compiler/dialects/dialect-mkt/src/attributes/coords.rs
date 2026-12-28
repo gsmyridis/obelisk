@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use common::parse::keyword_parser;
 use pliron::{
     combine::{self, Parser, attempt, choice, token},
     common_traits::Verify,
@@ -18,8 +19,6 @@ use pliron::{
     result::Result,
     verify_err_noloc,
 };
-
-use dialect_mks::attributes::keyword_parser;
 
 use super::AttrErr;
 

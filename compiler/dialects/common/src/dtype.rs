@@ -3,11 +3,12 @@
 use std::fmt;
 
 use pliron::{
+    combine::Parser,
     impl_printable_for_display,
     parsable::{Parsable, ParseResult, StateStream},
 };
 
-use crate::parse::parse_keyword;
+use crate::parse::keyword_parser;
 
 /// Element type of a tensor, field or tile. In the IR it is a keyword such as `bf16`.
 ///
@@ -110,6 +111,8 @@ impl Parsable for DType {
     type Parsed = Self;
 
     fn parse<'a>(state_stream: &mut StateStream<'a>, _arg: ()) -> ParseResult<'a, Self> {
-        parse_keyword(state_stream, "dtype", Self::from_keyword)
+        keyword_parser("a dtype", Self::from_keyword)
+            .parse_stream(state_stream)
+            .into()
     }
 }

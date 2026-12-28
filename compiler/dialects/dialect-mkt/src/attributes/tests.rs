@@ -10,7 +10,6 @@ use super::*;
 #[case("mkt.triggers [uniform(1), with_tail(2, 1)]")]
 #[case("mkt.tile_offset [c0 * 128, 0]")]
 #[case("mkt.event_coord [c0 / 1, c1 / 2, 0]")]
-#[case("mkt.pad neg_inf")]
 #[case("mkt.role_cfg <kind = consumer, warps = 8, regs = 232>")]
 fn attributes_roundtrip(#[case] text: &str) {
     let ctx = &mut Context::new();

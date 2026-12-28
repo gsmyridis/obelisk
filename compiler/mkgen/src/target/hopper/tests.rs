@@ -176,10 +176,6 @@ fn names_the_family_that_does_not_fit_with_the_others() {
      narrow = mkt.tile_cast (scaled) : mkt.tile <[128, 128], f16>;"
 )]
 #[case::loop_drops_the_product("mkt.yield (wacc)", "mkt.yield (acc)")]
-#[case::load_fills_with_neg_inf(
-    "<offset = [c0 * 128, c1 * 64], pad = zero>",
-    "<offset = [c0 * 128, c1 * 64], pad = neg_inf>"
-)]
 #[case::two_loader_warps("<kind = loader, warps = 1,", "<kind = loader, warps = 2,")]
 #[case::budget_setmaxnreg_cannot_encode("regs = 232", "regs = 228")]
 #[case::buffers_on_the_host("gpu:0", "cpu:0")]

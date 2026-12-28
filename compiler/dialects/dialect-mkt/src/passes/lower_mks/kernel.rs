@@ -26,7 +26,7 @@ use super::{
     unsupported,
 };
 use crate::{
-    attributes::{BoundExpr, DimTileOffset, PadFill, TileOffsetAttr},
+    attributes::{BoundExpr, DimTileOffset, TileOffsetAttr},
     ops::{ForOp, LoadTileOp, StoreTileOp, TileZeroOp, YieldOp},
 };
 
@@ -246,7 +246,7 @@ impl KernelTask<'_> {
         let field = self.in_fields[input];
         let tile_ty = self.tiles.tile_type(ctx, field)?;
         let buffer = self.task.input(ctx, input);
-        let load = LoadTileOp::new(ctx, buffer, coords, offset, PadFill::Zero, tile_ty)?;
+        let load = LoadTileOp::new(ctx, buffer, coords, offset, tile_ty)?;
         load.get_operation().insert_at_back(block, ctx);
         self.tiles.insert(field, load.get_result_tile(ctx));
         Ok(())

@@ -21,7 +21,7 @@ use super::{
     wait_for_parts,
 };
 use crate::{
-    attributes::{BoundExpr, DimTileOffset, PadFill, RoleKind, TileOffsetAttr, TripCountAttr},
+    attributes::{BoundExpr, DimTileOffset, RoleKind, TileOffsetAttr, TripCountAttr},
     ops::{
         ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp,
         ChannelReleaseOp, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, LoadTileOp, PartStepOp,
@@ -203,9 +203,7 @@ impl WholeTask {
             place.eq([Some((coords[0], bm)), Some((coords[1], bn))])
         };
         let loads_result_tile = |load: &LoadAsyncOp| {
-            load.get_attr_pad(ctx)
-                .is_some_and(|p| p.fill() == PadFill::Zero)
-                && is_result_tile(load.coord_operands(ctx), load.get_attr_offset(ctx))
+            is_result_tile(load.coord_operands(ctx), load.get_attr_offset(ctx))
         };
         if !is_result_tile(store.coord_operands(ctx), store.get_attr_offset(ctx))
             || !once.values().all(loads_result_tile)
@@ -548,7 +546,7 @@ fn emit_merge(
         let tile_ty = TypedHandle::<TileType>::from_handle(accum.get_type(ctx), ctx)?;
         let coords = vec![part, grid_coords[0], grid_coords[1]];
         let offset = partial.offset.clone();
-        let load = LoadTileOp::new(ctx, buffer, coords, offset, PadFill::Zero, tile_ty)?;
+        let load = LoadTileOp::new(ctx, buffer, coords, offset, tile_ty)?;
         load.get_operation().insert_at_back(body, ctx);
         let sum = TileAddOp::new(ctx, accum, load.get_result_tile(ctx))?;
         sum.get_operation().insert_at_back(body, ctx);
@@ -589,7 +587,7 @@ fn emit_epilogue(ctx: &mut Context, whole: &WholeTask, new: &mut NewTasks) -> Re
             let offset = load.get_attr_offset(ctx).expect("verified LoadAsyncOp");
             let tile = read.get_result_tile(ctx);
             let tile_ty = TypedHandle::<TileType>::from_handle(tile.get_type(ctx), ctx)?;
-            let load = LoadTileOp::new(ctx, buffer, coords, offset, PadFill::Zero, tile_ty)?;
+            let load = LoadTileOp::new(ctx, buffer, coords, offset, tile_ty)?;
             load.get_operation().insert_at_back(new.body, ctx);
             new.map.map_value(tile, load.get_result_tile(ctx));
         } else if let Some(write) = Operation::get_op::<WritePageOp>(op, ctx) {

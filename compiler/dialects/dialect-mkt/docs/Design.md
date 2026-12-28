@@ -84,7 +84,9 @@ and `mkgen` read them directly and never have to recognize a pattern of scalar o
 | `TileOffsetAttr` | `[c0 * 128, 0]` | Where a tile starts in each buffer dimension: a coordinate operand times a stride, or 0 for a dimension of size 1 |
 | `EventCoordAttr` | `[c0 / 1, c1 / 2]` | Which Event along each dimension: a coordinate operand divided by a constant, or 0 if one Event covers the dimension |
 | `TriggerCountsAttr` | `[uniform(1), with_tail(2, 1)]` | How many signals an Event takes, per dimension: the same everywhere, or fewer for the last Event |
-| `PadFillAttr` | `zero`, `neg_inf`, `undef` | What a load puts into the part of a tile past the end of the buffer. The lowering from `mks` always uses `zero` today |
+
+What a load reads past the end of the buffer is zero, in the last tile of an axis whose size is not a multiple
+of the tile size. A sum ignores zeros. A maximum would need another fill.
 
 ### Tile Math
 
@@ -127,9 +129,9 @@ mkt.graph @mlp <inputs = 3> {
         acc0 = mkt.tile_zero : mkt.tile <[128, 128], f32>
         acc = mkt.for (acc0) <bound = 64> {
           ^loop(k: mkt.coord, a_cur: mkt.tile <[128, 128], f32>):
-            ta = mkt.load_tile (x, ti, k) <offset = [c0 * 128, c1 * 64], pad = zero>
+            ta = mkt.load_tile (x, ti, k) <offset = [c0 * 128, c1 * 64]>
                  : mkt.tile <[128, 64], f16>
-            tb = mkt.load_tile (w1, k, tj) <offset = [c0 * 64, c1 * 128], pad = zero>
+            tb = mkt.load_tile (w1, k, tj) <offset = [c0 * 64, c1 * 128]>
                  : mkt.tile <[64, 128], f16>
             a_nxt = mkt.mma (ta, tb, a_cur) : mkt.tile <[128, 128], f32>
             mkt.yield (a_nxt)
@@ -147,9 +149,9 @@ mkt.graph @mlp <inputs = 3> {
         acc = mkt.for (acc0) <bound = 64> {
           ^loop(k: mkt.coord, a_cur: mkt.tile <[128, 128], f32>):
             mkt.event_wait (ev_r, ti, k) <coord = [c0 / 1, c1 / 2]>
-            ta = mkt.load_tile (r, ti, k) <offset = [c0 * 128, c1 * 64], pad = zero>
+            ta = mkt.load_tile (r, ti, k) <offset = [c0 * 128, c1 * 64]>
                  : mkt.tile <[128, 64], f16>
-            tb = mkt.load_tile (w2, k, tj) <offset = [c0 * 64, c1 * 128], pad = zero>
+            tb = mkt.load_tile (w2, k, tj) <offset = [c0 * 64, c1 * 128]>
                  : mkt.tile <[64, 128], f16>
             a_nxt = mkt.mma (ta, tb, a_cur) : mkt.tile <[128, 128], f32>
             mkt.yield (a_nxt)
@@ -177,11 +179,11 @@ mkt.tasks @k0 (x, w1, r, ev_r) <grid = [cdiv(B, 128), 32]> {
         mkt.for () <bound = 64> {
           ^loop(k: mkt.coord):
             pa0 = mkt.ch_acquire (tx_a) : mkt.page <[128, 64], f16>
-            pa1, tok_a = mkt.load_async (x, pa0, ti, k) <offset = [c0 * 128, c1 * 64], pad = zero>
+            pa1, tok_a = mkt.load_async (x, pa0, ti, k) <offset = [c0 * 128, c1 * 64]>
             mkt.ch_push_async (tx_a, pa1, tok_a)
 
             pb0 = mkt.ch_acquire (tx_b) : mkt.page <[64, 128], f16>
-            pb1, tok_b = mkt.load_async (w1, pb0, k, tj) <offset = [c0 * 64, c1 * 128], pad = zero>
+            pb1, tok_b = mkt.load_async (w1, pb0, k, tj) <offset = [c0 * 64, c1 * 128]>
             mkt.ch_push_async (tx_b, pb1, tok_b)
             mkt.yield ()
         }

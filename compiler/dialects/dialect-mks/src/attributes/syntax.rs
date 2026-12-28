@@ -5,6 +5,7 @@
 
 use std::{collections::BTreeMap, fmt};
 
+use common::parse::keyword_parser;
 use dialect_mkf::axis::AxisId;
 use pliron::{
     combine::{self, Parser, token},
@@ -23,24 +24,6 @@ use super::{AxisTile, ScheduleAttr, WaitGranularity};
 // =======================================================================
 // Keywords
 // =======================================================================
-
-/// Parses one word and turns it into a value with `lookup`.
-///
-/// `expected` describes the legal words, for the error message on any other word.
-pub fn keyword_parser<'a, T: 'a>(
-    expected: &'static str,
-    lookup: fn(&str) -> Option<T>,
-) -> impl Parser<StateStream<'a>, Output = T> {
-    location()
-        .and(Identifier::parser(()))
-        .then(move |(loc, word): (Location, Identifier)| {
-            combine::parser(move |_: &mut StateStream<'a>| {
-                lookup(word.as_ref())
-                    .ok_or_else(|| input_error!(loc.clone(), "expected {expected}, got `{word}`"))
-                    .into_parse_result()
-            })
-        })
-}
 
 impl fmt::Display for WaitGranularity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

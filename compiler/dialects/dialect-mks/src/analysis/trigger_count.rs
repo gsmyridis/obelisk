@@ -2,14 +2,13 @@
 
 use std::fmt;
 
+use common::parse::keyword_parser;
 use pliron::{
     combine::{self, Parser, token},
     impl_printable_for_display,
     irfmt::parsers::{int_parser, spaced},
     parsable::{Parsable, ParseResult, StateStream},
 };
-
-use crate::attributes::keyword_parser;
 
 /// How many producer tiles each Event covers along one tensor dimension.
 ///

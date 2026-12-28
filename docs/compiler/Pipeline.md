@@ -179,8 +179,8 @@ mkt.graph @mlp <inputs = 3> {
         zero = mkt.tile_zero : mkt.tile <[128, 128], f32>;
         acc = mkt.for (zero) <bound = 64> {
           ^loop(k: mkt.coord, a_cur: mkt.tile <[128, 128], f32>):
-            ta = mkt.load_tile (x,  ti, k) <offset = [c0 * 128, c1 * 64], pad = zero> : mkt.tile <[128, 64], bf16>;
-            tb = mkt.load_tile (w1, k, tj) <offset = [c0 * 64, c1 * 128], pad = zero> : mkt.tile <[64, 128], bf16>;
+            ta = mkt.load_tile (x,  ti, k) <offset = [c0 * 128, c1 * 64]> : mkt.tile <[128, 64], bf16>;
+            tb = mkt.load_tile (w1, k, tj) <offset = [c0 * 64, c1 * 128]> : mkt.tile <[64, 128], bf16>;
             a_nxt = mkt.mma (ta, tb, a_cur) : mkt.tile <[128, 128], f32>;
             mkt.yield (a_nxt)
         };
@@ -195,7 +195,7 @@ mkt.graph @mlp <inputs = 3> {
 ```
 
 `cdiv(B, 128)` is `B / 128` rounded up.
-For `B = 300` there are 3 rows of 32 Tasks, and the last row is mostly padding, which `pad = zero` fills.
+For `B = 300` there are 3 rows of 32 Tasks, and the last row is mostly padding, which a load fills with zeros.
 
 The loop of `@task_1` begins with
 
@@ -231,7 +231,7 @@ The loader's loop shows how loading and waiting have come apart:
 ```mlir
 ^loop(k: mkt.coord):
   pa = mkt.ch_acquire (tx_a) : mkt.page <[128, 64], bf16>;
-  pa_full, tok = mkt.load_async (x, pa, ti, k) <offset = [c0 * 128, c1 * 64], pad = zero> : (mkt.page <[128, 64], bf16>, mkt.token);
+  pa_full, tok = mkt.load_async (x, pa, ti, k) <offset = [c0 * 128, c1 * 64]> : (mkt.page <[128, 64], bf16>, mkt.token);
   mkt.ch_push_async (tx_a, pa_full, tok);
   ...
 ```
