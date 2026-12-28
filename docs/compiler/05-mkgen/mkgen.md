@@ -539,5 +539,7 @@ A recorded megakernel shows where time goes, and the ordinary one shows how much
 
 ## What is planned
 
+[Improvements](../../Improvements.md#performance) has the whole list. Two entries concern `mkgen` most:
+
 - **More of Blackwell.** Pairs of SMs can cooperate on one tile. `mkgen` does not do that yet.
 - **Buffer reuse.** The emitted program allocates every intermediate tensor separately. Sharing them needs release Events, which `mkt` will insert.

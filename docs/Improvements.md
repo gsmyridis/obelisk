@@ -1,6 +1,6 @@
 # Improvements to Make
 
-Known shortcomings that are still open.
+Known shortcomings that are still open, and ideas that could make kernels faster.
 Each entry says how sure we are.
 **Reproduced** means that a test showed it, **read** means that the code says so, and **suspected** means that it still needs a check.
 
@@ -20,27 +20,388 @@ Each entry says how sure we are.
 
 ## Performance
 
-Only the first item, item 7 and the start of item 8 are measured. A timeline (engine `obelisk-profile` of the benchmark) is the way to find out which of the others matter. The first group is about SMs or bandwidth, and is where a gain is most likely.
+Everything that could make a megakernel faster and is not done yet: passes, better tiles, constants to tune, and larger projects.
+What we did choose, and why, is in [Performance Choices](./performance/Choices.md).
 
-1. **Weights do not flow between two kernels.** On an H100 at batch 1, HBM is close to its limit while a kernel of Qwen3-1.7B streams, but not from the last page of one kernel to the first page of the next: the epilogue, the store, a merge if there is one, the wait for the input and the latency of the first page follow one another. The next kernel's weights do not depend on that input, so they could be loaded before it is there. The first attempt did not make a step clearly faster. A second one, `early_weight_loads`, is on for Blackwell and off for Hopper. It is not measured on either.
-   Idle SMs matter less than they seem to: gate-and-up leaves 36 of them without a Task and still reads about 3.1 of 3.35 TB/s ([TileSelection](../compiler/dialects/dialect-mks/docs/TileSelection.md) §3.5). The QKV kernel of Llama-3.2-3B has 80 Tasks with one weight tile per step. By the same estimate that is 5.2 MB on their way where about 7 MB are needed, so there it may matter (suspected).
-2. **On Hopper, products with few rows are padded to 64.** WGMMA computes at least 64 rows, so at batch 1 to 16 at least 75% of a page of the left operand and of the tensor cores' work is padding.
-   Blackwell no longer does this: tiles with few rows are computed in plain arithmetic, or on tensor cores with the operands swapped ([mkgen](compiler/05-mkgen/mkgen.md) §6). Hopper does not use these tiles yet (`few_rows` is not set in its `policy.rs`), and the rule that chooses between the two ways was fitted to a B200.
-3. **Tuning constants that were never swept:** `group_m = 8`, `loads_in_flight` (8 on Hopper, 16 on Blackwell), `max_split_k = 8`, `max_split_kv = 16`, `max_split_argmax = 64`, `min_argmax_cols = 2048`, the budget of 168 registers for small batches, and the pause of 64 ns between polls of an Event. See also issue 23.
-4. **A matmul cannot read a transposed weight** (reproduced). `mkf` folds the transpose into the access map, but `mkt` accepts only operands laid out as `[M, K]` and `[K, N]`. The tied embedding (item 6) needs this.
-5. **Two kernels that share only an input are not fused**, so the input is read twice (issue 23).
-6. **The tied embedding is held twice**, about 0.62 GB. This costs memory, not time (issue 22).
-7. **Llama-3.2-3B may have become slower at batch 4** (suspected). On one H100 (27 December 2026) commit `abeb449` took 3.678 ms per token and `9ff7017` 3.416 ms, with one launch of each. Two launches of the same kernels differed by up to 3.3% that day, although the repetitions within a launch agreed to 1%, so single launches cannot settle smaller differences. If it is confirmed, the first suspect is the SM on which a merge runs: `9ff7017` moved merges to SMs that the next kernel leaves idle, and the merges of attention are four times as many at batch 4 as at batch 1.
-   The overlap of Tasks, the split of argmax and the single signal per row were also measured only together. With all changes, `abeb449` took 2 to 12% less time per token than `268ac20` on Qwen3-1.7B and Llama 3.2 1B.
-8. **Blackwell: a step is mostly latency** (measured on one B200, 27 December 2026, 64 prompt and 1024 decoded tokens). Qwen3-1.7B takes 1.271, 1.373 and 1.522 ms per token at batch 1, 4 and 16, and Llama 3.2 1B 0.824, 0.868 and 0.949 ms. Reading the weights of Qwen3-1.7B at peak bandwidth would take 0.43 ms.
-   - A product takes 6 to 10 us, of which loading its weights takes 1 to 7. The rest passes between Tasks: storing a result until others can see it takes about 1.1 us, and loading the left operand about 1 us.
-   - Attention that streams its cache starts about 3 us later in each layer than its bandwidth explains. Requesting the first pages before the wait for the queries saved only 14 us of 1696 per step, and hung in a small graph for a reason that was not found (`_attend_to_slice` in `attention.mojo`).
-   - 20 of 148 SMs have no Task until the last projection, because tiles are multiples of 16 columns and most products then have 128 Tasks.
-   - The last projection reads its weights at 5.5 to 5.9 TB/s, of 8. Its SMs run five Tasks each, and a Task fills its ring only when the one before it is done.
-   - The two limits on narrow tiles in `policy.rs` lie between a few measured products. Other models may need others.
-   - Tiles, depths and `LOAD_COLUMNS` are derived and were never swept.
-   - Pairs of SMs do not cooperate (`cta_group::2`), so each loads its own copy of what they share.
-   - A tile of 64 rows, which small batches use, keeps the tensor cores half busy. This should not matter as long as memory is the limit.
+When an idea is built, move it there with what was measured.
+When it is rejected, move it to [What we decided against](./performance/Choices.md#what-we-decided-against) with the reason.
+
+Here **measured** means that a GPU run showed the loss, which does not say how much of it the idea would win back.
+**Estimated** means that a calculation with measured numbers gives the gain.
+An idea has to follow from sizes and structure, never from the name of a model.
+
+### Overview
+
+The order within a group is by expected gain. The order of work is not decided.
+*MK* marks what we took from [MegaKittens](./prior-work/MegaKittens.md), and *SG* what we took from SGLang and the kernels that it uses.
+
+| Idea | Helps | How sure | State |
+| --- | --- | --- | --- |
+| **Between kernels** | | | |
+| [Load weights early on Hopper](#load-weights-early-on-hopper) (MK) | small batches, H100 | loss measured | built, off |
+| [Overlap two kernels on an SM](#overlap-two-kernels-on-an-sm) (MK) | small batches | loss measured | idea |
+| [Shorter handovers on Blackwell](#shorter-handovers-on-blackwell) | small batches, B200 | loss measured | idea |
+| [Events for parts of a split](#events-for-parts-of-a-split) (MK) | split products | suspected | idea |
+| [Let the data say that it is ready](#let-the-data-say-that-it-is-ready) (SG) | every Task that waits | suspected | idea |
+| [Merge parts without HBM](#merge-parts-without-hbm) (SG) | split products and attention | suspected | idea |
+| **Between steps** | | | |
+| [Don't wait for the host](#dont-wait-for-the-host) (SG) | every model, by a fixed time | suspected | idea |
+| **Tiles** | | | |
+| [Tiles for few rows on Hopper](#tiles-for-few-rows-on-hopper) (MK) | small batches, H100 | estimated | built for Blackwell |
+| [Tiles per kernel](#tiles-per-kernel) | last projection | loss measured | idea |
+| [Keep SMs from idling on Blackwell](#keep-sms-from-idling-on-blackwell) | small batches, B200 | loss measured | idea |
+| [Choose sizes with a cost model](#choose-sizes-with-a-cost-model) | everything | suspected | idea |
+| [Stream the other axis](#stream-the-other-axis) (MK) | few rows, un-rewritten norms | suspected | idea |
+| [Constants that were never swept](#constants-that-were-never-swept) | everything | suspected | needs a GPU |
+| [Batch sizes with an upper bound](#batch-sizes-with-an-upper-bound) | batches of changing size | suspected | idea |
+| [Tell L2 not to keep weights](#tell-l2-not-to-keep-weights) (SG) | small batches | suspected | easy to try |
+| **Attention** | | | |
+| [Hide the start of streamed attention](#hide-the-start-of-streamed-attention) | batch 16, B200 | measured | blocked by a hang |
+| [Three small savings](#three-small-savings-in-attention) (MK) | attention | others' numbers | idea |
+| **Rewrites and fusion** | | | |
+| [Weigh shared-stream fusion](#weigh-shared-stream-fusion) | small batches | suspected | issue 23 |
+| [More normalizations past a product](#more-normalizations-past-a-product) | other models | suspected | idea |
+| [Several reductions in one kernel](#several-reductions-in-one-kernel) | norms that are not rewritten | suspected | idea |
+| [Producers with several readers](#producers-with-several-readers) | graphs with branches | suspected | idea |
+| [Clean up the graph](#clean-up-the-graph) | other models | suspected | issues 3, 12, 15 to 17 |
+| **Memory** | | | |
+| [Products that read a transposed weight](#products-that-read-a-transposed-weight) | 0.62 GB | reproduced | issue 22 |
+| [Reuse buffers](#reuse-buffers) | memory, perhaps L2 | suspected | planned in `mkt` |
+| **Blackwell hardware** | | | |
+| [Pairs of SMs](#pairs-of-sms) | large tiles, shared loads | suspected | idea |
+| **Larger projects** | | | |
+| [A graph for the prompt](#a-graph-for-the-prompt) | time to the first token | known gap | design proposed |
+| [Fewer bytes per token](#fewer-bytes-per-token) | the limit itself | estimated | idea |
+
+One [open question](#llama-32-3b-at-batch-4) and the [order that we suggest](#a-suggested-order) are at the end.
+
+### Between kernels
+
+On an H100 at batch 1, memory is close to its limit while a kernel of Qwen3-1.7B streams.
+It is not between the last page of one kernel and the first page of the next:
+
+```text
+SM   ... stream k0 | epilogue | store | (merge) | wait for x | first page of k1 | stream k1 ...
+                   └───────────────── few or no bytes on their way ─────────────┘
+```
+
+In a recorded step, SMs had no Task for about 23% of the time, waited 10% for first pages and 5% for inputs.
+This is the largest loss that we know of.
+
+#### Load weights early on Hopper
+
+The weights of the next product don't depend on its input, so their loads can start before the wait.
+Blackwell does this already, and Hopper has the option, which is off.
+A first version showed no clear gain on an H100, and the current one has not run on one.
+Our estimate is at most 0.3 ms of a step of about 2 ms, if the waits were hidden completely.
+
+The gains of a norm and the tables of rotary embeddings are read-only too, so the rule could cover them.
+
+It may also hurt some products.
+Others report that a last projection got 14% slower on a B200 with early loads, because too many of them compete with the end of the kernel before.
+We have never timed them alone on Blackwell either.
+
+*First step:* time a step with and without them on both GPUs, and then the products one by one.
+
+#### Overlap two kernels on an SM
+
+Early loads start when an SM reaches the next kernel.
+They could start sooner, while the consumer still computes the last kernel, because its first pages are free by then.
+MegaKittens does this for all of its kernels: a page that one instruction frees is filled by the next one.
+There it happens at run time.
+We would plan it: the compiler knows when each page is last read, so it can place the pages of two neighbouring families in the pool such that they don't collide.
+
+It needs three things that we don't have:
+
+- a plan of SMEM by lifetime, instead of a layout of its own for each family,
+- roles that go on to the next family independently of each other,
+- a proof that this does not deadlock, since a page can now wait for a Task of another family.
+
+Registers have to be watched, because values of two families are alive at once.
+Early loads are the simple part of this idea, so do them first.
+
+#### Shorter handovers on Blackwell
+
+On a B200, a product of Qwen3-1.7B takes 6 to 10 us, of which loading its weights takes 1 to 7.
+Storing a result until others can see it takes about 1.1 us, and loading `x` about 1 us.
+A step at batch 16 has 112 products, and SGLang is 74 us faster there.
+So about 0.7 us less per product would close the gap.
+
+Where it could come from:
+
+- Store and signal finished parts of a tile early, instead of the whole tile at the end.
+- Find out how much of the 1.1 us is the store and how much the fence after it.
+- Start with the pages of the next kernel sooner, as [above](#overlap-two-kernels-on-an-sm).
+
+*First step:* record one product with finer time stamps.
+
+#### Events for parts of a split
+
+A part of a split product reads only some columns of `x`, but waits until all of `x` is there.
+It could wait only for the Tasks that produce its columns.
+For that, the parts must begin where tiles of the producer begin.
+
+It helps only where products are split.
+Tiles for few rows need no split, so if Hopper gets them, little is left to win here.
+
+#### Let the data say that it is ready
+
+Today a result takes several trips: store the tile, wait until others can see it, signal the Event, see the Event, load the tile.
+A consumer could instead read the tile until it no longer contains a value that no result can have, such as a negative zero.
+Seeing the data and loading it would then be one read.
+
+SGLang's megakernels for large models do this between GPUs.
+Doing it between SMs would be our extension, and it touches correctness.
+The verifier proves the order of Tasks through Events, so it needs a new rule for when a buffer is reset, or a value of the last step could be taken for a new one.
+Results would also have to be kept from containing the special value.
+On Qwen3-1.7B the handovers add up to very roughly 0.3 ms of a step, and part of that overlaps loads.
+
+#### Merge parts without HBM
+
+The parts of a split product or of attention go through HBM and an Event before they are merged.
+Two shorter ways exist:
+
+- **Inside one SM**, warps take different steps and add up through SMEM. This helps where the arithmetic of a Task is too slow, and not where SMs are missing.
+- **Inside a cluster** of up to four SMs, all send their part to the first, which merges and stores. This needs clusters in `mkt`, as [pairs of SMs](#pairs-of-sms) do.
+
+The parts can still be added in a fixed order, so results don't change from run to run.
+The state of attention can be merged in the same way.
+
+### Between steps
+
+#### Don't wait for the host
+
+After each token, the host waits for the GPU, reads the token and starts the next step.
+The GPU has nothing to do in between.
+The next step could take the token from the buffer in which the last one left it, and the host could look at it one step later.
+The price is one wasted step when a sequence ends.
+
+*First step:* measure the time between the end of one step and the start of the next. We don't know it.
+
+### Tiles
+
+#### Tiles for few rows on Hopper
+
+On Hopper the tensor cores compute at least 64 rows, so at batch 1 to 16 at least 75% of their work and of a page of `x` is padding.
+The padding itself is harmless, since memory is the limit.
+The harm is that tiles cannot be narrower than 64 columns, which leads to too few Tasks, to splits and to merges.
+Blackwell has tiles for few rows, as [Choices](./performance/Choices.md#blackwell-tasks-of-a-few-rows-are-as-wide-as-it-takes) explains, and the schedule and most of the code are shared.
+
+What to watch:
+
+- **Which arithmetic.** An H100 has less bandwidth per SM, so plain arithmetic keeps up with it for longer: up to about 7 rows by our estimate, where a B200 manages 1. So batch 1 and 4 need nothing new. For batch 16, today's tiles stay until the tensor cores can compute the swapped product.
+- **The cost formula.** It was fitted to a B200 and has to be fitted again.
+- **The last projection.** It has several Tasks per SM, and Tasks for few rows don't overlap yet.
+
+*First step:* the down projection both ways at batch 1 on an H100.
+
+#### Tiles per kernel
+
+One rule sets the tiles of the whole graph, but kernels differ.
+The last projection of Qwen3-1.7B has 151,936 columns and one row, which gives 18 Tasks per SM of an H100 with 64 columns each.
+With 128 columns there would be 9, and so half as many starts, for about 208 KB of SMEM.
+On a B200 it reads at 5.5 to 5.9 of 8 TB/s, with five Tasks per SM that each wait until the one before is done.
+
+*First step:* time this kernel alone with both widths.
+
+#### Keep SMs from idling on Blackwell
+
+Widths are multiples of 16 columns, because a read transfers at least 32 bytes.
+Most products then have 128 Tasks, and 20 of 148 SMs have none until the last projection.
+Whether this costs time depends on how many bytes the others have on their way.
+Tasks of unequal width, or splitting only some of them, would use these SMs.
+
+*First step:* compute the bytes on their way for each product, as in [Tile selection](../compiler/dialects/dialect-mks/docs/TileSelection.md), §3.5.
+The same check is due for the queries, keys and values of Llama 3.2 3B on an H100: 80 Tasks have about 5.2 MB on their way, where about 7 are needed.
+
+#### Choose sizes with a cost model
+
+Today, tile sizes come from a rule with two cases and from a few limits that were fitted to single products.
+A model of the time of a Task could choose them for every kernel, with constants that are measured once per GPU:
+
+```text
+time = max(start + latency of the first page, input ready) + rest of the loads + epilogue + store + merge
+```
+
+The compiler would list the tiles that the hardware allows, drop those that don't fit into registers or SMEM, and take the fastest.
+It should choose sizes and splits, not SMs, because the [fixed rule](./performance/Choices.md#a-fixed-rule-for-which-sm-runs-which-task) leaves little to win there.
+A short run on the GPU could then try the best few and remember the winner for each shape.
+SGLang picks its kernels for few rows that way when it starts.
+A table of shapes inside the compiler would be the wrong way, because it only covers the models that were measured.
+
+For small batches, larger tiles don't mean more arithmetic per byte: each weight is used once per row, whatever the tile.
+So the model has to be about latency and bytes on their way.
+
+#### Stream the other axis
+
+A Task for few rows keeps a slice of `x` and streams steps of the summed axis.
+It could instead keep all of `x` and stream *columns* of the weights.
+Each group of columns is then finished on its own, so it can be stored early, while the next one loads.
+That would shorten the handover to the next kernel.
+
+This works for any contraction in which the small operand fits into SMEM next to the pages, and the large one has an axis that the small one does not have.
+`mks` would need a second loop inside a stream step.
+An RMSNorm that was not moved past its product could then share the kernel too, since `x` stays and can be read twice.
+
+#### Constants that were never swept
+
+| Constant | Now | What it trades |
+| --- | --- | --- |
+| Rows of a group of Tasks | 8 | sharing in L2 against waiting for the same tile |
+| Tokens per warp in attention | 8 on Hopper, 16 on Blackwell | bytes on their way against registers |
+| Most parts of a product | 8 | busy SMs against the merge |
+| Most parts of attention | 16 | the same |
+| Most parts of the search for the best token | 64 | the same |
+| Fewest columns of such a part | 2048 | latency against reading |
+| Registers of the service warps, small batches | 168 | attention against consumers |
+| Pause between looks at an Event | 64 ns | late waiters against load on L2. 8 ns did not help on a B200. |
+| Pages per input | 4, up to 16 for few rows | bytes on their way against SMEM |
+| Widest load of few rows, and size of their pages | derived | the number of loads against their size |
+| Limits for long columns on Blackwell | 256 steps, 1024 elements | loading against arithmetic |
+
+Sweep them on kernels alone first, which takes seconds, and then the best few on a whole step.
+Starts of the same program differ by up to 3.3%, so a difference smaller than that needs several starts.
+The weights must not be in L2 when a kernel is timed alone, because they never are in a real step.
+
+#### Tell L2 not to keep weights
+
+A weight is read once per step, and by the next step it has long left L2.
+Until then it takes space from results that other SMs are about to read.
+Loads can carry a hint not to keep the data.
+We have seen such hints added and removed again elsewhere, so we expect little, but it is easy to try along with a sweep.
+A tile that several SMs read at the same time must stay long enough for all of them.
+
+#### Batch sizes with an upper bound
+
+The compiler knows a batch size exactly or not at all.
+If it does not know it, it chooses the tiles for large batches and splits nothing, which is slow for a small batch.
+An upper bound would often be enough.
+With tiles of 64 rows, every batch from 1 to 64 is one row of tiles, so the number of Tasks of a product is known even though the batch size is not.
+Attention is the exception, because its Tasks depend on the number of rows.
+A few programs, such as for up to 1, 4 and 16 sequences, could then serve batches whose size changes.
+
+### Attention
+
+#### Hide the start of streamed attention
+
+Where attention streams its cache through SMEM, each layer starts about 3 us later than its bandwidth explains.
+The first pages could be requested before the wait for the queries.
+That saved only 14 of 1696 us per step, and a small graph hung for a reason that we did not find.
+The gain is small, but the hang may point to an error that matters elsewhere, so its cause is worth knowing.
+
+#### Three small savings in attention
+
+The authors of MegaKittens report what single changes to their attention gained on Llama 3.2 1B, from a base of about 1640 tokens per second:
+
+- one store for all heads instead of one per head: 40 tokens per second,
+- one multiplication less per score: 16,
+- loads of 16 bytes from SMEM: 15.
+
+These are their numbers for their kernel.
+Ours is built differently, so check first which of them apply.
+
+### Rewrites and fusion
+
+#### Weigh shared-stream fusion
+
+Kernels that stream the same input are always fused.
+That halves the reads of `x`, but with one row `x` is tiny next to the weights.
+The fused Task is twice as large, there are half as many, and SMEM has to hold pages of both weights.
+Two kernels that share an input and don't stream it are never fused, and read it twice.
+
+The rule needs a switch, a measurement at small batches, and then a cost check (issue 23).
+
+#### More normalizations past a product
+
+The argument that moves the scale of an RMSNorm past a product holds for any factor that is constant along the summed axis.
+Candidates, each with its own switch where it changes rounding:
+
+- scales on the columns of the weights, as in quantized weights,
+- the denominator of a softmax,
+- LayerNorm, whose mean turns into a correction with the column sums of the weights,
+- functions that only pass a positive scale on, such as ReLU.
+
+#### Several reductions in one kernel
+
+An RMSNorm on its own reads each row twice: once for the sum and once to scale it.
+Both passes run over the same rows, so one kernel could do them and keep the row in SMEM between them.
+This matters for norms that no product follows, or whose rewrite is switched off for its rounding.
+
+#### Producers with several readers
+
+A result that two kernels read is stored and loaded again by both.
+A kernel with several results could give it to one of them directly and still store it for the other.
+Fusion rules would have to check that no cycle appears.
+
+#### Clean up the graph
+
+- Remove operations whose result nobody reads (issue 3), and compute equal expressions once.
+- Fold views in a pass of their own, so that every rule sees the same graph (issue 12).
+- Reshape, slice and concatenate without copies, by reading and writing parts of a buffer (issues 15 to 17).
+
+Our two model families contain little of this, so it will matter for others.
+
+### Memory
+
+#### Products that read a transposed weight
+
+A tied embedding is the table of the first lookup and, transposed, the weights of the last projection.
+We hold it twice, 0.62 GB for Qwen3-1.7B, for two reasons: `mkt` accepts weights in one layout only, and the gains of the last norm are multiplied into one of the copies.
+It costs memory and not time (issue 22).
+
+#### Reuse buffers
+
+Every intermediate tensor has its own buffer.
+Two that are never alive together could share one, if the first writer of the new content waits until the last reader of the old is done.
+That wait is one more Event, so reuse saves memory and may cost time.
+With small batches, these tensors are small, and there is little to save.
+
+### Blackwell hardware
+
+#### Pairs of SMs
+
+Two SMs of a pair can read each other's SMEM and compute one tile together, so that each loads only half of what they share.
+Large tiles would load less.
+With few rows, all that SMs share is a slice of `x`, which is small, so the gain is probably at large batches.
+`mks` can already describe clusters, but `mkt` cannot lower them yet.
+
+### Larger projects
+
+#### A graph for the prompt
+
+We feed the prompt token by token, so the first token comes late.
+A graph that takes many tokens at once computes far more per byte, so its limit is the tensor cores, and the tiles for large batches fit.
+It would not change the time per output token.
+It would make the time to the first token, the total latency and the batch throughput comparable with other engines.
+A design exists and waits for a decision.
+
+#### Fewer bytes per token
+
+All of the above brings us closer to the limit that the memory sets.
+Only two things move the limit:
+
+- **Smaller weights.** With 8 bits per weight instead of 16, a step has half the bytes to read. It changes results, so it is a property of the model and not of a schedule.
+- **Several tokens per step.** A small model or a lookup guesses a few tokens, and one step checks them all. The weights are read once for all of them, and tiles for few rows compute the extra rows cheaply. How often a guess is right depends on the text.
+
+### Llama 3.2 3B at batch 4
+
+On one H100, commit `abeb449` took 3.678 ms per token and `9ff7017` 3.416 ms, with one start of each.
+Starts differ by up to 3.3%, so this is probably real, but not certain.
+The first suspect is the SM on which a merge runs.
+The older version chose idle SMs, and at batch 4 attention has four times as many merges as at batch 1.
+
+*First step:* several starts of both on one H100, and one with only the place of the merges changed.
+
+### A suggested order
+
+This is a proposal and not a decision.
+
+1. **Tiles for few rows and early loads on Hopper**, in one session on an H100. Both are mostly built and address the largest known loss. The same session can settle Llama 3.2 3B at batch 4 and run the current kernels, which no H100 has run yet.
+2. **The hang in attention**, because it may be an error and not only a slow start.
+3. **Shorter handovers on Blackwell**, first as a recording.
+4. **The wait for the host**, which is a measurement first and needs no change of the kernels.
+5. **Overlap of two kernels**, once early loads have shown how much is left.
+6. **Sweeps**, and then the cost model, which needs their numbers.
 
 ## Structure
 
@@ -48,7 +409,6 @@ Only the first item, item 7 and the start of item 8 are measured. A timeline (en
 - The choice of schedule for small batches lives in `mkgen`. It belongs with the scheduler.
 - A purely elementwise kernel lowers to Stage A but cannot be specialized for warps.
 - `mks` accepts clusters and several stream axes, which `mkt` cannot lower yet.
-- A prefill graph would make the time to the first token, the total latency and the batch throughput comparable with other engines.
 
 ## Names left as they are
 

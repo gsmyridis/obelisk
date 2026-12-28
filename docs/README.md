@@ -33,11 +33,12 @@ For the exact rules of an IR, see the specifications at the end.
 
 15. [Benchmarking](./benchmarking/Benchmarking.md): what is measured, why in this way, and what the numbers do not say.
 16. [Results](./benchmarking/Results.md): how fast each supported model decodes, next to other engines.
-17. [MegaKittens](./prior-work/MegaKittens.md): notes on a related system.
+17. [Performance Choices](./performance/Choices.md): what we do to be fast, why, and how sure we are that it helps.
+18. [MegaKittens](./prior-work/MegaKittens.md): notes on a related system.
 
 **What comes next**
 
-18. [Improvements to Make](./Improvements.md): known gaps in correctness and performance.
+19. [Improvements to Make](./Improvements.md): known gaps, and everything that could still make kernels faster.
 
 If you have little time, read 2, 7 and 14.
 

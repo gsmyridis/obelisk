@@ -100,7 +100,7 @@ Only Obelisk has been timed, on one H100 SXM on 27 December 2026, with one start
 | Obelisk `abeb449`, the newer one | 3.373 | 3.678 | 3.841 |
 | Obelisk `9ff7017` | 3.419 | 3.416 | 3.982 |
 
-Batch 4 became 8% slower between the two. Whether that is real is open ([Improvements](../Improvements.md)).
+Batch 4 became 8% slower between the two. Whether that is real is open ([Improvements](../Improvements.md#llama-32-3b-at-batch-4)).
 
 ## Qwen3-8B
 

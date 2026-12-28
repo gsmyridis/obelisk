@@ -129,7 +129,7 @@ Obelisk's kernels for the H100 have changed since then, and `main` has not been 
 On the B200, Obelisk ran on another machine than the other engines and with fewer repetitions, so differences of a few percent say little.
 
 [Results](docs/benchmarking/Results.md) has all numbers, for every supported model, and what limits each comparison.
-[Improvements](docs/Improvements.md) says where the time goes on a B200.
+[Performance Choices](docs/performance/Choices.md) explains why the kernels are built as they are, and [Improvements](docs/Improvements.md#performance) where time is still lost.
 The time to the first token is not compared, because Obelisk feeds the prompt token by token.
 [Benchmarking](docs/benchmarking/Benchmarking.md) explains the method, and [bench/](bench/README.md) runs it.
 

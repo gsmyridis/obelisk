@@ -185,6 +185,9 @@ leave it out.
   `README.md`, `CLAUDE.md`, `CONTEXT.md`, `docs/`, `compiler/dialects/*/docs/`, `bench/*.md` and the
   crate maps in `lib.rs` for what you changed, also for statements that it makes wrong ("planned",
   "today", "not yet"). Take what you fixed off `docs/Improvements.md`, and add the gaps you leave.
+- **Record performance choices.** `docs/performance/Choices.md` says what we do to be fast, why, and
+  whether it was measured. `docs/Improvements.md` lists what could still be done. A change that
+  makes, reverses or measures such a choice updates both in the same commit.
 - **Claim only what was measured.** A passing test says nothing about speed. A performance claim
   needs a benchmark, and a claim about generated code needs a look at the PTX.
 - **Keep mechanical changes apart** from changes of behaviour, in commits of their own. A commit
