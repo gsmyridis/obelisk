@@ -2,12 +2,13 @@ use dialect_mks::{
     DimTriggerCount::{self, Uniform},
     ScheduleConfig,
 };
-use pliron::result::ExpectOk;
+use pliron::{location::Location, result::ExpectOk};
 use rstest::rstest;
 
 use super::*;
 use crate::{
     ops::{LoadTileOp, TasksOp},
+    passes::warp_specialize_graph,
     test_util::{cause, ops_of_kind, parse_scheduled, reparse, scheduled_matmuls},
     verify::is_task_warp_specialized,
 };
@@ -86,4 +87,25 @@ fn rejects_aliased_outputs(#[case] outputs: [&str; 2]) {
     let graph = scheduled_matmuls(ctx, 1, &outputs, &ScheduleConfig::default());
     let err: LowerMksErr = cause(lower_mks_to_mkt(ctx, graph).unwrap_err());
     assert_eq!(err, LowerMksErr::AliasedOutput { index: 1 });
+}
+
+/// Catches a pass that drops the location of a kernel: an error about its Tasks could not say which
+/// line of the model it comes from.
+#[test]
+fn tasks_have_the_location_of_their_kernel() {
+    let ctx = &mut Context::new();
+    let scheduled = scheduled_matmuls(ctx, 1, &["y0"], &ScheduleConfig::default());
+    let loc = Location::Named {
+        name: "layer".to_string(),
+        child_loc: Box::new(Location::Unknown),
+    };
+    let ops: Vec<_> = scheduled.get_entry_block(ctx).iter(ctx).collect();
+    for op in ops.into_iter().filter(|&op| is_schedulable_op(ctx, op)) {
+        op.deref_mut(ctx).set_loc(loc.clone());
+    }
+
+    let graph = lower_mks_to_mkt(ctx, scheduled).expect_ok(ctx);
+    warp_specialize_graph(ctx, graph, &Default::default()).expect_ok(ctx);
+    let tasks = ops_of_kind::<TasksOp>(ctx, graph);
+    assert!(!tasks.is_empty() && tasks.iter().all(|t| t.loc(ctx) == loc));
 }

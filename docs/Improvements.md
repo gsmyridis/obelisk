@@ -408,6 +408,8 @@ This is a proposal and not a decision.
 
 - Much of the emitted source is the same for every graph: the head of a kernel, the setup of channels, the loops of the roles, the merge of Split-K, the launch functions and the reference loops. It could move to `runtime`. This changes the emitted source, so it needs its own comparison of the PTX.
 - The choice of schedule for small batches lives in `mkgen`. It belongs with the scheduler.
+- In `mkt` only `mkt.tasks` has a location. An error about an op inside of it does not say which line of the model it comes from, and neither does any error of `mkgen`. Copying the location to every op would make lowering 32 layers to `mkt` 60% slower and the text of the IR much longer, so the errors should look at the op around instead.
+- The scan of a row for its largest element is written twice in `runtime/nvidia/argmax.mojo`, for whole rows and for a part of one.
 - A purely elementwise kernel lowers to Stage A but cannot be specialized for warps.
 - `mks` accepts several stream axes and several passes over one, which `mkt` cannot lower yet.
 

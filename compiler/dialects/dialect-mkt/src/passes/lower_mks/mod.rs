@@ -109,6 +109,9 @@ pub fn lower_mks_to_mkt(ctx: &mut Context, graph: MkgGraphOp) -> Result<GraphOp>
         } else {
             structured::lower_structured_op(ctx, entry, name, op, schedule, &buffers_and_events)?;
         }
+        let tasks = entry.deref(ctx).get_tail().expect("the Tasks were added");
+        let loc = op.deref(ctx).loc().clone();
+        tasks.deref_mut(ctx).set_loc(loc);
     }
 
     verify_mkt_graph(ctx, mkt_graph)?;

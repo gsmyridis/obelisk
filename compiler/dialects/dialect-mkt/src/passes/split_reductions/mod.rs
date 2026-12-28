@@ -46,7 +46,6 @@ use pliron::{
         rewriter::IRRewriter,
     },
     linked_list::ContainsLinkedList,
-    location::Location,
     op::Op,
     operation::Operation,
     result::Result,
@@ -224,27 +223,13 @@ impl NewTasks {
         })
     }
 
-    /// Ends the body. Ops without a location get that of `old`, so that an error about them leads to
-    /// the same line of the model.
+    /// Ends the body. The Tasks get the location of `old`, so that an error about them leads to the
+    /// same line of the model.
     fn finish(self, ctx: &mut Context, old: TasksOp) {
         let end = YieldOp::new(ctx, vec![]);
         end.get_operation().insert_at_back(self.body, ctx);
         let loc = old.loc(ctx);
-        locate(ctx, self.op.get_operation(), &loc);
-    }
-}
-
-/// Gives `op` and the ops inside of it the location `loc`, unless they have one.
-fn locate(ctx: &Context, op: Ptr<Operation>, loc: &Location) {
-    if op.deref(ctx).loc().is_unknown() {
-        op.deref_mut(ctx).set_loc(loc.clone());
-    }
-    for region in op.deref(ctx).regions() {
-        for block in region.deref(ctx).iter(ctx) {
-            for inner in block.deref(ctx).iter(ctx) {
-                locate(ctx, inner, loc);
-            }
-        }
+        self.op.get_operation().deref_mut(ctx).set_loc(loc);
     }
 }
 
@@ -288,7 +273,7 @@ fn add_buffer(
     let alloca = AllocBufferOp::new(ctx, ty);
     let op = alloca.get_operation();
     op.insert_before(ctx, tasks.get_operation());
-    locate(ctx, op, &tasks.loc(ctx));
+    op.deref_mut(ctx).set_loc(tasks.loc(ctx));
     alloca.get_result_buf(ctx)
 }
 
@@ -309,7 +294,7 @@ fn add_part_events(
     let events = EventsOp::new(ctx, ty, TriggerCountsAttr::new(triggers.into()))?;
     let op = events.get_operation();
     op.insert_before(ctx, tasks.get_operation());
-    locate(ctx, op, &tasks.loc(ctx));
+    op.deref_mut(ctx).set_loc(tasks.loc(ctx));
     Ok(events.get_result_events(ctx))
 }
 
