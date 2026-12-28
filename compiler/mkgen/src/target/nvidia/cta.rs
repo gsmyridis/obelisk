@@ -149,7 +149,9 @@ impl CtaLayout {
     ) -> usize {
         let warps = self.structured_warps() as usize;
         match &task.kind {
-            TaskKind::Gemm(g) if few_rows::applies(g) => few_rows::SmemLayout::of(g).total_bytes,
+            TaskKind::Gemm(g) if few_rows::applies(g) => {
+                few_rows::SmemLayout::of(generation, g).total_bytes
+            }
             TaskKind::Gemm(g) => g.page_bytes(),
             TaskKind::Gather(_) => 0,
             TaskKind::Attention(a) => {

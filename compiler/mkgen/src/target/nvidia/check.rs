@@ -126,7 +126,7 @@ fn check_gemm(
     check_dtypes(generation, task_name, t)?;
     check_roles(task_name, t)?;
     if few_rows::applies(t) {
-        few_rows::check(task_name, t, written)?;
+        few_rows::check(generation, task_name, t, written)?;
         return CtaLayout::for_gemm(t).check(generation, task_name);
     }
     check_tile(task_name, t)?;
@@ -149,7 +149,7 @@ fn check_gemm(
 /// empty, and then those of the generation.
 pub fn num_mbarriers(generation: &dyn Generation, t: &GemmTask) -> u32 {
     if few_rows::applies(t) {
-        return few_rows::num_mbarriers(t);
+        return few_rows::num_mbarriers(generation, t);
     }
     t.num_page_mbarriers() + generation.extra_mbarriers(t)
 }

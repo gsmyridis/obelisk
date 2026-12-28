@@ -1,7 +1,7 @@
 //! A GEMM Task with fewer rows than tensor cores compute at once.
 //!
 //! A Task can be as narrow as it takes to give every SM one, because it computes in one of two
-//! ways that need no wide tiles ([`is_swapped`] chooses):
+//! ways that need no wide tiles ([`Generation::swaps_few_rows`] chooses):
 //!
 //! - The consumer multiplies in plain arithmetic, with the steps of a page divided among its threads.
 //! - Tensor cores multiply `rhsᵀ · lhsᵀ`. The columns of the tile are then the rows of the product, and
@@ -37,9 +37,12 @@ use crate::{
     CodegenErr, mojo,
     plan::{BufferId, GemmTask},
     source::{SourceWriter, emit},
-    target::nvidia::limits::{
-        MAX_SMEM_BYTES, MBARRIER_BYTES, MIN_MMA_ROWS, PAGE_POOL_BYTES, SWIZZLE_SPAN,
-        THREADS_PER_WG, TMA_MAX_BOX, WARPS_PER_WG,
+    target::nvidia::{
+        generation::Generation,
+        limits::{
+            MAX_SMEM_BYTES, MBARRIER_BYTES, MIN_MMA_ROWS, PAGE_POOL_BYTES, SWIZZLE_SPAN,
+            THREADS_PER_WG, TMA_MAX_BOX, WARPS_PER_WG,
+        },
     },
 };
 
@@ -56,19 +59,6 @@ const MAX_DEPTH: usize = 16;
 /// Whether `t` is computed as this module describes.
 pub fn applies(t: &GemmTask) -> bool {
     t.bm < MIN_MMA_ROWS
-}
-
-/// Whether tensor cores compute the products, with the operands swapped, because they take less
-/// time than the consumer's threads.
-///
-/// The threads take time for each weight that they read, and then for each row. A swapped product
-/// takes the same time for any tile that fits, so it pays for tiles that are wide or high enough.
-/// The numbers are thousandths of a clock per element of the inner dimension. They were fitted to
-/// the timelines of Qwen3-1.7B on a B200, with 1 and 4 rows and tiles of 16 to 48 columns.
-pub fn is_swapped(t: &GemmTask) -> bool {
-    let plain = t.bn * (49 + 15 * t.bm);
-    let swapped = 2300 * (t.bn as u64).div_ceil(128) as i64;
-    swapped < plain
 }
 
 // =======================================================================
@@ -89,16 +79,18 @@ pub struct SmemLayout {
 impl SmemLayout {
     /// The rings take what the rest leaves of the pool, because every page in them is loaded while
     /// the SM would otherwise only wait.
-    pub fn of(t: &GemmTask) -> Self {
+    pub fn of(generation: &dyn Generation, t: &GemmTask) -> Self {
+        let is_swapped = generation.swaps_few_rows(t);
         let num_steps = num_steps(t).unwrap_or(1) as usize;
         let element = t.a.channel.dtype.size_bytes();
-        let lhs_bytes = num_steps * (lhs_atom(t) * t.bk) as usize * element;
+        let lhs_bytes = num_steps * (lhs_atom(is_swapped, t) * t.bk) as usize * element;
         let step_bytes: usize = t.b.iter().map(|b| b.channel.page_bytes()).sum();
-        let products_bytes = t.b.len() * (num_shares(t) * t.bm * t.bn) as usize * size_of::<f32>();
+        let products_bytes =
+            t.b.len() * (num_shares(is_swapped, t) * t.bm * t.bn) as usize * size_of::<f32>();
         let row_sums_bytes =
             t.row_sums.len() * t.bm as usize * WARPS_PER_WG as usize * size_of::<f32>();
         // Swapped products also read what follows the last page, as if it had more columns.
-        let read_bytes = if is_swapped(t) {
+        let read_bytes = if is_swapped {
             (64 * t.bk) as usize * element
         } else {
             0
@@ -120,9 +112,9 @@ impl SmemLayout {
 }
 
 /// Rows that the left operand takes in SMEM, `swapped_atom` in the runtime.
-fn lhs_atom(t: &GemmTask) -> i64 {
+fn lhs_atom(is_swapped: bool, t: &GemmTask) -> i64 {
     match t.bm {
-        rows if !is_swapped(t) => rows,
+        rows if !is_swapped => rows,
         ..=8 => 8,
         _ => 16,
     }
@@ -130,8 +122,8 @@ fn lhs_atom(t: &GemmTask) -> i64 {
 
 /// Threads that divide the steps of a page, as `few_row_shares` in the runtime computes it. Tensor
 /// cores do not divide them.
-fn num_shares(t: &GemmTask) -> i64 {
-    if is_swapped(t) {
+fn num_shares(is_swapped: bool, t: &GemmTask) -> i64 {
+    if is_swapped {
         return 1;
     }
     let vecs_per_row = (t.bn / SUM_COLUMNS).max(1) as u32;
@@ -147,9 +139,13 @@ fn num_steps(t: &GemmTask) -> Option<i64> {
     }
 }
 
-pub fn place_channels(t: &GemmTask, id: usize) -> Vec<PlacedChannel<'_>> {
-    let layout = SmemLayout::of(t);
-    let uses = if is_swapped(t) {
+pub fn place_channels<'a>(
+    generation: &dyn Generation,
+    t: &'a GemmTask,
+    id: usize,
+) -> Vec<PlacedChannel<'a>> {
+    let layout = SmemLayout::of(generation, t);
+    let uses = if generation.swaps_few_rows(t) {
         [ChannelUse::SwappedLhs, ChannelUse::SwappedRhs]
     } else {
         [ChannelUse::ResidentLhs, ChannelUse::PlainRhs]
@@ -158,8 +154,8 @@ pub fn place_channels(t: &GemmTask, id: usize) -> Vec<PlacedChannel<'_>> {
 }
 
 /// The mbarriers of all pages, where the left operand counts as one page.
-pub fn num_mbarriers(t: &GemmTask) -> u32 {
-    2 * (1 + t.b.len() * SmemLayout::of(t).depth) as u32
+pub fn num_mbarriers(generation: &dyn Generation, t: &GemmTask) -> u32 {
+    2 * (1 + t.b.len() * SmemLayout::of(generation, t).depth) as u32
 }
 
 /// The addresses that the epilogue uses: the side buffers and the result.
@@ -170,7 +166,12 @@ pub fn addresses(t: &GemmTask) -> Vec<Address> {
 
 /// Checks the tile sizes, the sizes in SMEM, and that no Task in `written` computes a right
 /// operand, since those are loaded before the wait.
-pub fn check(task_name: &str, t: &GemmTask, written: &HashSet<BufferId>) -> Result<(), CodegenErr> {
+pub fn check(
+    generation: &dyn Generation,
+    task_name: &str,
+    t: &GemmTask,
+    written: &HashSet<BufferId>,
+) -> Result<(), CodegenErr> {
     let invalid = |detail| Err(CodegenErr::invalid_mma_shape(task_name, t, detail));
     let unsupported =
         |detail: &str| CodegenErr::unsupported(format!("task `@{task_name}` {detail}"));
@@ -186,7 +187,8 @@ pub fn check(task_name: &str, t: &GemmTask, written: &HashSet<BufferId>) -> Resu
             "with few rows, BK must be 64, 128 or 256, whole panels of the left operand",
         );
     }
-    if t.bk % (num_shares(t) * 4).max(1) != 0 || num_shares(t) == 0 {
+    let num_shares = num_shares(generation.swaps_few_rows(t), t);
+    if t.bk % (num_shares * 4).max(1) != 0 || num_shares == 0 {
         return invalid("with few rows, the threads must be able to divide BK in vectors of 4");
     }
     if t.consumer.warps != WARPS_PER_WG {
@@ -202,8 +204,9 @@ pub fn check(task_name: &str, t: &GemmTask, written: &HashSet<BufferId>) -> Resu
             "has few rows and a right operand that another task writes; it is loaded before the wait",
         ));
     }
-    let needed_bytes =
-        SmemLayout::of(t).total_bytes + num_mbarriers(t) as usize * MBARRIER_BYTES + SWIZZLE_SPAN;
+    let needed_bytes = SmemLayout::of(generation, t).total_bytes
+        + num_mbarriers(generation, t) as usize * MBARRIER_BYTES
+        + SWIZZLE_SPAN;
     if needed_bytes > MAX_SMEM_BYTES {
         return Err(CodegenErr::SmemBudgetExceeded {
             task: task_name.to_string(),
@@ -218,8 +221,9 @@ pub fn check(task_name: &str, t: &GemmTask, written: &HashSet<BufferId>) -> Resu
 // Templates
 // =======================================================================
 
-pub fn emit_constants(w: &mut SourceWriter, id: usize, t: &GemmTask) {
-    let layout = SmemLayout::of(t);
+pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
+    let id = family.id;
+    let layout = SmemLayout::of(family.generation, t);
     emit!(
         w,
         r#"
@@ -257,7 +261,7 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
         num_products = t.b.len(),
     );
     w.indented(|w| {
-        let layout = SmemLayout::of(t);
+        let layout = SmemLayout::of(family.generation, t);
         recording::emit_start_task(w, family, "task");
         w.block("if tid == 0:", |w| {
             for channel in &family.channels {
@@ -287,7 +291,7 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
         w.block("if wid == 0:", |w| {
             w.block("if elect_one_sync():", |w| emit_loader(w, family, t));
         });
-        if is_swapped(t) {
+        if family.generation.swaps_few_rows(t) {
             w.block("elif wid == 2:", |w| {
                 w.block("if elect_one_sync():", |w| emit_products(w, family));
             });
@@ -327,7 +331,7 @@ fn emit_loader(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
         lhs.full()
     );
     w.block(&format!("for k in range(K{id}_NUM_STEPS):"), |w| {
-        if !is_swapped(t) {
+        if !family.generation.swaps_few_rows(t) {
             lhs.emit_tile_at(w, "k");
             emit!(
                 w,
@@ -356,7 +360,7 @@ fn emit_loader(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
         );
     });
     emit_steps(w, &format!("K{id}_DEPTH_B0, K{id}_NUM_STEPS"));
-    if is_swapped(t) {
+    if family.generation.swaps_few_rows(t) {
         family.generation.emit_loader_end(w, family);
     }
 }
@@ -450,7 +454,7 @@ fn emit_consumer(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
             }
         });
     }
-    let (lhs_start, tiles) = if is_swapped(t) {
+    let (lhs_start, tiles) = if family.generation.swaps_few_rows(t) {
         (
             swapped_lhs_page(id, "0"),
             format!("swapped_atom[K{id}_BM](), 64, K{id}_NUM_STEPS * K{id}_BK // 64"),
@@ -472,7 +476,7 @@ fn emit_consumer(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
             "#
         );
     }
-    if is_swapped(t) {
+    if family.generation.swaps_few_rows(t) {
         emit!(w, "{}.wait(0)", lhs.empty());
         emit!(w, "tcgen05_fence_after()");
         for i in 0..t.b.len() {
@@ -529,7 +533,7 @@ fn emit_epilogue(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     // In the order of `GemmTask::epilogue`'s inputs.
     let mut args = Vec::new();
     for i in 0..t.b.len() {
-        args.push(if is_swapped(t) {
+        args.push(if family.generation.swaps_few_rows(t) {
             format!("load_aligned[SUM_COLUMNS](products, ({i} * K{id}_BM + lr) * K{id}_BN + lc)")
         } else {
             format!("K{id}_SUMS_T.total[{i}](products, lr, lc // SUM_COLUMNS)")

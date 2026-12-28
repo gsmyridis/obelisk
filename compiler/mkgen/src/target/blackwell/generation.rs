@@ -110,6 +110,18 @@ impl Generation for Blackwell {
         Ok(())
     }
 
+    /// Whether a swapped product takes less time than the consumer's threads.
+    ///
+    /// The threads take time for each weight that they read, and then for each row. A swapped product
+    /// takes the same time for any tile that fits, so it pays for tiles that are wide or high enough.
+    /// The numbers are thousandths of a clock per element of the inner dimension. They were fitted to
+    /// the timelines of Qwen3-1.7B on a B200, with 1 and 4 rows and tiles of 16 to 48 columns.
+    fn swaps_few_rows(&self, t: &GemmTask) -> bool {
+        let plain = t.bn * (49 + 15 * t.bm);
+        let swapped = 2300 * (t.bn as u64).div_ceil(128) as i64;
+        swapped < plain
+    }
+
     fn streams_caches(&self) -> bool {
         true
     }

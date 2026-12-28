@@ -76,9 +76,10 @@ impl<'a> LoweredFamily<'a> {
     ) -> Self {
         let split = task.split.as_ref();
         let (channels, mut addresses) = match &task.kind {
-            TaskKind::Gemm(g) if few_rows::applies(g) => {
-                (few_rows::place_channels(g, id), few_rows::addresses(g))
-            }
+            TaskKind::Gemm(g) if few_rows::applies(g) => (
+                few_rows::place_channels(generation, g, id),
+                few_rows::addresses(g),
+            ),
             TaskKind::Gemm(g) => (
                 gemm::channels::place_channels(g, id),
                 gemm::split_k::addresses(g, split),

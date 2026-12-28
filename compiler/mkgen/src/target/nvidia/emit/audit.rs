@@ -22,7 +22,7 @@ pub fn emit_audit(w: &mut SourceWriter, e: &Emission) {
     };
     let multiplies_on_tensor_cores = |family: &LoweredFamily| {
         let gemm = family.task.as_gemm();
-        gemm.is_some_and(|g| !few_rows::applies(g) || few_rows::is_swapped(g))
+        gemm.is_some_and(|g| !few_rows::applies(g) || family.generation.swaps_few_rows(g))
     };
     let mut kernels = vec![AuditedKernel {
         name: format!("{graph}_megakernel"),

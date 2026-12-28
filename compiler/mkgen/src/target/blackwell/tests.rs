@@ -64,7 +64,7 @@ fn refuses_what_products_with_few_rows_cannot_do(#[case] change: fn(&mut GemmTas
     task.bn = 32;
     task.num_steps = BoundExpr::Static(8);
     task.step_waits.clear();
-    few_rows::check("second", &task, &written).unwrap();
+    few_rows::check(&Blackwell, "second", &task, &written).unwrap();
     change(&mut task);
-    assert!(few_rows::check("second", &task, &written).is_err());
+    assert!(few_rows::check(&Blackwell, "second", &task, &written).is_err());
 }

@@ -54,7 +54,7 @@ pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
         emit_channel_constants(w, id, channel);
     }
     if few_rows {
-        few_rows::emit_constants(w, id, t);
+        few_rows::emit_constants(w, family, t);
     } else {
         family.generation.emit_gemm_constants(w, family, t);
     }
