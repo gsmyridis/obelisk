@@ -13,10 +13,13 @@
 //! longer rounded to `bf16` after normalisation. That is why this is a
 //! separate, optional pass.
 
+use std::collections::HashSet;
+
 use common::{DType, TypeExt};
 use pliron::{
     context::{Context, Ptr},
     irbuild::IRStatus,
+    linked_list::{ContainsLinkedList, LinkedList},
     op::Op,
     operation::Operation,
     result::Result,
@@ -57,12 +60,26 @@ pub fn hoist_scales(
     opts: HoistScaleOptions,
 ) -> Result<IRStatus> {
     let mut changed = IRStatus::Unchanged;
-    // The last condition means each scale moves past at most one matmul, so
-    // this terminates.
-    while let Some(site) = find_site(ctx, graph, opts) {
-        hoist(ctx, site)?;
+    // Dead code that a sweep removes may have been what kept a scale from moving, hence the next
+    // sweep. The last condition means each scale moves past at most one matmul, so this terminates.
+    while sweep(ctx, graph, opts)? == IRStatus::Changed {
         cleanup(ctx, graph)?;
         changed = IRStatus::Changed;
+    }
+    Ok(changed)
+}
+
+/// Visits every product once, in program order, including those that a hoist adds further down.
+fn sweep(ctx: &mut Context, graph: GraphOp, opts: HoistScaleOptions) -> Result<IRStatus> {
+    let mut changed = IRStatus::Unchanged;
+    let mut next = graph.get_entry_block(ctx).deref(ctx).get_head();
+    while let Some(op) = next {
+        let site = Operation::get_op::<MulOp>(op, ctx).and_then(|mul| find_site(ctx, mul, opts));
+        if let Some(site) = site {
+            hoist(ctx, site)?;
+            changed = IRStatus::Changed;
+        }
+        next = op.deref(ctx).get_next();
     }
     Ok(changed)
 }
@@ -73,44 +90,41 @@ struct Site {
     mul: MulOp,
     unscaled: Value,
     scale: BroadcastOp,
-    /// Casts and muls between `mul` and the matmuls, in program order.
+    /// Casts and muls between `mul` and the matmuls, each after the one whose result it uses.
     chain: Vec<Ptr<Operation>>,
     matmuls: Vec<MatmulOp>,
 }
 
-fn find_site(ctx: &Context, graph: GraphOp, opts: HoistScaleOptions) -> Option<Site> {
-    let ops: Vec<_> = graph.get_entry_block(ctx).iter(ctx).collect();
-    ops.iter().find_map(|&op| {
-        let mul = Operation::get_op::<MulOp>(op, ctx)?;
-        broadcast_factors(ctx, mul)
-            .into_iter()
-            .find_map(|(unscaled, scale)| {
-                let (rank, dtype) = rank_and_dtype(ctx, scale.get_result_res(ctx))?;
-                let along_k = rank.checked_sub(1)?;
-                if !matches!(dtype, DType::F32 | DType::F64)
-                    || !scale.repeated_dims(ctx).ok()?.contains(&along_k)
-                    || is_matmul_result(ctx, unscaled)
-                {
-                    return None;
-                }
-                let (chain, matmuls) = linear_users(ctx, mul, &ops, opts)?;
-                // A literal-1 `K` in the scale needs an `N` to stretch along.
-                if scale.dims(ctx).contains(&along_k)
-                    && matmuls.iter().any(|m| {
-                        rank_and_dtype(ctx, m.get_operand_rhs(ctx)).is_none_or(|(rank, _)| rank < 2)
-                    })
-                {
-                    return None;
-                }
-                Some(Site {
-                    mul,
-                    unscaled,
-                    scale,
-                    chain,
-                    matmuls,
+/// The rewrite of `mul`, if it is legal for one of its operands.
+fn find_site(ctx: &Context, mul: MulOp, opts: HoistScaleOptions) -> Option<Site> {
+    broadcast_factors(ctx, mul)
+        .into_iter()
+        .find_map(|(unscaled, scale)| {
+            let (rank, dtype) = rank_and_dtype(ctx, scale.get_result_res(ctx))?;
+            let along_k = rank.checked_sub(1)?;
+            if !matches!(dtype, DType::F32 | DType::F64)
+                || !scale.repeated_dims(ctx).ok()?.contains(&along_k)
+                || is_matmul_result(ctx, unscaled)
+            {
+                return None;
+            }
+            let (chain, matmuls) = linear_users(ctx, mul, opts)?;
+            // A literal-1 `K` in the scale needs an `N` to stretch along.
+            if scale.dims(ctx).contains(&along_k)
+                && matmuls.iter().any(|m| {
+                    rank_and_dtype(ctx, m.get_operand_rhs(ctx)).is_none_or(|(rank, _)| rank < 2)
                 })
+            {
+                return None;
+            }
+            Some(Site {
+                mul,
+                unscaled,
+                scale,
+                chain,
+                matmuls,
             })
-    })
+        })
 }
 
 /// Whether `value` is a matmul's result, possibly cast.
@@ -129,56 +143,49 @@ fn is_matmul_result(ctx: &Context, mut value: Value) -> bool {
 fn linear_users(
     ctx: &Context,
     mul: MulOp,
-    ops: &[Ptr<Operation>],
     opts: HoistScaleOptions,
 ) -> Option<(Vec<Ptr<Operation>>, Vec<MatmulOp>)> {
     let mut scaled = vec![mul.get_result_res(ctx)];
     let (mut chain, mut matmuls) = (Vec::new(), Vec::new());
-
-    // Program order visits a value's definition before its uses.
-    for &op in ops {
-        let hits: Vec<usize> = op
-            .deref(ctx)
-            .operands()
-            .enumerate()
-            .filter(|(_, v)| scaled.contains(v))
-            .map(|(i, _)| i)
-            .collect();
-        match hits.as_slice() {
-            [] => continue,
+    let mut seen = HashSet::new();
+    while let Some(value) = scaled.pop() {
+        for user in value.uses(ctx) {
+            let op = user.user_op();
             // Two scaled operands would hold the scale squared.
-            [_, _, ..] => return None,
-            &[index] => {
-                if let Some(cast) = Operation::get_op::<CastOp>(op, ctx) {
-                    // The range is checked here and not at the matmul: `mul` is `f32` or wider,
-                    // so only a cast can narrow it, and a later cast may widen it again.
-                    let (_, dtype) = rank_and_dtype(ctx, cast.get_result_res(ctx))?;
-                    let in_range = match dtype {
-                        DType::BF16 | DType::F32 | DType::F64 => true,
-                        DType::F16 => opts.allow_f16,
-                        _ => false,
-                    };
-                    if !in_range {
-                        return None;
-                    }
-                    scaled.push(cast.get_result_res(ctx));
-                    chain.push(op);
-                } else if let Some(m) = Operation::get_op::<MulOp>(op, ctx) {
-                    scaled.push(m.get_result_res(ctx));
-                    chain.push(op);
-                } else {
-                    let m = Operation::get_op::<MatmulOp>(op, ctx)?;
-                    if index != 0 {
-                        return None;
-                    }
-                    matmuls.push(m);
+            if !seen.insert(op) {
+                return None;
+            }
+            if let Some(cast) = Operation::get_op::<CastOp>(op, ctx) {
+                // The range is checked here and not at the matmul: `mul` is `f32` or wider,
+                // so only a cast can narrow it, and a later cast may widen it again.
+                let (_, dtype) = rank_and_dtype(ctx, cast.get_result_res(ctx))?;
+                let in_range = match dtype {
+                    DType::BF16 | DType::F32 | DType::F64 => true,
+                    DType::F16 => opts.allow_f16,
+                    _ => false,
+                };
+                if !in_range {
+                    return None;
                 }
+                scaled.push(cast.get_result_res(ctx));
+                chain.push(op);
+            } else if let Some(m) = Operation::get_op::<MulOp>(op, ctx) {
+                scaled.push(m.get_result_res(ctx));
+                chain.push(op);
+            } else {
+                let m = Operation::get_op::<MatmulOp>(op, ctx)?;
+                if m.get_operand_lhs(ctx) != value {
+                    return None;
+                }
+                matmuls.push(m);
             }
         }
     }
     (!matmuls.is_empty()).then_some((chain, matmuls))
 }
 
+/// Adds the hoisted ops and erases those they replace. Only `site.mul` stays, without uses, so that
+/// [`sweep`] can go on from it.
 fn hoist(ctx: &mut Context, site: Site) -> Result<()> {
     // The unscaled counterpart of each scaled value.
     let mut unscaled = vec![(site.mul.get_result_res(ctx), site.unscaled)];
@@ -186,7 +193,7 @@ fn hoist(ctx: &mut Context, site: Site) -> Result<()> {
         map.iter().find(|(from, _)| *from == v).map(|&(_, to)| to)
     };
 
-    for op in site.chain {
+    for &op in &site.chain {
         let new = if let Some(cast) = Operation::get_op::<CastOp>(op, ctx) {
             let from = lookup(&unscaled, cast.get_operand_input(ctx)).expect("visited in order");
             let dtype = TensorType::of_value(ctx, cast.get_result_res(ctx))?.dtype();
@@ -243,6 +250,10 @@ fn hoist(ctx: &mut Context, site: Site) -> Result<()> {
         matmul
             .get_result_res(ctx)
             .replace_all_uses_with(ctx, &result);
+        Operation::erase(op, ctx);
+    }
+    for &op in site.chain.iter().rev() {
+        Operation::erase(op, ctx);
     }
     Ok(())
 }
