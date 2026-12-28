@@ -98,7 +98,10 @@ To reduce the costs, MPK runs two complementary event fusion passes to collapse 
 - Predecessor-set fusion:
   `P_p -> {e_{p, 0}, ..., e_{p,31}}` collapses to `P_p -> e_p -> {C_0, ..., C_31}`. It is free because all 32 pairwise events were triggered at the exact same instant by `P_p`.
   This collapse cuts producer signals from 32 to 1 per producer Task (1024 to 32) per row.
-- Successor-set fusion: ...
+- Successor-set fusion:
+  `{e_0, ..., e_31} -> C_c` collapses to `{P_0, ..., P_31} -> e -> {C_0, ..., C_31}`. After the first pass, each of the 32 consumers of a row waits for the same 32 Events, one per producer. No consumer can start before all of them have fired, so one Event that counts 32 signals says the same.
+  This collapse cuts the polls from 32 to 1 per consumer Task, and the Events from 32 to 1 per row.
+  It only applies because every consumer waits for the whole row at once. If a consumer waited before each stream step for the tile of that step, the steps would wait for different Events, and there would be nothing to merge.
 
 ### How Obelisk derives the fused Event family directly
 
