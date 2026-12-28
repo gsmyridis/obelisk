@@ -66,7 +66,8 @@ pub use attributes::{
 
 pub mod passes;
 pub use passes::{
-    FewRowTiles, ScheduleConfig, ScheduleKernels, ScheduleKernelsErr, schedule_graph,
+    FewRowTiles, ManyColumnTiles, ScheduleConfig, ScheduleKernels, ScheduleKernelsErr,
+    schedule_graph,
 };
 
 pub mod verify;

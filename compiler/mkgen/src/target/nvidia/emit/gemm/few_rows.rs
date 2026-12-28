@@ -52,9 +52,14 @@ const MAX_ROWS: i64 = 16;
 /// Columns of one vector, `SUM_COLUMNS` in the runtime.
 const SUM_COLUMNS: i64 = 4;
 
-/// The most pages of a ring. Two products then have 66 mbarriers, which leaves room for them
-/// next to a full page pool. Never tuned.
-const MAX_DEPTH: usize = 16;
+/// The most pages of a ring.
+///
+/// More pages keep more bytes on their way, but too many made decode steps slower on an H100, by
+/// up to 7%. With at most 4, 5, 6, 8 and 16 pages, Qwen3-1.7B took 1717, 1703, 1698, 1707 and
+/// 1789 us at batch 1, and 1875, 1858, 1860, 1896 and 1987 us at batch 4. For Llama 3.2 1B the
+/// order was the same, with less than 1% between 5 and 8. The reason is not known. It is not the size
+/// of the pool: 8 pages in a pool as large as for 16 were as fast as in their own.
+const MAX_DEPTH: usize = 6;
 
 /// Whether `t` is computed as this module describes.
 pub fn applies(t: &GemmTask) -> bool {

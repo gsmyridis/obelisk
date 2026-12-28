@@ -120,7 +120,7 @@ Two details make the result trustworthy.
 - **The parts are added in a fixed order.** The usual alternative is to let each SM add its part to the output atomically. This needs no scratch buffer, but the order then depends on who comes first. Floating-point addition is not associative, so the same input could give different outputs on two runs.
 - **The epilogue runs after the merge.** `relu(a + b)` is not `relu(a) + relu(b)`, so a fused nonlinearity cannot be applied to a partial sum.
 
-The compiler splits a product only if its Tasks do not fill the GPU, and on Blackwell only if it has [more than a few rows](#products-with-few-rows).
+The compiler splits a product only if its Tasks do not fill the GPU, and seldom if it has [few rows](#products-with-few-rows).
 The factor is the largest one, up to 8, for which the parts still fit on the SMs, the steps divide evenly, and each part keeps at least two steps.
 
 ### Split-KV
@@ -442,9 +442,8 @@ If two Tasks do not fit, there is one slot, and the products of a Task wait for 
 ### Weights before the wait
 
 A product with more rows waits for `x` too, and its weights could be on their way meanwhile.
-So on Blackwell the loader of every product that waits once per Task first fills all its pages of `w`, then waits, and then loads `x` along with the rest of `w` (`early_weight_loads`).
-It does so only if no Task writes `w`.
-Hopper has the same option, which is off until it has been measured.
+So the loader of a Task that waits once first fills all its pages of `w`, then waits, and then loads `x` along with the rest of `w` (`early_weight_loads`).
+It does so on both GPUs, but only if no Task writes `w`, and only for a Task with a single product: with two, it made a step slower on an H100.
 
 ### Tiles
 
@@ -461,14 +460,16 @@ With one row, 63 of the 64 rows that a tensor core computes are padding.
 That alone would not matter, because arithmetic is not the limit.
 The harm is in the columns: a tile cannot be narrower than 64, so there are too few Tasks, and Split-K has to add partial sums through HBM and an extra round of waiting.
 
-So on Blackwell a product with at most 16 rows gets Tasks that are as wide as it takes for every SM to have one, for example 48 columns for a result with 6144.
-Each Task computes in the cheaper of two ways, neither of which needs wide tiles:
+So a product with few rows, at most 7 on Hopper and 16 on Blackwell, gets Tasks that are as wide as it takes for every SM to have one, for example 48 columns for a result with 6144.
+On Hopper, threads compute it in plain arithmetic.
+On Blackwell, each Task computes in the cheaper of two ways, neither of which needs wide tiles:
 
 - **Plain arithmetic.** The 128 consumer threads divide the columns and the steps of a page among them, and add up through SMEM. The time grows with every column and every row.
 - **Swapped operands.** The tensor cores compute `wᵀ · xᵀ`, which is the transposed result. The columns of the tile are now the rows that a tensor core wants 64 or 128 of, and the few rows of `x` are the columns, of which 16 are enough. The time is the same for every tile of up to 128 columns and 16 rows.
 
 A tile of 16 columns and one row is cheaper in plain arithmetic, and one of 48 columns on the tensor cores.
-`is_swapped` in `few_rows.rs` compares the two with numbers that were fitted to a B200.
+`swaps_few_rows` compares the two with numbers that were fitted to a B200.
+Hopper's limit of 7 rows is where threads would become slower than the memory, by the same numbers.
 
 ```text
 loader      fill the pages of w      wait for x       load all of x      the rest of w
@@ -477,7 +478,7 @@ consumer                                                                barrier 
 ```
 
 - **`x` stays.** A row of 2048 numbers is 4 KB, so all of it fits in SMEM next to the pages of `w`.
-- **`w` comes early.** Weights depend on no other Task. The loader fills every free page before it waits for `x`, so the time of waiting is used for loading. The generator checks that no Task writes `w`, and refuses the graph otherwise.
+- **`w` comes early.** Weights depend on no other Task. The loader fills up to six pages before it waits for `x`, so the time of waiting is used for loading. The generator checks that no Task writes `w`, and refuses the graph otherwise.
 - **Nothing is split**, so there is no merge to wait for.
 
 The scheduler decides per product (`FewRowTiles`) and from its sizes whether it gets such tiles.
@@ -485,7 +486,8 @@ A tile can also be too narrow: the down-projection of Qwen3-1.7B would get 16 co
 Such a product keeps the general tiles, which are wider because they divide the steps among several Tasks and merge the results.
 On a B200 that made a step of the model 26 us shorter at batch 1, of about 1300.
 
-Hopper does not use this yet.
+On Hopper, a product with so many columns that every SM gets at least two Tasks of 128 columns keeps the general tiles too, with that width (`ManyColumnTiles`).
+That is the last projection.
 
 ## Checks before anything is emitted
 

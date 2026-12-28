@@ -19,6 +19,7 @@ Few choices are measured alone.
 That is the main weakness of this list, and the [sweeps](../Improvements.md#constants-that-were-never-swept) are the way to fix it.
 
 Times are per generated token (one *step* of the model), at batch 1, 4 and 16 unless an entry says otherwise.
+Tables in microseconds are from 28 December 2026, with weights of zero and the median over 1 to 5 starts. Starts of the same kernels differed by less than 1% in the final rounds. Other settings changed between tables, so compare only within one.
 [Results](../benchmarking/Results.md) has the full tables and says what each number is worth.
 
 ## The one fact behind most choices
@@ -32,7 +33,7 @@ bytes of weights and caches / bandwidth of the memory
 ```
 
 For Qwen3-1.7B at batch 1 that is 1.05 ms on an H100 and 0.44 ms on a B200.
-We take about twice as long on the H100 and three times as long on the B200.
+We take 1.6 times as long on the H100 and almost three times as long on the B200.
 The rest is time in which too few bytes are on their way.
 To keep the memory busy, the bytes on their way at any moment must be at least
 
@@ -191,6 +192,7 @@ A page has 16 KB, and four of them per input fit into SMEM.
 
 ### Small batches: 64 rows, 64 columns, 128 per step
 
+These tiles are for the products that don't get [tiles for few rows](#few-rows-tasks-are-as-wide-as-it-takes).
 The tensor cores compute at least 64 rows, so more would only be padding.
 Here memory is the limit, so what counts is how many SMs load at once.
 The narrowest tile gives the most Tasks.
@@ -200,11 +202,11 @@ On a B200, 64 rows keep the tensor cores only half busy, which does no harm as l
 
 ### Not every SM needs a Task
 
-The gate and up projections of Qwen3-1.7B leave 36 of 132 SMs of an H100 idle, and still read about 3.1 of 3.35 TB/s, because the other 96 have 12.6 MB on their way.
-So we gave up the plan for tiles of 48 columns there.
+The gate and up projections of Qwen3-1.7B at batch 16 leave 36 of 132 SMs of an H100 idle, and still read about 2.0 to 3.1 of 3.35 TB/s, because the other 96 have 12.6 MB on their way.
 Idle SMs cost time only where the others have too few bytes on their way.
 
-**Measured** as a bandwidth in a recorded run. The narrower tiles were not tried.
+**Measured** as a bandwidth in recorded runs.
+At batch 1 and 4, where narrower tiles need no tensor cores, a Task for every SM did better ([below](#few-rows-tasks-are-as-wide-as-it-takes)).
 
 ### Split a reduction when there are too few Tasks
 
@@ -218,17 +220,69 @@ Adding them to the output atomically would save that buffer, but the result woul
 
 **Measured together** for the search for the best token. The three limits are **judgement**.
 
-### Blackwell: Tasks of a few rows are as wide as it takes
+### Few rows: Tasks are as wide as it takes
 
 A tensor core pads one row to 64 and wants 64 columns, which leads to too few Tasks, to splits and to merges.
-With at most 16 rows, a Task is instead as wide as it takes for every SM to have one.
+With few rows, a Task is instead as wide as it takes for every SM to have one.
 All of `x` stays in SMEM, and only the weights stream by.
 Nothing is split, so there is no merge.
-The product is computed in plain arithmetic or on the tensor cores with its operands swapped, whichever a fitted formula says is cheaper.
+
+How the product is computed depends on the GPU:
+
+- **On an H100**, threads multiply up to 7 rows in plain arithmetic. That is how many they manage while the weights arrive, by a formula that was fitted on a B200. Batch 16 keeps the tensor cores and the general tiles.
+- **On a B200**, up to 16 rows are computed in plain arithmetic or on the tensor cores with the operands swapped, whichever the formula says is cheaper.
+
+**Measured** on an H100, in microseconds per step with early loads only for these Tasks and up to 16 pages:
+
+| | Batch 1 | Batch 4 |
+| --- | --- | --- |
+| Qwen3-1.7B, general tiles | 2010 | 2089 |
+| Qwen3-1.7B, tiles for few rows | 1838 | 2043 |
+| Llama 3.2 1B, general tiles | 1376 | 1334 |
+| Llama 3.2 1B, tiles for few rows | 1174 | 1289 |
 
 **Measured together** with early loads and attention by windows on a B200: they took Qwen3-1.7B from 1.862, 2.101 and 2.717 ms to 1.378, 1.749 and 1.807.
 
-### Blackwell: products with long columns keep the general tiles
+### Few rows: at most 6 pages of weights
+
+More pages keep more bytes on their way, so we used to take as many as fit into SMEM, up to 16.
+That was slower on both GPUs.
+
+**Measured**, in microseconds per step:
+
+| Most pages | 4 | 5 | 6 | 8 | 16 |
+| --- | --- | --- | --- | --- | --- |
+| H100, Qwen3-1.7B, batch 1 | 1717 | 1703 | 1698 | 1707 | 1789 |
+| H100, Qwen3-1.7B, batch 4 | 1875 | 1858 | 1860 | 1896 | 1987 |
+| H100, Llama 3.2 1B, batch 1 | 1137 | 1127 | 1126 | 1124 | 1163 |
+| H100, Llama 3.2 1B, batch 4 | 1226 | 1215 | 1215 | 1213 | 1259 |
+| B200, Qwen3-1.7B, batch 1 | 1281 | | 1254 | 1239 | 1289 |
+| B200, Qwen3-1.7B, batch 4 | 1371 | | 1348 | 1354 | 1386 |
+| B200, Qwen3-1.7B, batch 16 | 1508 | | 1487 | 1500 | 1527 |
+
+The reason is not known.
+It is not the size of the pool, which could have left too little of the SM's memory to its cache: 8 pages in a pool as large as for 16 were as fast as in their own.
+
+### Hopper: 128 columns where every SM still has two Tasks
+
+The last projection of Qwen3-1.7B has 151,936 columns, enough to give every SM several Tasks of any width.
+So on an H100, a kernel gets tiles of 128 columns instead of 64 if every SM then still has at least two Tasks, and has half as many to start and to finish.
+At batch 1 and 4 these general tiles also replace the ones for few rows there, because several Tasks of an SM overlap only with general tiles.
+
+**Measured** on an H100, in microseconds per step:
+
+| | Before | With 128 columns |
+| --- | --- | --- |
+| Qwen3-1.7B, batch 1, before: tiles for few rows | 1793 | 1788 |
+| Qwen3-1.7B, batch 4, before: tiles for few rows | 2024 | 1987 |
+| Qwen3-1.7B, batch 16, before: 64 columns | 2459 | 2403 |
+| Llama 3.2 1B, batch 1, before: tiles for few rows | 1158 | 1164 |
+| Llama 3.2 1B, batch 4, before: tiles for few rows | 1268 | 1260 |
+| Llama 3.2 1B, batch 16, before: 64 columns | 1463 | 1448 |
+
+On a B200 the tiles for few rows stay, because general ones with 128 columns were 3 to 13 us slower.
+
+### Few rows: products with long columns keep the general tiles
 
 A narrow tile over many steps computes for longer than it loads.
 So a product with more than 256 steps per column keeps the general tiles, and so does one with more than 1024 elements of `x` per column.
@@ -242,6 +296,7 @@ So a product with more than 256 steps per column keeps the general tiles, and so
 | Queries, keys and values | | | 22 us more |
 
 The two limits lie between these few points, so another model may need others.
+An H100 has the same limits. There, a step of Qwen3-1.7B with tiles for few rows in the down projection was 3 us slower at batch 1 and 16 us at batch 4, with one start and up to 16 pages.
 
 ## Inside an SM
 
@@ -301,14 +356,38 @@ The hardware itself says when a page has been used, so no thread waits for that.
 
 **Derived.**
 
-### Blackwell: load the weights before the input is ready
+### Load the weights before the input is ready
 
 The weights of a product depend on no other Task.
 So the loader fills its pages with them first, and only then waits for `x`.
 The latency of the first weights is then hidden behind the wait.
 It is allowed only if no Task writes the weights, and the generator checks that.
 
-**Measured together** with the tiles for few rows. It is off on Hopper, where it has not been tried since its first version, which showed no clear gain.
+Tasks for few rows always do this.
+Tasks with general tiles do it if they compute a single product.
+With two, as in the gate and up projections at batch 16, it made a step slower on an H100, probably because twice as many loads compete with the end of the kernel before.
+
+**Measured**, in microseconds per step. On an H100 at batch 16, with 128 columns in the last projection:
+
+| Loaded early | Qwen3-1.7B | Llama 3.2 1B |
+| --- | --- | --- |
+| Nothing | 2403 | 1448 |
+| Only gate and up | 2410 | 1488 |
+| All except gate, up and the last projection | 2357 | 1420 |
+| Everything | 2369 | 1462 |
+
+For the last projection alone it makes no difference (2355 us either way).
+With tiles for few rows and at most 6 pages:
+
+| | Early | After the wait |
+| --- | --- | --- |
+| H100, Qwen3-1.7B, batch 1 and 4 | 1698, 1860 | 1739, 1907 |
+| H100, Llama 3.2 1B, batch 1 and 4 | 1126, 1215 | 1130, 1216 |
+| B200, Qwen3-1.7B, batch 1, 4 and 16 | 1251, 1351, 1487 | 1277, 1366, 1532 |
+| B200, Llama 3.2 1B, batch 1, 4 and 16 | 794, 839, 921 | 801, 847, 940 |
+
+On the H100, the products with general tiles load early in both columns. On the B200, none does in the right one.
+With up to 16 pages, early loads cost 29 and 15 us on a B200 at batch 1 and 4 instead, so the two choices belong together.
 
 ### Row sums are kept on Hopper and computed again on Blackwell
 
@@ -360,7 +439,8 @@ A slower host would make the wait longer.
 | Add partial results to the output atomically | The order of the additions, and so the rounding, would change from run to run. |
 | Decide at run time which page holds what | It needs lookups on the fast path, and the compiler knows the answer. |
 | Tiles or fusions for one model or one shape | They break with the next model. A rule must follow from sizes and structure. |
-| Tiles of 48 columns for the gate and up projections on an H100 | Their SMs already read at 93% of the bandwidth. |
+| Tiles of 48 columns for the gate and up projections at batch 16 on an H100 | Tensor cores need at least 64, and plain arithmetic for 16 rows took 5.65 ms per step instead of 2.46. Those kernels also spilled registers. |
+| At most 2 parts for a split product | Measured on an H100: 133 us slower for Qwen3-1.7B at batch 16. |
 | General tiles for queries, keys and values at batch 16 on a B200 | Measured: 22 us slower. |
 | A pause of 8 ns between looks at an Event | Measured: no gain on a B200. |
 | Choosing the SM of a merge | See [above](#merges-get-no-special-place). |

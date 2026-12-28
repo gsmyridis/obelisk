@@ -87,8 +87,23 @@ pub struct ScheduleConfig {
     /// Whether to wait per stream step wherever the Events allow it. Otherwise each Task waits
     /// once for everything it reads.
     pub enable_stream_step_wait: bool,
-    /// Tiles for the matrix products that have few rows, if they get tiles of their own.
+    /// Wider tiles for kernels that have enough columns, if there are any.
+    pub many_cols: Option<ManyColumnTiles>,
+    /// Tiles for the matrix products that have few rows, if they get tiles of their own. A kernel
+    /// that `many_cols` applies to does not get them.
     pub few_rows: Option<FewRowTiles>,
+}
+
+/// The width of Tasks in kernels with many columns.
+///
+/// Narrow Tasks give more SMs something to do. A kernel with enough columns keeps all SMs busy
+/// with wider ones too, and then has fewer of them to start and to finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManyColumnTiles {
+    /// The fewest columns, known at compile time, of such a kernel.
+    pub min_cols: i64,
+    /// Tile size of `N`.
+    pub tile_n: i64,
 }
 
 /// Tiles for matrix products with so few rows that the left operand of a whole Task fits in SMEM.
@@ -142,6 +157,7 @@ impl Default for ScheduleConfig {
             cluster_m: 1,
             cluster_n: 1,
             enable_stream_step_wait: true,
+            many_cols: None,
             few_rows: None,
         }
     }
@@ -159,6 +175,12 @@ impl ScheduleConfig {
             ("cluster_n", self.cluster_n),
         ]
         .into_iter()
+        .chain(self.many_cols.iter().flat_map(|many| {
+            [
+                ("many_cols.min_cols", many.min_cols),
+                ("many_cols.tile_n", many.tile_n),
+            ]
+        }))
         .chain(self.few_rows.iter().flat_map(|few| {
             [
                 ("few_rows.max_rows", few.max_rows),
@@ -321,7 +343,7 @@ fn build_kernel_schedule(
     config: &ScheduleConfig,
 ) -> Result<ScheduleAttr> {
     let malformed = || verify_error!(kernel.loc(ctx), ScheduleKernelsErr::MalformedKernel);
-    let num_axes = kernel.axis_dims(ctx).ok_or_else(malformed)?.len();
+    let dims = kernel.axis_dims(ctx).ok_or_else(malformed)?;
     let out_accesses = kernel.get_attr_out_accesses(ctx).ok_or_else(malformed)?;
     let output_axes = out_accesses.accesses().iter().map(|a| a.axis_set());
     let in_every_output = output_axes.reduce(AxisSet::intersection);
@@ -330,12 +352,17 @@ fn build_kernel_schedule(
         grid_set = grid_set.difference(reduced_axes(ctx, op));
     }
 
-    let axes = (0..).take(num_axes);
+    let axes = (0..).take(dims.len());
     let axes = axes.map(|i| AxisId::new(i).expect("a verified kernel has few enough axes"));
     let (grid_tiles, stream_axes): (Vec<AxisId>, Vec<AxisId>) =
         axes.partition(|&axis| grid_set.contains(axis));
 
-    if let Some(few) = &config.few_rows
+    let many_cols = config.many_cols.filter(|many| {
+        matches!(grid_tiles[..], [.., _, n]
+            if matches!(dims[n.index()], Dim::Static(cols) if cols >= many.min_cols))
+    });
+    if many_cols.is_none()
+        && let Some(few) = &config.few_rows
         && let ([m, n], [k]) = (&grid_tiles[..], &stream_axes[..])
         && let Some(tiles) = few_row_tiles(ctx, kernel, [*m, *n, *k], few)
     {
@@ -343,11 +370,12 @@ fn build_kernel_schedule(
         return Ok(ScheduleAttr::new(vec![m, n], vec![k]));
     }
 
+    let tile_n = many_cols.map_or(config.tile_n, |many| many.tile_n);
     let mut grid = Vec::with_capacity(grid_tiles.len());
     let mut cluster = Vec::new();
     for (i, &axis) in grid_tiles.iter().enumerate() {
         let (tile, sms) = match grid_tiles.len() - i {
-            1 if i > 0 => (config.tile_n, config.cluster_n),
+            1 if i > 0 => (tile_n, config.cluster_n),
             1 | 2 => (config.tile_m, config.cluster_m),
             _ => (config.tile_batch, 1),
         };

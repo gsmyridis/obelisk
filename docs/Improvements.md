@@ -11,8 +11,8 @@ Each entry says how sure we are.
    That number is what the kernel is launched with, not what a role needs, so nothing compares it with the budgets yet.
    In the graphs with a 40-register service warpgroup (MLP and SwiGLU in the tests), `ptxas` reports C7507: it ignores `setmaxnreg`, because the code needs more than 40 registers there. They run without spilling, but every thread keeps the registers it was launched with. The decode graphs are not affected. The tests see such remarks and spills only with `OBELISK_PTXAS` ([README](../README.md#build-and-test)), and only in small graphs, so none would notice that a larger model spills again. On 27 December 2026 the `ptxas` of CUDA 13 was run by hand on Qwen3-1.7B, Qwen3-8B and Llama 3.2 1B and 3B, at batch sizes 1 to 128, and found none. The Blackwell kernels of 28 December 2026 were assembled for the same 1.7B model at batch 1 and 16 and for Llama 3.2 1B at batch 4 and 16, and none spills.
 2. **The thresholds of the benchmark's check are estimates.** It fails if a predicted token's logit is more than 2.0 below HuggingFace's best one, or if more than 0.5% of the positions miss the margin. Both numbers need a run on a GPU to be calibrated (`bench/harness/reference_tokens.py`).
-3. **Llama-3.2-3B and Qwen3-8B are tested less than the smaller models.** Llama 3.2 1B and 3B match HuggingFace on an H100 at batch sizes 1, 4 and 16, but no GPU has run the current kernels of Qwen3-8B.
-4. **On a B200, only the decode graphs of two models and the small test graphs have run** (27 December 2026). Qwen3-1.7B and Llama 3.2 1B matched HuggingFace at batch 1, 4 and 16. Other tile sizes and page counts than theirs were only assembled. Kernels in which several Tasks of one SM overlap have not run on one, because the test graphs have fewer Tasks than SMs.
+3. **Llama-3.2-3B and Qwen3-8B are tested less than the smaller models.** The kernels of 28 December 2026 match HuggingFace on Qwen3-1.7B on both GPUs. Those of Llama 3.2 1B were timed that day with weights of zero, which says nothing about their results; its last check, and that of 3B, was on 27 December with older kernels. The small Llama graph of the tests passes on both GPUs. No GPU has run the current kernels of Qwen3-8B.
+4. **On a B200, only the decode graphs of two models and the small test graphs have run** (27 and 28 December 2026). Qwen3-1.7B and Llama 3.2 1B matched HuggingFace at batch 1, 4 and 16, Llama only on the 27th. Other tile sizes and page counts than theirs were only assembled. Kernels in which several Tasks of one SM overlap have not run on one, because the test graphs have fewer Tasks than SMs.
    Only the two models at batch 16 stream the attention cache through SMEM. No small test graph does, because its cache is too short.
 5. **The timeline aligns the clocks of SMs with one straight line per SM, which is too coarse for a whole model.** On Qwen3-1.7B (H100, 27 December 2026) the clock rate differed between groups of SMs and changed during a step, and merges seemed to start up to 11 us before their parts were done. Times within one SM are off by a few percent at most, but the spans of kernels and the bandwidth over time are not reliable to better than that. The shared timer advanced by 32 to 128 ns, so reading it in every Task would be enough. Recording made a step 2.5 to 6.6% slower since the Tasks of an SM overlap, and less than 1% before. Why it costs more now is not known.
    The stamp right after the barrier that ends a Task came up to 4 us too early, and it is not known why. The analysis ends a Task at its last other stamp instead, so a `store` time leaves out the barrier itself. Parts of a split Task stamp `STORED` after a barrier too, so the check of the clocks may miss an error.
@@ -39,15 +39,14 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | Idea | Helps | How sure | State |
 | --- | --- | --- | --- |
 | **Between kernels** | | | |
-| [Load weights early on Hopper](#load-weights-early-on-hopper) (MK, SG, MAX) | small batches, H100 | loss measured | built, off |
 | [Overlap two kernels on an SM](#overlap-two-kernels-on-an-sm) (MK, SG, MAX) | small batches | loss measured | idea |
 | [Shorter handovers on Blackwell](#shorter-handovers-on-blackwell) | small batches, B200 | loss measured | idea |
 | [Events for parts of a split](#events-for-parts-of-a-split) (MK) | split products | suspected | idea |
 | [Let the data say that it is ready](#let-the-data-say-that-it-is-ready) (SG) | every Task that waits | suspected | idea |
 | [Merge parts without HBM](#merge-parts-without-hbm) (SG) | split products and attention | suspected | idea |
 | **Tiles** | | | |
-| [Tiles for few rows on Hopper](#tiles-for-few-rows-on-hopper) (MK) | small batches, H100 | estimated | built for Blackwell |
-| [Tiles per kernel](#tiles-per-kernel) | last projection | loss measured | idea |
+| [The last projection on Blackwell](#the-last-projection-on-blackwell) | small batches, B200 | loss measured | idea |
+| [Few rows at batch 16 on Hopper](#few-rows-at-batch-16-on-hopper) (MK) | batch 8 to 16, H100 | suspected | idea |
 | [Keep SMs from idling on Blackwell](#keep-sms-from-idling-on-blackwell) | small batches, B200 | loss measured | idea |
 | [Choose sizes with a cost model](#choose-sizes-with-a-cost-model) (SG, MAX) | everything | suspected | idea |
 | [Stream the other axis](#stream-the-other-axis) (MK) | few rows, un-rewritten norms | suspected | idea |
@@ -82,7 +81,7 @@ The order weighs the likely gain for small batches against the effort.
 
 | | What they do | Who | Our entry |
 | --- | --- | --- | --- |
-| 1 | Load weights before the input is ready, but only for shapes where it pays | MAX by shape, SGLang | [Early loads](#load-weights-early-on-hopper) |
+| 1 | Load weights before the input is ready, but only for shapes where it pays | MAX by shape, SGLang | [done](./performance/Choices.md#load-the-weights-before-the-input-is-ready) |
 | 2 | Start the next step before the host has read the last token | both | [done](./performance/Choices.md#start-the-next-step-before-the-host-has-the-last-token) |
 | 3 | Let the data itself say that it is ready | SGLang, between GPUs | [Data as signal](#let-the-data-say-that-it-is-ready) |
 | 4 | Merge split sums inside an SM or a cluster | SGLang | [Merges](#merge-parts-without-hbm) |
@@ -97,7 +96,7 @@ Neither has what a megakernel gives us: their next kernel waits until the whole 
 **SGLang's times may hide faster kernels.**
 On a B200 at batch 1 it takes 1.260 ms for Llama 3.2 1B with 16 layers and 1.280 ms for Qwen3-1.7B with 28, and a slower CPU made the latter 1.583 ms.
 So its host is probably the limit, not its kernels.
-*First step:* time only the GPU part of one of its steps, before we conclude anything about whose kernels are faster.
+*First step:* time only the GPU part of one of its steps, before we conclude anything about whose kernels are faster. Its server records one through `/start_profile`, which it refuses with 403 when started without an admin key.
 
 ### Between kernels
 
@@ -109,35 +108,8 @@ SM   ... stream k0 | epilogue | store | (merge) | wait for x | first page of k1 
                    └───────────────── few or no bytes on their way ─────────────┘
 ```
 
-In a recorded step, SMs had no Task for about 23% of the time, waited 10% for first pages and 5% for inputs.
+In a recorded step at batch 1, with tiles for few rows and early loads, SMs waited 23% of the time for inputs, had no Task for 17% and waited 9% for first pages.
 This is the largest loss that we know of.
-
-#### Load weights early on Hopper
-
-The weights of the next product don't depend on its input, so their loads can start before the wait.
-Blackwell does this already, and Hopper has the option, which is off.
-A first version showed no clear gain on an H100, and the current one has not run on one.
-Our estimate is at most 0.3 ms of a step of about 2 ms, if the waits were hidden completely.
-
-The gains of a norm and the tables of rotary embeddings are read-only too, so the rule could cover them.
-
-It may also hurt some products.
-MAX [records where it pays](https://github.com/modular/modular/blob/30aec897270c00b3b7bc170343e2c6c69153fc2e/max/kernels/src/linalg/gemv.mojo#L1428) for its kernel for one row on a B200:
-
-| Shape of the product | Time with early loads |
-| --- | --- |
-| At least 6144 columns, at most 5120 steps | 2 to 14% more |
-| 128,256 columns and 4096 steps, a last projection | 14% more |
-| Many columns, at least 7168 steps | 3 to 8% less |
-
-Its explanation is that too many loads compete with the end of the kernel before.
-Its kernel for tensor cores [loads at most four groups of tiles early](https://github.com/modular/modular/blob/30aec897270c00b3b7bc170343e2c6c69153fc2e/max/kernels/src/linalg/matmul/gpu/sm100_structured/structured_kernels/config.mojo#L1270), and none where the grid leaves no SM free.
-The gate and up projections and the last projection of Qwen3-1.7B have many columns and only 2048 steps, which is the shape that got slower.
-Our kernels differ, so this is a reason to measure and not a prediction.
-On Blackwell early loads are on for every product that allows them, and we have never timed them alone.
-If the shape matters for us too, the rule should follow from the number of columns and steps.
-
-*First step:* time a step with and without them on both GPUs, and then the products one by one.
 
 #### Overlap two kernels on an SM
 
@@ -154,22 +126,31 @@ It needs three things that we don't have:
 - a proof that this does not deadlock, since a page can now wait for a Task of another family.
 
 Registers have to be watched, because values of two families are alive at once.
-Early loads are the simple part of this idea, so do them first.
+[Early loads](./performance/Choices.md#load-the-weights-before-the-input-is-ready) are the simple part of this idea, and are done.
+They showed that more is not always better: more than 6 pages, or the pages of two products at batch 16, made a step slower on an H100.
+So this idea needs a limit on the bytes on their way, and nobody knows yet what that limit follows from.
+MAX found the same for its own kernels: it [records for which shapes early loads pay](https://github.com/modular/modular/blob/30aec897270c00b3b7bc170343e2c6c69153fc2e/max/kernels/src/linalg/gemv.mojo#L1428).
+
+The gains of a norm and the tables of rotary embeddings are read-only too, and could also be loaded early.
 
 #### Shorter handovers on Blackwell
 
-On a B200, a product of Qwen3-1.7B takes 6 to 10 us, of which loading its weights takes 1 to 7.
-Storing a result until others can see it takes about 1.1 us, and loading `x` about 1 us.
-A step at batch 16 has 112 products, and SGLang is 74 us faster there.
-So about 0.7 us less per product would close the gap.
+A recorded step of Qwen3-1.7B on a B200 shows where the time goes after the last page of weights (medians, in microseconds):
 
-Where it could come from:
+| Part of the handover | Batch 1 | Batch 16 |
+| --- | --- | --- |
+| Finish the product | 0.1 to 0.3 | 0.2 to 0.3 |
+| Compute the epilogue and store, gate and up projections | 1.5 | 1.9 |
+| Compute the epilogue and store, other products for few rows | 0.2 to 0.3 | 0.2 to 0.6 |
+| Wait until others can see the result, and signal | 0.5 to 1.0 | 0.5 to 0.7 |
+| In the next Task: load `x` once the Event has fired | 0.7 to 0.9 | 0.7 to 1.2 |
 
-- Store and signal finished parts of a tile early, instead of the whole tile at the end.
-- Find out how much of the 1.1 us is the store and how much the fence after it.
-- Start with the pages of the next kernel sooner, as [above](#overlap-two-kernels-on-an-sm).
+So the store itself is cheap, and two things are not:
 
-*First step:* record one product with finer time stamps.
+- **The fence and the load of `x`**, together 1.3 to 1.9 us for each of the 112 products. Storing and signalling finished parts of a tile early would hide the first, and [reading the data as the signal](#let-the-data-say-that-it-is-ready) would merge the two.
+- **The epilogue of the gate and up projections**, which takes over 1 us longer than others for 48 columns. Over 28 layers that is about 35 us of a step. The recording ends one step before the barrier and the next one after two, so it does not say what is slow.
+
+*First step:* one more time stamp between the two barriers of that epilogue.
 
 #### Events for parts of a split
 
@@ -178,7 +159,7 @@ It could wait only for the Tasks that produce its columns.
 For that, the parts must begin where tiles of the producer begin.
 
 It helps only where products are split.
-Tiles for few rows need no split, so if Hopper gets them, little is left to win here.
+With tiles for few rows only the down projection still is, so little is left to win at small batches.
 
 #### Let the data say that it is ready
 
@@ -205,29 +186,20 @@ The state of attention can be merged in the same way.
 
 ### Tiles
 
-#### Tiles for few rows on Hopper
+#### Few rows at batch 16 on Hopper
 
-On Hopper the tensor cores compute at least 64 rows, so at batch 1 to 16 at least 75% of their work and of a page of `x` is padding.
-The padding itself is harmless, since memory is the limit.
-The harm is that tiles cannot be narrower than 64 columns, which leads to too few Tasks, to splits and to merges.
-Blackwell has tiles for few rows, as [Choices](./performance/Choices.md#blackwell-tasks-of-a-few-rows-are-as-wide-as-it-takes) explains, and the schedule and most of the code are shared.
+Batch 1 and 4 have [tiles for few rows](./performance/Choices.md#few-rows-tasks-are-as-wide-as-it-takes) on an H100, and batch 16 still has 64 rows and 64 columns.
+Plain arithmetic is too slow for 16 rows.
+Blackwell swaps the operands there, so that tensor cores compute 16 columns, and Hopper's tensor cores could do the same.
+The limit of 7 rows follows from a formula that was fitted on a B200, and only 1 and 4 rows were timed on an H100.
 
-What to watch:
+*First step:* the swapped product for one kernel at batch 16.
 
-- **Which arithmetic.** An H100 has less bandwidth per SM, so plain arithmetic keeps up with it for longer: up to about 7 rows by our estimate, where a B200 manages 1. So batch 1 and 4 need nothing new. For batch 16, today's tiles stay until the tensor cores can compute the swapped product.
-- **The cost formula.** It was fitted to a B200 and has to be fitted again.
-- **The last projection.** It has several Tasks per SM, and Tasks for few rows don't overlap yet.
+#### The last projection on Blackwell
 
-*First step:* the down projection both ways at batch 1 on an H100.
-
-#### Tiles per kernel
-
-One rule sets the tiles of the whole graph, but kernels differ.
-The last projection of Qwen3-1.7B has 151,936 columns and one row, which gives 18 Tasks per SM of an H100 with 64 columns each.
-With 128 columns there would be 9, and so half as many starts, for about 208 KB of SMEM.
-On a B200 it reads at 5.5 to 5.9 of 8 TB/s, with five Tasks per SM that each wait until the one before is done.
-
-*First step:* time this kernel alone with both widths.
+On a B200 it reads at 5.3 to 5.8 of 8 TB/s, with five Tasks per SM that each wait until the one before is done.
+General tiles of 128 columns overlap, but were 3 to 13 us slower.
+Tasks for few rows that overlap have not been tried.
 
 #### Keep SMs from idling on Blackwell
 
@@ -275,15 +247,15 @@ An RMSNorm that was not moved past its product could then share the kernel too, 
 | --- | --- | --- |
 | Rows of a group of Tasks | 8 | sharing in L2 against waiting for the same tile |
 | Tokens per warp in attention | 8 on Hopper, 16 on Blackwell | bytes on their way against registers |
-| Most parts of a product | 8 | busy SMs against the merge |
-| Most parts of attention | 16 | the same |
-| Most parts of the search for the best token | 64 | the same |
+| Most parts of a product | 8 | busy SMs against the merge. At batch 16 on an H100, 2 were 5% slower, and 4 were 1.6% faster in one start with older tiles. |
+| Most parts of attention | 16 | the same. 8 made no clear difference at batch 1 on an H100. |
+| Most parts of the search for the best token | 64 | the same. 32 made no clear difference at batch 1 on an H100. |
 | Fewest columns of such a part | 2048 | latency against reading |
 | Registers of the service warps, small batches | 168 | attention against consumers |
 | Pause between looks at an Event | 64 ns | late waiters against load on L2. 8 ns did not help on a B200. |
-| Pages per input | 4, up to 16 for few rows | bytes on their way against SMEM |
+| Pages per input | 4 for general tiles, up to [6 for few rows](./performance/Choices.md#few-rows-at-most-6-pages-of-weights) | bytes on their way against SMEM. Only the 6 was swept. |
 | Widest load of few rows, and size of their pages | derived | the number of loads against their size |
-| Limits for long columns on Blackwell | 256 steps, 1024 elements | loading against arithmetic |
+| Limits for long columns | 256 steps, 1024 elements | loading against arithmetic |
 
 Sweep them on kernels alone first, which takes seconds, and then the best few on a whole step.
 Starts of the same program differ by up to 3.3%, so a difference smaller than that needs several starts.
@@ -425,11 +397,12 @@ The older version chose idle SMs, and at batch 4 attention has four times as man
 
 This is a proposal and not a decision.
 
-1. **Tiles for few rows and early loads on Hopper**, in one session on an H100. Both are mostly built and address the largest known loss. The same session can settle Llama 3.2 3B at batch 4 and run the current kernels, which no H100 has run yet.
-2. **The hang in attention**, because it may be an error and not only a slow start.
-3. **Shorter handovers on Blackwell**, first as a recording.
-4. **Overlap of two kernels**, once early loads have shown how much is left.
-5. **Sweeps**, and then the cost model, which needs their numbers.
+1. **Four parts instead of eight for split products at batch 16**, which is one constant and looked 1.6% faster.
+2. **The epilogue of the gate and up projections on Blackwell**, which needs one more time stamp.
+3. **Llama 3.2 3B at batch 4**, with several starts, and the current kernels of Qwen3-8B.
+4. **The hang in attention**, because it may be an error and not only a slow start.
+5. **Overlap of two kernels**, now that early loads have shown that it needs a limit.
+6. **Sweeps** of the other constants, and then the cost model, which needs their numbers.
 
 ## Structure
 

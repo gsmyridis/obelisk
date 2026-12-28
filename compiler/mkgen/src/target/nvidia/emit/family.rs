@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     CodegenErr, TaskFamilyInfo, mojo,
-    plan::{BufferId, EventRef, MegakernelPlan, TaskFamily, TaskKind, TileInput},
+    plan::{BufferId, EventRef, MegakernelPlan, TaskFamily, TaskKind},
     source::{SourceWriter, emit},
     target::nvidia::generation::Generation,
 };
@@ -119,10 +119,14 @@ impl<'a> LoweredFamily<'a> {
             cache_ring,
             addresses,
             profile: options.profile,
+            // Tasks with two products load twice as much. Doing that early for the gate and up
+            // projections at batch 16 on an H100 made a decode step of Llama 3.2 1B 40 us slower,
+            // and one of Qwen3-1.7B 7 us, while single products made both faster.
             early_weight_loads: options.early_weight_loads
                 && task.as_gemm().is_some_and(|g| {
-                    let is_written = |b: &TileInput| options.written.contains(&b.load.buffer);
-                    g.step_waits.is_empty() && !g.b.iter().any(is_written)
+                    let single_input =
+                        matches!(&g.b[..], [b] if !options.written.contains(&b.load.buffer));
+                    single_input && g.step_waits.is_empty()
                 })
                 && !task.task_waits.is_empty(),
         }

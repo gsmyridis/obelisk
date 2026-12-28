@@ -31,7 +31,8 @@ pub fn has_few_rows(ctx: &Context, graph: GraphOp, max_rows: i64) -> bool {
 
 /// Tiles for products of at most `max_rows` rows, on a GPU with `num_sms` SMs.
 ///
-/// They were compared on a B200 with Qwen3-1.7B and Llama 3.2 1B, at batch sizes from 1 to 16.
+/// They were compared with general tiles for Qwen3-1.7B and Llama 3.2 1B: on a B200 at batch sizes
+/// from 1 to 16, and on an H100 at 1 and 4.
 pub fn few_row_tiles(max_rows: i64, num_sms: u32) -> FewRowTiles {
     FewRowTiles {
         max_rows,

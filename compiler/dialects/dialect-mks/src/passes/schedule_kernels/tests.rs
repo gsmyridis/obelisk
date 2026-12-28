@@ -77,8 +77,9 @@ fn schedules_two_matmuls(
 
 /// Catches narrow tiles for a product that should not have them: one with too many rows for the
 /// kernel, one whose tiles would be too long or need too much of the left operand for their width,
-/// and one whose right operand cannot be loaded before the wait, because the graph computes it. Also catches a last round of
-/// Tasks that keeps only some SMs busy.
+/// one whose right operand cannot be loaded before the wait, because the graph computes it, and one
+/// with enough columns for wide tiles. Also catches a last round of Tasks that keeps only some SMs
+/// busy.
 #[rstest]
 #[case::few_rows(8, [128, 512], 148, "x, w", "grid = [d0: 4, d1: 32], stream = [d2: 128]")]
 #[case::several_tasks_per_sm(8, [128, 512], 3, "x, w", "grid = [d0: 4, d1: 240], stream = [d2: 32]")]
@@ -86,6 +87,7 @@ fn schedules_two_matmuls(
 #[case::too_many_steps(8, [127, 512], 148, "x, w", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
 #[case::too_much_of_the_left_operand(8, [128, 511], 148, "x, w", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
 #[case::computed_right_operand(8, [128, 512], 148, "x, v", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
+#[case::many_columns(8, [128, 512], 2, "x, w", "grid = [d0: 128, d1: 192], stream = [d2: 64]")]
 fn products_with_few_rows_get_narrow_tasks(
     #[case] max_rows: i64,
     #[case] max_per_column: [i64; 2],
@@ -109,6 +111,10 @@ fn products_with_few_rows_get_narrow_tasks(
     let graph = parse_graph(ctx, &text);
     lower_graph(ctx, graph, &LowerOptions::default()).expect_ok(ctx);
     let config = ScheduleConfig {
+        many_cols: Some(ManyColumnTiles {
+            min_cols: 1400 * num_sms,
+            tile_n: 192,
+        }),
         few_rows: Some(FewRowTiles {
             max_rows,
             max_lhs_elems: 1 << 16,
