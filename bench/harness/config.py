@@ -49,6 +49,8 @@ class Workload:
     max_model_len: int
     seed: int
     warmup: int
+    """The fewest repetitions to discard. More follow until the times are stable, see `measure.py`.
+    With 0 there is no warmup."""
     repeats: int
     latency_repeats: int
     engine_timeout_s: int

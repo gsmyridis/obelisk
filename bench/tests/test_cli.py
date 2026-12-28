@@ -28,7 +28,8 @@ STUBS = {
 case "$*" in
   *=name,*) echo "NVIDIA H200, 595.1, 143771, 1980, 3201, 700.0" ;;
   *=name*) echo "NVIDIA H200" ;;
-  *=memory.used*) echo 4 ;;
+  *=memory.used*) echo "4, 1755, 3201, [N/A]" ;;
+  *counters*) echo "0, 0, 0, 0" ;;
   *=driver_version*) echo 595.1 ;;
   *) echo "| Driver Version: 595.1    CUDA Version: 13.2 |" ;;
 esac""",
@@ -100,6 +101,7 @@ class CliTests(LocalMachineTestCase):
         )
         (metrics,) = json.loads((run_dir / "metrics.json").read_text())
         self.assertEqual(metrics["cases"][0]["peak_gpu_memory_bytes"], 4 << 20)
+        self.assertEqual(metrics["cases"][0]["throttled_fraction"]["sw_power_cap"], 0)
 
     def test_reference_tokens_outlive_the_machine(self) -> None:
         """Generating them takes minutes of every new pod. Outdated ones would let a wrong kernel

@@ -69,13 +69,14 @@ def summary_markdown(results: list[dict]) -> str:
         lines.append("GPU: none (simulated run)")
     lines.append(
         f"Workload: prompt {', '.join(map(str, w['prompt_lens']))} · decode {w['decode_len']} · "
-        f"{w['repeats']} repeats after {w['warmup']} warmup · "
+        f"{w['repeats']} repeats after {w['warmup']} warmup or more · "
         f"{w.get('latency_repeats', 0)} latency repeats · "
         f"{w.get('rounds', 1)} rounds · greedy · bf16"
     )
     lines.append("")
     for model in dict.fromkeys(r["model"] for r in results):
         lines += _model_section(model, [r for r in results if r["model"] == model])
+    lines += _conditions_section(results)
     lines += _versions_section(results)
     lines += _correctness_section(results)
     lines += _failures_section(results)
@@ -282,6 +283,39 @@ class _Footnotes:
             for note, mark in self._marks.items()
             for line in (f"{mark} {note}.", "")
         ]
+
+
+def _conditions_section(results: list[dict]) -> list[str]:
+    """The state of the GPU in each case: a slow run may only have had a slow GPU."""
+    rows = []
+    for r in results:
+        for case, m in metrics_by_case(r).items():
+            throttled = m.throttled_fraction
+            if m.sm_clock_mhz is None and throttled is None and not m.unstable_warmups:
+                continue
+            reasons = [
+                f"{k} {v:.0%}" for k, v in (throttled or {}).items() if v >= 0.01
+            ]
+            rows.append(
+                [
+                    r["engine"]["name"],
+                    r["model"],
+                    str(case.batch),
+                    str(case.prompt_len),
+                    _number(m.sm_clock_mhz, 1, 0),
+                    _number(m.memory_clock_mhz, 1, 0),
+                    _number(m.power_w, 1, 0),
+                    NOT_MEASURED if throttled is None else ", ".join(reasons) or "no",
+                    "**no**" if m.unstable_warmups else "yes",
+                ]
+            )
+    if not rows:
+        return []
+    header = [
+        *("engine", "model", "B", "prompt", "SM MHz", "memory MHz", "W"),
+        *("clocks lowered", "warm"),
+    ]
+    return ["## State of the GPU", "", *_table(header, rows)]
 
 
 def _versions_section(results: list[dict]) -> list[str]:

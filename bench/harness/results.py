@@ -113,6 +113,8 @@ def _merge_points(points: list[dict]) -> dict:
             "max": max(o["max"] for o in observed),
         },
         "peak_gpu_memory_bytes": max((p for p in peaks if p is not None), default=None),
+        # Files from before 28 December 2026 have no conditions.
+        "conditions": [c for p in points for c in p.get("conditions", [])],
         "differential": [s for p in points for s in p["differential"]],
         "traces": [t for p in points for t in p["traces"]],
     }

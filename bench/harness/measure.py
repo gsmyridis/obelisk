@@ -19,11 +19,20 @@ real prefill. METRICS.md defines the metrics that `metrics.py` derives from the 
 from __future__ import annotations
 
 import random
+import time
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 
 from .config import Case, Workload
-from .gpu import GpuMemorySampler
+from .gpu import GpuSampler, throttle_counters
+
+STABLE_WITHIN = 0.03
+"""The warmup ends when two repetitions in a row differ by less than this. Of 674 such pairs among
+the timed repetitions of the runs from 25 to 28 December 2026, 95% did."""
+
+MAX_WARMUP = 8
+"""Repetitions after which the warmup ends in any case, because the times of some engines never
+settle. Chosen without tuning. The report says for which cases this happened."""
 
 
 @dataclass(frozen=True)
@@ -90,11 +99,15 @@ def measure_case(
         return random_prompts(rng, case.batch, case.prompt_len, engine.vocab_size)
 
     # Sampled while warming up, which runs the same calls as the timed repetitions but is discarded.
-    with GpuMemorySampler() as memory:
-        for _ in range(workload.warmup):
+    warmup_s: list[float] = []
+    before_last = 0
+    with GpuSampler() as gpu:
+        while not _is_warm(warmup_s, workload.warmup):
+            before_last = len(gpu.samples)
             engine.generate(prompts(), 1)
-            engine.generate(prompts(), workload.decode_len)
+            warmup_s.append(engine.generate(prompts(), workload.decode_len).elapsed_s)
 
+    throttled_before, started_s = throttle_counters(), time.perf_counter()
     differential, prompt_tokens = [], []
     for _ in range(workload.repeats):
         # Both runs inside each repetition, so that clock and thermal drift hits both.
@@ -108,6 +121,8 @@ def measure_case(
             )
         differential.append({"t_short_s": short.elapsed_s, "t_full_s": full.elapsed_s})
         prompt_tokens += short.prompt_tokens + full.prompt_tokens
+
+    timed_s, throttled_after = time.perf_counter() - started_s, throttle_counters()
 
     traces = []
     if engine.streams and workload.latency_repeats:
@@ -125,12 +140,39 @@ def measure_case(
             "min": min(prompt_tokens),
             "max": max(prompt_tokens),
         },
-        "peak_gpu_memory_bytes": memory.peak_bytes if workload.warmup else None,
+        "peak_gpu_memory_bytes": gpu.peak_memory_bytes if workload.warmup else None,
+        # One entry, to which the report adds those of other rounds.
+        "conditions": [
+            {
+                "warmup_s": warmup_s,
+                # The clocks settle under load, so only the last repetition counts.
+                "gpu_samples": [asdict(s) for s in gpu.samples[before_last:]],
+                "timed_s": timed_s,
+                "throttled_us": throttled_before
+                and throttled_after
+                and {r: throttled_after[r] - n for r, n in throttled_before.items()},
+            }
+        ],
         "differential": differential,
         "traces": [
             [asdict(trace) for trace in batch_traces] for batch_traces in traces
         ],
     }
+
+
+def _is_warm(times_s: list[float], at_least: int) -> bool:
+    """Whether the warmup can end after repetitions that took `times_s`."""
+    if at_least == 0 or len(times_s) >= max(at_least, MAX_WARMUP):
+        return True
+    return len(times_s) >= at_least and is_stable(times_s)
+
+
+def is_stable(times_s: list[float]) -> bool:
+    """Whether the last two repetitions took about the same time."""
+    if len(times_s) < 2:
+        return False
+    before, last = times_s[-2:]
+    return abs(last - before) < STABLE_WITHIN * before
 
 
 def random_prompts(
