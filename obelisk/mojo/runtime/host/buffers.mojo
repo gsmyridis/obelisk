@@ -90,10 +90,14 @@ def buffer_as[dtype: DType](bufs: Buffers, i: Int) -> DeviceBuffer[dtype]:
 @inline(.never)
 def read_as_f32[dtype: DType](buf: DeviceBuffer[dtype]) raises -> List[Float32]:
     """Copies `buf` to a host list of `Float32`."""
+    # Not `map_to_host`, which copies the buffer back to the device at the end, changed or not.
+    var ctx = buf.context()
+    var host = ctx.enqueue_create_host_buffer[dtype](len(buf))
+    buf.enqueue_copy_to(host)
+    ctx.synchronize()
     var out = List[Float32](length=len(buf), fill=0.0)
-    with buf.map_to_host() as host:
-        for i in range(len(buf)):
-            out[i] = host[i].cast[.float32]()
+    for i in range(len(buf)):
+        out[i] = host[i].cast[.float32]()
     return out^
 
 
