@@ -29,8 +29,8 @@ pub use transpose::TransposeOp;
 pub mod gather;
 pub use gather::GatherOp;
 
-pub mod attention;
-pub use attention::AttentionOp;
+pub mod decode_attention;
+pub use decode_attention::DecodeAttentionOp;
 
 pub mod argmax;
 pub use argmax::ArgmaxOp;

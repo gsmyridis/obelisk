@@ -4,7 +4,7 @@
 //! [`ScheduleAttr`], which cuts a kernel's axes into tiles: tiles of a **grid** axis go to
 //! different Tasks, and tiles of a **stream** axis are walked through by one Task. There are no
 //! `mks` ops or types. A schedule goes onto an `mkf.kernel`, or onto an `mkg` op with a fixed
-//! algorithm of its own (a *structured op*, such as `mkg.attention`), and never changes what
+//! algorithm of its own (a *structured op*, such as `mkg.decode_attention`), and never changes what
 //! the op computes except for the order in which a reduction adds its elements.
 //!
 //! ```text

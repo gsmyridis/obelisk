@@ -1,10 +1,10 @@
-//! Lowers `mkg.gather`, `mkg.attention` and `mkg.argmax`, each to Tasks that run one structured op.
+//! Lowers `mkg.gather`, `mkg.decode_attention` and `mkg.argmax`, each to Tasks that run one structured op.
 
 use common::TypeExt;
 use dialect_mkf::axis::AxisId;
 use dialect_mkg::{
     interfaces::{DimRead, StructuredOpInterface},
-    ops::{ArgmaxOp, AttentionOp, GatherOp},
+    ops::{ArgmaxOp, DecodeAttentionOp as MkgDecodeAttentionOp, GatherOp},
     types::TensorType,
 };
 use dialect_mks::ScheduleAttr;
@@ -93,7 +93,7 @@ fn structured_task_op(
         };
         let gather = GatherRowsOp::new(ctx, table, indices, out, row_coord, rows_per_task)?;
         Ok(gather.get_operation())
-    } else if let Some(attention) = Operation::get_op::<AttentionOp>(source, ctx) {
+    } else if let Some(attention) = Operation::get_op::<MkgDecodeAttentionOp>(source, ctx) {
         let config = attention.config(ctx);
         let kv_head_coord = task.grid_coords[&grid_axes[1]];
         let coords = [row_coord, kv_head_coord];

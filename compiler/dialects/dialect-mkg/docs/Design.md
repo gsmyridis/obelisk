@@ -73,7 +73,7 @@ A verified graph promises, and expects, three things:
 
 1. **Every result is a fresh buffer.** No result aliases an input.
 2. **Inputs are read-only, except those that an op updates in place.** Today these are the two KV caches
-   of `mkg.attention`. The op names them in `StructuredOpInterface::updated_operands`, whose verifier
+   of `mkg.decode_attention`. The op names them in `StructuredOpInterface::updated_operands`, whose verifier
    requires each to be an input of the graph with no other use. Then no other op can observe the change,
    and values stay immutable as far as the graph can tell. The caller sees the new contents after a run.
 3. **Every symbol appears in the type of an input.** If two inputs use `B`, their sizes must be equal.
@@ -114,7 +114,7 @@ shaped them:
   they are written once. Three things do: the value an accumulator starts from, the rewrites that may
   move an op past the reduction, and the emitted code. `mkf.reduce` and `mkt.tile_reduce` carry the same
   attribute. `mkg.argmax` is its own op, because it returns a position and not a combined element.
-- **`gather`, `attention` and `argmax` are structured ops.** No `mkf.kernel` can express them, so they
+- **`gather`, `decode_attention` and `argmax` are structured ops.** No `mkf.kernel` can express them, so they
   describe how they split into Tasks through `StructuredOpInterface` and keep their form down to `mks`.
 
 `mkg` grows when a workload needs it. `reduce <max>` is planned. Dynamic routing for mixture-of-experts

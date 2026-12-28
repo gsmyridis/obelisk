@@ -1,7 +1,7 @@
 //! The structured ops and `mkg.transpose`: their text form and their operand checks.
 
 use common::{AttentionConfig, test::parse_values};
-use dialect_mkg::ops::{AttentionOp, GatherOp, GraphOp};
+use dialect_mkg::ops::{DecodeAttentionOp, GatherOp, GraphOp};
 use pliron::{
     common_traits::Verify, context::Context, operation::Operation, parsable::parse_from_str,
     printable::Printable, result::ExpectOk,
@@ -25,10 +25,10 @@ fn attention(
     ctx: &mut Context,
     types: &[&str],
     config: AttentionConfig,
-) -> pliron::result::Result<AttentionOp> {
+) -> pliron::result::Result<DecodeAttentionOp> {
     let v = parse_values(ctx, types);
     let norm = (v.len() == 8).then(|| (v[6], v[7]));
-    AttentionOp::new(ctx, v[0], v[1], v[2], v[3], v[4], v[5], norm, config)
+    DecodeAttentionOp::new(ctx, v[0], v[1], v[2], v[3], v[4], v[5], norm, config)
 }
 
 /// Catches an op whose printed text does not parse, and an attention config that loses digits.
@@ -54,7 +54,7 @@ fn decode_step_roundtrips() {
           ^entry(e: TABLE, t: IDS, w: QKV_W, k: CACHE, v: CACHE, c: ROPE, s: ROPE, qn: NORM, kn: NORM):
             x = mkg.gather (e, t) [] : (TABLE, IDS) -> (ROW);
             q = mkg.matmul (x, w) : (ROW, QKV_W) -> (QKV);
-            a = mkg.attention (q, k, v, c, s, t, qn, kn) [attn_config: CONFIG]
+            a = mkg.decode_attention (q, k, v, c, s, t, qn, kn) [attn_config: CONFIG]
                 : (QKV, CACHE, CACHE, ROPE, ROPE, IDS, NORM, NORM) -> (ROW);
             u = mkg.transpose (e) perm [1, 0] : (TABLE) -> (TABLE);
             l = mkg.matmul (a, u) : (ROW, TABLE) -> (ROW);
@@ -73,7 +73,7 @@ fn decode_step_roundtrips() {
         let configs: Vec<_> = graph
             .get_entry_block(ctx)
             .iter(ctx)
-            .filter_map(|op| Operation::get_op::<AttentionOp>(op, ctx))
+            .filter_map(|op| Operation::get_op::<DecodeAttentionOp>(op, ctx))
             .map(|attention| attention.config(ctx))
             .collect();
         assert_eq!(configs, [CONFIG]);
@@ -131,7 +131,7 @@ fn attention_with_too_few_operands_is_rejected() {
     let text = "
         mkg.graph @g: builtin.function <(QKV) -> (ROW)> {
           ^entry(q: QKV):
-            a = mkg.attention (q) [attn_config: mkg.attn_config <heads = 4, kv_heads = 2, head_dim = 64, scale = 0.125, eps = 1e-6>]
+            a = mkg.decode_attention (q) [attn_config: mkg.attn_config <heads = 4, kv_heads = 2, head_dim = 64, scale = 0.125, eps = 1e-6>]
                 : (QKV) -> (ROW);
             mkg.output (a)
         }"

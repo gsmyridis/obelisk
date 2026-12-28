@@ -1,4 +1,4 @@
-//! The hyperparameters of grouped-query decode attention, shared by `mkg.attention` and
+//! The hyperparameters of grouped-query decode attention, shared by `mkg.decode_attention` and
 //! `mkt.decode_attn`.
 
 use std::{

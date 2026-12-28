@@ -1,4 +1,4 @@
-//! One decode step of grouped-query attention (`mkg.attention`).
+//! One decode step of grouped-query attention (`mkg.decode_attention`).
 //!
 //! No `mkf.kernel` can express it: it updates the KV cache in place, and it reads only the first
 //! `pos + 1` rows of the cache, which are known at run time. Access maps can say neither.
@@ -28,25 +28,25 @@ use crate::{
 // Errors
 // =======================================================================
 
-/// Errors from building or verifying an `mkg.attention`.
+/// Errors from building or verifying an `mkg.decode_attention`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum AttentionErr {
-    #[error("mkg.attention is missing its attn_config attribute")]
+pub enum DecodeAttentionErr {
+    #[error("mkg.decode_attention is missing its attn_config attribute")]
     MissingConfig,
-    #[error("invalid mkg.attention config: {reason}")]
+    #[error("invalid mkg.decode_attention config: {reason}")]
     InvalidConfig { reason: &'static str },
     #[error(
-        "mkg.attention expects 6 operands (no QK-norm) or 8 operands (with QK-norm), got {found}"
+        "mkg.decode_attention expects 6 operands (no QK-norm) or 8 operands (with QK-norm), got {found}"
     )]
     OperandCount { found: usize },
-    #[error("mkg.attention {0}")]
+    #[error("mkg.decode_attention {0}")]
     InvalidInput(AttentionInputErr),
-    #[error("mkg.attention result must be {expected} with qkv's dtype")]
+    #[error("mkg.decode_attention result must be {expected} with qkv's dtype")]
     ResultMismatch { expected: String },
 }
 
 // =======================================================================
-// AttentionOp (`mkg.attention`)
+// DecodeAttentionOp (`mkg.decode_attention`)
 // =======================================================================
 
 /// One decode step of grouped-query attention: each of the `B` rows is the new token of one
@@ -70,17 +70,17 @@ pub enum AttentionErr {
 /// Result:
 /// - `0`: `out`, `[B, H_q * D_h]` (same dtype and device as `qkv`)
 #[pliron_op(
-    name = "mkg.attention",
+    name = "mkg.decode_attention",
     format = "`(` operands(CharSpace(`,`)) `) ` attr_dict ` : ` typesig",
     attributes = (attn_config: AttentionConfigAttr),
     results = (res: TensorType),
     interfaces = [OneResultInterface, SingleDeviceInterface],
 )]
 #[derive(Debug)]
-pub struct AttentionOp;
+pub struct DecodeAttentionOp;
 
 #[op_interface_impl]
-impl StructuredOpInterface for AttentionOp {
+impl StructuredOpInterface for DecodeAttentionOp {
     /// `[B, H_q * D_h]`: one Task per KV head, for all the query heads that share it.
     fn grid_tiles(&self, ctx: &Context) -> Vec<GridTile> {
         let cfg = self.config(ctx);
@@ -107,8 +107,8 @@ impl StructuredOpInterface for AttentionOp {
     }
 }
 
-impl AttentionOp {
-    /// Creates an `mkg.attention`, with the operands that the op's documentation lists. The new
+impl DecodeAttentionOp {
+    /// Creates an `mkg.decode_attention`, with the operands that the op's documentation lists. The new
     /// op is not inserted into any block.
     ///
     /// # Errors
@@ -152,7 +152,7 @@ impl AttentionOp {
     /// Panics if the attribute is missing (the verifier rejects that).
     pub fn config(&self, ctx: &Context) -> AttentionConfig {
         self.get_attr_attn_config(ctx)
-            .expect("mkg.attention has attn_config")
+            .expect("mkg.decode_attention has attn_config")
             .config()
     }
 
@@ -223,25 +223,25 @@ fn shapes_and_dtypes(ctx: &Context, operands: &[Value]) -> Result<Vec<(Vec<Dim>,
 fn result_type(
     operands: &[(Vec<Dim>, DType)],
     config: AttentionConfig,
-) -> std::result::Result<(Vec<Dim>, DType), AttentionErr> {
+) -> std::result::Result<(Vec<Dim>, DType), DecodeAttentionErr> {
     config
         .validate()
-        .map_err(|reason| AttentionErr::InvalidConfig { reason })?;
+        .map_err(|reason| DecodeAttentionErr::InvalidConfig { reason })?;
     let found = operands.len();
     if !matches!(found, 6 | 8) {
-        return Err(AttentionErr::OperandCount { found });
+        return Err(DecodeAttentionErr::OperandCount { found });
     }
     let (batch, dtype) = config
         .check_inputs(operands)
-        .map_err(AttentionErr::InvalidInput)?;
+        .map_err(DecodeAttentionErr::InvalidInput)?;
     Ok((vec![batch, Dim::Static(config.out_dim())], dtype))
 }
 
-impl Verify for AttentionOp {
+impl Verify for DecodeAttentionOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let loc = self.loc(ctx);
         let Some(cfg_attr) = self.get_attr_attn_config(ctx) else {
-            return verify_err!(loc, AttentionErr::MissingConfig);
+            return verify_err!(loc, DecodeAttentionErr::MissingConfig);
         };
         let operands: Vec<Value> = self.get_operation().deref(ctx).operands().collect();
         let types = shapes_and_dtypes(ctx, &operands)?;
@@ -251,7 +251,7 @@ impl Verify for AttentionOp {
         if res.shape() != expected_shape.as_slice() || res.dtype() != expected_dtype {
             return verify_err!(
                 loc,
-                AttentionErr::ResultMismatch {
+                DecodeAttentionErr::ResultMismatch {
                     expected: fmt_shape(&expected_shape),
                 }
             );

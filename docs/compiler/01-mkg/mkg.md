@@ -42,7 +42,7 @@ This allows every pass to simply walk the graph from top-to-bottom without runni
 The graph leaves its inputs as they are, with one exception, and every value returned in `mkg.output (...)` is guaranteed to be a fresh buffer that does not alias any input.
 This is value semantics for the whole program boundary.
 
-The exception is the KV cache. `mkg.attention` writes one row into each of its two caches and leaves the other rows as they were.
+The exception is the KV cache. `mkg.decode_attention` writes one row into each of its two caches and leaves the other rows as they were.
 As a pure value, the updated cache would be a whole new tensor, and every decode step would copy all rows to change one.
 So a cache is an input that the op updates in place. To keep this safe, a cache must be an input of the graph, and no other op may read or update it.
 

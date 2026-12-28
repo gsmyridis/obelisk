@@ -8,8 +8,8 @@ use std::{collections::HashMap, path::Path};
 use common::{AttentionConfig, ElementwiseKind, TypeExt};
 use dialect_mkg::{
     ops::{
-        ArgmaxOp, AttentionOp, BroadcastOp, CastOp, ConstOp, GatherOp, GraphOp, MatmulOp, ReduceOp,
-        TransposeOp, build_elementwise,
+        ArgmaxOp, BroadcastOp, CastOp, ConstOp, DecodeAttentionOp, GatherOp, GraphOp, MatmulOp,
+        ReduceOp, TransposeOp, build_elementwise,
     },
     passes::InitSplit,
     types::TensorType,
@@ -371,7 +371,7 @@ impl NativeContext {
         })
     }
 
-    /// Appends `mkg.attention(...)` to `graph_handle`.
+    /// Appends `mkg.decode_attention(...)` to `graph_handle`.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         graph_handle,
@@ -426,7 +426,7 @@ impl NativeContext {
         let config = AttentionConfig::new(num_heads, num_kv_heads, head_dim, scale, rms_norm_eps);
         self.append(graph_handle, loc_name, |ctx| {
             Ok(
-                AttentionOp::new(ctx, qkv, k_cache, v_cache, cos, sin, pos, qk_norm, config)?
+                DecodeAttentionOp::new(ctx, qkv, k_cache, v_cache, cos, sin, pos, qk_norm, config)?
                     .get_operation(),
             )
         })

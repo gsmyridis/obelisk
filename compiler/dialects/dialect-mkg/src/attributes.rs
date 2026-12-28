@@ -74,7 +74,7 @@ impl CombinerAttr {
 // AttentionConfigAttr
 // =======================================================================
 
-/// The hyperparameters of an `mkg.attention`, e.g.
+/// The hyperparameters of an `mkg.decode_attention`, e.g.
 /// `mkg.attn_config <heads = 16, kv_heads = 8, head_dim = 128, scale = 0.08838834764831845, eps = 1e-6>`.
 #[pliron_attr(name = "mkg.attn_config", format = "$config", verifier = "succ")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

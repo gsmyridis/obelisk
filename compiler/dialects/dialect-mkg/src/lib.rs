@@ -32,7 +32,7 @@
 //! | `mkg.const`                           | a rank-0 constant                                    |
 //! | `mkg.broadcast`, `mkg.transpose`      | the same elements, repeated or in another order      |
 //! | `mkg.gather`                          | rows of a table, chosen by index                     |
-//! | `mkg.attention`                       | one decode step of attention, with its KV cache      |
+//! | `mkg.decode_attention`                | one decode step of attention, with its KV cache      |
 //! | `mkg.argmax`                          | the position of the largest element of each row      |
 //!
 //! The last three are *structured ops*: no `mkf.kernel` can express them, so they pass through
