@@ -162,7 +162,8 @@ the working tree. The GPU machine gets the emitted Mojo and the `obelisk` Python
   `check_margin` of the best is as good. Wrong output is a failure, not a result.
 - **No prefill graph yet.** Prompts are fed token by token. That cancels in the differential TPOT, but
   the time to first token is not comparable with the other engines.
-- **Every step is synchronised**: the host reads each token before it launches the next step.
+- **The next step starts early**: it is queued with its token still on the GPU, and only then does
+  the host read that token. SGLang and MAX do the same.
 - **Hopper and Blackwell** (H100, H200, B200). Megakernels are compiled for the GPU in `runpod.toml`,
   or for that of `--gpu`, before the machine is reached. The tool refuses machines with a GPU of
   another architecture, and Mojo versions that differ from `pixi.lock`.

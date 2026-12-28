@@ -342,6 +342,17 @@ This starts with a trip to memory that is not hidden, so it does not pay off for
 | Registers | 1498 | 1805 | 2225 | 2792 |
 | Pages in SMEM | 1511 | 1696 | 1942 | 2298 |
 
+## Between steps
+
+### Start the next step before the host has the last token
+
+The host queues a step whose input is still on the GPU, and only then reads the token of the step before.
+So the GPU does not wait for the host.
+If a sequence ends, the step that was already started is wasted.
+
+**Measured** with the same kernels: about 12 us less per step on an H100 and 12 to 15 us on a B200, for both models at every batch size.
+A slower host would make the wait longer.
+
 ## What we decided against
 
 | Alternative | Why not |

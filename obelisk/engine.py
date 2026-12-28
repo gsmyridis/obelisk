@@ -10,12 +10,15 @@ On a machine with an NVIDIA H100, H200 or B200, with ``graph`` a :class:`~obelis
     model = session.init(compiled, weights_registry=weights)
     (y,) = model.execute(x)
 
+``model.start`` does not wait for the result, and the next run can use it on the GPU.
+
 Arrays are numpy arrays. Numpy has no bfloat16, so such a buffer is passed as the ``uint16``
 array of its bits.
 """
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import importlib.machinery
 import importlib.metadata
@@ -46,6 +49,8 @@ __all__ = [
     "InferenceSession",
     "KernelResources",
     "Model",
+    "Output",
+    "Run",
 ]
 
 
@@ -214,31 +219,72 @@ class Model:
                 array = self._as_host_array(spec, weights_registry[spec.name])
                 self._program.add_param(array.nbytes, array.ctypes.data)
         self._program.prepare()
+        self._last_run: Run | None = None
+        self._free_staging: list[_Staging] = []
 
     def execute(self, *args: Any) -> list[np.ndarray]:
         """Runs the graph once and waits for the result.
 
         Args:
-            *args: An array for each of :attr:`inputs`.
+            *args: What :meth:`start` takes.
 
         Returns:
             An array for each of :attr:`outputs`.
 
         Raises:
-            TypeError: If the number of arrays is wrong.
-            ValueError: If an array has the wrong dtype or shape.
+            TypeError: If the number of arguments is wrong.
+            ValueError: If an argument has the wrong dtype or shape.
+        """
+        return self.start(*args).wait()
+
+    def start(self, *args: Any) -> Run:
+        """Starts one run of the graph, after those that were started before.
+
+        A loop that feeds a result back keeps the GPU busy if it starts the next run before it
+        waits for the last one::
+
+            run = model.start(token, position)
+            for position in positions:
+                following = model.start(run.outputs[0], position)
+                (token,) = run.wait()
+                run = following
+
+        Args:
+            *args: An array for each of :attr:`inputs`, or an output of the last run, which is
+                then copied on the GPU.
+
+        Returns:
+            The run, whose results :meth:`Run.wait` returns.
+
+        Raises:
+            TypeError: If the number of arguments is wrong.
+            ValueError: If an argument has the wrong dtype or shape, or is an output of an
+                earlier run than the last.
         """
         if len(args) != len(self.inputs):
             names = [spec.name for spec in self.inputs]
             raise TypeError(f"expected {len(names)} inputs {names}, got {len(args)}")
-        # The copies are asynchronous: `arrays` keeps their source alive until `read`.
-        arrays = [
-            self._as_host_array(s, a) for s, a in zip(self.inputs, args, strict=True)
+        # Checks everything before anything is started.
+        values = [
+            self._check_output(spec, arg)
+            if isinstance(arg, Output)
+            else self._as_host_array(spec, arg)
+            for spec, arg in zip(self.inputs, args, strict=True)
         ]
-        for spec, array in zip(self.inputs, arrays, strict=True):
-            self._program.write(self._index[spec.name], array.ctypes.data)
+        staging = self._free_staging.pop() if self._free_staging else self._stage()
+        for spec, value, host in zip(self.inputs, values, staging.inputs, strict=True):
+            target = self._index[spec.name]
+            if isinstance(value, Output):
+                self._program.copy(self._index[value.spec.name], target)
+            else:
+                host[...] = value
+                self._program.write(target, host.ctypes.data)
         self._program.launch(self._separate_kernels)
-        return self._read(self.outputs)
+        for spec, host in zip(self.outputs, staging.outputs, strict=True):
+            self._program.read(self._index[spec.name], host.ctypes.data)
+        self._program.mark(staging.marker)
+        self._last_run = Run(self, staging)
+        return self._last_run
 
     def read(self, name: str) -> np.ndarray:
         """Copies any buffer of the graph from the GPU, such as a KV cache, for debugging.
@@ -286,6 +332,35 @@ class Model:
         self._program.synchronize()
         return arrays
 
+    def _stage(self) -> _Staging:
+        """Allocates what a run needs on the host."""
+
+        def allocate(spec: BufferSpec) -> np.ndarray:
+            num_bytes = self._num_bytes(spec)
+            address = int(self._program.add_host_buffer(num_bytes))
+            memory = (ctypes.c_uint8 * num_bytes).from_address(address)
+            array = np.frombuffer(memory, _NUMPY_DTYPES[spec.dtype])
+            return array.reshape(self._shape(spec))
+
+        return _Staging(
+            [allocate(spec) for spec in self.inputs],
+            [allocate(spec) for spec in self.outputs],
+            int(self._program.add_marker()),
+        )
+
+    def _check_output(self, spec: BufferSpec, output: Output) -> Output:
+        """Returns ``output`` if it is still on the GPU and has the type of ``spec``."""
+        if output.run is not self._last_run:
+            raise ValueError(f"`{output.spec.name}` is not from the last run")
+        if (output.spec.dtype, self._shape(output.spec)) != (
+            spec.dtype,
+            self._shape(spec),
+        ):
+            raise ValueError(
+                f"`{output.spec.name}` has another type than `{spec.name}`"
+            )
+        return output
+
     def _shape(self, spec: BufferSpec) -> tuple[int, ...]:
         return tuple(
             d if isinstance(d, int) else self._dim_sizes[d] for d in spec.shape
@@ -304,6 +379,53 @@ class Model:
                 f"got {array.dtype} of shape {array.shape}"
             )
         return np.ascontiguousarray(array)
+
+
+class Run:
+    """A run that :meth:`Model.start` started."""
+
+    outputs: tuple[Output, ...]
+    """The results on the GPU, as arguments of the next run."""
+
+    def __init__(self, model: Model, staging: _Staging) -> None:
+        self.outputs = tuple(Output(self, spec) for spec in model.outputs)
+        self._model = model
+        self._staging: _Staging | None = staging
+
+    def wait(self) -> list[np.ndarray]:
+        """Waits until this run is done, but not for those that were started after it.
+
+        Returns:
+            An array for each of :attr:`Model.outputs`.
+
+        Raises:
+            RuntimeError: If the results were already returned.
+        """
+        if self._staging is None:
+            raise RuntimeError("the results of this run were already returned")
+        self._model._program.wait(self._staging.marker)
+        results = [host.copy() for host in self._staging.outputs]
+        # Only now can another run write there.
+        self._model._free_staging.append(self._staging)
+        self._staging = None
+        return results
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Output:
+    """A result that is still on the GPU. The next run overwrites it."""
+
+    run: Run
+    spec: BufferSpec
+
+
+@dataclass(frozen=True, slots=True)
+class _Staging:
+    """The host's side of one run. Each run that is not waited for has its own."""
+
+    inputs: list[np.ndarray]
+    outputs: list[np.ndarray]
+    marker: int
 
 
 _NUMPY_DTYPES = {

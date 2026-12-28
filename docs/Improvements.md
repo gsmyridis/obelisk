@@ -45,8 +45,6 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | [Events for parts of a split](#events-for-parts-of-a-split) (MK) | split products | suspected | idea |
 | [Let the data say that it is ready](#let-the-data-say-that-it-is-ready) (SG) | every Task that waits | suspected | idea |
 | [Merge parts without HBM](#merge-parts-without-hbm) (SG) | split products and attention | suspected | idea |
-| **Between steps** | | | |
-| [Don't wait for the host](#dont-wait-for-the-host) (SG, MAX) | every model, by a fixed time | suspected | idea |
 | **Tiles** | | | |
 | [Tiles for few rows on Hopper](#tiles-for-few-rows-on-hopper) (MK) | small batches, H100 | estimated | built for Blackwell |
 | [Tiles per kernel](#tiles-per-kernel) | last projection | loss measured | idea |
@@ -85,7 +83,7 @@ The order weighs the likely gain for small batches against the effort.
 | | What they do | Who | Our entry |
 | --- | --- | --- | --- |
 | 1 | Load weights before the input is ready, but only for shapes where it pays | MAX by shape, SGLang | [Early loads](#load-weights-early-on-hopper) |
-| 2 | Start the next step before the host has read the last token | both | [The host](#dont-wait-for-the-host) |
+| 2 | Start the next step before the host has read the last token | both | [done](./performance/Choices.md#start-the-next-step-before-the-host-has-the-last-token) |
 | 3 | Let the data itself say that it is ready | SGLang, between GPUs | [Data as signal](#let-the-data-say-that-it-is-ready) |
 | 4 | Merge split sums inside an SM or a cluster | SGLang | [Merges](#merge-parts-without-hbm) |
 | 5 | Choose kernels by measuring them | both | [Cost model](#choose-sizes-with-a-cost-model), [sweeps](#constants-that-were-never-swept) |
@@ -204,18 +202,6 @@ Two shorter ways exist:
 
 The parts can still be added in a fixed order, so results don't change from run to run.
 The state of attention can be merged in the same way.
-
-### Between steps
-
-#### Don't wait for the host
-
-After each token, the host waits for the GPU, reads the token and starts the next step.
-The GPU has nothing to do in between.
-[SGLang](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L2490) and [MAX](https://github.com/modular/modular/blob/30aec897270c00b3b7bc170343e2c6c69153fc2e/max/python/max/pipelines/lib/pipeline_variants/overlap_text_generation.py#L13) both start the next step first.
-The next step could take the token from the buffer in which the last one left it, and the host could look at it one step later.
-The price is one wasted step when a sequence ends.
-
-*First step:* measure the time between the end of one step and the start of the next. We don't know it.
 
 ### Tiles
 
@@ -442,9 +428,8 @@ This is a proposal and not a decision.
 1. **Tiles for few rows and early loads on Hopper**, in one session on an H100. Both are mostly built and address the largest known loss. The same session can settle Llama 3.2 3B at batch 4 and run the current kernels, which no H100 has run yet.
 2. **The hang in attention**, because it may be an error and not only a slow start.
 3. **Shorter handovers on Blackwell**, first as a recording.
-4. **The wait for the host**, which is a measurement first and needs no change of the kernels.
-5. **Overlap of two kernels**, once early loads have shown how much is left.
-6. **Sweeps**, and then the cost model, which needs their numbers.
+4. **Overlap of two kernels**, once early loads have shown how much is left.
+5. **Sweeps**, and then the cost model, which needs their numbers.
 
 ## Structure
 

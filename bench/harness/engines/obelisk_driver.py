@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 from obelisk.artifact import EmittedMojo
-from obelisk.engine import InferenceSession, Model
+from obelisk.engine import InferenceSession, Model, Output, Run
 
 from .obelisk_weights import ConvertedWeights
 
@@ -34,15 +34,25 @@ def greedy_decode(
     batch, prompt_len = prompts.shape
     generated = np.empty((batch, new_tokens), np.int32)
     done_at = []
+
+    def start(pos: int, tokens: np.ndarray | Output) -> Run:
+        return model.start(tokens, np.full(batch, pos, np.int32))
+
     # The graph decodes one position per run, so the prompt is fed token by token.
-    tokens = prompts[:, 0]
-    for pos in range(prompt_len + new_tokens - 1):
-        (tokens,) = model.execute(tokens, np.full(batch, pos, np.int32))
-        if pos + 1 < prompt_len:
-            tokens = prompts[:, pos + 1]
-        else:
-            generated[:, pos + 1 - prompt_len] = tokens
+    run = start(0, prompts[:, 0])
+    for pos in range(1, prompt_len + new_tokens):
+        # Every step is started before the host has the token of the one before.
+        following = None
+        if pos < prompt_len:
+            following = start(pos, prompts[:, pos])
+        elif pos < prompt_len + new_tokens - 1:
+            following = start(pos, run.outputs[0])
+        (tokens,) = run.wait()
+        if pos >= prompt_len:
+            generated[:, pos - prompt_len] = tokens
             done_at.append(time.perf_counter())
+        if following is not None:
+            run = following
     return generated, done_at
 
 
