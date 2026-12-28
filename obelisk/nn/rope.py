@@ -47,7 +47,7 @@ def rope_tables(
     ``i + head_dim / 2`` of the head.
 
     The tables are inputs of a megakernel, so these are arrays and not graph values. A model
-    declares the inputs, and :func:`obelisk.functional.attention` applies the rotation.
+    declares the inputs, and :func:`obelisk.functional.rope` applies the rotation.
 
     .. code-block:: python
 

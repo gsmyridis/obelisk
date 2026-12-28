@@ -1,11 +1,19 @@
-//! The structured ops and `mkg.transpose`: their text form and their operand checks.
+//! The structured ops, and the ops that attention is written with: their text form and their operand
+//! checks.
 
-use common::{AttentionConfig, test::parse_values};
-use dialect_mkg::ops::{DecodeAttentionOp, GatherOp, GraphOp};
+use common::{AttentionConfig, DType, Dim, test::parse_values};
+use dialect_mkg::{
+    attributes::SliceAttr,
+    ops::{
+        AttentionOp, CacheAppendOp, DecodeAttentionOp, GatherOp, GraphOp, ReshapeOp, RopeOp,
+        SliceOp,
+    },
+};
 use pliron::{
     common_traits::Verify, context::Context, operation::Operation, parsable::parse_from_str,
     printable::Printable, result::ExpectOk,
 };
+use rstest::rstest;
 
 const CONFIG: AttentionConfig = AttentionConfig::new(4, 2, 64, 0.125, 1e-6);
 
@@ -139,4 +147,126 @@ fn attention_with_too_few_operands_is_rejected() {
     .replace("ROW", "mkg.tensor <[1, 256], bf16, gpu:0>");
     let op = parse_from_str(Operation::top_level_parser(), ctx, &text).expect_ok(ctx);
     assert!(op.deref(ctx).verify(ctx).is_err());
+}
+
+/// Catches an op of attention whose printed text does not parse.
+#[test]
+fn steps_of_attention_roundtrip() {
+    let ctx = &mut Context::new();
+    let types = [
+        ("QKV", OPERANDS[0]),
+        ("CACHE", OPERANDS[1]),
+        ("ROPE", OPERANDS[3]),
+        ("POS", OPERANDS[5]),
+        ("HEADS", "mkg.tensor <[1, 2, 64], bf16, gpu:0>"),
+        ("ROW", "mkg.tensor <[1, 128], bf16, gpu:0>"),
+    ];
+    let text = "
+        mkg.graph @g: builtin.function <(QKV, CACHE, CACHE, ROPE, ROPE, POS) -> (ROW)> {
+          ^entry(x: QKV, kc: CACHE, vc: CACHE, c: ROPE, s: ROPE, p: POS):
+            f = mkg.slice (x) <dim = 1, start = 256, size = 128> : (QKV) -> (ROW);
+            h = mkg.reshape (f) : (ROW) -> (HEADS);
+            r = mkg.rope (h, c, s, p) : (HEADS, ROPE, ROPE, POS) -> (HEADS);
+            k = mkg.cache_append (kc, f, p) : (CACHE, ROW, POS) -> (CACHE);
+            v = mkg.cache_append (vc, f, p) : (CACHE, ROW, POS) -> (CACHE);
+            y = mkg.attention (r, k, v, p) <scale = 0.1> : (HEADS, CACHE, CACHE, POS) -> (ROW);
+            mkg.output (y)
+        }";
+    let text = types
+        .iter()
+        .fold(text.to_string(), |text, (name, ty)| text.replace(name, ty));
+    let mut print = |text: &str| {
+        let op = parse_from_str(Operation::top_level_parser(), ctx, text).expect_ok(ctx);
+        op.deref(ctx).verify(ctx).expect_ok(ctx);
+        op.disp(ctx).to_string()
+    };
+    let printed = print(&text);
+    assert!(printed.contains("start = 256"), "{printed}");
+    print(&printed);
+}
+
+/// A slice may end at the end of its dimension and no later.
+#[rstest]
+#[case(384, 128, true)]
+#[case(385, 128, false)]
+#[case(-1, 128, false)]
+#[case(0, 0, false)]
+fn slices_stay_inside(#[case] start: i64, #[case] size: i64, #[case] legal: bool) {
+    let ctx = &mut Context::new();
+    let v = parse_values(ctx, &OPERANDS[..1]);
+    let range = SliceAttr {
+        dim: 1,
+        start,
+        size,
+    };
+    assert_eq!(SliceOp::new(ctx, v[0], range).is_ok(), legal);
+}
+
+/// Two symbols may differ at run time, so only the same ones prove an equal number of elements.
+#[test]
+fn reshape_keeps_symbols() {
+    let ctx = &mut Context::new();
+    let v = parse_values(ctx, &["mkg.tensor <[B, 512], bf16, gpu:0>"]);
+    let heads = [Dim::Static(8), Dim::Static(64)];
+    let mut with_rows = |rows: Dim| {
+        let shape = [&[rows], &heads[..]].concat();
+        ReshapeOp::new(ctx, v[0], shape).is_ok()
+    };
+    assert!(with_rows(Dim::sym("B")));
+    assert!(!with_rows(Dim::sym("C")));
+    assert!(!with_rows(Dim::ONE));
+}
+
+/// Each case is one operand that does not fit the others.
+#[rstest]
+#[case::fits("[2, 4, 64], f32", "[16, 32], f32", "[2], si32", true)]
+#[case::table_of_another_head_size("[2, 4, 64], f32", "[16, 64], f32", "[2], si32", false)]
+#[case::rounded_table("[2, 4, 64], f32", "[16, 32], bf16", "[2], si32", false)]
+#[case::positions_of_another_batch("[2, 4, 64], f32", "[16, 32], f32", "[1], si32", false)]
+fn rope_checks_its_operands(
+    #[case] x: &str,
+    #[case] table: &str,
+    #[case] pos: &str,
+    #[case] legal: bool,
+) {
+    let ctx = &mut Context::new();
+    let types = [x, table, table, pos].map(|t| format!("mkg.tensor <{t}, gpu:0>"));
+    let v = parse_values(ctx, &types.each_ref().map(String::as_str));
+    let rope = RopeOp::new(ctx, v[0], v[1], v[2], v[3], DType::BF16);
+    assert_eq!(rope.is_ok(), legal);
+}
+
+/// A cache without a batch dimension is for one sequence only.
+#[rstest]
+#[case::one_sequence("[16, 128], bf16", "[1, 128], bf16", "[1], si32", true)]
+#[case::batch("[2, 16, 128], bf16", "[2, 128], bf16", "[2], si32", true)]
+#[case::shared("[16, 128], bf16", "[2, 128], bf16", "[2], si32", false)]
+#[case::other_width("[16, 128], bf16", "[1, 64], bf16", "[1], si32", false)]
+#[case::other_dtype("[16, 128], bf16", "[1, 128], f32", "[1], si32", false)]
+fn cache_append_checks_its_operands(
+    #[case] cache: &str,
+    #[case] row: &str,
+    #[case] pos: &str,
+    #[case] legal: bool,
+) {
+    let ctx = &mut Context::new();
+    let types = [cache, row, pos].map(|t| format!("mkg.tensor <{t}, gpu:0>"));
+    let v = parse_values(ctx, &types.each_ref().map(String::as_str));
+    assert_eq!(CacheAppendOp::new(ctx, v[0], v[1], v[2]).is_ok(), legal);
+}
+
+/// The number of KV heads is not written down, so the widths must imply a legal one.
+#[rstest]
+#[case::two_kv_heads("[16, 128], bf16", 0.125, true)]
+#[case::three_kv_heads_for_four("[16, 192], bf16", 0.125, false)]
+#[case::half_a_head("[16, 32], bf16", 0.125, false)]
+#[case::other_dtype("[16, 128], f32", 0.125, false)]
+#[case::no_scale("[16, 128], bf16", 0.0, false)]
+fn attention_checks_its_operands(#[case] cache: &str, #[case] scale: f64, #[case] legal: bool) {
+    let ctx = &mut Context::new();
+    let types = ["[1, 4, 64], bf16", cache, cache, "[1], si32"];
+    let types = types.map(|t| format!("mkg.tensor <{t}, gpu:0>"));
+    let v = parse_values(ctx, &types.each_ref().map(String::as_str));
+    let attention = AttentionOp::new(ctx, v[0], v[1], v[2], v[3], scale);
+    assert_eq!(attention.is_ok(), legal);
 }

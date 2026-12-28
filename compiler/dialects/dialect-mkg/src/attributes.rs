@@ -48,6 +48,23 @@ impl DimsAttr {
 }
 
 // =======================================================================
+// SliceAttr
+// =======================================================================
+
+/// The elements `start..start + size` of dimension `dim`: `<dim = 1, start = 0, size = 2048>`.
+#[pliron_attr(
+    name = "mkg.slice_range",
+    format = "`<dim = ` $dim `, start = ` $start `, size = ` $size `>`",
+    verifier = "succ"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SliceAttr {
+    pub dim: usize,
+    pub start: i64,
+    pub size: i64,
+}
+
+// =======================================================================
 // CombinerAttr
 // =======================================================================
 

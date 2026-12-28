@@ -399,6 +399,16 @@ On Blackwell it saves no time, because the consumers have nothing else to do dur
 
 ## Attention over a cache
 
+### Prepare the new token inside the attention Task
+
+A model writes the norms of queries and keys, the rotation and the appends to the caches as separate operations.
+The compiler fuses them into the attention Task, where the new query, key and value stay in registers.
+As Tasks of their own they would add writes to HBM and waits for Events to every layer, and between kernels is where we [lose the most time](../Improvements.md#between-kernels).
+If several Tasks share a long cache, each prepares the query again, and only one appends.
+If the steps cannot be fused, compilation fails, so a slow version is never emitted by accident.
+
+**Derived.** We have never run them as separate Tasks. Attention was a single operation in the graph before, and splitting it there did not change the kernels: of 234 emitted megakernels 120 are the same text, and the 114 of Llama differ in one argument that they do not use. For Llama 3.2 1B and 3B at batch 1 and 16, on both targets, the PTX is identical. So nothing was timed.
+
 ### Work on a window of tokens
 
 A warp loads 8 tokens at once on Hopper and 16 on Blackwell.

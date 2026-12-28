@@ -272,7 +272,7 @@ These numbers are checked before any source is written.
 ## What the example leaves out
 
 - **Rewrites and derived weights.** With a normalization in front of the product, the first level has real work to do. See [Frontend](../frontend/Frontend.md) and [AlgebraicRewrites](./01-mkg/AlgebraicRewrites.md).
-- **Operations that are not kernels.** Looking up an embedding, attention over a cache, and taking the largest logit have no iteration space of the simple kind that `mkf` describes. They pass through `mkf` as they are and become one Task family each.
+- **Operations that are not kernels.** Looking up an embedding, attention over a cache (fused with the steps that prepare the new token), and taking the largest logit have no iteration space of the simple kind that `mkf` describes. They pass through `mkf` as they are and become one Task family each.
 - **Small batches.** With one row of tiles there can be fewer Tasks than SMs. A pass on the task graph then shares the sum of a Task among several SMs and adds a Task that merges the parts. [mkgen](./05-mkgen/mkgen.md) explains why and how.
 - **Reuse of buffers.** Every intermediate tensor has its own buffer today. Sharing them safely, with Events that protect old contents until the last reader is done, is planned inside `mkt`.
 - **Searching for a schedule.** Tile sizes come from a fixed rule today: small tiles for a small, known batch and larger ones otherwise. An autotuner is planned.

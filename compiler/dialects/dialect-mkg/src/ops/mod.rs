@@ -26,8 +26,23 @@ pub use reduce::ReduceOp;
 pub mod transpose;
 pub use transpose::TransposeOp;
 
+pub mod slice;
+pub use slice::SliceOp;
+
+pub mod reshape;
+pub use reshape::ReshapeOp;
+
 pub mod gather;
 pub use gather::GatherOp;
+
+pub mod rope;
+pub use rope::RopeOp;
+
+pub mod cache_append;
+pub use cache_append::CacheAppendOp;
+
+pub mod attention;
+pub use attention::AttentionOp;
 
 pub mod decode_attention;
 pub use decode_attention::DecodeAttentionOp;

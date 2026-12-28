@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! Mkg            whole-tensor math, as the front end built it
-//! MkgRewritten   algebraic rewrites; what depends only on parameters moves to an init graph
+//! MkgRewritten   attention fused with its steps; algebraic rewrites; what depends only on
+//!                parameters moves to an init graph
 //! Mkf            one kernel per op
 //! MkfFused       fused kernels
 //! Mks            each kernel carries its schedule
@@ -23,7 +24,7 @@ use dialect_mkf::{
 };
 use dialect_mkg::{
     ops::GraphOp,
-    passes::{InitSplit, RewriteOptions, rewrite_graph, split_init},
+    passes::{InitSplit, RewriteOptions, fuse_attention, rewrite_graph, split_init},
 };
 use dialect_mks::{ScheduleConfig, passes::schedule_graph, verify_scheduled_graph};
 use dialect_mkt::{
@@ -217,6 +218,7 @@ fn compile_with(
         return Ok(compiled);
     }
 
+    fuse_attention(ctx, main)?;
     rewrite_graph(ctx, main, options.params, &options.rewrites)?;
     compiled.init = split_init(ctx, main, options.params)?;
     if finish(ctx, Stage::MkgRewritten, &compiled)? {

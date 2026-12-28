@@ -5,11 +5,12 @@
 
 use std::{collections::HashMap, path::Path};
 
-use common::{AttentionConfig, ElementwiseKind, TypeExt};
+use common::{Dim, ElementwiseKind, TypeExt};
 use dialect_mkg::{
+    attributes::SliceAttr,
     ops::{
-        ArgmaxOp, BroadcastOp, CastOp, ConstOp, DecodeAttentionOp, GatherOp, GraphOp, MatmulOp,
-        ReduceOp, TransposeOp, build_elementwise,
+        ArgmaxOp, AttentionOp, BroadcastOp, CacheAppendOp, CastOp, ConstOp, GatherOp, GraphOp,
+        MatmulOp, ReduceOp, ReshapeOp, RopeOp, SliceOp, TransposeOp, build_elementwise,
     },
     passes::InitSplit,
     types::TensorType,
@@ -67,6 +68,15 @@ impl NativeContext {
                 "graph handle {handle} is an mkt.graph, expected mkg.graph"
             ))),
         }
+    }
+
+    /// The shape of the tensor type `handle`.
+    fn shape_of_type(&self, handle: u32) -> PyResult<Vec<Dim>> {
+        let ty = self.types.get(handle)?.deref(&self.ctx);
+        let tensor = ty.downcast_ref::<TensorType>();
+        tensor
+            .map(|tensor| tensor.shape().to_vec())
+            .ok_or_else(|| GraphBuildError::new_err("type is not an mkg.tensor"))
     }
 
     /// Appends the op that `build` creates to `graph_handle` and returns its result.
@@ -311,13 +321,7 @@ impl NativeContext {
         loc_name: Option<&str>,
     ) -> PyResult<u32> {
         let x = self.values.get(input_handle)?;
-        let ty = self.types.get(type_handle)?;
-        let shape = ty
-            .deref(&self.ctx)
-            .downcast_ref::<TensorType>()
-            .ok_or_else(|| GraphBuildError::new_err("broadcast target is not an mkg.tensor"))?
-            .shape()
-            .to_vec();
+        let shape = self.shape_of_type(type_handle)?;
         self.append(graph_handle, loc_name, |ctx| {
             Ok(BroadcastOp::new(ctx, x, shape, dims)?.get_operation())
         })
@@ -371,64 +375,100 @@ impl NativeContext {
         })
     }
 
-    /// Appends `mkg.decode_attention(...)` to `graph_handle`.
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (
-        graph_handle,
-        qkv_handle,
-        k_cache_handle,
-        v_cache_handle,
-        cos_handle,
-        sin_handle,
-        pos_handle,
-        num_heads,
-        num_kv_heads,
-        head_dim,
-        scale,
-        rms_norm_eps,
-        q_norm_handle=None,
-        k_norm_handle=None,
-        loc_name=None
-    ))]
-    fn add_attention(
+    /// Appends `mkg.slice(input) <dim, start, size>` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, dim, start, size, loc_name=None))]
+    fn add_slice(
         &mut self,
         graph_handle: u32,
-        qkv_handle: u32,
-        k_cache_handle: u32,
-        v_cache_handle: u32,
+        input_handle: u32,
+        dim: usize,
+        start: i64,
+        size: i64,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let x = self.values.get(input_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(SliceOp::new(ctx, x, SliceAttr { dim, start, size })?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.reshape(input)` to `graph_handle`. The result has the shape of the tensor type
+    /// `type_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, type_handle, loc_name=None))]
+    fn add_reshape(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
+        type_handle: u32,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let x = self.values.get(input_handle)?;
+        let shape = self.shape_of_type(type_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(ReshapeOp::new(ctx, x, shape)?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.rope(input, cos, sin, pos) -> dtype` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, cos_handle, sin_handle, pos_handle, dtype, loc_name=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn add_rope(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
         cos_handle: u32,
         sin_handle: u32,
         pos_handle: u32,
-        num_heads: i64,
-        num_kv_heads: i64,
-        head_dim: i64,
-        scale: f64,
-        rms_norm_eps: f64,
-        q_norm_handle: Option<u32>,
-        k_norm_handle: Option<u32>,
+        dtype: &str,
         loc_name: Option<&str>,
     ) -> PyResult<u32> {
-        let qkv = self.values.get(qkv_handle)?;
-        let k_cache = self.values.get(k_cache_handle)?;
-        let v_cache = self.values.get(v_cache_handle)?;
+        let x = self.values.get(input_handle)?;
         let cos = self.values.get(cos_handle)?;
         let sin = self.values.get(sin_handle)?;
         let pos = self.values.get(pos_handle)?;
-        let qk_norm = match (q_norm_handle, k_norm_handle) {
-            (Some(q), Some(k)) => Some((self.values.get(q)?, self.values.get(k)?)),
-            (None, None) => None,
-            _ => {
-                return Err(GraphBuildError::new_err(
-                    "attention requires both q_norm and k_norm, or neither",
-                ));
-            }
-        };
-        let config = AttentionConfig::new(num_heads, num_kv_heads, head_dim, scale, rms_norm_eps);
+        let dtype = parse_dtype(dtype)?;
         self.append(graph_handle, loc_name, |ctx| {
-            Ok(
-                DecodeAttentionOp::new(ctx, qkv, k_cache, v_cache, cos, sin, pos, qk_norm, config)?
-                    .get_operation(),
-            )
+            Ok(RopeOp::new(ctx, x, cos, sin, pos, dtype)?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.cache_append(cache, row, pos)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, cache_handle, row_handle, pos_handle, loc_name=None))]
+    fn add_cache_append(
+        &mut self,
+        graph_handle: u32,
+        cache_handle: u32,
+        row_handle: u32,
+        pos_handle: u32,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let cache = self.values.get(cache_handle)?;
+        let row = self.values.get(row_handle)?;
+        let pos = self.values.get(pos_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(CacheAppendOp::new(ctx, cache, row, pos)?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.attention(q, k, v, pos) <scale>` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, q_handle, k_handle, v_handle, pos_handle, scale, loc_name=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn add_attention(
+        &mut self,
+        graph_handle: u32,
+        q_handle: u32,
+        k_handle: u32,
+        v_handle: u32,
+        pos_handle: u32,
+        scale: f64,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let q = self.values.get(q_handle)?;
+        let k = self.values.get(k_handle)?;
+        let v = self.values.get(v_handle)?;
+        let pos = self.values.get(pos_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(AttentionOp::new(ctx, q, k, v, pos, scale)?.get_operation())
         })
     }
 

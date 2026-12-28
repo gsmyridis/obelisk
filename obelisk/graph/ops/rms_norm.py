@@ -11,7 +11,11 @@ from .reduction import sum
 
 
 def rms_norm(
-    x: StrongTensorValueLike, weight: StrongTensorValueLike, epsilon: float
+    x: StrongTensorValueLike,
+    weight: StrongTensorValueLike,
+    epsilon: float,
+    *,
+    out_dtype: DType | None = None,
 ) -> TensorValue:
     """Computes root mean square normalization over the last dimension.
 
@@ -37,9 +41,11 @@ def rms_norm(
         weight: The scale of each element along the last dimension, of shape ``[dim]``.
         epsilon: A small positive number added to the mean of squares, which keeps the
             result finite for a row of zeros.
+        out_dtype: The dtype of the product with ``weight``, which is the result. Defaults
+            to that of ``x``. With float32 the product is not rounded.
 
     Returns:
-        A tensor of the same type as ``x``.
+        A tensor with the shape of ``x``.
 
     Raises:
         TypeError: If the last dimension of ``x`` is symbolic.
@@ -50,4 +56,6 @@ def rms_norm(
     mean_square = sum(wide * wide) * (1.0 / int(x.shape[-1]))
     inv_rms = rsqrt(mean_square + epsilon)
     per_row = broadcast_to(inv_rms, x.shape, dims=range(x.rank - 1))
-    return cast(wide * per_row, x.dtype) * weight
+    out_dtype = x.dtype if out_dtype is None else out_dtype
+    # The form of this expression is matched by `fuse_attention` in the compiler.
+    return cast(cast(wide * per_row, x.dtype), out_dtype) * cast(weight, out_dtype)

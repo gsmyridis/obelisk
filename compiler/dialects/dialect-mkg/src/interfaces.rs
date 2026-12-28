@@ -54,15 +54,15 @@ pub trait SingleDeviceInterface {
 
 /// Errors from an op that updates an operand in place where the change could be observed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum StructuredOpErr {
+pub enum InPlaceUpdateErr {
     #[error("operand {operand} is updated in place, so it must be an input of the graph")]
-    UpdatesComputedValue { operand: usize },
+    ComputedValue { operand: usize },
     #[error(
         "operand {operand} is updated in place, so nothing else may use it, but it has {uses} uses"
     )]
-    UpdatedValueIsShared { operand: usize, uses: usize },
+    SharedValue { operand: usize, uses: usize },
     #[error("operand {operand} is updated in place, but there are only {found} operands")]
-    MissingUpdatedOperand { operand: usize, found: usize },
+    MissingOperand { operand: usize, found: usize },
 }
 
 /// How much of one result dimension a Task of a structured op may compute.
@@ -119,30 +119,31 @@ pub trait StructuredOpInterface {
             return Ok(());
         };
         for operand in this.updated_operands() {
-            // Pliron runs the verifiers of an op's interfaces before the op's own, which is the one
-            // that checks the number of operands.
-            let found = op.get_operation().deref(ctx).get_num_operands();
-            if operand >= found {
-                return verify_err!(
-                    op.loc(ctx),
-                    StructuredOpErr::MissingUpdatedOperand { operand, found }
-                );
-            }
-            let value = op.get_operation().deref(ctx).get_operand(operand);
-            if value.defining_op().is_some() {
-                return verify_err!(
-                    op.loc(ctx),
-                    StructuredOpErr::UpdatesComputedValue { operand }
-                );
-            }
-            let uses = value.num_uses(ctx);
-            if uses != 1 {
-                return verify_err!(
-                    op.loc(ctx),
-                    StructuredOpErr::UpdatedValueIsShared { operand, uses }
-                );
-            }
+            verify_updated_in_place(op, operand, ctx)?;
         }
         Ok(())
     }
+}
+
+/// Checks that nobody can tell that `op` overwrites its operand `operand`: it is an input of the
+/// graph that nothing else uses.
+pub(crate) fn verify_updated_in_place(op: &dyn Op, operand: usize, ctx: &Context) -> Result<()> {
+    // Pliron runs the verifiers of an op's interfaces before the op's own, which is the one that
+    // checks the number of operands.
+    let found = op.get_operation().deref(ctx).get_num_operands();
+    if operand >= found {
+        return verify_err!(
+            op.loc(ctx),
+            InPlaceUpdateErr::MissingOperand { operand, found }
+        );
+    }
+    let value = op.get_operation().deref(ctx).get_operand(operand);
+    if value.defining_op().is_some() {
+        return verify_err!(op.loc(ctx), InPlaceUpdateErr::ComputedValue { operand });
+    }
+    let uses = value.num_uses(ctx);
+    if uses != 1 {
+        return verify_err!(op.loc(ctx), InPlaceUpdateErr::SharedValue { operand, uses });
+    }
+    Ok(())
 }

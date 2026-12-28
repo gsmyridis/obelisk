@@ -8,11 +8,11 @@
 from __future__ import annotations
 
 import dataclasses
-import functools
 import math
 import re
 import unittest
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any
 
 import numpy as np
 
@@ -20,7 +20,7 @@ from obelisk.artifact import BufferRole
 from obelisk.compiler import parse_ir
 from obelisk.dtype import DType
 from obelisk.errors import CompileError, VerificationError
-from obelisk.graph import DeviceRef, Graph, TensorType, ops
+from obelisk.graph import DeviceRef, Graph, TensorType, TensorValue, ops
 from obelisk.nn import rope_tables
 from obelisk.pipelines.architectures.decoder_common import DecoderConfig
 from obelisk.pipelines.architectures.decoder_common.weight_adapters import (
@@ -188,6 +188,67 @@ class CheckpointTests(unittest.TestCase):
             self.assertEqual(table.dtype, np.float32)
 
 
+_GPU = DeviceRef.GPU()
+_CACHE = TensorType(DType.bfloat16, [16, 128], _GPU)
+_TABLE = TensorType(DType.float32, [16, 32], _GPU)
+_POS = TensorType(DType.int32, [1], _GPU)
+_GAIN = TensorType(DType.bfloat16, [64], _GPU)
+ATTENTION_INPUTS = [
+    TensorType(DType.bfloat16, [1, 512], _GPU),
+    *[_CACHE] * 2,
+    *[_TABLE] * 2,
+    *[_POS] * 2,
+    *[_GAIN] * 2,
+]
+
+type Norm = Callable[[TensorValue, TensorValue], TensorValue]
+
+
+def norm_to_f32(x: TensorValue, gain: TensorValue) -> TensorValue:
+    return ops.rms_norm(x, gain, 1e-6, out_dtype=DType.float32)
+
+
+def attend(
+    qkv: TensorValue,
+    k_cache: TensorValue,
+    v_cache: TensorValue,
+    cos: TensorValue,
+    sin: TensorValue,
+    pos: TensorValue,
+    pos2: TensorValue,
+    q_gain: TensorValue,
+    k_gain: TensorValue,
+    *,
+    q_norm: Norm | None = norm_to_f32,
+    k_norm: Norm | None = norm_to_f32,
+    order: str = "qkv",
+    swap_tables: bool = False,
+    other_pos: bool = False,
+    read_again: bool = False,
+    rotate: bool = True,
+) -> TensorValue:
+    """Attention with 4 query heads and 2 KV heads of 64 elements. Its inputs have the types
+    ``ATTENTION_INPUTS``, and each option changes one step."""
+    sizes = {"q": 256, "k": 128, "v": 128}
+    parts = dict(
+        zip(order, ops.split(qkv, [sizes[part] for part in order]), strict=True)
+    )
+    q = ops.reshape(parts["q"], [1, 4, 64])
+    k = ops.reshape(parts["k"], [1, 2, 64])
+    q = q if q_norm is None else q_norm(q, q_gain)
+    k = k if k_norm is None else k_norm(k, k_gain)
+    k_tables = (sin, cos) if swap_tables else (cos, sin)
+    if rotate:
+        q = ops.rope(q, cos, sin, pos, out_dtype=qkv.dtype)
+        k = ops.rope(k, *k_tables, pos, out_dtype=qkv.dtype)
+    else:
+        q, k = ops.cast(q, qkv.dtype), ops.cast(k, qkv.dtype)
+    k_all = ops.cache_append(k_cache, ops.reshape(k, [1, 128]), pos)
+    v_all = ops.cache_append(v_cache, parts["v"], pos2 if other_pos else pos)
+    y = ops.attention(q, k_all, v_all, pos)
+    return y + ops.attention(q, k_all, v_all, pos) if read_again else y
+
+
 class GraphTests(unittest.TestCase):
     def test_compiles_with_and_without_tied_embeddings_and_qk_norm(self) -> None:
         """Catches layers that no longer fuse, norms that are not folded into the weights, and
@@ -228,19 +289,6 @@ class GraphTests(unittest.TestCase):
     def test_attention_must_own_its_caches(self) -> None:
         """Catches a KV cache that something else reads or writes. Attention updates it in
         place, so the result would depend on which of them runs first."""
-        gpu = DeviceRef.GPU()
-        table = TensorType(DType.float32, [16, 32], gpu)
-        types = [
-            TensorType(DType.bfloat16, [1, 512], gpu),
-            *[TensorType(DType.bfloat16, [16, 128], gpu)] * 2,
-            *[table] * 2,
-            TensorType(DType.int32, [1], gpu),
-        ]
-
-        attend = functools.partial(
-            ops.attention, num_heads=4, num_kv_heads=2, head_dim=64
-        )
-
         for case, reason in (
             ("shared by two layers", "it has 2 uses"),
             ("computed", "must be an input of the graph"),
@@ -248,13 +296,53 @@ class GraphTests(unittest.TestCase):
             with (
                 self.subTest(case),
                 self.assertRaisesRegex(VerificationError, reason),
-                Graph("attn", input_types=types) as graph,
+                Graph("attn", input_types=ATTENTION_INPUTS) as graph,
             ):
                 qkv, k, v, *rest = graph.inputs
                 if case == "computed":
                     graph.output(attend(qkv, ops.relu(k), v, *rest))
                 else:
                     graph.output(attend(qkv, k, v, *rest) + attend(qkv, k, v, *rest))
+
+    def test_steps_that_the_attention_kernel_lacks_are_rejected(self) -> None:
+        """Catches fusion that drops or changes a step before attention. The kernel would run
+        and give wrong tokens. Each case differs from a legal graph in one step."""
+        with Graph("attn", input_types=ATTENTION_INPUTS) as graph:
+            graph.output(attend(*graph.inputs))
+        graph.compile()
+
+        def rounded_norm(x: TensorValue, gain: TensorValue) -> TensorValue:
+            return ops.rms_norm(x, gain, 1e-6)
+
+        def other_eps(x: TensorValue, gain: TensorValue) -> TensorValue:
+            return ops.rms_norm(x, gain, 1e-5, out_dtype=DType.float32)
+
+        def not_a_mean(x: TensorValue, gain: TensorValue) -> TensorValue:
+            wide = ops.cast(x, DType.float32)
+            inv = ops.rsqrt(ops.sum(wide * wide) * 0.5 + 1e-6)
+            unit = wide * ops.broadcast_to(inv, x.shape, dims=[0, 1])
+            unit = ops.cast(ops.cast(unit, x.dtype), DType.float32)
+            return unit * ops.cast(gain, DType.float32)
+
+        cases: list[tuple[str, dict[str, Any], str]] = [
+            ("rounded", {"q_norm": rounded_norm, "k_norm": rounded_norm}, "rounded"),
+            ("not a mean", {"q_norm": not_a_mean, "k_norm": not_a_mean}, "RMSNorm"),
+            ("epsilons differ", {"k_norm": other_eps}, "normalized alike"),
+            ("keys are not normalized", {"k_norm": None}, "normalized alike"),
+            ("keys come first", {"order": "kqv"}, "in this order"),
+            ("angles swapped for keys", {"swap_tables": True}, "same angles"),
+            ("cache written elsewhere", {"other_pos": True}, "same positions"),
+            ("cache read again", {"read_again": True}, "nothing else may use"),
+            ("not rotated", {"rotate": False}, "must be rotated"),
+        ]
+        for case, change, reason in cases:
+            with (
+                self.subTest(case),
+                Graph("attn", input_types=ATTENTION_INPUTS) as graph,
+            ):
+                graph.output(attend(*graph.inputs, **change))
+                with self.assertRaisesRegex(CompileError, reason):
+                    graph.compile()
 
     def test_races_on_what_attention_and_argmax_access_are_rejected(self) -> None:
         """Catches the race verifier ignoring what attention and argmax tasks access."""

@@ -31,20 +31,27 @@
 //! | `mkg.reduce`                          | the sum along some dimensions, which disappear       |
 //! | `mkg.const`                           | a rank-0 constant                                    |
 //! | `mkg.broadcast`, `mkg.transpose`      | the same elements, repeated or in another order      |
+//! | `mkg.slice`, `mkg.reshape`            | a range of one dimension; another shape              |
+//! | `mkg.rope`                            | heads, rotated by the angles of their positions      |
+//! | `mkg.cache_append`                    | a KV cache with one more row, written in place       |
+//! | `mkg.attention`                       | one query per row over the tokens of its cache       |
+//! | `mkg.decode_attention`                | attention with all steps that prepare the new token  |
 //! | `mkg.gather`                          | rows of a table, chosen by index                     |
-//! | `mkg.decode_attention`                | one decode step of attention, with its KV cache      |
 //! | `mkg.argmax`                          | the position of the largest element of each row      |
 //!
-//! The last three are *structured ops*: no `mkf.kernel` can express them, so they pass through
-//! `mkf` unchanged and describe themselves to the scheduler with
+//! `decode_attention`, `gather` and `argmax` are *structured ops*: no `mkf.kernel` can express
+//! them, so they pass through `mkf` unchanged and describe themselves to the scheduler with
 //! [`StructuredOpInterface`](interfaces::StructuredOpInterface).
 //!
 //! # Passes, in order
 //!
-//! 1. [`rewrite_graph`](passes::rewrite_graph) changes the algebra: it hoists scales past
+//! 1. [`fuse_attention`](fn@passes::fuse_attention) turns each `mkg.attention`, and the slices,
+//!    norms, rotations and appends in front of it, into one `mkg.decode_attention`. Those ops have
+//!    no kernel of their own, so a graph that it cannot fuse does not compile.
+//! 2. [`rewrite_graph`](passes::rewrite_graph) changes the algebra: it hoists scales past
 //!    matmuls (AR1) and folds gains into weights (AR2). Both change rounding, so each has a
 //!    switch. `docs/AlgebraicRewrites.md` derives them.
-//! 2. [`split_init`](fn@passes::split_init) moves what depends only on parameters into a second
+//! 3. [`split_init`](fn@passes::split_init) moves what depends only on parameters into a second
 //!    graph, which runs once after the weights are loaded.
 //!
 //! The `mkf` crate then turns each op into a kernel. `mkg.graph` and `mkg.tensor` stay in use

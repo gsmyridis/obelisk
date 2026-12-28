@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from ... import functional as F
+from ...dtype import DType
 from ...graph import Dim
 from ...tensor import Tensor
 from ..module import Module
@@ -33,6 +34,8 @@ class RMSNorm(Module[[Tensor], Tensor]):
         dim: The size of the last dimension of the input.
         eps: A small positive number added to the mean of squares for numerical
             stability. Defaults to ``1e-6``.
+        out_dtype: The dtype of the result. Defaults to that of the input. See
+            :func:`obelisk.graph.ops.rms_norm`.
     """
 
     weight: Tensor
@@ -41,9 +44,15 @@ class RMSNorm(Module[[Tensor], Tensor]):
     eps: float
     """The number added to the mean of squares."""
 
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+    out_dtype: DType | None
+    """The dtype of the result, or ``None`` for that of the input."""
+
+    def __init__(
+        self, dim: int, eps: float = 1e-6, *, out_dtype: DType | None = None
+    ) -> None:
         self.weight = Tensor.declare([dim])
         self.eps = eps
+        self.out_dtype = out_dtype
 
     @property
     def dim(self) -> Dim:
@@ -54,7 +63,8 @@ class RMSNorm(Module[[Tensor], Tensor]):
         """Yields the arguments of the constructor."""
         yield "dim", self.dim
         yield "eps", self.eps, 1e-6
+        yield "out_dtype", self.out_dtype, None
 
     def forward(self, x: Tensor) -> Tensor:
         """Returns ``x`` normalized by its root mean square over the last dimension."""
-        return F.rms_norm(x, self.weight, self.eps)
+        return F.rms_norm(x, self.weight, self.eps, out_dtype=self.out_dtype)

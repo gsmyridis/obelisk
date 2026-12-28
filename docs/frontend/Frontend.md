@@ -104,6 +104,17 @@ Written out, the compiler sees that it is a sum along rows, a function of one va
 A few operations stay whole: looking up rows of an embedding, attention over a cache, and the search for the largest value.
 They address memory in ways that the smaller operations cannot express.
 
+Attention itself is kept small. Splitting queries, keys and values into heads, normalizing and rotating them, and appending to the cache are operations of their own, so a model shows every step:
+
+```python
+q = F.rope(q_norm(q), cos, sin, pos, out_dtype=dtype)
+k = F.rope(k_norm(k), cos, sin, pos, out_dtype=dtype)
+y = F.attention(q, F.cache_append(k_cache, k, pos), F.cache_append(v_cache, v, pos), pos)
+```
+
+The reshapes are left out here. The compiler fuses all of this into one operation again, because the steps before attention touch a single token.
+It knows only this sequence of steps, with or without the norms, and refuses any other with an error.
+
 ## Symbolic dimensions
 
 The first dimension of `x` is `"B"`, a name instead of a number.
@@ -190,7 +201,8 @@ The mathematics is in [AlgebraicRewrites](../compiler/01-mkg/AlgebraicRewrites.m
 Generating text needs a memory of earlier tokens, the **KV cache**.
 Values in the graph never change, so how can a cache be updated?
 
-The caches are inputs of the graph, and the attention operation is allowed to write into them.
+The caches are inputs of the graph, and one operation, `cache_append`, is allowed to write into them.
+It returns the cache with the new row, and attention reads that.
 To keep everything else pure, the exception is narrow: a cache must be an input of the graph, and no other operation may use it.
 Nobody can then observe the difference between the old and the new contents within a run.
 The position at which to write is an ordinary input.

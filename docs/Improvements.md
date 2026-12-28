@@ -410,6 +410,8 @@ This is a proposal and not a decision.
 - The choice of schedule for small batches lives in `mkgen`. It belongs with the scheduler.
 - In `mkt` only `mkt.tasks` has a location. An error about an op inside of it does not say which line of the model it comes from, and neither does any error of `mkgen`. Copying the location to every op would make lowering 32 layers to `mkt` 60% slower and the text of the IR much longer, so the errors should look at the op around instead.
 - The scan of a row for its largest element is written twice in `runtime/nvidia/argmax.mojo`, for whole rows and for a part of one.
+- Attention compiles only with one sequence of steps in front of it: slices of one product, an optional RMSNorm on queries and keys, RoPE and the appends. A model without RoPE, with another norm or with separate products for queries, keys and values is refused. `fuse_attention` recognizes the norm by the exact ops that `ops.rms_norm` writes, so a change there must be made in both places. The attention Task could carry its steps as a body of ops instead, from which `mkgen` emits the code, as it does for epilogues.
+- `mkg.slice`, `mkg.reshape`, `mkg.rope` and `mkg.cache_append` compile only in front of attention, because no lowering to `mkf` exists for them.
 - A purely elementwise kernel lowers to Stage A but cannot be specialized for warps.
 - `mks` accepts several stream axes and several passes over one, which `mkt` cannot lower yet.
 

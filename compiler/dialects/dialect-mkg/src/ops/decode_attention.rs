@@ -1,4 +1,7 @@
-//! One decode step of grouped-query attention (`mkg.decode_attention`).
+//! Attention together with the steps that prepare the new token (`mkg.decode_attention`).
+//!
+//! A front end does not build this op. [`fuse_attention`](fn@crate::passes::fuse_attention) makes it
+//! from an `mkg.attention` and the ops around it, because one Task computes them all.
 //!
 //! No `mkf.kernel` can express it: it updates the KV cache in place, and it reads only the first
 //! `pos + 1` rows of the cache, which are known at run time. Access maps can say neither.

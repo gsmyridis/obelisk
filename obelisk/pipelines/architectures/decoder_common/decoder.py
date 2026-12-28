@@ -46,8 +46,11 @@ class DecoderAttention(
         )
         self.q_norm = self.k_norm = None
         if config.qk_norm:
-            self.q_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
-            self.k_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
+            # In float32 the rotation that follows rounds the result, and only once.
+            self.q_norm, self.k_norm = (
+                RMSNorm(config.head_dim, config.rms_norm_eps, out_dtype=DType.float32)
+                for _ in range(2)
+            )
 
     def forward(
         self,
@@ -60,23 +63,29 @@ class DecoderAttention(
     ) -> Tensor:
         """Returns what each token gathers from the ones before it, and updates the caches.
 
-        See :func:`obelisk.graph.ops.attention` for the arguments after ``x``.
+        Args:
+            x: The representation of each new token, of shape ``[batch, hidden_size]``.
+            k_cache: The rotated keys of the tokens so far. See
+                :func:`obelisk.graph.ops.cache_append`.
+            v_cache: The values of the tokens so far.
+            cos: The first table of :func:`obelisk.nn.rope_tables`.
+            sin: The second one.
+            pos: The position of each new token, of shape ``[batch]``.
         """
-        heads = F.attention(
-            self.qkv_proj(x),
-            k_cache,
-            v_cache,
-            cos,
-            sin,
-            pos,
-            num_heads=self.config.num_attention_heads,
-            num_kv_heads=self.config.num_key_value_heads,
-            head_dim=self.config.head_dim,
-            rms_norm_eps=self.config.rms_norm_eps,
-            # The op normalizes the heads itself: it is the one that unpacks them.
-            q_norm=None if self.q_norm is None else self.q_norm.weight,
-            k_norm=None if self.k_norm is None else self.k_norm.weight,
-        )
+        config = self.config
+        batch = x.shape[0]
+        q_dim = config.num_attention_heads * config.head_dim
+        qkv = self.qkv_proj(x)
+        q, k, v = F.split(qkv, [q_dim, config.kv_dim, config.kv_dim])
+        q = F.reshape(q, [batch, config.num_attention_heads, config.head_dim])
+        k = F.reshape(k, [batch, config.num_key_value_heads, config.head_dim])
+        if self.q_norm is not None and self.k_norm is not None:
+            q, k = self.q_norm(q), self.k_norm(k)
+        q = F.rope(q, cos, sin, pos, out_dtype=qkv.dtype)
+        k = F.rope(k, cos, sin, pos, out_dtype=qkv.dtype)
+        k_cache = F.cache_append(k_cache, F.reshape(k, [batch, config.kv_dim]), pos)
+        v_cache = F.cache_append(v_cache, v, pos)
+        heads = F.attention(q, k_cache, v_cache, pos)
         return self.o_proj(heads)
 
 
