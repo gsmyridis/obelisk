@@ -1,5 +1,6 @@
-//! Scheduling passes over lowered `mkf.kernel` graphs in `mkg.graph`.
+//! Passes over the kernels and structured ops of an `mkg.graph`.
 
-pub mod schedule;
-
-pub use schedule::{ScheduleConfig, ScheduleErr, ScheduleKernels, schedule_graph};
+pub mod schedule_kernels;
+pub use schedule_kernels::{
+    FewRowTiles, ScheduleConfig, ScheduleKernels, ScheduleKernelsErr, schedule_graph,
+};

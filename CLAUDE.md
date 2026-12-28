@@ -75,7 +75,7 @@ Prior art we combine:
 7. **Hardware-faithful, not hardware-locked:** every `mkt` op is defined by its semantics and
    has a documented lowering to TMA, mbarrier and WGMMA/tcgen05. Instruction names and PTX
    quirks appear only in `mkgen`.
-8. **Measurable:** each hero workload has a baseline (cuBLAS or separate kernels). Tile size,
+8. **Measurable:** each benchmarked workload has a baseline (cuBLAS or separate kernels). Tile size,
    pipeline depth and warp counts stay visible as tunable parameters, not constants baked into
    passes.
 
@@ -139,24 +139,12 @@ boundaries) from **target-neutral IR and verifiers** (shared across all GPUs eve
 **mkt (tGraph) V1 abstract machine** (working names, not final):
 
 - Unit of work: a **Task** family indexed by grid tile coordinates, running on one SM.
-- Cross-SM sync: `!mkt.event` families (atomic counters in HBM/L2) with compile-time constant
+- Cross-SM sync: `mkt.events` grids (atomic counters in HBM/L2) with compile-time constant
   trigger counts for all symbolic sizes.
 - Intra-SM: isolated `mkt.role` blocks (loader / consumer / storer), each with an explicit warp
   count and register budget. Roles talk **only** through bounded FIFO ring buffers
   (`!mkt.channel`) of paged SMEM slots (`!mkt.page`).
 - **Shape rule:** HBM tensors may be dynamic/symbolic. SMEM and register tiles are always static.
-
-## Hero workloads (in order)
-
-1. **MatMul → ReLU → MatMul** (2-layer MLP), _current_: tiling, epilogue fusion, SMEM
-   pipelining, cross-SM events (including per-stream-step L2-hot pipelining).
-2. **RMSNorm → MatMul**: mixed fusion (memory-bound reduction + compute-bound GEMM), using an
-   explicit `mkg` commutation rewrite for single-pass shared-stream fusion.
-3. **2-expert MoE**: dynamic routing, data-dependent shapes (quarantined in an isolated dynamic
-   region outside `mkf.kernel`).
-
-Don't generalise past what the current hero workload needs unless a later one clearly requires
-it.
 
 ## Tests
 
@@ -173,17 +161,136 @@ leave it out.
   constant function returns its constant.
 - **Don't pin incidental output**, such as exact printed text or generated value names. Prefer
   a round trip: print → parse → verify.
+- **A bug fix comes with a test that fails without it.**
+- **Compile a graph once** per test class or module, not in every test, when the cases differ only in
+  their data. Compiling is what makes the suites slow.
 - When you write tests for me, say which ones you considered and left out, and why.
+
+## Coding conventions
+
+### All languages
+
+- **Look for an existing mechanism first**, and reuse it. A helper that two files need moves to a
+  shared place and is never copied.
+- **Put logic where someone who knows the architecture would look for it.** Before adding a special
+  case, ask whether another level of the pipeline has the information already.
+- **An exception is not a precedent.** `docs/Improvements.md` lists the places that fall short of
+  the design. Don't copy them, and don't widen them.
+- **Load the `code-comments` skill** whenever you write or change code that isn't trivial, or its
+  comments. It says which comments are worth writing.
+- **Comments say what holds now and why**, not how the code got there. An interface is described
+  without its implementation, and a comment does not explain a distant component. Use the terms of
+  `CONTEXT.md` instead of inventing new ones.
+- **Keep the docs up to date.** A change and the docs that describe it go into the same commit. Search
+  `README.md`, `CLAUDE.md`, `CONTEXT.md`, `docs/`, `compiler/dialects/*/docs/`, `bench/*.md` and the
+  crate maps in `lib.rs` for what you changed, also for statements that it makes wrong ("planned",
+  "today", "not yet"). Take what you fixed off `docs/Improvements.md`, and add the gaps you leave.
+- **Claim only what was measured.** A passing test says nothing about speed. A performance claim
+  needs a benchmark, and a claim about generated code needs a look at the PTX.
+- **Keep mechanical changes apart** from changes of behaviour, in commits of their own. A commit
+  message says why.
+- **Use the formatter and linter** of the language before considering work done, and fix a warning
+  instead of silencing it. If it must be silenced, say why next to it.
+
+### Rust
+
+- **Decide by structure, not by name.** A pass asks an op's interfaces and access maps what it may
+  do with it. Matching on one named op needs a reason that the structure cannot express.
+- **Passes don't depend on their neighbours.** A pass documents what it requires and guarantees,
+  and does not rely on what the next one happens to look at.
+- **Keep locations.** An op that replaces another takes its `Location`, or the user's error message
+  loses the line of Python it came from.
+- **Errors or panics:** what a user can cause is a typed `<Subject>Err` with a location. A panic is
+  only for a bug of ours, as `expect("<the invariant>")` instead of `unwrap()`.
+- **Compile time grows linearly** with the number of layers. Avoid analyses over all pairs of ops,
+  buffers or Tasks.
+- **Shared dialect functionality goes in `common`:** whenever logic, types, interfaces, or helpers
+  can be reused across dialects, place them in the `common` crate (`compiler/dialects/common`).
+- **Pair `mod` declarations with their re-exports:** in `lib.rs` and `mod.rs`, list each module's
+  `use` re-exports directly below its `mod` declaration, separated from the next group by a blank
+  line:
+
+  ```rust
+  pub mod some;
+  pub use some::{Some1, Some2};
+
+  pub mod none;
+  pub use none::{None1, None2};
+  ```
+
+- **Group files into named sections:** organize each file into logical sections of related types,
+  `impl` blocks, and functions, separated by a banner comment. Keep closely connected types
+  together in one section and split distinct responsibilities into separate sections:
+
+  ```rust
+  // =======================================================================
+  // <SECTION NAME>
+  // =======================================================================
+  ```
+
+- **Pliron op checks:** check an operation's kind with `Operation::is_op::<SomeOp>(op, ctx)` (not
+  `Operation::get_op::<SomeOp>(op, ctx).is_some()` / `.is_none()`).
+- **Pliron iterators:** iterate operands, results, and block arguments with
+  `op.deref(ctx).operands()`, `.results()`, and `block.deref(ctx).arguments()` (using `.skip(k)` /
+  `.zip(...)` / `.enumerate()` as needed) instead of manual `(0..get_num_*()).map(|i| get_*(i))`
+  index loops.
+- **Formatting and lints:** run `cargo clippy --all-targets` and `cargo fmt` before considering
+  Rust work done.
+
+### Python
+
+- **Types on every function**, checked with `mypy`. Lint and format with `uvx ruff check` and
+  `uvx ruff format`; the rules are in `pyproject.toml`.
+- **Google-style docstrings** (`Args:`, `Returns:`, `Raises:`) on everything public. A layer's
+  docstring has a short example that runs, and each attribute has its own docstring.
+- **Layers are `Module[[Tensor], Tensor]`**, generic over the signature of `forward`, with a
+  `__rich_repr__` that yields the constructor's arguments.
+- **Use operators and methods of `Tensor`** (`x + y`, `x @ w`) where they exist, and `F.*` for the
+  rest.
+- **Options are keyword-only.** `f(x, True)` does not say what `True` means.
+
+### Mojo
+
+- **Format** with `pixi run mojo format -l 100`.
+- **Docstrings** start with a verb in the third person ("Returns", not "Return"), end with a period
+  and make sense on their own. Use `Parameters:`, `Args:`, `Returns:` and `Raises:` where a name
+  does not say enough.
+- **Names:** types and type parameters are `PascalCase`, functions, arguments and value parameters
+  are `snake_case`, and module constants are `SCREAMING_SNAKE_CASE`. Type parameters come before
+  values.
+- **Import what is used by name.** No `import *`.
+- **`match` instead of an `if`/`elif` chain over one value**, and `comptime match` over a
+  parameter.
+- **Unwrap an `Optional` with a pattern** (`guard case .some(x) = o else:`) or `or_else`, not with
+  a test followed by `value()`.
+- **Copies are visible:** call `.copy()`, and don't make a type that owns memory
+  `ImplicitlyCopyable`.
+- **Messages are t-strings:** `Error(t"expected {n} but got {m}")`.
+- **The GPU is reached through `DeviceContext`.** No direct calls of `libcuda` or `cu*` functions.
 
 ## Repo notes
 
-- Rust crates live under `compiler/` (`dialects/common`, `dialects/dialect-mkg`,
-  `dialects/dialect-mkf`, `dialects/dialect-mks` when scheduling is added,
-  `dialects/dialect-mkt` when task-graph execution is added, `mkgen`). The Python front-end goes
-  in `obelisk/`, the Mojo runtime in `compiler/mkgen/src/target/<arch>/runtime/`
-  (embedded in the crate and written next to the emitted kernel).
+- Rust crates live under `compiler/`: `dialects/common`, `dialects/dialect-{mkg,mkf,mks,mkt}`,
+  `mkgen` and `py` (the Python bindings). The `lib.rs` of each starts with a map of the crate:
+  what it is for, an example, its passes and rules, and which file holds what. Read it first.
+- `compiler/mkgen/src/plan.rs` is the vocabulary between `mkt` and a target: `extract/` fills a
+  `MegakernelPlan`, and only `target/` turns it into Mojo. `target/nvidia/` holds
+  what GPUs of NVIDIA share, and `target/hopper/` and `target/blackwell/` how each multiplies matrices.
+- The Python front-end is `obelisk/`: `graph/` (values and ops), `functional.py`, `nn/` (modules),
+  `pipelines/architectures/` (whole models), `compiler.py`, `artifact.py`,
+  `engine.py` and `timeline.py`.
+- `CONTEXT.md` is the vocabulary. Name types after its terms. Errors are `<Subject>Err`.
+- `docs/` explains ideas and algorithms, and `compiler/dialects/*/docs/` specifies the IRs.
+- **Emit code only if it depends on the graph.** Everything else is the Mojo package `runtime`
+  in `obelisk/mojo/`, which emitted source imports: `nvidia/` (what kernels are made of),
+  `host/` (buffers and the Python module of a graph) and `testing/` (CPU references, PTX audit).
+- Megakernels run from Python through `obelisk.engine.InferenceSession`. `obelisk.engine` and
+  `obelisk.artifact` must not import the compiler, because GPU machines do not have it.
+- To see where a step loses time, benchmark the engine `obelisk-profile` (`bench/README.md`). Kernels
+  emitted without `profile` must contain nothing of the recording.
+- `bench/cli.py` sets up a GPU machine, benchmarks on it and fetches the results. What it installs,
+  runs and measures is declared in `bench/configs/`; `bench/METRICS.md` defines the metrics.
+- A refactoring must leave the emitted kernels as they are. `python -m obelisk.tests.test_megakernels
+  --emit DIR [TARGET]` writes them, so compare the PTX before and after.
 - The Rust toolchain is pinned in `rust-toolchain.toml`. Mojo/MAX nightly is installed through
   pixi: use `pixi run mojo …`.
-- In Pliron Rust code, check an operation's kind with `Operation::is_op::<SomeOp>(op, ctx)` (not
-  `Operation::get_op::<SomeOp>(op, ctx).is_some()` / `.is_none()`).
-- Run `cargo clippy --all-targets` and `cargo fmt` before considering Rust work done.

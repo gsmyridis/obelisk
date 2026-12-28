@@ -1,0 +1,7 @@
+# Outputs, and what the tool installs or generates in the copy of bench/ on the GPU machine.
+/results/
+/artifacts/
+/envs/
+/weights/
+/reference/
+.ruff_cache/

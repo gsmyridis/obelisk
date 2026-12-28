@@ -1,70 +1,61 @@
-//! MKF dialect operation interfaces.
+//! What a body op does to the kernel's axes: keep them all, or reduce some away.
 //!
-//! Fusion rules and downstream schedule/phase analyses inspect these interfaces
-//! rather than matching concrete op names ("structure, not identity").
+//! Fusion rules and schedule analyses ask through these interfaces instead of matching op
+//! names, so a new activation function needs no change in them.
 
-use common::{TypeExt, verify::get_single_result};
+use common::{TypeExt, ir::single_result_type};
 use pliron::{
     context::Context,
     derive::op_interface,
-    location::Location,
     op::{Op, op_cast},
     operation::Operation,
+    result::Result,
     verify_err, verify_error,
 };
 
-use crate::attributes::AxisSetAttr;
-use crate::axis::AxisSet;
-use crate::types::FieldType;
+use crate::{attributes::AxisSetAttr, axis::AxisSet, types::FieldType};
 
+// The key is also spelled in the `format` strings of `mkf.contract` and `mkf.reduce`.
 pliron::dict_key!(ATTR_KEY_REDUCE_AXES, "reduce_axes");
 
-/// Marker and verifier interface for elementwise ops inside an `mkf.kernel`
-/// (e.g. `mkf.relu`, `mkf.cast`, `mkf.add`, `mkf.mul`, `mkf.const`).
+/// An op where each result element depends only on the same position of its operands, such as
+/// `mkf.relu`, `mkf.mul` or `mkf.const`.
 ///
-/// An elementwise op computes each coordinate of its result solely from the
-/// same coordinate of its operands, broadcasting automatically by [`AxisId`](crate::axis::AxisId).
+/// An operand that lacks an axis of the result is repeated along it, so no op has to say that
+/// it broadcasts.
 ///
 /// The verifier checks that:
-/// - the op has exactly one [`FieldType`] result;
-/// - every operand (zero or more) is a [`FieldType`];
-/// - the result's axis set equals the union of all operand axis sets (empty
-///   for 0-ary scalar constants).
+/// - the op has exactly one result, and all operands and the result are fields;
+/// - the result's axes are the union of the operands' axes (none for a constant).
 #[op_interface]
 pub trait ElementwiseOpInterface {
-    fn verify(op: &dyn Op, ctx: &Context) -> pliron::result::Result<()>
+    fn verify(op: &dyn Op, ctx: &Context) -> Result<()>
     where
         Self: Sized,
     {
-        let loc = op.loc(ctx);
         let operation = op.get_operation().deref(ctx);
-
-        let result = get_single_result::<FieldType>(&operation, ctx, &loc)?;
-        let expected_axes = operand_axes_union(&operation, ctx, &loc)?;
-
-        if result.axes() != expected_axes {
+        let result = single_result_type::<FieldType>(ctx, &operation)?;
+        if result.axes() != operand_axes(ctx, &operation)? {
             return verify_err!(
-                loc,
+                op.loc(ctx),
                 "elementwise result axes must equal union of operand axes"
             );
         }
-
         Ok(())
     }
 }
 
-/// Interface for ops inside an `mkf.kernel` that eliminate one or more kernel
-/// axes (e.g. `mkf.contract`, `mkf.reduce`).
+/// An op that combines elements over one or more axes, which its result no longer has:
+/// `mkf.contract` and `mkf.reduce`.
 ///
 /// The verifier checks that:
-/// - the op has exactly one [`FieldType`] result and all operands are [`FieldType`]s;
-/// - [`reduced_axes`](Self::reduced_axes) is non-empty;
-/// - every reduced axis appears in at least one operand;
-/// - the result's axis set equals the union of operand axis sets minus the
-///   reduced axes.
+/// - the op has exactly one result, and all operands and the result are fields;
+/// - it reduces at least one axis, and each reduced axis appears in some operand;
+/// - the result's axes are the union of the operands' axes minus the reduced ones.
 #[op_interface]
 pub trait ReduceOpInterface {
-    /// Returns the set of kernel axes eliminated by this reduction.
+    /// The axes that this op reduces, or `None` if the attribute is missing (the verifier
+    /// rejects that).
     fn reduced_axes(&self, ctx: &Context) -> Option<AxisSet> {
         self.get_operation()
             .deref(ctx)
@@ -73,30 +64,31 @@ pub trait ReduceOpInterface {
             .map(AxisSetAttr::axes)
     }
 
-    /// Sets the `reduce_axes` attribute on this reduction op.
-    fn set_reduced_axes(&self, ctx: &Context, axes: AxisSetAttr) {
+    /// Changes which axes this op reduces. The caller updates the result type.
+    fn set_reduced_axes(&self, ctx: &Context, axes: AxisSet) {
         self.get_operation()
             .deref_mut(ctx)
             .attributes
-            .set(ATTR_KEY_REDUCE_AXES.clone(), axes);
+            .set(ATTR_KEY_REDUCE_AXES.clone(), AxisSetAttr::new(axes));
     }
 
-    fn verify(op: &dyn Op, ctx: &Context) -> pliron::result::Result<()>
+    fn verify(op: &dyn Op, ctx: &Context) -> Result<()>
     where
         Self: Sized,
     {
         let loc = op.loc(ctx);
         let operation = op.get_operation().deref(ctx);
-
-        let result = get_single_result::<FieldType>(&operation, ctx, &loc)?;
-        let operand_axes = operand_axes_union(&operation, ctx, &loc)?;
-        let reduced = op_cast::<dyn ReduceOpInterface>(op)
+        let result = single_result_type::<FieldType>(ctx, &operation)?;
+        let operand_axes = operand_axes(ctx, &operation)?;
+        let Some(reduced) = op_cast::<dyn ReduceOpInterface>(op)
             .expect("op must implement ReduceOpInterface")
             .reduced_axes(ctx)
-            .ok_or(verify_error!(
-                loc.clone(),
+        else {
+            return verify_err!(
+                loc,
                 "op does not have 'reduce_axes' attribute (AxisSetAttr)."
-            ))?;
+            );
+        };
 
         if reduced.is_empty() {
             return verify_err!(loc, "reduction op must reduce at least one axis");
@@ -113,22 +105,17 @@ pub trait ReduceOpInterface {
                 "reduction result axes must equal operand axes minus reduced axes"
             );
         }
-
         Ok(())
     }
 }
 
-/// Returns the union of axis sets across all operands, verifying that every
-/// operand is a [`FieldType`].
-fn operand_axes_union(
-    operation: &Operation,
-    ctx: &Context,
-    loc: &Location,
-) -> pliron::result::Result<AxisSet> {
-    let mut axes = AxisSet::EMPTY;
-    for opd in operation.operands() {
-        let field = FieldType::of_value(ctx, opd).map_err(|e| verify_error!(loc.clone(), e))?;
-        axes = axes.union(field.axes());
-    }
-    Ok(axes)
+/// The union of the operands' axes, or a verifier error if an operand is not a field.
+fn operand_axes(ctx: &Context, operation: &Operation) -> Result<AxisSet> {
+    operation
+        .operands()
+        .try_fold(AxisSet::EMPTY, |axes, value| {
+            let field = FieldType::of_value(ctx, value)
+                .map_err(|e| verify_error!(operation.loc().clone(), e))?;
+            Ok(axes.union(field.axes()))
+        })
 }

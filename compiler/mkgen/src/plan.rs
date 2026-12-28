@@ -1,137 +1,340 @@
-//! Target-neutral description of a Stage-B `mkt.graph`, shared by every target.
+//! The plan: a Stage-B `mkt.graph` as plain data, shared by every target.
 //!
-//! Holds no hardware limits: each target checks a [`MegakernelPlan`] against its own.
+//! [`extract_plan`](crate::extract::extract_plan) turns the verified IR into a
+//! [`MegakernelPlan`], and a target's templates read nothing else. The plan holds no hardware
+//! limits; each target checks it against its own. Its vocabulary follows `CONTEXT.md`:
+//!
+//! ```text
+//! MegakernelPlan
+//!   Buffer             a tensor in HBM, referred to by a BufferId
+//!   EventFamily        a grid of Event counters, referred to by an EventRef
+//!   TaskFamily         the Tasks of one kernel: what they wait for, do and signal
+//!     GemmTask           matrix products with a fused epilogue, run by three roles
+//!       TileInput          a Channel and the TileTransfer that fills its pages
+//!       ElementwiseFn      the math of a row sum or of the epilogue
+//!     GatherTask, AttentionTask, ArgmaxTask
+//!                        structured ops: one runtime call per Task
+//!     Split              how several SMs share each Task
+//! ```
 
-use common::{DType, Dim};
-use dialect_mkt::{BoundExpr, DimTrigger, OobFill};
+use std::collections::HashSet;
+
+use common::{AttentionConfig, DType, Device, Dim};
+use dialect_mkt::{BoundExpr, DimTriggerCount, RoleBudget};
+
+use crate::elementwise::ElementwiseFn;
 
 /// Everything a target needs to emit one verified Stage-B `mkt.graph`.
 #[derive(Debug, Clone)]
 pub struct MegakernelPlan {
     pub graph_name: String,
-    /// Sorted symbolic dimension names (e.g. `["B"]`) passed at runtime to the launcher.
+    /// Sorted names of the symbolic dimensions (e.g. `["B"]`), whose sizes arrive at launch.
     pub sym_dims: Vec<String>,
-    /// External `mkt.gbuffer` arguments of `mkt.graph` (inputs + outputs in declaration order).
-    pub external_bufs: Vec<BufSpec>,
-    /// Internal `mkt.alloca` intermediate buffers allocated by the host launcher.
-    pub alloc_bufs: Vec<BufSpec>,
-    /// Cross-SM `mkt.event_family` declarations.
-    pub events: Vec<EventSpec>,
-    /// Ordered `mkt.task_family` entries (topological producer -> consumer order).
-    pub tasks: Vec<TaskSpec>,
+    /// Arguments of `mkt.graph`, which the caller provides: the inputs, then the outputs.
+    pub external_buffers: Vec<Buffer>,
+    /// Intermediate tensors (`mkt.alloca`), which the emitted host code allocates.
+    pub internal_buffers: Vec<Buffer>,
+    /// `mkt.events` declarations. An [`EventRef`] refers to one by its index.
+    pub events: Vec<EventFamily>,
+    /// `mkt.tasks` in program order, so a producer comes before its consumers.
+    pub tasks: Vec<TaskFamily>,
 }
 
+impl MegakernelPlan {
+    pub fn buffer(&self, id: BufferId) -> &Buffer {
+        match id {
+            BufferId::External(i) => &self.external_buffers[i],
+            BufferId::Internal(i) => &self.internal_buffers[i],
+        }
+    }
+
+    /// Every buffer, the external ones first.
+    pub fn buffers(&self) -> impl Iterator<Item = (BufferId, &Buffer)> {
+        let external = self.external_buffers.iter().enumerate();
+        let internal = self.internal_buffers.iter().enumerate();
+        external
+            .map(|(i, b)| (BufferId::External(i), b))
+            .chain(internal.map(|(i, b)| (BufferId::Internal(i), b)))
+    }
+
+    /// Every buffer that a Task writes, caches included.
+    pub fn written_buffers(&self) -> HashSet<BufferId> {
+        let caches = self.tasks.iter().filter_map(|task| match &task.kind {
+            TaskKind::Attention(a) => Some([a.inputs.k_cache, a.inputs.v_cache]),
+            _ => None,
+        });
+        let outputs = self.tasks.iter().map(TaskFamily::output);
+        outputs.chain(caches.flatten()).collect()
+    }
+}
+
+// =======================================================================
+// Buffers and Events
+// =======================================================================
+
+/// A tensor in HBM, stored row-major.
 #[derive(Debug, Clone)]
-pub struct BufSpec {
-    pub id: usize,
+pub struct Buffer {
+    /// Its name in emitted code.
     pub name: String,
-    pub is_external: bool,
     pub shape: Vec<Dim>,
     pub dtype: DType,
+    pub device: Device,
 }
 
-#[derive(Debug, Clone)]
-pub struct EventSpec {
-    pub id: usize,
-    pub name: String,
-    pub bounds: Vec<BoundExpr>,
-    pub triggers: Vec<DimTrigger>,
-}
-
-/// Which buffer (`external` or `alloc`) a Task operand references.
+/// Refers to a [`Buffer`] of a [`MegakernelPlan`] by its position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BufRef {
+pub enum BufferId {
     External(usize),
-    Alloc(usize),
+    Internal(usize),
 }
 
+/// A grid of Events (`mkt.events`): one counter per coordinate.
 #[derive(Debug, Clone)]
-pub struct ChannelSpec {
-    pub depth: u32,
-    pub shape: [i64; 2],
-    pub dtype: DType,
+pub struct EventFamily {
+    pub bounds: Vec<BoundExpr>,
+    /// Trigger count along each dimension of the grid. An Event's count is their product.
+    pub triggers: Vec<DimTriggerCount>,
 }
 
-impl ChannelSpec {
-    pub fn page_elems(&self) -> usize {
-        (self.shape[0] * self.shape[1]) as usize
-    }
-
-    pub fn page_bytes(&self) -> usize {
-        self.page_elems() * self.dtype.size_bytes()
-    }
-
-    pub fn total_bytes(&self) -> usize {
-        self.page_bytes() * (self.depth as usize)
-    }
+/// The Event that a Task waits on or signals, as a function of the Task's coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventRef {
+    /// Index in [`MegakernelPlan::events`].
+    pub family: usize,
+    /// For each dimension of the Event grid `Some((c, d))` for `c / d`, or `None` for `0`.
+    pub coords: Vec<Option<(TaskCoord, i64)>>,
 }
 
-/// Which coordinate a `TileOffsetEntry` or `EventCoordEntry` binds to.
+/// A coordinate of a Task, or of one of its stream steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoordSource {
-    /// Grid coordinate index (`0` -> `ti`, `1` -> `tj`).
-    Grid(usize),
-    /// Loop induction variable `k`.
+pub enum TaskCoord {
+    /// Coordinate 0 of the grid: which rows of the result the Task computes.
+    GridRow,
+    /// Coordinate 1 of the grid.
+    GridColumn,
     StreamStep,
 }
 
+// =======================================================================
+// Task Families
+// =======================================================================
+
+/// The Tasks of one kernel (`mkt.tasks`), which differ only in their grid coordinates.
 #[derive(Debug, Clone)]
-pub struct EventSyncSpec {
-    pub event_id: usize,
-    /// One entry per Event dimension: `Some((source, divisor))` or `None` (`WholeDim / 0`).
-    pub coord_map: Vec<Option<(CoordSource, i64)>>,
+pub struct TaskFamily {
+    /// Position in [`MegakernelPlan::tasks`].
+    pub index: usize,
+    pub name: String,
+    /// Events a Task awaits before it starts (`wait = task`).
+    pub task_waits: Vec<EventRef>,
+    /// Events a Task signals after its writes reach memory.
+    pub signals: Vec<EventRef>,
+    pub kind: TaskKind,
+    /// How several SMs share each Task, or `None` if one SM runs it from start to finish.
+    pub split: Option<Split>,
 }
 
-/// One tile copy between a buffer and an SMEM page.
+/// The reduction of each Task is shared by several SMs: the outcome of
+/// [`split_reductions`](mod@dialect_mkt::passes::split_reductions).
+///
+/// Each part first does the `task_waits` of the family, then its share of the reduction. A merge
+/// waits for all parts, finishes the Task and does the `signals`. The IR has a `mkt.tasks` for the
+/// parts and one for the merges; the plan has one family, because they are two halves of the same
+/// kernel template.
 #[derive(Debug, Clone)]
-pub struct TransferSpec {
-    pub buf: BufRef,
-    /// One entry per 2D buffer dim: `Some((source, stride))` or `None` (`Zero`).
-    pub offsets: [Option<(CoordSource, i64)>; 2],
-    pub oob: OobFill,
+pub struct Split {
+    /// Number of parts of each Task.
+    pub num_parts: i64,
+    /// Where the parts write their `f32` partial results: `[num_parts, rows, cols]` for each product
+    /// of a GEMM, then `[num_parts, grid[0], grid[1], bm]` for each of its row sums.
+    /// Attention has a single buffer `[rows, kv_heads, num_parts, group, head_dim + 4]`.
+    pub partials: Vec<BufferId>,
+    /// The Event family that counts the finished parts. Its grid is that of the Tasks, with a third
+    /// dimension of size 1.
+    pub finished_parts: usize,
+}
+
+/// What the Tasks of a family compute.
+#[derive(Debug, Clone)]
+pub enum TaskKind {
+    Gemm(Box<GemmTask>),
+    Gather(GatherTask),
+    Attention(AttentionTask),
+    Argmax(ArgmaxTask),
+}
+
+impl TaskFamily {
+    /// Buffer written by this Task family. The KV caches that attention updates are not included.
+    pub fn output(&self) -> BufferId {
+        match &self.kind {
+            TaskKind::Gemm(g) => g.store.buffer,
+            TaskKind::Gather(g) => g.out,
+            TaskKind::Attention(a) => a.out,
+            TaskKind::Argmax(a) => a.out,
+        }
+    }
+
+    pub fn as_gemm(&self) -> Option<&GemmTask> {
+        match &self.kind {
+            TaskKind::Gemm(g) => Some(g),
+            _ => None,
+        }
+    }
+}
+
+/// A warp-specialized Task around one or more matrix products. Its consumer computes, for a tile
+/// `[bm, bn]` streamed over `k`:
+///
+/// ```text
+/// product_i[m, n] = sum_k  A_k @ B_i_k
+/// row_sum_j[m]    = sum_k,c  row_sums_j(A_k[m, c])
+/// out[m, n]       = epilogue(product_*[m, n], row_sum_*[m], side_*[m, n])
+/// ```
+#[derive(Debug, Clone)]
+pub struct GemmTask {
+    /// Number of tiles along the rows and the columns of the result.
+    pub grid: [BoundExpr; 2],
+    /// Number of stream steps.
+    pub num_steps: BoundExpr,
+    /// Tile sizes: rows of the result, columns of the result, and the summed axis per step.
+    pub bm: i64,
+    pub bn: i64,
+    pub bk: i64,
+    pub accum_dtype: DType,
+    /// Left operand `[bm, bk]` of every product, loaded once per stream step.
+    pub a: TileInput,
+    /// Right operands `[bk, bn]`, one per product, loaded once per stream step.
+    pub b: Vec<TileInput>,
+    /// Tiles `[bm, bn]` the epilogue reads, loaded once per Task, after the loads of the stream.
+    pub side: Vec<TileInput>,
+    /// `consumer -> storer` channel.
+    ///
+    /// If the Tasks are split, `side` and `out` have depth 0: the merge reads and writes those tiles
+    /// in HBM, so they need no SMEM pages.
+    pub out: Channel,
+    /// Maps applied to each element of A before summing it along its row.
+    pub row_sums: Vec<ElementwiseFn>,
+    /// Inputs: the products, then the row sums, then the side tiles.
+    pub epilogue: ElementwiseFn,
+    /// Events the loader awaits in its stream loop (`wait = stream_step`).
+    pub step_waits: Vec<EventRef>,
+    /// Where the tiles of the result go.
+    pub store: TileTransfer,
+    pub loader: RoleBudget,
+    pub consumer: RoleBudget,
+    /// `None` if the Tasks are split: the parts have no storer.
+    pub storer: Option<RoleBudget>,
+}
+
+impl GemmTask {
+    /// Every `loader -> consumer` channel, in SMEM pool order.
+    pub fn inputs(&self) -> impl Iterator<Item = &TileInput> {
+        std::iter::once(&self.a).chain(&self.b).chain(&self.side)
+    }
+
+    /// Every channel, in SMEM pool order. `out` is last.
+    pub fn channels(&self) -> impl Iterator<Item = &Channel> {
+        self.inputs().map(|i| &i.channel).chain([&self.out])
+    }
+
+    /// The roles with their budgets.
+    pub fn role_budgets(&self) -> impl Iterator<Item = (&'static str, RoleBudget)> {
+        [
+            ("loader", Some(self.loader)),
+            ("storer", self.storer),
+            ("consumer", Some(self.consumer)),
+        ]
+        .into_iter()
+        .filter_map(|(role, budget)| Some((role, budget?)))
+    }
+
+    /// Two mbarriers for every page of every channel.
+    pub fn num_page_mbarriers(&self) -> u32 {
+        2 * self.channels().map(|c| c.depth).sum::<u32>()
+    }
+
+    /// Bytes of SMEM pages one Task needs.
+    pub fn page_bytes(&self) -> usize {
+        self.channels().map(Channel::total_bytes).sum()
+    }
+}
+
+/// A FIFO of `depth` SMEM pages between two roles (`mkt.channel`), or no pages at all: see
+/// [`GemmTask::out`].
+#[derive(Debug, Clone)]
+pub struct Channel {
+    pub depth: u32,
+    /// Shape of the tile that one page holds.
     pub shape: [i64; 2],
     pub dtype: DType,
 }
 
+impl Channel {
+    pub fn page_bytes(&self) -> usize {
+        (self.shape[0] * self.shape[1]) as usize * self.dtype.size_bytes()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.page_bytes() * self.depth as usize
+    }
+}
+
+/// A `loader -> consumer` channel and the tile load that fills its pages.
 #[derive(Debug, Clone)]
-pub struct TaskSpec {
-    pub index: usize,
-    pub name: String,
-    /// 2D grid bounds `[grid_m, grid_n]`.
-    pub grid: [BoundExpr; 2],
-    /// K-loop trip count (`mkt.for` bound).
-    pub k_bound: BoundExpr,
-    /// Tile dimensions `[BM, BN, BK]`.
-    pub bm: i64,
-    pub bn: i64,
-    pub bk: i64,
-    pub in_dtype: DType,
-    pub accum_dtype: DType,
-    pub out_dtype: DType,
-    /// Channels: A (`loader->consumer`), B (`loader->consumer`), Out (`consumer->storer`).
-    pub ch_a: ChannelSpec,
-    pub ch_b: ChannelSpec,
-    pub ch_out: ChannelSpec,
-    /// Task-level event waits before the K-loop (`wait = task`).
-    pub task_waits: Vec<EventSyncSpec>,
-    /// Per-step event waits inside `@loader`'s K-loop (`wait = stream_step`).
-    pub step_waits: Vec<EventSyncSpec>,
-    /// Tile loads in `@loader`'s K-loop.
-    pub load_a: TransferSpec,
-    pub load_b: TransferSpec,
-    /// Epilogue ops in `@consumer` (`tile_cast` + optional `tile_relu`).
-    pub apply_relu: bool,
-    /// Tile store in `@storer`.
-    pub store_out: TransferSpec,
-    /// Cross-SM event signals in `@storer` after store wait.
-    pub signals: Vec<EventSyncSpec>,
-    /// Per-role warp/reg budgets extracted from `mkt.role`.
-    pub loader_warps: u32,
-    pub loader_regs: u32,
-    pub consumer_warps: u32,
-    pub consumer_regs: u32,
-    pub storer_warps: u32,
-    pub storer_regs: u32,
-    /// Dynamic SMEM bytes needed by this Task family's 3 channels.
-    pub smem_bytes: usize,
+pub struct TileInput {
+    pub channel: Channel,
+    pub load: TileTransfer,
+}
+
+/// A copy between an SMEM page and the tile of a buffer. Loads fill out-of-bounds elements with
+/// zero.
+#[derive(Debug, Clone)]
+pub struct TileTransfer {
+    pub buffer: BufferId,
+    /// First row and first column of the tile: `Some((c, s))` for `c * s`, or `None` for `0`.
+    pub offsets: [Option<(TaskCoord, i64)>; 2],
+}
+
+/// Decode attention over grouped queries, with RoPE, an append to the KV caches and optional
+/// normalization of queries and keys (`mkt.decode_attn`).
+#[derive(Debug, Clone)]
+pub struct AttentionTask {
+    pub grid_m: BoundExpr,
+    pub tile_m: i64,
+    pub config: AttentionConfig,
+    pub inputs: AttentionInputs,
+    pub out: BufferId,
+}
+
+/// What attention reads. It also updates both caches.
+#[derive(Debug, Clone)]
+pub struct AttentionInputs {
+    pub qkv: BufferId,
+    pub k_cache: BufferId,
+    pub v_cache: BufferId,
+    pub cos: BufferId,
+    pub sin: BufferId,
+    pub pos: BufferId,
+    /// Gains of the query norm and of the key norm.
+    pub qk_norm: Option<(BufferId, BufferId)>,
+}
+
+/// Row lookup, as in an embedding (`mkt.gather_rows`).
+#[derive(Debug, Clone)]
+pub struct GatherTask {
+    pub grid_m: BoundExpr,
+    pub tile_m: i64,
+    pub table: BufferId,
+    pub indices: BufferId,
+    pub out: BufferId,
+}
+
+/// Position of the largest element of each row (`mkt.argmax_rows`).
+#[derive(Debug, Clone)]
+pub struct ArgmaxTask {
+    pub grid_m: BoundExpr,
+    pub tile_m: i64,
+    pub logits: BufferId,
+    pub out: BufferId,
 }

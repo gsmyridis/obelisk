@@ -1,0 +1,184 @@
+"""Interface of the compiler, implemented in ``compiler/py``.
+
+Graphs, values and types are integer handles into the context that made them. Its functions
+raise the exceptions of :mod:`obelisk.errors`.
+
+Each ``add_*`` function appends one operation to a graph and returns the handle of its result.
+``loc_name`` is what printed IR calls the operation.
+"""
+
+from collections.abc import Sequence
+from typing import Literal
+
+type RawDim = tuple[bool, int, str | None]
+"""``(is_symbolic, size, name)``."""
+
+type RawTensorType = tuple[list[RawDim], str, Literal["cpu", "gpu"], int]
+"""``(dims, dtype, device_type, device_id)``."""
+
+type RawBuffer = tuple[list[RawDim], str, Literal["read", "write", "read_write"]]
+"""``(dims, dtype, access)`` of a buffer that the megakernel's caller provides."""
+
+class NativeContext:
+    """Owns the IR of a graph and everything compiled from it."""
+
+    def __init__(self) -> None: ...
+    def tensor_type(
+        self, dims: Sequence[RawDim], dtype: str, device_kind: str, device_id: int
+    ) -> int: ...
+    def read_value_type(self, value_handle: int) -> RawTensorType: ...
+    def create_graph(
+        self,
+        name: str,
+        input_types: Sequence[int],
+        input_names: Sequence[str | None] | None = None,
+    ) -> int: ...
+    def get_graph_input(self, graph_handle: int, index: int) -> int: ...
+    def graph_input_names(self, graph_handle: int) -> list[str]: ...
+    def add_matmul(
+        self,
+        graph_handle: int,
+        lhs_handle: int,
+        rhs_handle: int,
+        result_dtype: str | None = None,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_unary(
+        self,
+        graph_handle: int,
+        kind: str,
+        input_handle: int,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_binary(
+        self,
+        graph_handle: int,
+        kind: str,
+        lhs_handle: int,
+        rhs_handle: int,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_cast(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        dtype: str,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_const(
+        self,
+        graph_handle: int,
+        value: float,
+        dtype: str,
+        device_kind: str,
+        device_id: int,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_broadcast(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        type_handle: int,
+        dims: Sequence[int],
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_reduce(
+        self,
+        graph_handle: int,
+        combiner: str,
+        input_handle: int,
+        dims: Sequence[int],
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_transpose(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        perm: Sequence[int],
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_gather(
+        self,
+        graph_handle: int,
+        table_handle: int,
+        indices_handle: int,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_attention(
+        self,
+        graph_handle: int,
+        qkv_handle: int,
+        k_cache_handle: int,
+        v_cache_handle: int,
+        cos_handle: int,
+        sin_handle: int,
+        pos_handle: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        scale: float,
+        rms_norm_eps: float,
+        q_norm_handle: int | None = None,
+        k_norm_handle: int | None = None,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_argmax(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def set_output(self, graph_handle: int, outputs: Sequence[int]) -> None: ...
+    def verify_graph(self, graph_handle: int) -> None: ...
+    def print_ir(self, graph_handle: int) -> str: ...
+    def parse_ir(self, ir_text: str) -> int: ...
+    def compile_graph(
+        self,
+        graph_handle: int,
+        target_stage: int,
+        params: Sequence[bool],
+        rewrites: tuple[bool, bool, bool],
+        target: str,
+    ) -> tuple[int, int | None, list[tuple[bool, int]]]:
+        """Returns ``(graph, init_graph, main_inputs)``.
+
+        ``params[i]`` says whether input ``i`` of the graph is a parameter. ``rewrites`` holds
+        the fields of :class:`~obelisk.compiler.Rewrites`, in order. ``target`` is the value of a
+        :class:`~obelisk.compiler.Target`.
+
+        ``main_inputs[i]`` is ``(True, r)`` if input ``i`` of the compiled graph is result
+        ``r`` of the init graph, and ``(False, j)`` if it is input ``j`` of the source graph.
+        """
+
+    def trace_dir(
+        self,
+        graph_handle: int,
+        out_dir: str,
+        params: Sequence[bool],
+        rewrites: tuple[bool, bool, bool],
+        target: str,
+    ) -> None:
+        """Writes the graph to ``out_dir`` after each stage, as text and as a diagram."""
+
+    def emit_mojo(
+        self,
+        graph_handle: int,
+        target: str,
+        num_sms: int | None = None,
+        group_m: int = 8,
+        emit_baseline: bool = True,
+        emit_checks: bool = False,
+        profile: bool = False,
+    ) -> tuple[
+        str,
+        str,
+        list[RawBuffer],
+        list[RawBuffer],
+        list[str],
+        int,
+        int,
+        int,
+        list[tuple[str, str, int, int | None]],
+        int,
+    ]:
+        """Returns the fields of :class:`~obelisk.artifact.EmittedMojo`, in order."""

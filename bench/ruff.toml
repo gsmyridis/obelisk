@@ -1,0 +1,10 @@
+# The rules of the repository, whose own `include` only covers the obelisk package.
+extend = "../pyproject.toml"
+include = ["**/*.py"]
+
+[lint]
+extend-ignore = ["D102"]  # Engine adapters override methods that `measure.Engine` documents.
+
+[lint.per-file-ignores]
+"tests/*" = ["D10", "D4", "ANN"]
+"harness/measure.py" = ["B027"]  # Engine has optional hooks, which do nothing by default.

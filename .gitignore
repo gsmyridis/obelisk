@@ -6,7 +6,7 @@
 /target/
 
 # Agents
-skills/
+/skills/
 
 # Python bytecode
 __pycache__/
@@ -16,5 +16,5 @@ __pycache__/
 # Benchmark outputs and pod-side venvs
 /bench/results/
 /bench/envs/
-/bench/
-/docs/
+/bench/artifacts/
+/bench/logs/

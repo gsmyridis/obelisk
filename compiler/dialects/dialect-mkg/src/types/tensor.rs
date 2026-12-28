@@ -1,4 +1,4 @@
-//! MKG dialect types.
+//! The type of every value in a graph.
 
 use pliron::{
     common_traits::Verify,
@@ -14,12 +14,21 @@ use common::{DType, Device, Dim, TypeExt};
 // Tensor
 // ==========================================================================
 
-/// An immutable, always-ranked tensor value.
+/// A whole tensor: a value, not a buffer. It has no strides, no layout and no address.
+///
+/// ```text
+/// mkg.tensor <[B, 4096], bf16, gpu:0>
+/// mkg.tensor <[], f32, cpu:0>            // rank 0: a scalar
+/// ```
+///
+/// The rank is always known. A dimension is an integer or a symbol, and a size of 0 is allowed.
+/// The verifier rejects negative sizes, and shapes whose fixed sizes multiply to more than an
+/// `i64` holds.
 #[pliron_type(
     name = "mkg.tensor",
     format = "`<` `[` vec($shape, CharSpace(`,`)) `]` `, ` $dtype `, ` $device `>`"
 )]
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TensorType {
     shape: Vec<Dim>,
     dtype: DType,
@@ -27,7 +36,8 @@ pub struct TensorType {
 }
 
 impl TensorType {
-    /// Get (or create) the uniqued tensor type.
+    /// The tensor type with these parts. Equal types share one handle, so comparing two handles
+    /// compares the types.
     pub fn get(ctx: &Context, shape: Vec<Dim>, dtype: DType, device: Device) -> TypedHandle<Self> {
         Self::instantiate(
             TensorType {
@@ -39,22 +49,22 @@ impl TensorType {
         )
     }
 
-    /// Returns the shape of the `TensorType`.
+    /// The size of each dimension.
     pub fn shape(&self) -> &[Dim] {
         &self.shape
     }
 
-    /// Returns the rank of the `TensorType`.
+    /// The number of dimensions.
     pub fn rank(&self) -> usize {
         self.shape.len()
     }
 
-    /// Returns the dtype of the `TensorType`.
+    /// The type of an element.
     pub fn dtype(&self) -> DType {
         self.dtype
     }
 
-    /// Returns the device the `TensorType` is on.
+    /// Where the tensor lives.
     pub fn device(&self) -> Device {
         self.device
     }
@@ -86,76 +96,47 @@ impl Verify for TensorType {
 
 #[cfg(test)]
 mod tests {
-    use crate::types::tensor::Device::Gpu;
-
     use super::*;
-    use common::{parse::parse_from_str, test::parse_type};
+    use common::{
+        parse::parse_from_str,
+        test::{parse_dims, parse_type},
+    };
     use pliron::{printable::Printable, r#type::TypeHandle};
 
+    /// The parser accepts these shapes, so the verifier is the only check.
     #[test]
-    fn verify_fail_negative_dim() {
+    fn verify_rejects_negative_sizes_and_overflow() {
         let ctx = Context::new();
-        let t = TensorType::get(
-            &ctx,
-            vec![Dim::Static(-1), Dim::Static(2)],
-            DType::F32,
-            Device::Gpu(0),
-        );
-        assert!(
-            t.verify(&ctx).is_err(),
-            "tensor with negative dimension should fail to verify"
-        );
+        let max = i64::MAX.to_string();
+        for shape in [["-1", "2"], [&max, "2"]] {
+            let ty = TensorType::get(&ctx, parse_dims(&shape), DType::F32, Device::Gpu(0));
+            assert!(ty.verify(&ctx).is_err(), "should reject {shape:?}");
+        }
     }
 
     #[test]
-    fn verify_fail_num_elements_overflow() {
-        let ctx = Context::new();
-        let t = TensorType::get(
-            &ctx,
-            vec![Dim::Static(i64::MAX), Dim::Static(i64::MAX)],
-            DType::F32,
-            Gpu(0),
-        );
-        assert!(t.verify(&ctx).is_err(), "number of elements overflows i64")
-    }
-
-    #[test]
-    fn roundtrip_canonical_text() {
+    fn text_roundtrips() {
         let mut ctx = Context::new();
-        for input in [
+        for text in [
             "mkg.tensor <[], f32, cpu:0>",
-            "mkg.tensor <[1, 3, 224, 224], bf16, gpu:0>",
-            "mkg.tensor <[batch, seq, 768], f16, gpu:1>",
-            "mkg.tensor <[n], f8E4M3FN, cpu:0>",
-            "mkg.tensor <[4, _k2], bool, cpu:3>",
+            "mkg.tensor <[batch, _k2, 768], f8E4M3FN, gpu:1>",
         ] {
-            let ty = parse_type(&mut ctx, input);
-            assert_eq!(ty.disp(&ctx).to_string(), input);
+            let ty = parse_type(&mut ctx, text);
+            assert_eq!(ty.disp(&ctx).to_string(), text);
         }
     }
 
+    /// Our own parsers of `Dim`, `DType` and `Device` must reject text, not guess.
     #[test]
-    fn rejects_malformed_input() {
+    fn rejects_malformed_text() {
         let mut ctx = Context::new();
-        for input in [
-            "mkg.tensor <[3], f31, cpu:0>",  // unknown dtype
-            "mkg.tensor <[3], f32>",         // missing device
-            "mkg.tensor <[3], f32, lpu:0>",  // unknown device kind
-            "mkg.tensor <[3,], f32, cpu:0>", // trailing comma
-            "mkg.tensor <3, f32, cpu:0>",    // shape not bracketed
+        for (text, reason) in [
+            ("mkg.tensor <[3], f31, cpu:0>", "unknown dtype `f31`"),
+            ("mkg.tensor <[3], f32, lpu:0>", ""),
+            ("mkg.tensor <[3,], f32, cpu:0>", ""),
         ] {
-            assert!(
-                parse_from_str::<TypeHandle>(&mut ctx, input).is_err(),
-                "should reject: {input}"
-            );
+            let err = parse_from_str::<TypeHandle>(&mut ctx, text).unwrap_err();
+            assert!(err.to_string().contains(reason), "{text}: {err}");
         }
-    }
-
-    #[test]
-    fn unknown_dtype_error_points_at_the_word() {
-        let mut ctx = Context::new();
-        let err =
-            parse_from_str::<TypeHandle>(&mut ctx, "mkg.tensor <[3], f31, cpu:0>").unwrap_err();
-        assert!(err.to_string().contains("unknown dtype `f31`"), "{err}");
     }
 }

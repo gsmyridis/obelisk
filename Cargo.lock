@@ -172,7 +172,6 @@ dependencies = [
 name = "dialect-mkg"
 version = "0.1.0"
 dependencies = [
- "arrayvec",
  "common",
  "pliron",
  "pliron-derive",
@@ -377,10 +376,7 @@ name = "obelisk-py"
 version = "0.1.0"
 dependencies = [
  "common",
- "dialect-mkf",
  "dialect-mkg",
- "dialect-mks",
- "dialect-mkt",
  "mkgen",
  "pliron",
  "pyo3",

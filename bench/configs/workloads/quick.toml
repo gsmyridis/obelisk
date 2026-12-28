@@ -1,0 +1,13 @@
+# For compiler changes, on a pod that is kept: the smallest and the largest batch, with a KV cache
+# that is almost empty and one that dominates. Compare its numbers only within one pod.
+engines = ["obelisk"]
+models = ["Qwen/Qwen3-1.7B"]
+batch_sizes = [1, 16]
+prompt_lens = [128, 2048]
+decode_len = 256         # see context.toml
+max_model_len = 4096     # as in decode.toml, so that all workloads can use the same megakernels
+seed = 0
+warmup = 2
+repeats = 5
+latency_repeats = 0      # the differential TPOT is what a kernel changes
+engine_timeout_s = 3600

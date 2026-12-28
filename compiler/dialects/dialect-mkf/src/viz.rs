@@ -1,4 +1,4 @@
-//! `mkf`'s hook for [`common::viz`].
+//! How `mkf` kernels are drawn by [`common::viz`].
 
 use common::viz::OperandBinding;
 use pliron::{
@@ -6,22 +6,23 @@ use pliron::{
     operation::Operation,
 };
 
-use crate::ops::kernel::KernelOp;
+use crate::ops::KernelOp;
 
-/// [`BindingHook`](common::viz::BindingHook) for `mkf.kernel`: operand `i`
-/// is body argument `i`, read through access map `in_accesses[i]`. The
-/// graph then draws `x -[d0, d2]-> a` instead of an edge into the kernel's
-/// border, which shows directly why two kernels can or cannot fuse.
+/// The [`BindingHook`](common::viz::BindingHook) for `mkf.kernel`: operand `i` is body argument
+/// `i`, read through access map `i`.
+///
+/// The drawing then has an edge `x -[d0, d2]-> a` into the body instead of one that ends at the
+/// kernel's border, which shows directly why two kernels can or cannot fuse.
 pub fn kernel_bindings(ctx: &Context, op: Ptr<Operation>) -> Option<Vec<OperandBinding>> {
     let kernel = Operation::get_op::<KernelOp>(op, ctx)?;
-    let in_accesses = kernel.get_attr_in_accesses(ctx)?;
-    let bindings = in_accesses
+    let bindings = kernel
+        .get_attr_in_accesses(ctx)?
         .accesses()
         .iter()
         .enumerate()
-        .map(|(i, access)| OperandBinding {
+        .map(|(arg, access)| OperandBinding {
             region: 0,
-            arg: i,
+            arg,
             label: Some(access.to_string()),
         })
         .collect();

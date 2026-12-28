@@ -1,0 +1,194 @@
+"""Tests of the parts of `runtime` that run on any host.
+
+Each says which mistake it catches. `test_engine.py` runs this file.
+"""
+
+from std.testing import assert_equal, assert_raises, assert_true, TestSuite
+from runtime.nvidia import (
+    dim_trigger_count,
+    half_row_offset,
+    row_sum_lane,
+    summed_row,
+    cells_per_load,
+    lhs_step_offset,
+    LOAD_COLUMNS,
+    product_coord,
+    rhs_step_offset,
+    shared_row_offset,
+    threads_per_row,
+    grouped_task_coord,
+    wgmma_fragment_coord,
+)
+from runtime.testing import (
+    assert_rows_close,
+    reference_matmul_row,
+    sample_rows,
+)
+
+
+# =======================================================================
+# nvidia: which Task and which thread computes what
+# =======================================================================
+
+
+def test_every_tile_has_one_task() raises:
+    """A slip in the last band of rows, which is smaller, would compute a tile twice and leave
+    another out."""
+    comptime GRID_M = 10  # one band of 8 rows, one of 2
+    comptime GRID_N = 4
+    var seen = List[Int](length=GRID_M * GRID_N, fill=0)
+    for task in range(GRID_M * GRID_N):
+        var tile = grouped_task_coord[8](task, GRID_M, GRID_N)
+        # Checked one by one: a column past the end would land in the next row unnoticed.
+        assert_true(tile[1] < GRID_N)
+        seen[tile[0] * GRID_N + tile[1]] += 1
+    for n in seen:
+        assert_equal(n, 1)
+
+
+def test_only_the_last_event_has_the_tail_count() raises:
+    """A trigger count that is too high never triggers, and one that is too low lets a
+    consumer read a tile that is not written yet."""
+    assert_equal(dim_trigger_count[2, 1](2, 4), 2)
+    assert_equal(dim_trigger_count[2, 1](3, 4), 1)
+
+
+def test_wgmma_fragments_cover_the_tile_once() raises:
+    """A wrong register-to-element map would store products at the wrong place of the tile. Here
+    a tile of 256x64 is covered by two warpgroups with two WGMMAs each."""
+    comptime BM = 256
+    comptime BN = 64
+    var seen = List[Int](length=BM * BN, fill=0)
+    for wg in range(2):
+        for tid in range(128):
+            for m_iter in range(2):
+                comptime for frag in range(BN // 2):
+                    var at = wgmma_fragment_coord[frag](m_iter, 2, wg, tid)
+                    seen[at[0] * BN + at[1]] += 1
+    for n in seen:
+        assert_equal(n, 1)
+
+
+def test_row_sums_cover_the_page_and_reach_their_products() raises:
+    """Each element of A is summed once, into the row it belongs to, and the lanes a thread
+    fetches its sums from hold the rows of its products. A slip here would scale a row by
+    another row's norm."""
+    comptime BM = 256
+    comptime BK = 128
+    comptime PANEL = 64  # bf16 elements in 128 bytes
+    comptime VEC = 8
+    var seen = List[Int](length=BM * BK, fill=0)
+    for wg in range(2):
+        for tid in range(128):
+            for m_iter in range(2):
+                var row = summed_row(m_iter, 2, wg, tid)
+                comptime for vec in range(BK // (2 * VEC)):
+                    var at = half_row_offset[BM, PANEL, vec](row, tid)
+                    assert_equal((at // PANEL) % BM, row)
+                    for e in range(VEC):
+                        seen[at + e] += 1
+
+                var warp_start = tid - tid % 32
+                comptime for half in range(2):
+                    var product_row = wgmma_fragment_coord[2 * half](m_iter, 2, wg, tid)[0]
+                    var src = warp_start + row_sum_lane((tid % 32) // 4 + 8 * half)
+                    assert_equal(summed_row(m_iter, 2, wg, src), product_row)
+                    # `shuffle_xor(1)` adds the other half of the same row.
+                    assert_equal(summed_row(m_iter, 2, wg, src ^ 1), product_row)
+    for n in seen:
+        assert_equal(n, 1)
+
+
+# =======================================================================
+# nvidia: tensor memory
+# =======================================================================
+
+
+def check_product_is_read_once[BM: Int]() raises:
+    """Every element of a product must belong to one thread, and the sums that a thread gets must
+    be of the rows it reads."""
+    comptime BN = 64
+    var seen = List[Int](length=BM * BN, fill=0)
+    for tid in range(128):
+        comptime for first_column in range(0, BN, LOAD_COLUMNS):
+            comptime for cell in range(cells_per_load[BM]):
+                var at = product_coord[BM, cell](first_column, tid)
+                seen[at[0] * BN + at[1]] += 1
+                # `row_sum_of_cells` takes the sum of this thread, or for 64 rows of this lane.
+                var src = tid
+                comptime if BM == 64:
+                    src = tid - tid % 32 + row_sum_lane((tid % 32) // 4 + 8 * ((cell >> 1) & 1))
+                assert_equal(src // threads_per_row[BM], at[0])
+    for n in seen:
+        assert_equal(n, 1)
+
+
+def test_products_are_read_from_tensor_memory_once() raises:
+    """A slip would leave out elements of the result or scale a row by the norm of another one."""
+    check_product_is_read_once[64]()
+    check_product_is_read_once[128]()
+
+
+def check_shares_cover_the_page[BM: Int, BK: Int]() raises:
+    comptime PANEL = 64  # bf16 elements in 128 bytes
+    comptime VEC = 8
+    var seen = List[Int](length=BM * BK, fill=0)
+    for tid in range(128):
+        comptime for vec in range(BK // (threads_per_row[BM] * VEC)):
+            var at = shared_row_offset[BM, PANEL, vec](tid)
+            assert_equal((at // PANEL) % BM, tid // threads_per_row[BM])
+            for e in range(VEC):
+                seen[at + e] += 1
+    for n in seen:
+        assert_equal(n, 1)
+
+
+def test_shares_of_row_sums_cover_the_page() raises:
+    """An element that is summed twice, not at all or for another row changes a norm."""
+    check_shares_cover_the_page[64, 128]()
+    check_shares_cover_the_page[128, 64]()
+
+
+def test_steps_of_a_product_start_at_their_columns() raises:
+    """Each `tcgen05.mma` takes 16 columns of A and the same 16 rows of B. A wrong start pairs
+    columns with rows that do not belong together. With 128 of them, A has a second panel."""
+    comptime BM = 64
+    comptime PANEL = 64  # bf16 elements in 128 bytes
+    for step in range(128 // 16):
+        var k = 16 * step
+        assert_equal(lhs_step_offset[BM](step), 2 * ((k // PANEL) * BM * PANEL + k % PANEL))
+        assert_equal(rhs_step_offset(step), 2 * k * PANEL)
+
+
+# =======================================================================
+# testing: a reference or comparison that is wrong hides wrong kernels
+# =======================================================================
+
+
+def test_reference_matmul_strides() raises:
+    """With `[2, 3] @ [3, 2]`, swapping K and N changes the result."""
+    var a: List[Float32] = [1, 2, 3, -1, 0, 1]
+    var b: List[Float32] = [1, 2, 3, 4, 5, -6]
+    assert_equal(reference_matmul_row(a, b, 3, 2, 0), [Float32(22), Float32(-8)])
+    assert_equal(reference_matmul_row(a, b, 3, 2, 1), [Float32(4), Float32(-8)])
+
+
+def test_assert_rows_close_rejects_nan_and_wrong_values() raises:
+    """NaN must fail: a `diff > max` style check silently accepts it."""
+    var expected: List[Float32] = [1, 1]
+    assert_rows_close("ok", [Float32(1), Float32(1.001)], expected, 2, [0], 1e-2)
+    with assert_raises():
+        assert_rows_close("nan", [Float32(1), Float32(0) / Float32(0)], expected, 2, [0], 1e-2)
+    with assert_raises():
+        assert_rows_close("off", [Float32(1), Float32(2)], expected, 2, [0], 1e-2)
+
+
+def test_sample_rows_includes_last_row() raises:
+    """The last row is where a wrong tail tile shows."""
+    var rows = sample_rows(1000, 8)
+    assert_equal(len(rows), 8)
+    assert_equal(rows[7], 999)
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

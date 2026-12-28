@@ -1,19 +1,53 @@
-//! MKT (`mktgraph`) dialect operations for Stage A (inter-SM tGraph) and
-//! Stage B (intra-SM warp-specialized roles, channels, and async transfers).
+//! The `mkt` ops, one file per concern.
+//!
+//! Constructors leave the new op outside of any block. Each op's own verifier checks types and
+//! structure. What needs more than one op to see (rules T1 to T4) is in [`crate::verify`].
 
-pub mod control;
-pub mod graph;
-pub mod role;
-pub mod tile;
+mod attention;
+pub(crate) use attention::partials_shape;
+pub use attention::{AttentionMergeOp, AttentionOpErr, AttentionPartOp, DecodeAttentionOp};
 
-pliron::dict_key!(ATTR_KEY_COORD, "coord");
-pliron::dict_key!(ATTR_KEY_OFFSET, "offset");
-pliron::dict_key!(ATTR_KEY_OOB, "oob");
-
-pub use control::{ForOp, YieldOp};
-pub use graph::{AllocaOp, EventFamilyOp, EventSignalOp, EventWaitOp, MktGraphOp, TaskFamilyOp};
-pub use role::{
-    ChAcquireOp, ChPopOp, ChPushAsyncOp, ChPushOp, ChReleaseOp, ChannelOp, LoadAsyncOp, MmaAsyncOp,
-    RoleEndOp, RoleOp, StoreAsyncOp, WaitOp, WritePageOp,
+mod channel;
+pub use channel::{
+    ChannelAcquireOp, ChannelErr, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp,
+    ChannelReleaseOp,
 };
-pub use tile::{LoadTileOp, MmaOp, StoreTileOp, TileCastOp, TileReluOp, TileZeroOp};
+
+mod control;
+pub use control::{ForErr, ForOp, PartStepErr, PartStepOp, YieldOp};
+
+mod coords;
+pub use coords::CoordErr;
+
+mod events;
+pub use events::{EventOpErr, EventSignalOp, EventWaitOp, EventsOp};
+
+mod graph;
+pub use graph::{AllocBufferOp, GraphOp, GraphOpErr, TasksOp};
+
+mod isolation;
+pub use isolation::IsolationErr;
+
+mod math;
+pub use math::{
+    TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMathErr, TileMathOpInterface,
+    TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp, is_tile_math,
+};
+
+mod mma;
+pub use mma::{MmaAsyncOp, MmaErr, MmaOp};
+
+mod page;
+pub use page::{PageOpErr, ReadPageOp, WaitOp, WritePageOp};
+
+mod role;
+pub use role::{RoleEndOp, RoleErr, RoleOp};
+
+mod structured;
+pub use structured::{
+    ArgmaxMergeOp, ArgmaxPartOp, ArgmaxRowsOp, DimFootprint, GatherRowsErr, GatherRowsOp,
+    HbmAccess, HbmAccessKind, StructuredTaskOpInterface,
+};
+
+mod transfer;
+pub use transfer::{LoadAsyncOp, LoadTileOp, StoreAsyncOp, StoreTileOp, TransferErr};
