@@ -199,7 +199,7 @@ fn emit_load(
     let tx = role.get(tx)?;
     let buffer = role.get(load.buffer(ctx))?;
     let coords = role.get_all(load.coord_operands(ctx))?;
-    let offset = load.get_attr_offset(ctx).expect("verified LoadTileOp");
+    let offset = load.offset(ctx);
 
     let acquire = ChannelAcquireOp::new(ctx, tx)?;
     acquire.get_operation().insert_at_back(block, ctx);
@@ -408,7 +408,7 @@ pub(super) fn emit_storer(
         let rx = role.get(rx)?;
         let buffer = role.get(store.buffer(ctx))?;
         let coords = role.get_all(store.coord_operands(ctx))?;
-        let offset = store.get_attr_offset(ctx).expect("verified StoreTileOp");
+        let offset = store.offset(ctx);
 
         let pop = ChannelPopOp::new(ctx, rx)?;
         pop.get_operation().insert_at_back(entry, ctx);

@@ -104,7 +104,7 @@ fn loads_side_tiles_after_the_stream() {
         let ops = tasks.get_body_block(ctx).deref(ctx).iter(ctx);
         let loader = ops
             .filter_map(|op| Operation::get_op::<RoleOp>(op, ctx))
-            .find(|role| role.get_attr_cfg(ctx).unwrap().kind() == RoleKind::Loader)
+            .find(|role| role.config(ctx).kind() == RoleKind::Loader)
             .expect("every Task has a loader");
         let mut stream_done = false;
         for op in loader.get_entry_block(ctx).deref(ctx).iter(ctx) {

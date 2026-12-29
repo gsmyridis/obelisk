@@ -7,8 +7,7 @@
 use common::{Combiner, DType, Dim, TypeExt};
 use dialect_mkt::{
     BoundExpr, DimTileOffset, EventSignalOp, EventWaitOp, ForOp, HbmBufferType, LoadTileOp,
-    StoreTileOp, TasksOp, TileBroadcastOp, TileOffsetAttr, TileReduceOp, TileZeroOp, YieldOp,
-    is_tile_math,
+    StoreTileOp, TasksOp, TileBroadcastOp, TileReduceOp, TileZeroOp, YieldOp, is_tile_math,
 };
 use pliron::{
     context::{Context, Ptr},
@@ -139,7 +138,7 @@ pub fn read_task(
 
 /// The size of the tile that `store` writes, if it is that of the Task's own rows and columns.
 fn result_tile(ctx: &Context, bindings: &Bindings, store: StoreTileOp) -> Option<[i64; 2]> {
-    let offset = store.get_attr_offset(ctx)?;
+    let offset = store.offset(ctx);
     let coords = store.coord_operands(ctx);
     let &[
         DimTileOffset::Scaled {
@@ -188,8 +187,7 @@ impl Tiles<'_> {
         bindings: &Bindings,
     ) -> Result<ElementInput, CodegenErr> {
         let coords = load.coord_operands(ctx);
-        let offset: Option<TileOffsetAttr> = load.get_attr_offset(ctx);
-        let offset = offset.expect("a verified transfer has an offset");
+        let offset = load.offset(ctx);
         let [bm, bn] = self.tile;
         let axes = offset.entries().iter().map(|&entry| {
             let DimTileOffset::Scaled { arg_idx, stride } = entry else {

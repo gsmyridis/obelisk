@@ -208,12 +208,11 @@ impl WholeTask {
         }
         let op = split_op?;
         let (rows, coords) = op.tile(ctx);
-        let grid = tasks.get_attr_grid(ctx).expect("verified TasksOp has grid");
-        let grid = grid.bounds();
+        let grid = tasks.grid(ctx);
         let one_op_per_task = rows == 1
             && grid.len() == coords.len()
             && body.arguments().take(coords.len()).eq(coords);
-        let grid = match grid {
+        let grid = match &grid[..] {
             [m] => [m.clone(), BoundExpr::Static(1)],
             [m, n] => [m.clone(), n.clone()],
             _ => return None,

@@ -375,11 +375,7 @@ fn read_stream_loop(
         }
     }
     Ok(StreamLoop {
-        num_steps: for_op
-            .get_attr_bound(ctx)
-            .ok_or_else(|| unsupported("missing bound"))?
-            .bound()
-            .clone(),
+        num_steps: for_op.bound(ctx),
         a: lhs,
         lhs_map,
         b: rhs,

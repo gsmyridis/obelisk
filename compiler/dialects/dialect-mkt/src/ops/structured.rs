@@ -24,6 +24,9 @@ use crate::{
     types::{CoordType, HbmBufferType},
 };
 
+// Shared by all ops that compute several rows. The op macro would define it once per op.
+pliron::dict_key!(ATTR_KEY_TILE_M, "tile_m");
+
 // =======================================================================
 // StructuredTaskOpInterface
 // =======================================================================
@@ -52,6 +55,13 @@ pub enum DimFootprint {
     Slice { coord: Value },
 }
 
+impl DimFootprint {
+    /// `[coord * size, coord * size + size)`.
+    pub const fn tile(coord: Value, size: i64) -> Self {
+        Self::Tile { coord, size }
+    }
+}
+
 /// The part of one buffer that a Task touches, and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HbmAccess {
@@ -59,6 +69,26 @@ pub struct HbmAccess {
     pub buffer: Value,
     /// One entry per dimension of `buffer`.
     pub dims: Vec<DimFootprint>,
+}
+
+impl HbmAccess {
+    /// Reads the part `dims` of `buffer`.
+    pub fn load(buffer: Value, dims: Vec<DimFootprint>) -> Self {
+        let kind = HbmAccessKind::Load;
+        Self { kind, buffer, dims }
+    }
+
+    /// Reads all of `buffer`.
+    pub(super) fn load_whole(ctx: &Context, buffer: Value) -> Self {
+        let rank = HbmBufferType::of_value(ctx, buffer).map_or(0, |t| t.shape().len());
+        Self::load(buffer, vec![DimFootprint::Whole; rank])
+    }
+
+    /// Overwrites the part `dims` of `buffer`.
+    pub fn store(buffer: Value, dims: Vec<DimFootprint>) -> Self {
+        let kind = HbmAccessKind::Store;
+        Self { kind, buffer, dims }
+    }
 }
 
 /// An op that is the whole body of a Task.
@@ -78,15 +108,33 @@ pub trait StructuredTaskOpInterface {
     }
 }
 
-/// An access to all of `buffer`.
-pub(super) fn whole(ctx: &Context, kind: HbmAccessKind, buffer: Value) -> HbmAccess {
-    let rank = HbmBufferType::of_value(ctx, buffer).map_or(0, |t| t.shape().len());
-    HbmAccess {
-        kind,
-        buffer,
-        dims: vec![DimFootprint::Whole; rank],
-    }
+/// Implements the accessors of `tile_m` for an op that computes several rows per Task.
+macro_rules! impl_tile_m {
+    ($op:ident) => {
+        impl $op {
+            /// The number of rows per Task.
+            ///
+            /// # Panics
+            ///
+            /// Panics if the op has no `tile_m`, which its verifier rejects.
+            pub fn tile_m(&self, ctx: &Context) -> i64 {
+                let tile_m = self.get_attr_tile_m(ctx);
+                tile_m.expect("the op was verified and has a tile_m").size()
+            }
+
+            fn get_attr_tile_m(&self, ctx: &Context) -> Option<TileSizeAttr> {
+                let op = self.get_operation().deref(ctx);
+                op.attributes.get(&ATTR_KEY_TILE_M).copied()
+            }
+
+            fn set_attr_tile_m(&self, ctx: &mut Context, tile_m: TileSizeAttr) {
+                let mut op = self.get_operation().deref_mut(ctx);
+                op.attributes.set(ATTR_KEY_TILE_M.clone(), tile_m);
+            }
+        }
+    };
 }
+pub(super) use impl_tile_m;
 
 // =======================================================================
 // GatherRowsOp (`mkt.gather_rows`)
@@ -104,33 +152,23 @@ pub enum GatherRowsErr {
 /// The shapes are `table [V, D]`, `indices [B]` and `out [B, D]`.
 #[pliron_op(
     name = "mkt.gather_rows",
-    format = "`(` $0 `, ` $1 `, ` $2 `, ` $3 `) <tile_m = ` attr($gather_tile_m, $TileSizeAttr) `>`",
-    attributes = (gather_tile_m: TileSizeAttr),
+    format = "`(` $0 `, ` $1 `, ` $2 `, ` $3 `) <tile_m = ` attr($tile_m, $TileSizeAttr) `>`",
     operands = (table: HbmBufferType, indices: HbmBufferType, out: HbmBufferType, b_coord: CoordType),
     interfaces = [NOpdsInterface<4>, NResultsInterface<0>],
 )]
 #[derive(Debug)]
 pub struct GatherRowsOp;
 
+impl_tile_m!(GatherRowsOp);
+
 #[op_interface_impl]
 impl StructuredTaskOpInterface for GatherRowsOp {
     fn hbm_accesses(&self, ctx: &Context) -> Vec<HbmAccess> {
-        let rows = DimFootprint::Tile {
-            coord: self.get_operand_b_coord(ctx),
-            size: self.tile_m(ctx),
-        };
+        let rows = DimFootprint::tile(self.get_operand_b_coord(ctx), self.tile_m(ctx));
         vec![
-            whole(ctx, HbmAccessKind::Load, self.get_operand_table(ctx)),
-            HbmAccess {
-                kind: HbmAccessKind::Load,
-                buffer: self.get_operand_indices(ctx),
-                dims: vec![rows],
-            },
-            HbmAccess {
-                kind: HbmAccessKind::Store,
-                buffer: self.get_operand_out(ctx),
-                dims: vec![rows, DimFootprint::Whole],
-            },
+            HbmAccess::load_whole(ctx, self.get_operand_table(ctx)),
+            HbmAccess::load(self.get_operand_indices(ctx), vec![rows]),
+            HbmAccess::store(self.get_operand_out(ctx), vec![rows, DimFootprint::Whole]),
         ]
     }
 }
@@ -159,23 +197,16 @@ impl GatherRowsOp {
             0,
         );
         let this = Self { op };
-        this.set_attr_gather_tile_m(ctx, TileSizeAttr::new(tile_m));
+        this.set_attr_tile_m(ctx, TileSizeAttr::new(tile_m));
         this.verify(ctx)?;
         Ok(this)
-    }
-
-    /// The number of rows per Task.
-    pub fn tile_m(&self, ctx: &Context) -> i64 {
-        self.get_attr_gather_tile_m(ctx)
-            .expect("verified GatherRowsOp")
-            .size()
     }
 }
 
 impl Verify for GatherRowsOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let loc = self.loc(ctx);
-        let Some(tile_m) = self.get_attr_gather_tile_m(ctx) else {
+        let Some(tile_m) = self.get_attr_tile_m(ctx) else {
             return verify_err!(loc, "mkt.gather_rows missing tile_m attribute");
         };
         tile_m.verify(ctx)?;
@@ -209,32 +240,25 @@ impl Verify for GatherRowsOp {
 /// The shapes are `logits [B, V]` and `out [B]`. The elements of `out` are `si32`.
 #[pliron_op(
     name = "mkt.argmax_rows",
-    format = "`(` $0 `, ` $1 `, ` $2 `) <tile_m = ` attr($argmax_tile_m, $TileSizeAttr) `>`",
-    attributes = (argmax_tile_m: TileSizeAttr),
+    format = "`(` $0 `, ` $1 `, ` $2 `) <tile_m = ` attr($tile_m, $TileSizeAttr) `>`",
     operands = (logits: HbmBufferType, out: HbmBufferType, b_coord: CoordType),
     interfaces = [NOpdsInterface<3>, NResultsInterface<0>],
 )]
 #[derive(Debug)]
 pub struct ArgmaxRowsOp;
 
+impl_tile_m!(ArgmaxRowsOp);
+
 #[op_interface_impl]
 impl StructuredTaskOpInterface for ArgmaxRowsOp {
     fn hbm_accesses(&self, ctx: &Context) -> Vec<HbmAccess> {
-        let rows = DimFootprint::Tile {
-            coord: self.get_operand_b_coord(ctx),
-            size: self.tile_m(ctx),
-        };
+        let rows = DimFootprint::tile(self.get_operand_b_coord(ctx), self.tile_m(ctx));
         vec![
-            HbmAccess {
-                kind: HbmAccessKind::Load,
-                buffer: self.get_operand_logits(ctx),
-                dims: vec![rows, DimFootprint::Whole],
-            },
-            HbmAccess {
-                kind: HbmAccessKind::Store,
-                buffer: self.get_operand_out(ctx),
-                dims: vec![rows],
-            },
+            HbmAccess::load(
+                self.get_operand_logits(ctx),
+                vec![rows, DimFootprint::Whole],
+            ),
+            HbmAccess::store(self.get_operand_out(ctx), vec![rows]),
         ]
     }
 }
@@ -255,23 +279,16 @@ impl ArgmaxRowsOp {
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![], vec![logits, out, b_coord], vec![], 0);
         let this = Self { op };
-        this.set_attr_argmax_tile_m(ctx, TileSizeAttr::new(tile_m));
+        this.set_attr_tile_m(ctx, TileSizeAttr::new(tile_m));
         this.verify(ctx)?;
         Ok(this)
-    }
-
-    /// The number of rows per Task.
-    pub fn tile_m(&self, ctx: &Context) -> i64 {
-        self.get_attr_argmax_tile_m(ctx)
-            .expect("verified ArgmaxRowsOp")
-            .size()
     }
 }
 
 impl Verify for ArgmaxRowsOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let loc = self.loc(ctx);
-        let Some(tile_m) = self.get_attr_argmax_tile_m(ctx) else {
+        let Some(tile_m) = self.get_attr_tile_m(ctx) else {
             return verify_err!(loc, "mkt.argmax_rows missing tile_m attribute");
         };
         tile_m.verify(ctx)?;
@@ -298,8 +315,7 @@ impl Verify for ArgmaxRowsOp {
 /// The shapes are `logits [B, V]`, `probs [B, k]` in `f32` and `indices [B, k]` in `si32`.
 #[pliron_op(
     name = "mkt.top_k_softmax_rows",
-    format = "`(` $0 `, ` $1 `, ` $2 `, ` $3 `) <tile_m = ` attr($top_k_tile_m, $TileSizeAttr) `>`",
-    attributes = (top_k_tile_m: TileSizeAttr),
+    format = "`(` $0 `, ` $1 `, ` $2 `, ` $3 `) <tile_m = ` attr($tile_m, $TileSizeAttr) `>`",
     operands = (
         logits: HbmBufferType,
         probs: HbmBufferType,
@@ -311,22 +327,17 @@ impl Verify for ArgmaxRowsOp {
 #[derive(Debug)]
 pub struct TopKSoftmaxRowsOp;
 
+impl_tile_m!(TopKSoftmaxRowsOp);
+
 #[op_interface_impl]
 impl StructuredTaskOpInterface for TopKSoftmaxRowsOp {
     fn hbm_accesses(&self, ctx: &Context) -> Vec<HbmAccess> {
-        let rows = DimFootprint::Tile {
-            coord: self.get_operand_b_coord(ctx),
-            size: self.tile_m(ctx),
-        };
-        let access = |kind, buffer| HbmAccess {
-            kind,
-            buffer,
-            dims: vec![rows, DimFootprint::Whole],
-        };
+        let rows = DimFootprint::tile(self.get_operand_b_coord(ctx), self.tile_m(ctx));
+        let dims = vec![rows, DimFootprint::Whole];
         vec![
-            access(HbmAccessKind::Load, self.get_operand_logits(ctx)),
-            access(HbmAccessKind::Store, self.get_operand_probs(ctx)),
-            access(HbmAccessKind::Store, self.get_operand_indices(ctx)),
+            HbmAccess::load(self.get_operand_logits(ctx), dims.clone()),
+            HbmAccess::store(self.get_operand_probs(ctx), dims.clone()),
+            HbmAccess::store(self.get_operand_indices(ctx), dims),
         ]
     }
 }
@@ -348,23 +359,16 @@ impl TopKSoftmaxRowsOp {
         let operands = vec![logits, probs, indices, b_coord];
         let op = Operation::new(ctx, info, vec![], operands, vec![], 0);
         let this = Self { op };
-        this.set_attr_top_k_tile_m(ctx, TileSizeAttr::new(tile_m));
+        this.set_attr_tile_m(ctx, TileSizeAttr::new(tile_m));
         this.verify(ctx)?;
         Ok(this)
-    }
-
-    /// The number of rows per Task.
-    pub fn tile_m(&self, ctx: &Context) -> i64 {
-        self.get_attr_top_k_tile_m(ctx)
-            .expect("verified TopKSoftmaxRowsOp")
-            .size()
     }
 }
 
 impl Verify for TopKSoftmaxRowsOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let loc = self.loc(ctx);
-        let Some(tile_m) = self.get_attr_top_k_tile_m(ctx) else {
+        let Some(tile_m) = self.get_attr_tile_m(ctx) else {
             return verify_err!(loc, "mkt.top_k_softmax_rows missing tile_m attribute");
         };
         tile_m.verify(ctx)?;
@@ -414,31 +418,16 @@ pub struct ArgmaxPartOp;
 #[op_interface_impl]
 impl StructuredTaskOpInterface for ArgmaxPartOp {
     fn hbm_accesses(&self, ctx: &Context) -> Vec<HbmAccess> {
-        let row = DimFootprint::Tile {
-            coord: self.get_operand_b_coord(ctx),
-            size: 1,
-        };
+        let row = DimFootprint::tile(self.get_operand_b_coord(ctx), 1);
         let part = self.get_operand_part_coord(ctx);
-        let one_part = DimFootprint::Tile {
-            coord: part,
-            size: 1,
-        };
+        let one_part = DimFootprint::tile(part, 1);
         vec![
-            HbmAccess {
-                kind: HbmAccessKind::Load,
-                buffer: self.get_operand_logits(ctx),
-                dims: vec![row, DimFootprint::Slice { coord: part }],
-            },
-            HbmAccess {
-                kind: HbmAccessKind::Store,
-                buffer: self.get_operand_partial_vals(ctx),
-                dims: vec![row, one_part],
-            },
-            HbmAccess {
-                kind: HbmAccessKind::Store,
-                buffer: self.get_operand_partial_idxs(ctx),
-                dims: vec![row, one_part],
-            },
+            HbmAccess::load(
+                self.get_operand_logits(ctx),
+                vec![row, DimFootprint::Slice { coord: part }],
+            ),
+            HbmAccess::store(self.get_operand_partial_vals(ctx), vec![row, one_part]),
+            HbmAccess::store(self.get_operand_partial_idxs(ctx), vec![row, one_part]),
         ]
     }
 }
@@ -516,26 +505,17 @@ pub struct ArgmaxMergeOp;
 #[op_interface_impl]
 impl StructuredTaskOpInterface for ArgmaxMergeOp {
     fn hbm_accesses(&self, ctx: &Context) -> Vec<HbmAccess> {
-        let row = DimFootprint::Tile {
-            coord: self.get_operand_b_coord(ctx),
-            size: 1,
-        };
+        let row = DimFootprint::tile(self.get_operand_b_coord(ctx), 1);
         vec![
-            HbmAccess {
-                kind: HbmAccessKind::Load,
-                buffer: self.get_operand_partial_vals(ctx),
-                dims: vec![row, DimFootprint::Whole],
-            },
-            HbmAccess {
-                kind: HbmAccessKind::Load,
-                buffer: self.get_operand_partial_idxs(ctx),
-                dims: vec![row, DimFootprint::Whole],
-            },
-            HbmAccess {
-                kind: HbmAccessKind::Store,
-                buffer: self.get_operand_out(ctx),
-                dims: vec![row],
-            },
+            HbmAccess::load(
+                self.get_operand_partial_vals(ctx),
+                vec![row, DimFootprint::Whole],
+            ),
+            HbmAccess::load(
+                self.get_operand_partial_idxs(ctx),
+                vec![row, DimFootprint::Whole],
+            ),
+            HbmAccess::store(self.get_operand_out(ctx), vec![row]),
         ]
     }
 }

@@ -131,12 +131,9 @@ fn read_buffer(ctx: &Context, value: Value, name: String) -> Result<Buffer, Code
 fn read_events(ctx: &Context, decl: EventsOp) -> Result<EventFamily, CodegenErr> {
     let ty = EventsType::of_value(ctx, decl.get_result_events(ctx))
         .map_err(|_| CodegenErr::unsupported("mkt.events result is not mkt.events"))?;
-    let triggers = decl
-        .get_attr_triggers(ctx)
-        .ok_or_else(|| CodegenErr::unsupported("mkt.events missing triggers attribute"))?;
     Ok(EventFamily {
         bounds: ty.bounds().to_vec(),
-        triggers: triggers.triggers().to_vec(),
+        triggers: decl.triggers(ctx),
     })
 }
 
@@ -148,12 +145,7 @@ fn read_task(
     outer: &Bindings,
 ) -> Result<TaskFamily, CodegenErr> {
     let name = task.get_symbol_name(ctx).to_string();
-    let grid = task
-        .get_attr_grid(ctx)
-        .ok_or_else(|| CodegenErr::unsupported(format!("task `@{name}` missing grid attribute")))?
-        .bounds()
-        .to_vec();
-    let (grid, coords) = as_matrix_grid(&name, grid)?;
+    let (grid, coords) = as_matrix_grid(&name, task.grid(ctx))?;
     let bindings = outer.enter_task(ctx, task, &coords, &name)?;
     if is_task_structured(ctx, task) {
         structured::read_task(ctx, index, name, task, &grid, &bindings)

@@ -78,7 +78,16 @@ macro_rules! impl_transfer_accessors {
     ($op:ident, buffer = $buffer:literal, coords = $coords:literal) => {
         impl $op {
             /// Where the tile starts in the buffer.
-            pub fn get_attr_offset(&self, ctx: &Context) -> Option<TileOffsetAttr> {
+            ///
+            /// # Panics
+            ///
+            /// Panics if the op has no offset, which its verifier rejects.
+            pub fn offset(&self, ctx: &Context) -> TileOffsetAttr {
+                let offset = self.get_attr_offset(ctx);
+                offset.expect("a verified transfer has an offset")
+            }
+
+            fn get_attr_offset(&self, ctx: &Context) -> Option<TileOffsetAttr> {
                 let op = self.get_operation().deref(ctx);
                 op.attributes.get(&ATTR_KEY_OFFSET).cloned()
             }
@@ -93,7 +102,7 @@ macro_rules! impl_transfer_accessors {
                 self.get_operation().deref(ctx).get_operand($buffer)
             }
 
-            /// The coordinates that [`get_attr_offset`](Self::get_attr_offset) refers to.
+            /// The coordinates that [`offset`](Self::offset) refers to.
             pub fn coord_operands(&self, ctx: &Context) -> Vec<Value> {
                 let op = self.get_operation().deref(ctx);
                 op.operands().skip($coords).collect()

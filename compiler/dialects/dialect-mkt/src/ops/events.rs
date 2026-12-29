@@ -18,7 +18,7 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    attributes::{DimEventCoord, EventCoordAttr, TriggerCountsAttr},
+    attributes::{DimEventCoord, DimTriggerCount, EventCoordAttr, TriggerCountsAttr},
     ops::coords::verify_coords,
     types::EventsType,
 };
@@ -84,6 +84,17 @@ impl EventsOp {
         events.set_attr_triggers(ctx, triggers);
         Ok(events)
     }
+
+    /// The trigger counts, one entry per dimension of the grid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the op has no `triggers`, which its verifier rejects.
+    pub fn triggers(&self, ctx: &Context) -> Vec<DimTriggerCount> {
+        let triggers = self.get_attr_triggers(ctx);
+        let triggers = triggers.expect("a verified EventsOp has triggers");
+        triggers.triggers().to_vec()
+    }
 }
 
 impl Verify for EventsOp {
@@ -137,7 +148,16 @@ macro_rules! impl_event_access {
             }
 
             /// How to compute the Event from the coordinates.
-            pub fn get_attr_coord(&self, ctx: &Context) -> Option<EventCoordAttr> {
+            ///
+            /// # Panics
+            ///
+            /// Panics if the op has no `coord`, which its verifier rejects.
+            pub fn coord(&self, ctx: &Context) -> EventCoordAttr {
+                let coord = self.get_attr_coord(ctx);
+                coord.expect("a verified Event op has a coord")
+            }
+
+            fn get_attr_coord(&self, ctx: &Context) -> Option<EventCoordAttr> {
                 let op = self.get_operation().deref(ctx);
                 op.attributes.get(&ATTR_KEY_COORD).cloned()
             }
@@ -147,7 +167,7 @@ macro_rules! impl_event_access {
                 self.get_operation().deref(ctx).get_operand(0)
             }
 
-            /// The coordinates that [`get_attr_coord`](Self::get_attr_coord) refers to.
+            /// The coordinates that [`coord`](Self::coord) refers to.
             pub fn coord_operands(&self, ctx: &Context) -> Vec<Value> {
                 self.get_operation().deref(ctx).operands().skip(1).collect()
             }

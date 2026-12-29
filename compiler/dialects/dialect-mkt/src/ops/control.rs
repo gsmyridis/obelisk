@@ -103,6 +103,16 @@ impl ForOp {
         Ok(for_op)
     }
 
+    /// The number of steps.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the op has no `bound`, which its verifier rejects.
+    pub fn bound(&self, ctx: &Context) -> BoundExpr {
+        let bound = self.get_attr_bound(ctx);
+        bound.expect("a verified ForOp has a bound").bound().clone()
+    }
+
     /// The block that each step runs.
     pub fn get_body_block(&self, ctx: &Context) -> Ptr<BasicBlock> {
         self.get_body(ctx, 0)

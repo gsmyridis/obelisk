@@ -257,9 +257,7 @@ pub fn read_shell(
                 dtype: ty.dtype(),
             });
         } else if let Some(role) = Operation::get_op::<RoleOp>(op, ctx) {
-            let config = role
-                .get_attr_cfg(ctx)
-                .ok_or_else(|| CodegenErr::unsupported("role missing cfg"))?;
+            let config = role.config(ctx);
             let slot = match config.kind() {
                 RoleKind::Loader => &mut loader,
                 RoleKind::Consumer => &mut consumer,
@@ -433,7 +431,7 @@ impl Loader {
                 ctx,
                 load.buffer(ctx),
                 &load.coord_operands(ctx),
-                load.get_attr_offset(ctx),
+                load.offset(ctx),
             )?;
             let load = Load { per_step, transfer };
             if self.loads.insert(channel, load).is_some() {
@@ -480,12 +478,8 @@ fn read_storer(
                 return Err(unsupported("pops unexpected channel"));
             }
         } else if let Some(op) = Operation::get_op::<StoreAsyncOp>(op, ctx) {
-            let transfer = bindings.transfer(
-                ctx,
-                op.buffer(ctx),
-                &op.coord_operands(ctx),
-                op.get_attr_offset(ctx),
-            )?;
+            let transfer =
+                bindings.transfer(ctx, op.buffer(ctx), &op.coord_operands(ctx), op.offset(ctx))?;
             set_once(&mut store, transfer, "store_async", task_name)?;
         } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
             signals.push(bindings.signalled_event(ctx, signal)?);

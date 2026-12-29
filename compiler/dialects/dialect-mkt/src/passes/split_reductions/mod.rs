@@ -336,6 +336,5 @@ fn wait_for_parts(
 
 /// The grid of `tasks` if it has two axes.
 fn grid_2d(ctx: &Context, tasks: TasksOp) -> Option<[BoundExpr; 2]> {
-    let grid = tasks.get_attr_grid(ctx).expect("verified TasksOp has grid");
-    grid.bounds().to_vec().try_into().ok()
+    tasks.grid(ctx).try_into().ok()
 }

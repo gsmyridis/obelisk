@@ -224,11 +224,7 @@ fn verify_event_fires(ctx: &Context, ev: EventsOp, sig: &Signal, grid: &[BoundEx
         }
     }
 
-    let declared = ev
-        .get_attr_triggers(ctx)
-        .expect("verified EventsOp has triggers")
-        .triggers()
-        .to_vec();
+    let declared = ev.triggers(ctx);
     // The dimensions without a coordinate have one Event, which counts all `collapsed` Tasks. How
     // the declared counts of these dimensions factor that number does not matter.
     let mut declared_collapsed: Option<u64> = Some(1);

@@ -59,16 +59,12 @@ impl SplitTasks<'_> {
         if whole_of_merge != whole {
             return Err(unsupported(name, "must be followed by its merge"));
         }
-        let grid = |tasks: TasksOp| {
-            let grid = tasks.get_attr_grid(ctx);
-            grid.expect("verified TasksOp has grid").bounds().to_vec()
-        };
-        let parts_grid = grid(self.parts);
+        let parts_grid = self.parts.grid(ctx);
         let [m, n, BoundExpr::Static(num_parts)] = &parts_grid[..] else {
             return Err(unsupported(name, "must have a static number of parts"));
         };
         let num_parts = *num_parts;
-        if grid(self.merge) != [m.clone(), n.clone()] {
+        if self.merge.grid(ctx) != [m.clone(), n.clone()] {
             return Err(unsupported(name, "needs one merge per Task"));
         }
 
@@ -328,9 +324,8 @@ impl PartialTiles<'_> {
         carried: Carried,
         buffer: Value,
         coords: &[Value],
-        offset: Option<TileOffsetAttr>,
+        offset: TileOffsetAttr,
     ) -> Result<BufferId, CodegenErr> {
-        let offset = offset.expect("a verified transfer has an offset");
         let [bm, bn] = self.tile;
         let is_index = |entry: DimTileOffset, wanted: TaskCoord| match entry {
             DimTileOffset::Index { arg_idx } => bindings.coord(coords[arg_idx]) == Ok(wanted),
@@ -419,7 +414,7 @@ impl SplitTasks<'_> {
                     carried,
                     store.buffer(ctx),
                     &store.coord_operands(ctx),
-                    store.get_attr_offset(ctx),
+                    store.offset(ctx),
                 )?;
                 let slot = &mut partials[stream.input(carried)];
                 set_once(slot, buffer, "store of one partial result", name)?;
@@ -537,7 +532,7 @@ fn read_merge(
                 ctx,
                 load.buffer(ctx),
                 &load.coord_operands(ctx),
-                load.get_attr_offset(ctx),
+                load.offset(ctx),
             )?;
             define_input_tile(ctx, &mut scope, tile, input, axis_of_1d(&transfer))
                 .ok_or_else(|| unsupported(name, "loads something else than a tile"))?;
@@ -554,7 +549,7 @@ fn read_merge(
                 ctx,
                 store.buffer(ctx),
                 &store.coord_operands(ctx),
-                store.get_attr_offset(ctx),
+                store.offset(ctx),
             )?;
             let dtype = channel_without_pages(ctx, name, tile)?.dtype;
             set_once(&mut stored, (transfer, function, dtype), "result", name)?;
@@ -622,7 +617,7 @@ fn check_sums(
             carried,
             load.buffer(ctx),
             &load.coord_operands(ctx),
-            load.get_attr_offset(ctx),
+            load.offset(ctx),
         )?;
         if add.get_operand_lhs(ctx) != accum || buffer != partials[stream.input(carried)] {
             return Err(unexpected());

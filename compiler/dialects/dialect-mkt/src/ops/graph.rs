@@ -26,7 +26,7 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    attributes::{GridBoundsAttr, NumInputsAttr},
+    attributes::{BoundExpr, GridBoundsAttr, NumInputsAttr},
     ops::{control::YieldOp, isolation::verify_isolated},
     types::{CoordType, HbmBufferType},
 };
@@ -250,6 +250,17 @@ impl TasksOp {
         let body = BasicBlock::new(ctx, Some(ident!("body")), arg_tys);
         body.insert_at_front(task.get_region(ctx), ctx);
         Ok(task)
+    }
+
+    /// The number of Tasks along each axis of the grid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the op has no `grid`, which its verifier rejects.
+    pub fn grid(&self, ctx: &Context) -> Vec<BoundExpr> {
+        let grid = self.get_attr_grid(ctx);
+        let grid = grid.expect("a verified TasksOp has a grid");
+        grid.bounds().to_vec()
     }
 
     /// The block that each Task runs.

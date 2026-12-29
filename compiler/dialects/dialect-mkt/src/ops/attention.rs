@@ -20,11 +20,16 @@ use pliron::{
 };
 use thiserror::Error;
 
-use super::structured::{DimFootprint, HbmAccess, HbmAccessKind, StructuredTaskOpInterface, whole};
+use super::structured::{
+    ATTR_KEY_TILE_M, DimFootprint, HbmAccess, HbmAccessKind, StructuredTaskOpInterface, impl_tile_m,
+};
 use crate::{
     attributes::{AttentionConfigAttr, TileSizeAttr},
     types::{CoordType, HbmBufferType},
 };
+
+// Shared by all ops of this file. The op macro would define it once per op.
+pliron::dict_key!(ATTR_KEY_CONFIG, "config");
 
 // =======================================================================
 // Errors
@@ -71,6 +76,35 @@ macro_rules! impl_operand_accessors {
     };
 }
 
+/// Implements the accessors of `config`.
+macro_rules! impl_config {
+    ($op:ident) => {
+        impl $op {
+            /// The head counts and sizes.
+            ///
+            /// # Panics
+            ///
+            /// Panics if the op has no `config`, which its verifier rejects.
+            pub fn config(&self, ctx: &Context) -> AttentionConfig {
+                let config = self.get_attr_config(ctx);
+                config
+                    .expect("a verified attention op has a config")
+                    .config()
+            }
+
+            fn get_attr_config(&self, ctx: &Context) -> Option<AttentionConfigAttr> {
+                let op = self.get_operation().deref(ctx);
+                op.attributes.get(&ATTR_KEY_CONFIG).copied()
+            }
+
+            fn set_attr_config(&self, ctx: &mut Context, config: AttentionConfigAttr) {
+                let mut op = self.get_operation().deref_mut(ctx);
+                op.attributes.set(ATTR_KEY_CONFIG.clone(), config);
+            }
+        }
+    };
+}
+
 /// The first [`NUM_INPUTS`] operands of `op`, then the [`OptionalInputs`], which follow the last
 /// coordinate operand.
 fn attention_inputs(ctx: &Context, op: Ptr<Operation>) -> Vec<Value> {
@@ -94,20 +128,12 @@ fn input_accesses(
     let &[qkv, k_cache, v_cache, cos, sin, pos, ref optional @ ..] = inputs else {
         unreachable!("the verifier checks the number of operands");
     };
-    let load = |buffer, dims| HbmAccess {
-        kind: HbmAccessKind::Load,
-        buffer,
-        dims,
-    };
     let mut all = vec![
-        load(qkv, vec![rows, DimFootprint::Whole]),
-        load(pos, vec![rows]),
+        HbmAccess::load(qkv, vec![rows, DimFootprint::Whole]),
+        HbmAccess::load(pos, vec![rows]),
     ];
     for buffer in [k_cache, v_cache] {
-        let head = DimFootprint::Tile {
-            coord: hkv_coord,
-            size: config.head_dim,
-        };
+        let head = DimFootprint::tile(hkv_coord, config.head_dim);
         let rank = HbmBufferType::of_value(ctx, buffer).map_or(0, |t| t.shape().len());
         // Without a batch dimension there is one sequence, so the row coordinate is always 0.
         let batch = (rank == 3).then_some(rows);
@@ -118,7 +144,7 @@ fn input_accesses(
         });
     }
     for &table in [cos, sin].iter().chain(optional) {
-        all.push(whole(ctx, HbmAccessKind::Load, table));
+        all.push(HbmAccess::load_whole(ctx, table));
     }
     all
 }
@@ -231,25 +257,21 @@ impl<'a> BufferChecks<'a> {
 /// `hkv_coord`, and then the [`OptionalInputs`]: `q_norm` and `k_norm`, and `sinks`.
 #[pliron_op(
     name = "mkt.decode_attn",
-    format = "`(` operands(CharSpace(`,`)) `) <tile_m = ` attr($attn_tile_m, $TileSizeAttr) `, config = ` attr($mkt_attn_config, $AttentionConfigAttr) `>`",
-    attributes = (attn_tile_m: TileSizeAttr, mkt_attn_config: AttentionConfigAttr),
+    format = "`(` operands(CharSpace(`,`)) `) <tile_m = ` attr($tile_m, $TileSizeAttr) `, config = ` attr($config, $AttentionConfigAttr) `>`",
     interfaces = [NResultsInterface<0>],
 )]
 #[derive(Debug)]
 pub struct DecodeAttentionOp;
 
+impl_tile_m!(DecodeAttentionOp);
+impl_config!(DecodeAttentionOp);
+
 #[op_interface_impl]
 impl StructuredTaskOpInterface for DecodeAttentionOp {
     fn hbm_accesses(&self, ctx: &Context) -> Vec<HbmAccess> {
         let config = self.config(ctx);
-        let rows = DimFootprint::Tile {
-            coord: self.b_coord(ctx),
-            size: self.tile_m(ctx),
-        };
-        let heads = DimFootprint::Tile {
-            coord: self.hkv_coord(ctx),
-            size: config.group_size() * config.head_dim,
-        };
+        let rows = DimFootprint::tile(self.b_coord(ctx), self.tile_m(ctx));
+        let heads = DimFootprint::tile(self.hkv_coord(ctx), config.group_size() * config.head_dim);
         let inputs = attention_inputs(ctx, self.get_operation());
         let mut all = input_accesses(
             ctx,
@@ -259,11 +281,7 @@ impl StructuredTaskOpInterface for DecodeAttentionOp {
             self.hkv_coord(ctx),
             DimFootprint::Whole,
         );
-        all.push(HbmAccess {
-            kind: HbmAccessKind::Store,
-            buffer: self.out(ctx),
-            dims: vec![rows, heads],
-        });
+        all.push(HbmAccess::store(self.out(ctx), vec![rows, heads]));
         all
     }
 }
@@ -290,24 +308,10 @@ impl DecodeAttentionOp {
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![], operands, vec![], 0);
         let this = Self { op };
-        this.set_attr_attn_tile_m(ctx, TileSizeAttr::new(tile_m));
-        this.set_attr_mkt_attn_config(ctx, AttentionConfigAttr::new(config));
+        this.set_attr_tile_m(ctx, TileSizeAttr::new(tile_m));
+        this.set_attr_config(ctx, AttentionConfigAttr::new(config));
         this.verify(ctx)?;
         Ok(this)
-    }
-
-    /// The number of rows per Task.
-    pub fn tile_m(&self, ctx: &Context) -> i64 {
-        self.get_attr_attn_tile_m(ctx)
-            .expect("verified DecodeAttentionOp")
-            .size()
-    }
-
-    /// The head counts and sizes.
-    pub fn config(&self, ctx: &Context) -> AttentionConfig {
-        self.get_attr_mkt_attn_config(ctx)
-            .expect("verified DecodeAttentionOp")
-            .config()
     }
 
     /// The inputs, in the order in which [`new`](Self::new) takes them.
@@ -328,8 +332,8 @@ impl_operand_accessors! { DecodeAttentionOp:
 impl Verify for DecodeAttentionOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let checks = BufferChecks::new(ctx, self);
-        let tile_m = self.get_attr_attn_tile_m(ctx).map(|a| *a);
-        let config = self.get_attr_mkt_attn_config(ctx).map(|a| *a);
+        let tile_m = self.get_attr_tile_m(ctx);
+        let config = self.get_attr_config(ctx);
         let (_, config) = checks.attributes(tile_m, config)?;
         checks.operand_count(self.get_operation(), NUM_INPUTS + 3)?;
         let _ = CoordType::of_value(ctx, self.b_coord(ctx))?;
@@ -362,17 +366,18 @@ impl Verify for DecodeAttentionOp {
 /// after `hkv_coord`.
 #[pliron_op(
     name = "mkt.decode_attn_part",
-    format = "`(` operands(CharSpace(`,`)) `) <config = ` attr($attn_part_config, $AttentionConfigAttr) `>`",
-    attributes = (attn_part_config: AttentionConfigAttr),
+    format = "`(` operands(CharSpace(`,`)) `) <config = ` attr($config, $AttentionConfigAttr) `>`",
     interfaces = [NResultsInterface<0>],
 )]
 #[derive(Debug)]
 pub struct AttentionPartOp;
 
+impl_config!(AttentionPartOp);
+
 #[op_interface_impl]
 impl StructuredTaskOpInterface for AttentionPartOp {
     fn hbm_accesses(&self, ctx: &Context) -> Vec<HbmAccess> {
-        let one = |coord| DimFootprint::Tile { coord, size: 1 };
+        let one = |coord| DimFootprint::tile(coord, 1);
         let (row, head) = (one(self.b_coord(ctx)), one(self.hkv_coord(ctx)));
         let part = self.part_coord(ctx);
         let inputs = attention_inputs(ctx, self.get_operation());
@@ -386,17 +391,16 @@ impl StructuredTaskOpInterface for AttentionPartOp {
         );
         // This store is what ties the number of slices to the grid: it only covers `partials` if
         // the grid has as many parts as `partials`.
-        all.push(HbmAccess {
-            kind: HbmAccessKind::Store,
-            buffer: self.partials(ctx),
-            dims: vec![
+        all.push(HbmAccess::store(
+            self.partials(ctx),
+            vec![
                 row,
                 head,
                 one(part),
                 DimFootprint::Whole,
                 DimFootprint::Whole,
             ],
-        });
+        ));
         all
     }
 }
@@ -420,16 +424,9 @@ impl AttentionPartOp {
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![], operands, vec![], 0);
         let this = Self { op };
-        this.set_attr_attn_part_config(ctx, AttentionConfigAttr::new(config));
+        this.set_attr_config(ctx, AttentionConfigAttr::new(config));
         this.verify(ctx)?;
         Ok(this)
-    }
-
-    /// The head counts and sizes.
-    pub fn config(&self, ctx: &Context) -> AttentionConfig {
-        self.get_attr_attn_part_config(ctx)
-            .expect("verified AttentionPartOp")
-            .config()
     }
 
     /// The inputs, in the order in which [`new`](Self::new) takes them.
@@ -452,7 +449,7 @@ impl_operand_accessors! { AttentionPartOp:
 impl Verify for AttentionPartOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let checks = BufferChecks::new(ctx, self);
-        let config = self.get_attr_attn_part_config(ctx).map(|a| *a);
+        let config = self.get_attr_config(ctx);
         let (_, config) = checks.attributes(Some(TileSizeAttr::new(1)), config)?;
         checks.operand_count(self.get_operation(), NUM_INPUTS + 4)?;
         let _ = CoordType::of_value(ctx, self.b_coord(ctx))?;
@@ -501,35 +498,34 @@ fn verify_partials(
 /// finished first.
 #[pliron_op(
     name = "mkt.decode_attn_merge",
-    format = "`(` $0 `, ` $1 `, ` $2 `, ` $3 `) <config = ` attr($attn_merge_config, $AttentionConfigAttr) `>`",
-    attributes = (attn_merge_config: AttentionConfigAttr),
+    format = "`(` $0 `, ` $1 `, ` $2 `, ` $3 `) <config = ` attr($config, $AttentionConfigAttr) `>`",
     operands = (partials: HbmBufferType, out: HbmBufferType, b_coord: CoordType, hkv_coord: CoordType),
     interfaces = [NOpdsInterface<4>, NResultsInterface<0>],
 )]
 #[derive(Debug)]
 pub struct AttentionMergeOp;
 
+impl_config!(AttentionMergeOp);
+
 #[op_interface_impl]
 impl StructuredTaskOpInterface for AttentionMergeOp {
     fn hbm_accesses(&self, ctx: &Context) -> Vec<HbmAccess> {
         let config = self.config(ctx);
-        let tile = |coord, size| DimFootprint::Tile { coord, size };
+        let tile = DimFootprint::tile;
         let (b, hkv) = (
             self.get_operand_b_coord(ctx),
             self.get_operand_hkv_coord(ctx),
         );
         let whole = DimFootprint::Whole;
         vec![
-            HbmAccess {
-                kind: HbmAccessKind::Load,
-                buffer: self.get_operand_partials(ctx),
-                dims: vec![tile(b, 1), tile(hkv, 1), whole, whole, whole],
-            },
-            HbmAccess {
-                kind: HbmAccessKind::Store,
-                buffer: self.get_operand_out(ctx),
-                dims: vec![tile(b, 1), tile(hkv, config.group_size() * config.head_dim)],
-            },
+            HbmAccess::load(
+                self.get_operand_partials(ctx),
+                vec![tile(b, 1), tile(hkv, 1), whole, whole, whole],
+            ),
+            HbmAccess::store(
+                self.get_operand_out(ctx),
+                vec![tile(b, 1), tile(hkv, config.group_size() * config.head_dim)],
+            ),
         ]
     }
 }
@@ -551,23 +547,16 @@ impl AttentionMergeOp {
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![], operands, vec![], 0);
         let this = Self { op };
-        this.set_attr_attn_merge_config(ctx, AttentionConfigAttr::new(config));
+        this.set_attr_config(ctx, AttentionConfigAttr::new(config));
         this.verify(ctx)?;
         Ok(this)
-    }
-
-    /// The head counts and sizes.
-    pub fn config(&self, ctx: &Context) -> AttentionConfig {
-        self.get_attr_attn_merge_config(ctx)
-            .expect("verified AttentionMergeOp")
-            .config()
     }
 }
 
 impl Verify for AttentionMergeOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let checks = BufferChecks::new(ctx, self);
-        let config = self.get_attr_attn_merge_config(ctx).map(|a| *a);
+        let config = self.get_attr_config(ctx);
         let (_, config) = checks.attributes(Some(TileSizeAttr::new(1)), config)?;
         let _ = CoordType::of_value(ctx, self.get_operand_b_coord(ctx))?;
         let _ = CoordType::of_value(ctx, self.get_operand_hkv_coord(ctx))?;

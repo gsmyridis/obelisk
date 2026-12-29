@@ -109,11 +109,7 @@ impl Bindings {
     }
 
     pub fn awaited_event(&self, ctx: &Context, op: EventWaitOp) -> Result<EventRef, CodegenErr> {
-        self.event_ref(
-            op.event(ctx),
-            &op.coord_operands(ctx),
-            op.get_attr_coord(ctx),
-        )
+        self.event_ref(op.event(ctx), &op.coord_operands(ctx), op.coord(ctx))
     }
 
     pub fn signalled_event(
@@ -121,26 +117,20 @@ impl Bindings {
         ctx: &Context,
         op: EventSignalOp,
     ) -> Result<EventRef, CodegenErr> {
-        self.event_ref(
-            op.event(ctx),
-            &op.coord_operands(ctx),
-            op.get_attr_coord(ctx),
-        )
+        self.event_ref(op.event(ctx), &op.coord_operands(ctx), op.coord(ctx))
     }
 
     fn event_ref(
         &self,
         events: Value,
         coords: &[Value],
-        map: Option<EventCoordAttr>,
+        map: EventCoordAttr,
     ) -> Result<EventRef, CodegenErr> {
         let Some(&Binding::Events(family)) = self.0.get(&events) else {
             return Err(CodegenErr::unsupported(
                 "event_wait/signal references unknown event",
             ));
         };
-        let map = map
-            .ok_or_else(|| CodegenErr::unsupported("event_wait/signal missing coord attribute"))?;
         let coords = map
             .entries()
             .iter()
@@ -164,10 +154,8 @@ impl Bindings {
         ctx: &Context,
         buffer: Value,
         coords: &[Value],
-        offset: Option<TileOffsetAttr>,
+        offset: TileOffsetAttr,
     ) -> Result<TileTransfer, CodegenErr> {
-        let offset =
-            offset.ok_or_else(|| CodegenErr::unsupported("transfer missing offset attribute"))?;
         let shape = buffer_shape(ctx, buffer)?;
         let (&col, leading) = offset
             .entries()
@@ -199,9 +187,7 @@ impl Bindings {
 
     /// The element that `op` reads.
     pub fn index_read(&self, ctx: &Context, op: ReadIndexOp) -> Result<IndexRead, CodegenErr> {
-        let offset = op
-            .get_attr_offset(ctx)
-            .ok_or_else(|| CodegenErr::unsupported("read_index missing offset attribute"))?;
+        let offset = op.offset(ctx);
         let coords = op.coord_operands(ctx);
         let mut shape = buffer_shape(ctx, op.buffer(ctx))?;
         // As if each element was a row.

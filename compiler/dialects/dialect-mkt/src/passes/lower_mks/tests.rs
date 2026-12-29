@@ -40,7 +40,7 @@ fn lowers_two_matmuls(
     let [events] = ops_of_kind::<EventsOp>(ctx, graph)[..] else {
         panic!("one edge needs one mkt.events");
     };
-    assert_eq!(events.get_attr_triggers(ctx).unwrap().triggers(), triggers);
+    assert_eq!(events.triggers(ctx), triggers);
     let events_ty = EventsType::of_value(ctx, events.get_result_events(ctx)).unwrap();
     let bounds: Vec<String> = events_ty.bounds().iter().map(|b| b.to_string()).collect();
     assert_eq!(format!("[{}]", bounds.join(", ")), event_grid);

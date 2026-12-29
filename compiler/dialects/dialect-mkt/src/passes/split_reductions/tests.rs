@@ -39,7 +39,7 @@ fn split_text(ctx: &mut Context, text: &str, config: &SplitConfig) -> (GraphOp, 
 /// The name and the grid of each `mkt.tasks`.
 fn families(ctx: &Context, graph: GraphOp) -> Vec<(String, Vec<BoundExpr>)> {
     let describe = |tasks: TasksOp| {
-        let grid = tasks.get_attr_grid(ctx).unwrap().bounds().to_vec();
+        let grid = tasks.grid(ctx);
         (tasks.get_symbol_name(ctx).to_string(), grid)
     };
     let all = ops_of_kind::<TasksOp>(ctx, graph);

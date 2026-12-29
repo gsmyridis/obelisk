@@ -184,7 +184,6 @@ impl StreamLoop {
 
     /// The number of steps.
     pub(super) fn bound(&self, ctx: &Context) -> BoundExpr {
-        let bound = self.op.get_attr_bound(ctx);
-        bound.expect("verified ForOp has bound").bound().clone()
+        self.op.bound(ctx)
     }
 }

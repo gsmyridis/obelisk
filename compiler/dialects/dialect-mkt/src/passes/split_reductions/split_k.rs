@@ -115,7 +115,7 @@ impl WholeTask {
             .filter_map(|op| Operation::get_op::<RoleOp>(op, ctx))
             .collect();
         let role = |kind| {
-            let is_kind = |role: &&RoleOp| role.get_attr_cfg(ctx).is_some_and(|c| c.kind() == kind);
+            let is_kind = |role: &&RoleOp| role.config(ctx).kind() == kind;
             let mut of_kind = roles.iter().filter(is_kind);
             of_kind.next().copied().filter(|_| of_kind.next().is_none())
         };
@@ -160,14 +160,10 @@ impl WholeTask {
         if !zeros.iter().all(is_zero) {
             return None;
         }
-        let bound = |for_op: ForOp| {
-            let bound = for_op.get_attr_bound(ctx);
-            bound.expect("verified ForOp has bound").bound().clone()
-        };
-        let BoundExpr::Static(num_steps) = bound(loader_loop) else {
+        let BoundExpr::Static(num_steps) = loader_loop.bound(ctx) else {
             return None;
         };
-        if bound(consumer_loop) != BoundExpr::Static(num_steps) {
+        if consumer_loop.bound(ctx) != BoundExpr::Static(num_steps) {
             return None;
         }
 
@@ -195,9 +191,8 @@ impl WholeTask {
         // The merge has no TMA to fill what lies outside of a buffer, and none of it matters if
         // every tile of the epilogue is the same part of a buffer as the tile of the result, or as
         // its columns.
-        let place = |coord_operands: Vec<Value>, offset: Option<TileOffsetAttr>| {
+        let place = |coord_operands: Vec<Value>, offset: TileOffsetAttr| {
             let at = |arg_idx: usize| outer.get(&coord_operands[arg_idx]).copied();
-            let offset = offset.expect("verified transfer has an offset");
             let entries = offset.entries().iter().map(|entry| match *entry {
                 DimTileOffset::Scaled { arg_idx, stride } => Some((at(arg_idx)?, stride)),
                 _ => None,
@@ -206,10 +201,10 @@ impl WholeTask {
         };
         let result_tile = [Some((coords[0], bm)), Some((coords[1], bn))];
         let loads_result_tile = |load: &LoadAsyncOp| {
-            let place = place(load.coord_operands(ctx), load.get_attr_offset(ctx));
+            let place = place(load.coord_operands(ctx), load.offset(ctx));
             place == result_tile || place == result_tile[1..]
         };
-        if place(store.coord_operands(ctx), store.get_attr_offset(ctx)) != result_tile
+        if place(store.coord_operands(ctx), store.offset(ctx)) != result_tile
             || !once.values().all(loads_result_tile)
         {
             return None;
@@ -474,7 +469,7 @@ fn add_role(
         .collect();
     let operands = kept.iter().map(|&(_, outer)| outer);
     let operands = without_repeats(operands.chain(added.iter().copied()).collect());
-    let config = *old.get_attr_cfg(ctx).expect("verified RoleOp has cfg");
+    let config = old.config(ctx);
     let role = RoleOp::new(ctx, old.get_symbol_name(ctx), config, operands.clone())?;
     role.get_operation().insert_at_back(new.body, ctx);
 
@@ -588,7 +583,7 @@ fn emit_epilogue(ctx: &mut Context, whole: &WholeTask, new: &mut NewTasks) -> Re
             let buffer = new.map.lookup_value_or_default(load.buffer(ctx));
             let coords = load.coord_operands(ctx).into_iter();
             let coords = coords.map(|c| new.map.lookup_value_or_default(c)).collect();
-            let offset = load.get_attr_offset(ctx).expect("verified LoadAsyncOp");
+            let offset = load.offset(ctx);
             let tile = read.get_result_tile(ctx);
             let tile_ty = TypedHandle::<TileType>::from_handle(tile.get_type(ctx), ctx)?;
             let load = LoadTileOp::new(ctx, buffer, coords, offset, tile_ty)?;
@@ -600,7 +595,7 @@ fn emit_epilogue(ctx: &mut Context, whole: &WholeTask, new: &mut NewTasks) -> Re
             let buffer = new.map.lookup_value_or_default(store.buffer(ctx));
             let coords = store.coord_operands(ctx).into_iter();
             let coords = coords.map(|c| new.map.lookup_value_or_default(c)).collect();
-            let offset = store.get_attr_offset(ctx).expect("verified StoreAsyncOp");
+            let offset = store.offset(ctx);
             let store = StoreTileOp::new(ctx, tile, buffer, coords, offset)?;
             store.get_operation().insert_at_back(new.body, ctx);
         } else if is_tile_math(ctx, op) || Operation::is_op::<TileZeroOp>(op, ctx) {
