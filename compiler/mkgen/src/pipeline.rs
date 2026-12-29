@@ -28,7 +28,7 @@ use dialect_mkg::{
         InitSplit, RewriteOptions, expand_rms_norms, fuse_attention, rewrite_graph, split_init,
     },
 };
-use dialect_mks::{ScheduleConfig, passes::schedule_graph, verify_scheduled_graph};
+use dialect_mks::{ScheduleConfig, passes::schedule_graph};
 use dialect_mkt::{
     WarpSpecializeConfig, lower_mks_to_mkt, verify_mkt_graph, warp_specialize_graph,
 };
@@ -241,7 +241,6 @@ fn compile_with(
 
     let configs = (options.choose_configs)(ctx, main);
     schedule_graph(ctx, main, &configs.schedule)?;
-    verify_scheduled_graph(ctx, main)?;
     if finish(ctx, Stage::Mks, &compiled)? {
         return Ok(compiled);
     }

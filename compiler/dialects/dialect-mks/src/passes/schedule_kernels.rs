@@ -33,9 +33,7 @@ use crate::{
         events::align_edge,
         footprint::{GatedEdge, position_axes, reduced_axes, streams_over_producer_tiles},
     },
-    attributes::{
-        AxisTile, ScheduleAttr, WaitGranularity, op_schedule, remove_op_schedule, set_op_schedule,
-    },
+    attributes::{AxisTile, ScheduleAttr, WaitGranularity, op_schedule, set_op_schedule},
     verify::verify_scheduled_graph,
 };
 
@@ -209,8 +207,8 @@ impl ScheduleConfig {
 /// # Errors
 ///
 /// Returns an error if `config` has a size that is not positive, if `graph` still has `mkg` ops
-/// that `mkf` lowers, or if [`verify_scheduled_graph`] rejects the schedules. The ops then keep
-/// the schedules they had, so the caller can try another `config`.
+/// that `mkf` lowers, or if [`verify_scheduled_graph`] rejects the schedules. After a rejection the
+/// ops have the rejected schedules. Another call replaces them.
 pub fn schedule_graph(
     ctx: &mut Context,
     graph: GraphOp,
@@ -239,31 +237,17 @@ pub fn schedule_graph(
         schedules.insert(op, schedule);
     }
 
-    let mut replaced: Vec<(Ptr<Operation>, Option<ScheduleAttr>)> = Vec::new();
+    let mut status = IRStatus::Unchanged;
     for op in ops {
         let schedule = schedules.remove(&op).expect("inserted above");
-        let current = op_schedule(ctx, op);
-        if current.as_ref() != Some(&schedule) {
+        if op_schedule(ctx, op).as_ref() != Some(&schedule) {
             set_op_schedule(ctx, op, schedule);
-            replaced.push((op, current));
+            status = IRStatus::Changed;
         }
     }
 
-    if let Err(err) = verify_scheduled_graph(ctx, graph) {
-        for (op, previous) in replaced {
-            match previous {
-                Some(schedule) => set_op_schedule(ctx, op, schedule),
-                None => remove_op_schedule(ctx, op),
-            }
-        }
-        return Err(err);
-    }
-
-    Ok(if replaced.is_empty() {
-        IRStatus::Unchanged
-    } else {
-        IRStatus::Changed
-    })
+    verify_scheduled_graph(ctx, graph)?;
+    Ok(status)
 }
 
 // =======================================================================

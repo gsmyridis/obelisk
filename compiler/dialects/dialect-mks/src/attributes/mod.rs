@@ -15,7 +15,7 @@ use pliron::{
 use thiserror::Error;
 
 mod attach;
-pub use attach::{ATTR_KEY_SCHEDULE, op_schedule, remove_op_schedule, set_op_schedule};
+pub use attach::{ATTR_KEY_SCHEDULE, op_schedule, set_op_schedule};
 
 mod syntax;
 

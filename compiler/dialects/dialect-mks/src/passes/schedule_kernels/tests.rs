@@ -177,27 +177,3 @@ fn rejects_unlowered_op_and_non_positive_tile() {
         }
     );
 }
-
-/// A caller that tries one configuration after another must not start from an illegal graph.
-#[test]
-fn rejected_schedule_is_removed_again() {
-    let ctx = &mut Context::new();
-    // The second product reduces over the batch of the first one.
-    let graph = parse_graph(
-        ctx,
-        "mkg.graph @g: builtin.function <(mkg.tensor <[B, 4096], f16, gpu:0>, mkg.tensor <[4096, 4096], f16, gpu:0>, mkg.tensor <[128, B], f16, gpu:0>) -> (mkg.tensor <[128, 4096], f16, gpu:0>)>
-        {
-          ^entry(x: mkg.tensor <[B, 4096], f16, gpu:0>, w: mkg.tensor <[4096, 4096], f16, gpu:0>, v: mkg.tensor <[128, B], f16, gpu:0>):
-            h = mkg.matmul (x, w) : (mkg.tensor <[B, 4096], f16, gpu:0>, mkg.tensor <[4096, 4096], f16, gpu:0>) -> (mkg.tensor <[B, 4096], f16, gpu:0>);
-            y = mkg.matmul (v, h) : (mkg.tensor <[128, B], f16, gpu:0>, mkg.tensor <[B, 4096], f16, gpu:0>) -> (mkg.tensor <[128, 4096], f16, gpu:0>);
-            mkg.output (y)
-        }",
-    );
-    lower_graph(ctx, graph, &LowerOptions::default()).expect_ok(ctx);
-
-    // Waiting for all of `h` at once would need a trigger count that depends on `B`.
-    schedule_graph(ctx, graph, &TASK_WAIT()).unwrap_err();
-    let ops: Vec<_> = graph.get_entry_block(ctx).iter(ctx).collect();
-    assert!(ops.iter().all(|&op| op_schedule(ctx, op).is_none()));
-    schedule_graph(ctx, graph, &ScheduleConfig::default()).expect_ok(ctx);
-}
