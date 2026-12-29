@@ -57,7 +57,7 @@ pub enum AttentionOpErr {
 /// `cos`, `sin` and `pos`.
 const NUM_INPUTS: usize = 6;
 
-/// Implements an accessor for each operand that is always there.
+/// Implements an accessor for each of the operands that follow the inputs.
 macro_rules! impl_operand_accessors {
     ($op:ident: $($(#[$doc:meta])* $name:ident = $index:literal;)*) => {
         impl $op {
@@ -67,26 +67,6 @@ macro_rules! impl_operand_accessors {
                     self.get_operation().deref(ctx).get_operand($index)
                 }
             )*
-        }
-    };
-}
-
-/// Implements an accessor for each of the first [`NUM_INPUTS`] operands.
-macro_rules! impl_input_accessors {
-    ($op:ident) => {
-        impl_operand_accessors! { $op:
-            /// Queries, keys and values of the new tokens, side by side.
-            qkv = 0;
-            /// The rotated keys of all positions.
-            k_cache = 1;
-            /// The values of all positions.
-            v_cache = 2;
-            /// The cosine of each rotation angle, by position.
-            cos = 3;
-            /// The sine of each rotation angle, by position.
-            sin = 4;
-            /// The position of the new token of each sequence.
-            pos = 5;
         }
     };
 }
@@ -336,7 +316,6 @@ impl DecodeAttentionOp {
     }
 }
 
-impl_input_accessors!(DecodeAttentionOp);
 impl_operand_accessors! { DecodeAttentionOp:
     /// The result, with the query heads side by side.
     out = 6;
@@ -459,7 +438,6 @@ impl AttentionPartOp {
     }
 }
 
-impl_input_accessors!(AttentionPartOp);
 impl_operand_accessors! { AttentionPartOp:
     /// What the parts of all Tasks found.
     partials = 6;

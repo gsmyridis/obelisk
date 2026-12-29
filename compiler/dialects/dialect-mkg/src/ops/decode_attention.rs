@@ -101,8 +101,8 @@ impl StructuredOpInterface for DecodeAttentionOp {
             0 => vec![DimRead::Axis(0), DimRead::Whole],
             5 => vec![DimRead::Axis(0)],
             _ => {
-                let rank =
-                    TensorType::of_value(ctx, self.operand(ctx, operand)).map_or(0, |t| t.rank());
+                let operand = self.get_operation().deref(ctx).get_operand(operand);
+                let rank = TensorType::of_value(ctx, operand).map_or(0, |t| t.rank());
                 vec![DimRead::Whole; rank]
             }
         }
@@ -157,47 +157,6 @@ impl DecodeAttentionOp {
         self.get_attr_attn_config(ctx)
             .expect("mkg.decode_attention has attn_config")
             .config()
-    }
-
-    /// The operands that not every model has.
-    pub fn optional_inputs(&self, ctx: &Context) -> OptionalInputs<Value> {
-        let op = self.get_operation().deref(ctx);
-        let operands: Vec<Value> = op.operands().skip(NUM_INPUTS).collect();
-        OptionalInputs::of(&operands).expect("mkg.decode_attention has a legal operand count")
-    }
-
-    /// The queries, keys and values of every row, side by side.
-    pub fn qkv(&self, ctx: &Context) -> Value {
-        self.operand(ctx, 0)
-    }
-
-    /// The cached keys, which the op updates.
-    pub fn k_cache(&self, ctx: &Context) -> Value {
-        self.operand(ctx, 1)
-    }
-
-    /// The cached values, which the op updates.
-    pub fn v_cache(&self, ctx: &Context) -> Value {
-        self.operand(ctx, 2)
-    }
-
-    /// The cosine table of the rotary embedding.
-    pub fn cos(&self, ctx: &Context) -> Value {
-        self.operand(ctx, 3)
-    }
-
-    /// The sine table of the rotary embedding.
-    pub fn sin(&self, ctx: &Context) -> Value {
-        self.operand(ctx, 4)
-    }
-
-    /// The position that each row writes in the caches.
-    pub fn pos(&self, ctx: &Context) -> Value {
-        self.operand(ctx, 5)
-    }
-
-    fn operand(&self, ctx: &Context, index: usize) -> Value {
-        self.get_operation().deref(ctx).get_operand(index)
     }
 }
 
