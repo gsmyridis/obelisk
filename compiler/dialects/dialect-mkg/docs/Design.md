@@ -209,3 +209,11 @@ of interfaces are the whole check.
   leaves open.
 - **Rejected:** one attention op with an option for each step. Each new model would add an option, and
   every level down to the kernel would have to carry it.
+- **Rejected for now:** a fused op that carries the steps as a body of ops, from which `mkgen` emits their
+  code. It would accept other steps on the heads of one Task without a new slot, and match no norm. But
+  no model that we compile needs other steps. What GPT-OSS added, a sliding window and sinks, belongs to
+  the softmax and not to the steps before it. A norm over all heads, as in OLMo 2, would not fit
+  either, because a Task sees one KV head. In return, `mkt`, the split of Tasks, `mkgen` and the CPU
+  reference would each have to handle the body, with values spread over the lanes of a warp. A layer
+  without RoPE needs only an optional input. Reconsider when two models need different steps on the heads
+  of one Task.
