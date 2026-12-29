@@ -428,7 +428,7 @@ It has nothing else to do at that point.
 There is a second one, on both GPUs.
 A thread sets up an mbarrier with ordinary writes, but TMA completes it along another path of the hardware, the *async proxy*.
 Without a fence between the two, TMA may still see the old mbarrier, and whoever waits for the new one waits forever.
-`fence_new_mbarriers` is that fence, and every family calls it after setting up its mbarriers.
+`fence_new_mbarriers` is that fence, and every family calls it after setting up its mbarriers. A missing one may not show in a run, so the audit of the PTX looks for it.
 Before it existed, attention with pages that were requested right after the setup hung on a B200.
 
 ### Two Tasks at once
