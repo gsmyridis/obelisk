@@ -33,7 +33,7 @@ from obelisk.tests.reference import from_bf16, to_bf16
 
 type Arrays = Mapping[str, np.ndarray]
 
-GRAPHS = ("mlp", "swiglu", "qwen3", "llama3", "qwen3_profile")
+GRAPHS = ("mlp", "biased_mlp", "swiglu", "qwen3", "llama3", "qwen3_profile")
 DIM, HIDDEN, VOCAB, MAX_SEQ_LEN, BATCH = 256, 512, 256, 64, 4
 
 
@@ -98,6 +98,9 @@ def emit(name: str, target: str | None = None) -> EmittedMojo:
         return graph.emit_mojo(target=chosen, profile=name == "qwen3_profile")
     block = {
         "mlp": lambda: Sequential(Linear(DIM, HIDDEN), ReLU(), Linear(HIDDEN, DIM)),
+        "biased_mlp": lambda: Sequential(
+            Linear(DIM, HIDDEN, bias=True), ReLU(), Linear(HIDDEN, DIM, bias=True)
+        ),
         "swiglu": lambda: SwiGLUBlock(DIM, HIDDEN),
     }[name]()
     x_type = TensorType(block.dtype, ["B", DIM], device=block.device)
@@ -151,6 +154,10 @@ class MegakernelTests(unittest.TestCase):
             return np.maximum(x @ first, 0) @ second
 
         self.check_block("mlp", define)
+
+    def test_bias(self) -> None:
+        """Adds a side input with a value per column, which only the GPU loads through TMA."""
+        self.check_block("biased_mlp", reference.biased_mlp)
 
     def test_swiglu(self) -> None:
         """Adds two products that share A, a row sum, a side input and derived weights."""

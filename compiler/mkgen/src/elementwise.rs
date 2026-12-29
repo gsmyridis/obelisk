@@ -56,7 +56,8 @@ pub struct TypedOp {
 
 /// Elementwise tile math as a function of one element: `result = f(input_0, input_1, ...)`.
 ///
-/// Broadcasts disappear here: a value per row is an input that does not change along the row.
+/// Broadcasts disappear here: a value per row is an input that does not change along the row, and a
+/// value per column one that does not change along the column.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ElementwiseFn {
     /// Topologically ordered: an op only refers to earlier ones.

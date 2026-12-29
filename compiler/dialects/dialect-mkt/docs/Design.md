@@ -246,6 +246,8 @@ wait (t1, b1', up');  wait (t2, a3, b2', gate')
   channels to do, which hides the latency. Filling it first would be worse on a target whose loader runs
   ahead into the next Task: that page is in use until the epilogue is done, and the loader would wait for it
   with the stream channels empty.
+  A bias is a 1D tile, `[n]`, that `tile_broadcast` with `dims = [1]` repeats along the rows. Split Tasks
+  accept both kinds: the merge loads the tile of the result, or its columns.
 - **`WarpSpecializeConfig::smem_budget`.** Many deep channels can exceed SMEM. With a budget, each Task gets
   the deepest stream channels whose pages fit, up to the configured depth. If depth 1 does not fit either,
   `warp_specialize_graph` fails. The driver passes the size of the target's page pool, and `None` means no limit.

@@ -170,10 +170,14 @@ impl Bindings {
     ) -> Result<TileTransfer, CodegenErr> {
         let offset =
             offset.ok_or_else(|| CodegenErr::unsupported("transfer missing offset attribute"))?;
-        let &[row, col] = offset.entries() else {
-            return Err(CodegenErr::unsupported(
-                "only 2D tile offsets are supported",
-            ));
+        let [row, col] = match *offset.entries() {
+            [col] => [DimTileOffset::Zero, col],
+            [row, col] => [row, col],
+            _ => {
+                return Err(CodegenErr::unsupported(
+                    "only 1D and 2D tile offsets are supported",
+                ));
+            }
         };
         let scaled = |entry| match entry {
             DimTileOffset::Scaled { arg_idx, stride } => {

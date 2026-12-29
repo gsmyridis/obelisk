@@ -30,7 +30,7 @@ use super::{
         family::{Address, LoweredFamily, address_pointer},
         recording::{self, PAGE_WAITS},
     },
-    channels::{ChannelUse, PlacedChannel, place_few_row_channels, streamed},
+    channels::{ChannelUse, PlacedChannel, place_few_row_channels, side_element, streamed},
     stream::emit_prefetches,
 };
 use crate::{
@@ -482,8 +482,9 @@ fn emit_consumer(
             for (i, side) in t.side.iter().enumerate() {
                 emit!(
                     w,
-                    "side{i}[v] = widen(load_aligned[SUM_COLUMNS]({}, goff))",
-                    address_pointer(side.channel.dtype, i)
+                    "side{i}[v] = widen(load_aligned[SUM_COLUMNS]({}, {}))",
+                    address_pointer(side.channel.dtype, i),
+                    side_element(side)
                 );
             }
         });

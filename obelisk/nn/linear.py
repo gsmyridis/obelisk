@@ -13,7 +13,7 @@ from .module import Module
 
 
 class Linear(Module[[Tensor], Tensor]):
-    """A linear projection ``x @ weight``, without a bias.
+    """A linear projection ``x @ weight``, or ``x @ weight + bias``.
 
     The weight has shape ``[in_dim, out_dim]``. Checkpoints that store it as
     ``[out_dim, in_dim]``, as PyTorch does, must be transposed when they are loaded.
@@ -29,18 +29,28 @@ class Linear(Module[[Tensor], Tensor]):
         in_dim: The size of the last dimension of the input.
         out_dim: The size of the last dimension of the result.
         out_dtype: The dtype of the result. Defaults to that of the input.
+        bias: Whether to add a learned value to each element of the last dimension.
     """
 
     weight: Tensor
     """The projection matrix, of shape ``[in_dim, out_dim]``."""
 
+    bias: Tensor | None
+    """What is added to the projection, of shape ``[out_dim]``, if anything."""
+
     out_dtype: DType | None
     """The dtype of the result, or ``None`` for that of the input."""
 
     def __init__(
-        self, in_dim: DimLike, out_dim: DimLike, *, out_dtype: DType | None = None
+        self,
+        in_dim: DimLike,
+        out_dim: DimLike,
+        *,
+        out_dtype: DType | None = None,
+        bias: bool = False,
     ) -> None:
         self.weight = Tensor.declare([in_dim, out_dim])
+        self.bias = Tensor.declare([out_dim]) if bias else None
         self.out_dtype = out_dtype
 
     @property
@@ -58,7 +68,13 @@ class Linear(Module[[Tensor], Tensor]):
         yield "in_dim", self.in_dim
         yield "out_dim", self.out_dim
         yield "out_dtype", self.out_dtype, None
+        yield "bias", self.bias is not None, False
 
     def forward(self, x: Tensor) -> Tensor:
         """Returns ``x`` projected to ``out_dim``."""
-        return F.matmul(x, self.weight, out_dtype=self.out_dtype)
+        if self.bias is None:
+            return F.matmul(x, self.weight, out_dtype=self.out_dtype)
+        # In float32 the sum is rounded once, and not already before the bias.
+        product = F.matmul(x, self.weight, out_dtype=DType.float32)
+        result = product + F.cast(self.bias, DType.float32)
+        return F.cast(result, self.out_dtype or x.dtype)

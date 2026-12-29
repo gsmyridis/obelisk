@@ -32,7 +32,7 @@ pub fn emit_describe_fn(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTa
         syms = mojo::sym_params(&family.plan.sym_dims),
     );
     for c in &family.channels {
-        let layout = mojo::buffer_layout(family.plan.buffer(c.transfer.buffer));
+        let layout = mojo::matrix_layout(family.plan.buffer(c.transfer.buffer));
         emit!(
             w,
             "        descs[unsafe_offset={}] = create_tensor_tile[{}](ctx, TileTensor({}_buf, {layout})).descriptor",
@@ -66,7 +66,7 @@ fn box_params(t: &GemmTask, c: &PlacedChannel) -> String {
         ChannelUse::SwappedRhs => format!(
             "Coord(Idx[{bn}], Idx[{bk}]), k_major_tma=False, swizzle_mode=swapped_swizzle[{bn}](), __desc_shape=Coord(Idx[{bk}], Idx[swapped_panel[{bn}]()])"
         ),
-        ChannelUse::Side | ChannelUse::Out => plain_box([bm, bn]),
+        ChannelUse::Side | ChannelUse::Out => plain_box(c.channel.shape),
     }
 }
 

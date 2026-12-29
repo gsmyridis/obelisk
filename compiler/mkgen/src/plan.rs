@@ -209,7 +209,7 @@ impl TaskFamily {
 /// ```text
 /// product_i[m, n] = sum_k  A_k @ B_i_k
 /// row_sum_j[m]    = sum_k,c  row_sums_j(A_k[m, c])
-/// out[m, n]       = epilogue(product_*[m, n], row_sum_*[m], side_*[m, n])
+/// out[m, n]       = epilogue(product_*[m, n], row_sum_*[m], side_*[m, n] or side_*[n])
 /// ```
 #[derive(Debug, Clone)]
 pub struct GemmTask {
@@ -226,7 +226,8 @@ pub struct GemmTask {
     pub a: TileInput,
     /// Right operands `[bk, bn]`, one per product, loaded once per stream step.
     pub b: Vec<TileInput>,
-    /// Tiles `[bm, bn]` the epilogue reads, loaded once per Task, after the loads of the stream.
+    /// Tiles the epilogue reads, loaded once per Task, after the loads of the stream. Each is
+    /// `[bm, bn]`, or `[1, bn]` if it holds a value per column, such as a bias.
     pub side: Vec<TileInput>,
     /// `consumer -> storer` channel.
     ///
@@ -307,8 +308,15 @@ pub struct TileInput {
     pub load: TileTransfer,
 }
 
+impl TileInput {
+    /// Whether all rows of the Tasks read the same row of this tile, the only one it has.
+    pub fn is_per_column(&self) -> bool {
+        self.channel.shape[0] == 1 && self.load.offsets[0].is_none()
+    }
+}
+
 /// A copy between an SMEM page and the tile of a buffer. Loads fill out-of-bounds elements with
-/// zero.
+/// zero. A 1D buffer counts as a matrix with one row.
 #[derive(Debug, Clone)]
 pub struct TileTransfer {
     pub buffer: BufferId,

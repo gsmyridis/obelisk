@@ -118,12 +118,18 @@ fn emit_channel_constants(w: &mut SourceWriter, id: usize, c: &PlacedChannel) {
             comptime K{id}_TMA_{up}_T = TMATensorTile[K{id}_{up}_DTYPE, Coord(Idx[K{id}_BN], Idx[K{id}_BK]), Coord(Idx[K{id}_BK], Idx[swapped_panel[K{id}_BN]()]), is_k_major=False]
             "#
         ),
-        ChannelUse::Side | ChannelUse::Out => emit!(
-            w,
-            r#"
-            comptime K{id}_{up}_SMEM_LAYOUT = row_major[K{id}_BM, K{id}_BN]()
-            comptime K{id}_TMA_{up}_T = TMATensorTile[K{id}_{up}_DTYPE, Coord(Idx[K{id}_BM], Idx[K{id}_BN]), Coord(Idx[K{id}_BM], Idx[K{id}_BN]), is_k_major=True]
-            "#
-        ),
+        ChannelUse::Side | ChannelUse::Out => {
+            let rows = match c.channel.shape[0] {
+                1 => "1".to_string(),
+                _ => format!("K{id}_BM"),
+            };
+            emit!(
+                w,
+                r#"
+                comptime K{id}_{up}_SMEM_LAYOUT = row_major[{rows}, K{id}_BN]()
+                comptime K{id}_TMA_{up}_T = TMATensorTile[K{id}_{up}_DTYPE, Coord(Idx[{rows}], Idx[K{id}_BN]), Coord(Idx[{rows}], Idx[K{id}_BN]), is_k_major=True]
+                "#
+            );
+        }
     }
 }

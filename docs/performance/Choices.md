@@ -144,6 +144,14 @@ For the gate and up projections this halves the reads of `x`, but it also makes 
 
 **Derived.** The third rule needs a measurement at small batches (issue 23).
 
+### A bias is added in the epilogue, in `f32`
+
+A bias is one value per column, so a Task loads one row of it and adds it to the finished sums.
+The sum is still in `f32` there and is rounded once, after the bias, so nothing extra goes through HBM.
+The bias is stored in `f32`, so the kernel does not have to widen it. It takes 4 bytes per column instead of 2, next to thousands of weights in each column.
+
+**Derived.** No kernel with a bias has run on a GPU. At the sizes of GPT-OSS's layers (2880 and 5760 columns, 1, 4 and 16 rows) `ptxas` reports no spills.
+
 ### Views are folded into their readers
 
 A view changes where an element is found, not its value, so it becomes part of the access of the kernel that reads it.

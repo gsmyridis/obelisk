@@ -23,17 +23,17 @@ use pliron::{
 use super::{
     bindings::{Binding, Bindings},
     consumer::{
-        Carried, ConsumerBody, StreamLoop, define_accums, define_input_tile, define_tile_math,
-        read_consumer_loop,
+        Carried, ConsumerBody, StreamLoop, TileScope, define_accums, define_input_tile,
+        define_tile_math, read_consumer_loop,
     },
-    gemm::{Epilogue, Products, read_loader, read_shell},
+    gemm::{Epilogue, Products, matrix_shape, read_loader, read_shell},
     set_once,
     structured::attention_inputs,
     unexpected_op,
 };
 use crate::{
     CodegenErr,
-    elementwise::{ElementwiseFn, ElementwiseScope},
+    elementwise::ElementwiseFn,
     plan::{
         ArgmaxTask, AttentionTask, Buffer, BufferId, Channel, EventFamily, EventRef, GemmTask,
         Split, TaskCoord, TaskFamily, TaskKind, TileInput, TileTransfer,
@@ -462,12 +462,16 @@ impl SplitTasks<'_> {
             Some((TaskCoord::GridRow, t.bm)),
             Some((TaskCoord::GridColumn, t.bn)),
         ];
-        let sides = t.side.iter().map(|side| &side.load);
+        let sides = t.side.iter();
         let result = &self.buffer(t.store.buffer).shape;
         let has_size = |id: BufferId, size: &[Dim]| self.buffer(id).shape.ends_with(size);
         let is_epilogue_tile = |transfer: &TileTransfer| {
             transfer.offsets == own_tile && has_size(transfer.buffer, result)
         };
+        // `Products::finish` has checked where the tiles with a value per column are.
+        let sides = sides
+            .filter(|side| !side.is_per_column())
+            .map(|side| &side.load);
         let products = &partials[..t.b.len()];
         if !sides.chain([&t.store]).all(is_epilogue_tile)
             || !products.iter().all(|&id| has_size(id, result))
@@ -502,7 +506,7 @@ fn read_merge(
     let (mut waits, mut signals) = (Vec::new(), Vec::new());
     let mut zeros: Vec<Value> = Vec::new();
     let mut sums: Option<ForOp> = None;
-    let mut scope = ElementwiseScope::default();
+    let mut scope = TileScope::default();
     let mut side: Vec<TileInput> = Vec::new();
     let mut stored: Option<(TileTransfer, ElementwiseFn, DType)> = None;
     for op in tasks.get_body_block(ctx).iter(ctx) {
@@ -623,12 +627,11 @@ fn check_sums(
 fn channel_without_pages(ctx: &Context, name: &str, tile: Value) -> Result<Channel, CodegenErr> {
     let ty = TileType::of_value(ctx, tile)
         .map_err(|_| unsupported(name, "moves something else than a tile"))?;
-    let &[rows, cols] = ty.shape() else {
-        return Err(unsupported(name, "moves a tile that is not 2D"));
-    };
+    let shape = matrix_shape(ty.shape())
+        .ok_or_else(|| unsupported(name, "moves a tile that is neither 1D nor 2D"))?;
     Ok(Channel {
         depth: 0,
-        shape: [rows, cols],
+        shape,
         dtype: ty.dtype(),
     })
 }

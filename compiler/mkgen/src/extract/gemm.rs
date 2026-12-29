@@ -123,7 +123,14 @@ impl Products<'_> {
         let bn = b[0].channel.shape[1];
         let is_rhs =
             |b: &TileInput| b.channel.shape == [bk, bn] && b.channel.dtype == a.channel.dtype;
-        let is_side = |s: &TileInput| s.channel.shape == [bm, bn];
+        let is_side = |s: &TileInput| {
+            if s.is_per_column() {
+                s.channel.shape == [1, bn]
+                    && s.load.offsets == [None, Some((TaskCoord::GridColumn, bn))]
+            } else {
+                s.channel.shape == [bm, bn]
+            }
+        };
         if !b.iter().all(is_rhs) || !side.iter().all(is_side) || out.shape != [bm, bn] {
             return Err(unsupported("mixes tile shapes or product dtypes"));
         }
@@ -153,6 +160,16 @@ impl Products<'_> {
 // =======================================================================
 // Channels and Roles
 // =======================================================================
+
+/// The shape of a 1D or 2D tile as rows and columns. A 1D tile has one row, like the 1D buffers in
+/// [`TileTransfer`].
+pub fn matrix_shape(shape: &[i64]) -> Option<[i64; 2]> {
+    match *shape {
+        [cols] => Some([1, cols]),
+        [rows, cols] => Some([rows, cols]),
+        _ => None,
+    }
+}
 
 /// What the body of a warp-specialized Task declares.
 pub struct TaskShell {
@@ -189,15 +206,15 @@ pub fn read_shell(
             );
             let ty = ChannelTxType::of_value(ctx, tx)
                 .map_err(|_| CodegenErr::unsupported("invalid channel tx type"))?;
-            let &[rows, cols] = ty.shape() else {
-                return Err(CodegenErr::unsupported(format!(
-                    "task `@{name}` channel must be 2D, got rank {}",
+            let shape = matrix_shape(ty.shape()).ok_or_else(|| {
+                CodegenErr::unsupported(format!(
+                    "task `@{name}` channel must be 1D or 2D, got rank {}",
                     ty.shape().len()
-                )));
-            };
+                ))
+            })?;
             channels.push(Channel {
                 depth: ty.depth(),
-                shape: [rows, cols],
+                shape,
                 dtype: ty.dtype(),
             });
         } else if let Some(role) = Operation::get_op::<RoleOp>(op, ctx) {

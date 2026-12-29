@@ -91,7 +91,13 @@ fn emit_gemm_reference(w: &mut SourceWriter, id: usize, t: &GemmTask) {
                 );
                 args.push(format!("row_sum{i}"));
             }
-            args.extend((0..t.side.len()).map(|i| format!("s{i}[r * n + j]")));
+            args.extend(t.side.iter().enumerate().map(|(i, side)| {
+                if side.is_per_column() {
+                    format!("s{i}[j]")
+                } else {
+                    format!("s{i}[r * n + j]")
+                }
+            }));
             emit!(
                 w,
                 r#"

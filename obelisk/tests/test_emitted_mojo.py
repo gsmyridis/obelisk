@@ -24,7 +24,7 @@ from obelisk.artifact import EmittedMojo
 from obelisk.compiler import Target
 from obelisk.engine import InferenceSession
 from obelisk.graph import TensorType
-from obelisk.nn import SwiGLUBlock, rope_tables
+from obelisk.nn import Linear, ReLU, Sequential, SwiGLUBlock, rope_tables
 from obelisk.pipelines.architectures.decoder_common import DecoderForCausalLM
 from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
@@ -101,6 +101,39 @@ class EmittedMojoTests(unittest.TestCase):
                     self.dir,
                     registers_fit=target is not Target.HOPPER,
                 )
+
+    def test_bias(self) -> None:
+        """Catches a value per column that is read as one per row or per element, which would also
+        read past its end. A symbolic number of rows gives whole Tasks, 64 rows split ones, and
+        1 row Tasks with few rows: three templates that find the bias differently."""
+        # Not 4 rows: on Blackwell these tiny products then spill one register, which products of
+        # the size of GPT-OSS's do not.
+        for rows in ("B", 64, 1):
+            block = Sequential(
+                Linear(DIM, HIDDEN, bias=True), ReLU(), Linear(HIDDEN, DIM, bias=True)
+            )
+            x_type = TensorType(block.dtype, [rows, DIM], device=block.device)
+            graph = block.trace(x_type, name=f"biased_{rows}")
+            for target in Target:
+                with self.subTest(target, rows=rows):
+                    # On Hopper the service warpgroup needs more than its 40 registers if the
+                    # number of rows is symbolic, with a bias or without.
+                    audit_ptx(
+                        graph.emit_mojo(target=target, emit_checks=True),
+                        self.dir,
+                        registers_fit=rows != "B" or target is not Target.HOPPER,
+                    )
+
+        # The reference is the same for every number of rows, so one with several is enough.
+        graph = block.trace(
+            TensorType(block.dtype, [4, DIM], device=block.device), name="biased"
+        )
+        emitted = graph.emit_mojo(emit_checks=True)
+        bits = reference.random_weights(emitted, self.rng)
+        x = to_bf16(self.rng.uniform(-1, 1, (4, DIM)))
+        (got,) = run_reference(emitted, self.dir, bits, [{"x": x}], {})
+        expected = reference.biased_mlp(from_bf16(x), bits)
+        reference.assert_rows_close(got, expected, 2e-2)
 
     def test_qwen3_logits(self) -> None:
         """Catches bugs in gather, QK-norm, RoPE, the write to the KV cache, grouped-query

@@ -137,7 +137,7 @@ pub fn read_consumer(
 
     let mut pages = PageOrigins::default();
     let mut side: Vec<usize> = Vec::new();
-    let mut scope = ElementwiseScope::default();
+    let mut scope = TileScope::default();
     define_accums(ctx, &mut scope, &stream, for_op);
     let mut epilogue: Option<ElementwiseFn> = None;
     let mut out: Option<usize> = None;
@@ -204,7 +204,7 @@ fn read_stream_loop(
 
     let mut pages = PageOrigins::default();
     let mut popped: Vec<usize> = Vec::new();
-    let mut scope = ElementwiseScope::default();
+    let mut scope = TileScope::default();
     let mut lhs: Option<usize> = None;
     let mut rhs: Vec<usize> = Vec::new();
     let mut read_channels: Vec<usize> = Vec::new();
@@ -380,54 +380,89 @@ fn waited_values(ctx: &Context, wait: Ptr<Operation>) -> Vec<(Value, Value)> {
 // Elementwise Tile Math
 // =======================================================================
 
-/// Defines the results of a loop with the accumulators of `stream` as the first inputs.
-pub fn define_accums(
-    ctx: &Context,
-    scope: &mut ElementwiseScope,
-    stream: &StreamLoop,
-    for_op: ForOp,
-) {
-    let results = for_op.get_operation().deref(ctx);
-    for (result, &carried) in results.results().zip(&stream.carried) {
-        let input = ElementwiseOp::Input(stream.input(carried));
-        scope.define(result, input, stream.accum_dtype);
+/// The elementwise math on the tiles of a Task.
+///
+/// A 1D tile holds a value for each row of the output tile, such as a row sum, or one for each
+/// column, such as a bias. Its size does not tell which, because an output tile can be square.
+#[derive(Default)]
+pub struct TileScope {
+    math: ElementwiseScope,
+    /// The axis of the output tile that each 1D tile runs along: 0 for a value per row, 1 for a
+    /// value per column. The tile of a constant has none.
+    axes: HashMap<Value, usize>,
+}
+
+impl TileScope {
+    /// The function computing `tile`, or `None` if it is unknown.
+    pub fn function(&self, tile: Value) -> Option<ElementwiseFn> {
+        self.math.function(tile)
     }
 }
 
-/// Defines `tile` as input `input`. Returns `None` if it is not a tile.
+/// Defines the results of a loop with the accumulators of `stream` as the first inputs.
+pub fn define_accums(ctx: &Context, scope: &mut TileScope, stream: &StreamLoop, for_op: ForOp) {
+    let results = for_op.get_operation().deref(ctx);
+    for (result, &carried) in results.results().zip(&stream.carried) {
+        let input = ElementwiseOp::Input(stream.input(carried));
+        scope.math.define(result, input, stream.accum_dtype);
+        if let Carried::RowSum(_) = carried {
+            scope.axes.insert(result, 0);
+        }
+    }
+}
+
+/// Defines `tile`, which was loaded, as input `input`. If it is 1D, it holds a value per column: the
+/// templates load no other 1D tiles. Returns `None` if it is not a tile.
 pub fn define_input_tile(
     ctx: &Context,
-    scope: &mut ElementwiseScope,
+    scope: &mut TileScope,
     tile: Value,
     input: usize,
 ) -> Option<()> {
-    let dtype = TileType::of_value(ctx, tile).ok()?.dtype();
-    scope.define(tile, ElementwiseOp::Input(input), dtype);
+    let ty = TileType::of_value(ctx, tile).ok()?;
+    scope
+        .math
+        .define(tile, ElementwiseOp::Input(input), ty.dtype());
+    if ty.shape().len() == 1 {
+        scope.axes.insert(tile, 1);
+    }
     Some(())
 }
 
 /// Adds an elementwise tile op to `scope`. Returns `None` if the op or one of its operands
 /// has no elementwise meaning there.
-pub fn define_tile_math(
-    ctx: &Context,
-    scope: &mut ElementwiseScope,
-    op: Ptr<Operation>,
-) -> Option<()> {
+pub fn define_tile_math(ctx: &Context, scope: &mut TileScope, op: Ptr<Operation>) -> Option<()> {
     let res = op.deref(ctx).get_result(0);
     if let Some(b) = Operation::get_op::<TileBroadcastOp>(op, ctx) {
-        // `[m] -> [m, n]`: one value per row, which every column of the row reads. A value per
-        // column has no such form.
-        let keeps_leading_dims = b.dims(ctx).iter().enumerate().all(|(i, &d)| i == d);
-        return keeps_leading_dims.then(|| scope.alias(res, b.get_operand_input(ctx)))?;
+        // Every element of the row or the column reads the same value, so it has to go back along
+        // the axis that it came from. A constant has no axis and may go anywhere.
+        let input = b.get_operand_input(ctx);
+        let dims = b.dims(ctx);
+        let keeps_axes = match scope.axes.get(&input) {
+            Some(&axis) => dims == [axis],
+            None => true,
+        };
+        return keeps_axes.then(|| scope.math.alias(res, input))?;
     }
     let math = if let Some(c) = Operation::get_op::<TileConstOp>(op, ctx) {
         ElementwiseOp::Const(c.value(ctx))
     } else if Operation::is_op::<TileCastOp>(op, ctx) {
-        ElementwiseOp::Cast(scope.get(op.deref(ctx).get_operand(0))?)
+        ElementwiseOp::Cast(scope.math.get(op.deref(ctx).get_operand(0))?)
     } else {
-        scope.apply(ctx, op)?
+        scope.math.apply(ctx, op)?
     };
     let dtype = TileType::of_value(ctx, res).ok()?.dtype();
-    scope.define(res, math, dtype);
+    scope.math.define(res, math, dtype);
+    let op_ref = op.deref(ctx);
+    let mut axes = op_ref
+        .operands()
+        .filter_map(|x| scope.axes.get(&x).copied());
+    if let Some(axis) = axes.next() {
+        // A value per row and one per column have no element in common.
+        if axes.any(|other| other != axis) {
+            return None;
+        }
+        scope.axes.insert(res, axis);
+    }
     Some(())
 }

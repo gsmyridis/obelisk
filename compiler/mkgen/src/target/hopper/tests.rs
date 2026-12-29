@@ -168,13 +168,6 @@ fn names_the_family_that_does_not_fit_with_the_others() {
 /// Each case is safe IR that the verifier accepts but the Hopper templates cannot
 /// express. Catches emitting a kernel that differs from what was verified.
 #[rstest]
-#[case::value_per_column(
-    "narrow = mkt.tile_cast (sum) : mkt.tile <[128, 128], f16>;",
-    "cols = mkt.tile_const <2.0> : mkt.tile <[128], f32>;
-     scale = mkt.tile_broadcast (cols) <dims = [1]> : (mkt.tile <[128], f32>) -> (mkt.tile <[128, 128], f32>);
-     scaled = mkt.tile_mul (sum, scale) : mkt.tile <[128, 128], f32>;
-     narrow = mkt.tile_cast (scaled) : mkt.tile <[128, 128], f16>;"
-)]
 #[case::loop_drops_the_product("mkt.yield (wacc)", "mkt.yield (acc)")]
 #[case::two_loader_warps("<kind = loader, warps = 1,", "<kind = loader, warps = 2,")]
 #[case::budget_setmaxnreg_cannot_encode("regs = 232", "regs = 228")]
@@ -187,6 +180,45 @@ fn refuses_ir_the_templates_cannot_express(#[case] from: &str, #[case] to: &str)
     )
     .unwrap_err();
     assert!(matches!(err, CodegenErr::Unsupported { .. }), "{err}");
+}
+
+/// The tiles are square, so a bias has the right shape for a value per row too, and the verifier
+/// accepts both. Catches reading one as the other.
+#[rstest]
+#[case::per_column(1, true)]
+#[case::per_row(0, false)]
+fn a_bias_is_a_value_per_column(#[case] axis: usize, #[case] accepted: bool) {
+    let cast = "out = mkt.tile_cast (sum)";
+    let bias_type = "mkt.gbuffer <[512], f32, gpu:0>";
+    let mut text = TWO_LAYER.to_string();
+    for (from, to) in [
+        ("<inputs = 3>", "<inputs = 4>".to_string()),
+        (", y: mkt", format!(", bias: {bias_type}, y: mkt")),
+        ("@second (h, ev, w2, y)", "@second (h, ev, w2, y, bias)".to_string()),
+        (
+            "y_: mkt.gbuffer <[B, 512], f16, gpu:0>",
+            format!("y_: mkt.gbuffer <[B, 512], f16, gpu:0>, bias_: {bias_type}"),
+        ),
+        (
+            cast,
+            format!(
+                "one = mkt.load_tile (bias_, j) <offset = [c0 * 128]> : mkt.tile <[128], f32>;
+                 all = mkt.tile_broadcast (one) <dims = [{axis}]> : (mkt.tile <[128], f32>) -> (mkt.tile <[128, 128], f32>);
+                 biased = mkt.tile_add (sum, all) : mkt.tile <[128, 128], f32>;
+                 out = mkt.tile_cast (biased)"
+            ),
+        ),
+    ] {
+        assert_eq!(text.matches(from).count(), 1, "edit does not apply: {from}");
+        text = text.replace(from, &to);
+    }
+    match emit(&text, &WarpSpecializeConfig::default()) {
+        Ok(_) => assert!(accepted),
+        Err(err) => {
+            assert!(matches!(err, CodegenErr::Unsupported { .. }), "{err}");
+            assert!(!accepted, "{err}");
+        }
+    }
 }
 
 /// Catches regressions where mbarriers are re-initialized inside the per-tile loop of a whole

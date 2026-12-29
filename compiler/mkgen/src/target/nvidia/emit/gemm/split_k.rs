@@ -15,7 +15,7 @@ use super::{
         family::{Address, LoweredFamily, address_pointer},
         recording,
     },
-    channels::streamed,
+    channels::{side_element, streamed},
     stream::{emit_early_loads, emit_load_step, emit_mbarrier_init, emit_prefetches},
 };
 use crate::{
@@ -339,8 +339,9 @@ fn emit_merge_element(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
         );
         args.push(format!("SIMD[DType.float32, 4](rsum{i})"));
     }
-    for i in 0..t.side.len() {
-        emit!(w, "var side{i} = widen(load_aligned[4](side_ptr{i}, goff))");
+    for (i, side) in t.side.iter().enumerate() {
+        let at = side_element(side);
+        emit!(w, "var side{i} = widen(load_aligned[4](side_ptr{i}, {at}))");
         args.push(format!("side{i}"));
     }
     emit!(

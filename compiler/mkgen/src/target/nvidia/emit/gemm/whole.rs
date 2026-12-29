@@ -314,9 +314,10 @@ fn emit_epilogue(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     out.emit_tile(w);
     emit!(w, "comptime assert smem_out.flat_rank == 2");
 
-    let side_tiles = sides(&family.channels).map(|side| {
+    let side_tiles = sides(&family.channels).zip(&t.side).map(|(side, input)| {
+        let row = if input.is_per_column() { "0" } else { "row_at" };
         format!(
-            "widen(rebind[Scalar[K{id}_{}_DTYPE]](smem_{}[row_at, at[1]]))",
+            "widen(rebind[Scalar[K{id}_{}_DTYPE]](smem_{}[{row}, at[1]]))",
             side.upper(),
             side.label
         )

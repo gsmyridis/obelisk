@@ -101,7 +101,8 @@ struct ResultTile {
 
 impl WholeTask {
     /// Takes `tasks` apart, or returns `None` if it is not a matrix product with static sizes whose
-    /// epilogue reads and writes the tile `[c0 * bm, c1 * bn]` of 2D buffers.
+    /// epilogue writes the tile `[c0 * bm, c1 * bn]` of a 2D buffer and reads the same tile of others,
+    /// or the tile `[c1 * bn]` of 1D buffers.
     fn parse(ctx: &Context, tasks: TasksOp) -> Option<Self> {
         if !is_task_warp_specialized(ctx, tasks) {
             return None;
@@ -192,20 +193,23 @@ impl WholeTask {
             return None;
         };
         // The merge has no TMA to fill what lies outside of a buffer, and none of it matters if
-        // every tile of the epilogue is the same part of a buffer as the tile of the result.
-        let is_result_tile = |coord_operands: Vec<Value>, offset: Option<TileOffsetAttr>| {
+        // every tile of the epilogue is the same part of a buffer as the tile of the result, or as
+        // its columns.
+        let place = |coord_operands: Vec<Value>, offset: Option<TileOffsetAttr>| {
             let at = |arg_idx: usize| outer.get(&coord_operands[arg_idx]).copied();
             let offset = offset.expect("verified transfer has an offset");
-            let place = offset.entries().iter().map(|entry| match *entry {
+            let entries = offset.entries().iter().map(|entry| match *entry {
                 DimTileOffset::Scaled { arg_idx, stride } => Some((at(arg_idx)?, stride)),
                 _ => None,
             });
-            place.eq([Some((coords[0], bm)), Some((coords[1], bn))])
+            entries.collect::<Vec<_>>()
         };
+        let result_tile = [Some((coords[0], bm)), Some((coords[1], bn))];
         let loads_result_tile = |load: &LoadAsyncOp| {
-            is_result_tile(load.coord_operands(ctx), load.get_attr_offset(ctx))
+            let place = place(load.coord_operands(ctx), load.get_attr_offset(ctx));
+            place == result_tile || place == result_tile[1..]
         };
-        if !is_result_tile(store.coord_operands(ctx), store.get_attr_offset(ctx))
+        if place(store.coord_operands(ctx), store.get_attr_offset(ctx)) != result_tile
             || !once.values().all(loads_result_tile)
         {
             return None;

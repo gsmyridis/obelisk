@@ -152,13 +152,14 @@ pub fn num_elems(buffer: &Buffer) -> String {
     dims.join(" * ")
 }
 
-/// Row-major layout of `buffer`: fully static when its shape is, otherwise built from runtime
-/// coordinates.
-pub fn buffer_layout(buffer: &Buffer) -> String {
-    let is_static = buffer.shape.iter().all(|d| matches!(d, Dim::Static(_)));
-    let dims: Vec<String> = buffer
-        .shape
-        .iter()
+/// Row-major layout of `buffer` as a matrix, where a 1D buffer has one row: fully static when its
+/// shape is, otherwise built from runtime coordinates.
+pub fn matrix_layout(buffer: &Buffer) -> String {
+    let one_row = (buffer.shape.len() == 1).then_some(Dim::Static(1));
+    let shape: Vec<&Dim> = one_row.iter().chain(&buffer.shape).collect();
+    let is_static = shape.iter().all(|d| matches!(d, Dim::Static(_)));
+    let dims: Vec<String> = shape
+        .into_iter()
         .map(|d| match d {
             Dim::Static(n) if !is_static => format!("Idx[{n}]"),
             d => dim(d),

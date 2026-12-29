@@ -60,6 +60,13 @@ def rms_norm(x: np.ndarray, gain: np.ndarray, eps: float) -> np.ndarray:
     return x / np.sqrt((x**2).mean(-1, keepdims=True) + eps) * gain
 
 
+def biased_mlp(x: np.ndarray, bits: Mapping[str, np.ndarray]) -> np.ndarray:
+    """Two linear layers with a bias each and ReLU in between, in a ``Sequential``."""
+    w = {name: from_bf16(value) for name, value in bits.items()}
+    h = np.maximum(x @ w["p_0_weight"] + w["p_0_bias"], 0)
+    return h @ w["p_2_weight"] + w["p_2_bias"]
+
+
 def swiglu(
     x: np.ndarray, gate: np.ndarray, up: np.ndarray, down: np.ndarray
 ) -> np.ndarray:

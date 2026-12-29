@@ -7,7 +7,7 @@
 
 use crate::{
     mojo,
-    plan::{Channel, GemmTask, TileTransfer},
+    plan::{Channel, GemmTask, TileInput, TileTransfer},
     source::{SourceWriter, emit},
     target::nvidia::generation::Generation,
 };
@@ -148,6 +148,12 @@ pub fn sides<'c, 'a>(
     channels: &'c [PlacedChannel<'a>],
 ) -> impl Iterator<Item = &'c PlacedChannel<'a>> {
     channels.iter().filter(|c| c.usage == ChannelUse::Side)
+}
+
+/// Where the epilogue finds `side` in its buffer, without SMEM: the element that belongs to row `gr`
+/// and column `gc` of the result, whose own element is `goff`.
+pub fn side_element(side: &TileInput) -> &'static str {
+    if side.is_per_column() { "gc" } else { "goff" }
 }
 
 impl PlacedChannel<'_> {
