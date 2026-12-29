@@ -14,6 +14,8 @@
 //! It moves computation without changing it, so every bit of the result stays
 //! the same.
 
+use std::collections::HashSet;
+
 use common::ir::clone_op;
 use pliron::{
     basic_block::BasicBlock,
@@ -65,8 +67,8 @@ pub fn split_init(ctx: &mut Context, graph: GraphOp, params: &[bool]) -> Result<
     let args: Vec<Value> = entry.deref(ctx).arguments().collect();
     let ops: Vec<Ptr<Operation>> = entry.iter(ctx).collect();
 
-    // Values fixed before the graph runs, in program order.
-    let mut fixed: Vec<Value> = args
+    // Values fixed before the graph runs.
+    let mut fixed: HashSet<Value> = args
         .iter()
         .zip(params)
         .filter(|(_, is_param)| **is_param)
@@ -86,7 +88,8 @@ pub fn split_init(ctx: &mut Context, graph: GraphOp, params: &[bool]) -> Result<
     let is_view = |ctx: &Context, op| {
         Operation::is_op::<BroadcastOp>(op, ctx) || Operation::is_op::<ConstOp>(op, ctx)
     };
-    let mut stays: Vec<Ptr<Operation>> = Vec::new();
+    let is_init: HashSet<Ptr<Operation>> = init_ops.iter().copied().collect();
+    let mut stays: HashSet<Ptr<Operation>> = HashSet::new();
     let mut stored: Vec<Value> = Vec::new();
     for &op in ops.iter().rev() {
         let results: Vec<Value> = op.deref(ctx).results().collect();
@@ -94,8 +97,8 @@ pub fn split_init(ctx: &mut Context, graph: GraphOp, params: &[bool]) -> Result<
             .iter()
             .flat_map(|r| r.uses(ctx))
             .any(|u| stays.contains(&u.user_op()));
-        if !init_ops.contains(&op) || (is_view(ctx, op) && read_later) {
-            stays.push(op);
+        if !is_init.contains(&op) || (is_view(ctx, op) && read_later) {
+            stays.insert(op);
         } else if read_later {
             stored.extend(results);
         }
@@ -106,7 +109,7 @@ pub fn split_init(ctx: &mut Context, graph: GraphOp, params: &[bool]) -> Result<
     stored.reverse();
 
     // The init graph: every op a stored value depends on.
-    let mut needed: Vec<Value> = stored.clone();
+    let mut needed: HashSet<Value> = stored.iter().copied().collect();
     let mut cloned = Vec::new();
     for &op in init_ops.iter().rev() {
         let op_ref = op.deref(ctx);
