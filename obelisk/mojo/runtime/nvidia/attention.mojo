@@ -14,8 +14,9 @@ scores of another.
 **Several tokens at once.** A dot product needs a sum over the lanes, and the softmax a peak. One
 token at a time, every instruction would wait for the one before it, and a warp would mostly be
 idle. So a warp works on a *window* of tokens (`_TokenWindow`): it computes all their dot products
-together (`_sum_over_lanes`) and updates the softmax once. The instructions for different tokens do
-not depend on each other, and there are fewer of them.
+together (`_exchange_sums`) and updates the softmax once. The instructions for different tokens do
+not depend on each other, and there are fewer of them. With many query heads per KV head, a window is
+multiplied in parts (`tokens_at_once`), because its products would not fit in the registers.
 
 **Loads come first.** Cached tokens were written when earlier tokens were decoded, so they do not
 depend on the Tasks that compute the queries. A kernel loads its first window *before* it calls
@@ -41,7 +42,7 @@ In memory it is kept in
 where `group = num_heads / num_kv_heads` is the number of query heads per KV head.
 """
 
-from std.bit import log2_floor
+from std.bit import count_trailing_zeros, log2_floor
 from std.math import exp2, max as math_max, rsqrt
 from std.utils.static_tuple import StaticTuple
 from std.sys import size_of
@@ -85,6 +86,7 @@ def decode_attention[
     num_warps: Int,
     first_warp: Int,
     window: Int,
+    tokens_at_once: Int,
     ring_depth: Int,
     Wait: def() -> None,
 ](
@@ -128,6 +130,9 @@ def decode_attention[
         first_warp: The first of them.
         window: Cached tokens that a warp loads and processes at once: a power of two up to 32.
             More hide more of the latency of HBM and take more registers.
+        tokens_at_once: How many tokens of the window a warp multiplies at once: a power of two up
+            to `window`. A thread holds the products of so many with every query head of the
+            group.
         ring_depth: If not 0, TMA streams the cached tokens through as many pages of SMEM, with
             `num_warps * window` tokens each. See `_CacheRing`.
         Wait: The type of `wait_for_input`.
@@ -178,6 +183,7 @@ def decode_attention[
             sliding_window,
             num_warps,
             window,
+            tokens_at_once,
             ring_depth,
             1,
         ](
@@ -223,6 +229,7 @@ def decode_attention_split[
     num_warps: Int,
     first_warp: Int,
     window: Int,
+    tokens_at_once: Int,
     ring_depth: Int,
     num_splits: Int,
     Wait: def() -> None,
@@ -281,6 +288,7 @@ def decode_attention_split[
         sliding_window,
         num_warps,
         window,
+        tokens_at_once,
         ring_depth,
         num_splits,
     ](
@@ -412,19 +420,19 @@ struct _RunningSoftmax[E: Int, num_heads: Int](TrivialRegisterPassable):
         self.total[g] = 1.0
 
     @inline(.always)
-    def add_tokens[
-        dtype: DType, window: Int, //
-    ](
-        mut self,
-        scores: StaticTuple[Float32, Self.num_heads],
-        values: StaticTuple[SIMD[dtype, Self.E], window],
-    ):
-        """Adds `window` tokens at once, whose `values` all heads share.
+    def raise_peak[
+        window: Int
+    ](mut self, scores: StaticTuple[Float32, Self.num_heads]) -> StaticTuple[
+        Float32, Self.num_heads
+    ]:
+        """Prepares for `window` more tokens, which `add_token` then adds one by one.
 
         Args:
             scores: The scores of token `lane % window` for each head, in powers of two. A token
                 with `_NO_TOKEN` as its score adds nothing.
-            values: This lane's elements of the value of every token.
+
+        Returns:
+            The weights of token `lane % window` for each head.
         """
         var weights = scores
         comptime for g in range(Self.num_heads):
@@ -434,12 +442,23 @@ struct _RunningSoftmax[E: Int, num_heads: Int](TrivialRegisterPassable):
             self.peak[g] = new_peak
             self.total[g] = self.total[g] * decay
             self.weighted_sum[g] = self.weighted_sum[g] * decay
-        comptime for u in range(window):
-            var value = widen(values[u])
-            comptime for g in range(Self.num_heads):
-                var weight = warp.shuffle_idx(weights[g], UInt32(u))
-                self.total[g] += weight
-                self.weighted_sum[g] = value.fma(weight, self.weighted_sum[g])
+        return weights
+
+    @inline(.always)
+    def add_token[
+        u: Int
+    ](mut self, weights: StaticTuple[Float32, Self.num_heads], elems: SIMD[_, Self.E]):
+        """Adds token `u` of a window.
+
+        Args:
+            weights: What `raise_peak` returned for the window.
+            elems: This lane's elements of the token's value, which all heads share.
+        """
+        var value = widen(elems)
+        comptime for g in range(Self.num_heads):
+            var weight = warp.shuffle_idx(weights[g], UInt32(u))
+            self.total[g] += weight
+            self.weighted_sum[g] = value.fma(weight, self.weighted_sum[g])
 
     @inline(.always)
     def store_head[g: Int](self, dst: MutPointer[Float32, _, address_space=_], lane: Int):
@@ -492,6 +511,7 @@ def _attend_to_slice[
     sliding_window: Int,
     num_warps: Int,
     window: Int,
+    tokens_at_once: Int,
     ring_depth: Int,
     num_splits: Int,
 ](
@@ -528,6 +548,11 @@ def _attend_to_slice[
     comptime qkv_stride = (num_heads + 2 * num_kv_heads) * head_dim
     comptime kv_stride = num_kv_heads * head_dim
     comptime State = _RunningSoftmax[E, group]
+    comptime num_parts = window // tokens_at_once
+    # Whether each value is loaded right after, or read right before, the only use of the one that it
+    # replaces. The additions of a token's weights then cannot move behind the loads of later tokens.
+    # The compiler did move them, and kept the shuffled weights of all tokens and heads in registers.
+    comptime one_by_one = num_parts > 1
 
     var active = w >= 0 and w < num_warps
     var p = Int(pos[unsafe_offset=r])
@@ -600,16 +625,36 @@ def _attend_to_slice[
                     ring.load(cache_descs, mbars, page - 1 + ring_depth)
                 ring.wait_full(mbars, page)
                 var at = w * head_dim + lane * E
-                tokens.keys = tokens.read_page[head_dim, num_warps](ring.keys(page), at)
-                var products = _dot_products(q, tokens.keys)
-                tokens.values = tokens.read_page[head_dim, num_warps](ring.values(page), at)
-                var penalty = Float32(0.0) if tokens.contains[num_warps](
-                    lane % window
-                ) else _NO_TOKEN
+                var waiting = StaticTuple[_PartialSums, group](fill=_PartialSums(fill=Float32(0.0)))
+                var penalty = _NO_TOKEN
                 var scores = StaticTuple[Float32, group](fill=_NO_TOKEN)
-                comptime for g in range(group):
-                    scores[g] = _sum_over_lanes(products[g], lane) * scale_log2 + penalty
-                state.add_tokens(scores, tokens.values)
+                comptime for part in range(num_parts):
+                    comptime first_token = part * tokens_at_once
+                    comptime for u in range(first_token, first_token + tokens_at_once):
+                        tokens.keys[u] = tokens.read_token[u, head_dim, num_warps](
+                            ring.keys(page), at
+                        )
+                    var products = _dot_products[first_token, tokens_at_once](q, tokens.keys)
+                    comptime if part == num_parts - 1:
+                        comptime if not one_by_one:
+                            tokens.values = tokens.read_page[head_dim, num_warps](
+                                ring.values(page), at
+                            )
+                        if tokens.contains[num_warps](lane % window):
+                            penalty = 0.0
+                    comptime for g in range(group):
+                        var sum = _add_part[part, tokens_at_once](
+                            waiting[g], _exchange_sums(products[g], lane), lane
+                        )
+                        comptime if part == num_parts - 1:
+                            scores[g] = _sum_over_lanes[window](sum, lane) * scale_log2 + penalty
+                var weights = state.raise_peak[window](scores)
+                comptime for u in range(window):
+                    comptime if one_by_one:
+                        tokens.values[u] = tokens.read_token[u, head_dim, num_warps](
+                            ring.values(page), at
+                        )
+                    state.add_token[u](weights, tokens.values[u])
                 syncwarp()
                 if lane == 0:
                     ring.release(mbars, page)
@@ -619,16 +664,32 @@ def _attend_to_slice[
             # The keys of the next window are loaded into the registers of this one as soon as the
             # scores no longer need them, and likewise the values. So loads are on their way
             # during most of the arithmetic, without registers for a second window.
-            var products = _dot_products(q, tokens.keys)
-            var penalty = Float32(0.0) if tokens.contains[num_warps](lane % window) else _NO_TOKEN
             var values = tokens.values
-            tokens.first += window * num_warps
-            tokens.load_keys[kv_stride, num_warps](k_cache, cache_at)
+            var waiting = StaticTuple[_PartialSums, group](fill=_PartialSums(fill=Float32(0.0)))
+            var penalty = _NO_TOKEN
             var scores = StaticTuple[Float32, group](fill=_NO_TOKEN)
-            comptime for g in range(group):
-                scores[g] = _sum_over_lanes(products[g], lane) * scale_log2 + penalty
-            state.add_tokens(scores, values)
-            tokens.load_values[kv_stride, num_warps](v_cache, cache_at)
+            comptime for part in range(num_parts):
+                comptime first_token = part * tokens_at_once
+                var products = _dot_products[first_token, tokens_at_once](q, tokens.keys)
+                comptime if part == 0:
+                    if tokens.contains[num_warps](lane % window):
+                        penalty = 0.0
+                    tokens.first += window * num_warps
+                comptime for u in range(first_token, first_token + tokens_at_once):
+                    tokens.keys[u] = tokens.load_token[u, kv_stride, num_warps](k_cache, cache_at)
+                comptime for g in range(group):
+                    var sum = _add_part[part, tokens_at_once](
+                        waiting[g], _exchange_sums(products[g], lane), lane
+                    )
+                    comptime if part == num_parts - 1:
+                        scores[g] = _sum_over_lanes[window](sum, lane) * scale_log2 + penalty
+            var weights = state.raise_peak[window](scores)
+            comptime for u in range(window):
+                state.add_token[u](weights, values[u])
+                comptime if one_by_one:
+                    tokens.values[u] = tokens.load_token[u, kv_stride, num_warps](v_cache, cache_at)
+            comptime if not one_by_one:
+                tokens.load_values[kv_stride, num_warps](v_cache, cache_at)
         comptime for g in range(group):
             state.store_head[g](smem.unsafe_offset((w * group + g) * State.num_floats), lane)
     barrier()
@@ -687,9 +748,22 @@ struct _TokenWindow[dtype: DType, E: Int, size: Int](TrivialRegisterPassable):
         those of the first token are at `at`."""
         var read = StaticTuple[Self.Vec, Self.size](fill=Self.Vec(0.0))
         comptime for u in range(Self.size):
-            if self.contains[num_warps](u):
-                read[u] = load_aligned[Self.E](page, at + u * num_warps * head_dim)
+            read[u] = self.read_token[u, head_dim, num_warps](page, at)
         return read
+
+    @inline(.always)
+    def read_token[
+        u: Int, head_dim: Int, num_warps: Int
+    ](
+        self,
+        page: MutPointer[Scalar[Self.dtype], _, address_space=AddressSpace.shared],
+        at: Int,
+    ) -> Self.Vec:
+        """Returns what `read_page` returns for token `u` of the window."""
+        var elems = Self.Vec(0.0)
+        if self.contains[num_warps](u):
+            elems = load_aligned[Self.E](page, at + u * num_warps * head_dim)
+        return elems
 
     @inline(.always)
     def _load[
@@ -699,10 +773,19 @@ struct _TokenWindow[dtype: DType, E: Int, size: Int](TrivialRegisterPassable):
     ]:
         var loaded = StaticTuple[Self.Vec, Self.size](fill=Self.Vec(0.0))
         comptime for u in range(Self.size):
-            if self.contains[num_warps](u):
-                var at = self.first + u * num_warps
-                loaded[u] = load_aligned[Self.E](cache, cache_at + at * stride)
+            loaded[u] = self.load_token[u, stride, num_warps](cache, cache_at)
         return loaded
+
+    @inline(.always)
+    def load_token[
+        u: Int, stride: Int, num_warps: Int
+    ](self, cache: MutPointer[Scalar[Self.dtype], _], cache_at: Int) -> Self.Vec:
+        """Starts to load this lane's elements of the key or value of token `u` of the window."""
+        var elems = Self.Vec(0.0)
+        if self.contains[num_warps](u):
+            var at = self.first + u * num_warps
+            elems = load_aligned[Self.E](cache, cache_at + at * stride)
+        return elems
 
 
 # =======================================================================
@@ -845,16 +928,18 @@ struct _CacheRing[dtype: DType, head_dim: Int, num_warps: Int, window: Int, dept
 
 @inline(.always)
 def _dot_products[
-    dtype: DType, E: Int, group: Int, window: Int, //
+    dtype: DType, E: Int, group: Int, window: Int, //, first: Int, count: Int
 ](
     q: StaticTuple[SIMD[.float32, E], group], keys: StaticTuple[SIMD[dtype, E], window]
-) -> StaticTuple[StaticTuple[Float32, window], group]:
-    """This lane's part of the dot product of every query with every key."""
-    var parts = StaticTuple[StaticTuple[Float32, window], group](
-        fill=StaticTuple[Float32, window](fill=Float32(0.0))
+) -> StaticTuple[StaticTuple[Float32, count], group]:
+    """This lane's part of the dot product of every query with each of `count` keys, from key
+    `first` on."""
+    comptime assert first + count <= window, "there are not so many keys"
+    var parts = StaticTuple[StaticTuple[Float32, count], group](
+        fill=StaticTuple[Float32, count](fill=Float32(0.0))
     )
-    comptime for u in range(window):
-        var k = widen(keys[u])
+    comptime for u in range(count):
+        var k = widen(keys[first + u])
         comptime for g in range(group):
             var part = q[g][0] * k[0]
             comptime for i in range(1, E):
@@ -864,13 +949,25 @@ def _dot_products[
 
 
 @inline(.always)
-def _sum_over_lanes[count: Int, //](parts: StaticTuple[Float32, count], lane: Int) -> Float32:
-    """Sums each of `count` numbers over the warp. A lane gets sum `lane % count`.
+def _sum_over_lanes[count: Int](part: Float32, lane: Int) -> Float32:
+    """Finishes `count` sums over the warp, of which `_exchange_sums` left this lane one."""
+    var sum = part
+    comptime for level in range(log2_floor(count), log2_floor(WARP_SIZE)):
+        sum += warp.shuffle_xor(sum, UInt32(1 << level))
+    return sum
 
-    `warp.sum` would take 5 shuffles for each. Here two lanes that exchange numbers also divide
-    the work: one goes on with the first half of the sums and the other with the second. That takes
-    `count - 1` shuffles until each lane has one sum left, and then one for every level of the tree
-    that remains. For 4 sums, of which lane 0 gets the first:
+
+@inline(.always)
+def _exchange_sums[
+    count: Int, //, stride: Int = 1
+](parts: StaticTuple[Float32, count], lane: Int) -> Float32:
+    """Begins to sum each of `count` numbers over the warp. A lane goes on with number
+    `lane // stride % count`, summed over the `count` lanes that differ from it only in that index.
+
+    `warp.sum` would take 5 shuffles for each number. Here two lanes that exchange numbers also
+    divide the work: one goes on with the first half of the sums and the other with the second. That
+    takes `count - 1` shuffles until each lane has one sum left. `_sum_over_lanes` then takes one for
+    every level of the tree that remains. For 4 sums, of which lane 0 gets the first:
 
         lane    0        1        2        3
         parts   0 1 2 3  0 1 2 3  0 1 2 3  0 1 2 3
@@ -878,21 +975,55 @@ def _sum_over_lanes[count: Int, //](parts: StaticTuple[Float32, count], lane: In
                 0        1        2        3            exchanged with lane ^ 1
 
     Parameters:
-        count: A power of two up to 32.
+        count: A power of two. `count * stride` is at most 32.
+        stride: A power of two. Lanes that differ in `lane % stride` have different numbers.
     """
-    comptime levels = log2_floor(count)
     var sums = parts
-    comptime for level in range(levels):
+    comptime for level in range(log2_floor(count)):
         comptime half = count >> (level + 1)
-        var has_second_half = (lane & half) != 0
+        var has_second_half = (lane & (half * stride)) != 0
         comptime for i in range(half):
             var kept = sums[i + half] if has_second_half else sums[i]
             var given = sums[i] if has_second_half else sums[i + half]
-            sums[i] = kept + warp.shuffle_xor(given, UInt32(half))
-    var sum = sums[0]
-    comptime for level in range(levels, log2_floor(WARP_SIZE)):
-        sum += warp.shuffle_xor(sum, UInt32(1 << level))
-    return sum
+            sums[i] = kept + warp.shuffle_xor(given, UInt32(half * stride))
+    return sums[0]
+
+
+comptime _PartialSums = StaticTuple[Float32, log2_floor(WARP_SIZE) + 1]
+"""Element `i` stands for `2^i` parts of a window, and waits for as many more."""
+
+
+@inline(.always)
+def _add_part[
+    part: Int, stride: Int
+](mut waiting: _PartialSums, sum: Float32, lane: Int) -> Float32:
+    """Continues `_exchange_sums` over the parts of a window, of `stride` numbers each.
+
+    Call it for every part, in order. Two sums are exchanged as soon as both are there, like
+    the carry of a binary counter. That takes as many shuffles as to exchange all numbers at once.
+    It also keeps few sums waiting, and `ptxas` spilled when all parts waited for the last one: the
+    compiler had moved the additions of `_exchange_sums` to the end, so each sum took two registers.
+
+    Parameters:
+        part: The index of the part.
+        stride: How many numbers a part has.
+
+    Args:
+        waiting: The sums that wait for later parts.
+        sum: What `_exchange_sums` returned for the numbers of this part.
+        lane: The index of the thread in its warp.
+
+    Returns:
+        After the last part, what `_exchange_sums` would return for the whole window.
+    """
+    comptime levels = count_trailing_zeros(part + 1)
+    var carry = sum
+    comptime for level in range(levels):
+        carry = _exchange_sums[stride << level](
+            StaticTuple[Float32, 2](waiting[level], carry), lane
+        )
+    waiting[levels] = carry
+    return carry
 
 
 @inline(.always)
@@ -960,11 +1091,12 @@ def _add_new_token[
     var v = load_aligned[E](row, (num_heads + num_kv_heads + h_kv) * head_dim)
     store_aligned[E](k_cache, cache_at + p * kv_stride, k.cast[dtype]())
     store_aligned[E](v_cache, cache_at + p * kv_stride, v)
-    var products = _dot_products(q, StaticTuple[_, 1](k))
+    var products = _dot_products[0, 1](q, StaticTuple[_, 1](k))
     var scores = StaticTuple[Float32, group](fill=_NO_TOKEN)
     comptime for g in range(group):
-        scores[g] = _sum_over_lanes(products[g], lane) * scale_log2
-    state.add_tokens(scores, StaticTuple[_, 1](v))
+        scores[g] = _sum_over_lanes[1](products[g][0], lane) * scale_log2
+    var weights = state.raise_peak[1](scores)
+    state.add_token[0](weights, v)
 
 
 @inline(.always)

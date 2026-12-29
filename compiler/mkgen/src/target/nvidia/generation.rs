@@ -113,11 +113,6 @@ pub trait Generation {
         false
     }
 
-    /// The most products of a query with a cached token that an attention Task may hold in the
-    /// registers of a thread at once, where every query head of a group has one per token of the
-    /// window. With more, the megakernel spills.
-    fn attention_products(&self) -> usize;
-
     /// Whether TMA streams the cached tokens of attention through SMEM. Otherwise the threads load
     /// them into registers, which hold less, so that less is on its way at the same time.
     fn streams_caches(&self) -> bool {

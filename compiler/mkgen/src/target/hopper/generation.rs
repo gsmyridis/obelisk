@@ -57,12 +57,6 @@ impl Generation for Hopper {
     // Limits
     // =======================================================================
 
-    /// Groups of 4 query heads and windows of 8 tokens fit. With groups of 8, `ptxas` spilled up to
-    /// 17 registers of the service warps, which have 168.
-    fn attention_products(&self) -> usize {
-        32
-    }
-
     fn cta_without_gemms(&self) -> CtaLayout {
         // The origin of the budgets is not recorded.
         CtaLayout {

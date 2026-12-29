@@ -80,11 +80,6 @@ impl Generation for Blackwell {
     // Limits
     // =======================================================================
 
-    /// Groups of 8 query heads and windows of 16 tokens fit. Larger ones were not tried.
-    fn attention_products(&self) -> usize {
-        128
-    }
-
     fn cta_without_gemms(&self) -> CtaLayout {
         CtaLayout {
             consumer_wgs: 1,

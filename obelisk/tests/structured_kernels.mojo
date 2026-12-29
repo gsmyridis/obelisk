@@ -93,6 +93,7 @@ def attention[
     has_sinks: Bool,
     sliding_window: Int,
     window: Int,
+    tokens_at_once: Int,
 ](
     qkv: BF16Ptr,
     k_cache: BF16Ptr,
@@ -119,6 +120,7 @@ def attention[
         NUM_WARPS,
         FIRST_WARP,
         window,
+        tokens_at_once,
         0,
     ](
         qkv,
@@ -153,6 +155,7 @@ def attention_split[
     has_sinks: Bool,
     sliding_window: Int,
     window: Int,
+    tokens_at_once: Int,
     num_splits: Int,
 ](
     qkv: BF16Ptr,
@@ -180,6 +183,7 @@ def attention_split[
         NUM_WARPS,
         FIRST_WARP,
         window,
+        tokens_at_once,
         0,
         num_splits,
     ](
@@ -290,6 +294,7 @@ def check_attention[
     num_splits: Int = 1,
     has_sinks: Bool = False,
     sliding_window: Int = 0,
+    tokens_at_once: Int = window,
 ](ctx: DeviceContext, s_max: Int, positions: List[Int32]) raises:
     """One decoding step with a new token at `positions[r]` in each row, whole or as Split-KV."""
     comptime kv_stride = num_kv_heads * head_dim
@@ -335,7 +340,14 @@ def check_attention[
     var num_tiles = num_rows * num_kv_heads
     comptime if num_splits == 1:
         comptime kernel = attention[
-            num_heads, num_kv_heads, head_dim, has_qk_norm, has_sinks, sliding_window, window
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            has_qk_norm,
+            has_sinks,
+            sliding_window,
+            window,
+            tokens_at_once,
         ]
         ctx.enqueue_function[kernel](
             qkv,
@@ -367,6 +379,7 @@ def check_attention[
             has_sinks,
             sliding_window,
             window,
+            tokens_at_once,
             num_splits,
         ]
         ctx.enqueue_function[split](
@@ -625,6 +638,11 @@ def main() raises:
     check_attention[8, 2, 64, False, window=4, num_splits=2, has_sinks=True, sliding_window=128](
         ctx, 300, [0, 1, 128, 299]
     )
+    # A window multiplied in parts, which swaps levels of the sum over the lanes and replaces each
+    # token as soon as it is used: two parts, as many as tokens, and with the last window half empty.
+    check_attention[8, 2, 64, False, window=4, tokens_at_once=2](ctx, 300, [0, 31, 64, 299])
+    check_attention[4, 2, 64, True, window=16, tokens_at_once=4](ctx, 300, [1, 129, 255])
+    check_attention[4, 2, 64, False, window=4, num_splits=4, tokens_at_once=1](ctx, 700, [5, 699])
     # Groups of 8, as in GPT-OSS. Not a wider window, for the reason that `WIDE_HEAD_WINDOW` gives:
     # results on an M4 Max are then wrong with and without sinks.
     check_attention[16, 2, 64, False, window=1, has_sinks=True](ctx, 300, [0, 127, 299])

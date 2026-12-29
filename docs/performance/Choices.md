@@ -527,13 +527,21 @@ This starts with a trip to memory that is not hidden, so it does not pay off for
 | Registers | 1498 | 1805 | 2225 | 2792 |
 | Pages in SMEM | 1511 | 1696 | 1942 | 2298 |
 
-### Many query heads per KV head: fewer tokens at once
+### Many query heads per KV head: multiply a window in parts
 
 A thread holds one product for every pair of a query head and a token of its window.
-Models with 2 to 4 query heads per KV head fit with the full window. With 8, as in GPT-OSS, the megakernel spilled up to 17 registers on Hopper, so there a warp takes 4 tokens at once and not 8.
-Blackwell has more registers and keeps 16.
+Models with 2 to 4 query heads per KV head fit with the full window. With 8, as in GPT-OSS, the megakernel spilled on both GPUs, up to 224 bytes per thread, inside the loop over the cached tokens.
+A spilled register costs a trip to memory each time it is used.
 
-**Derived** from the assembled code of two attention layers of GPT-OSS's size, at batch 1, 4 and 16. No GPU has run them. An SM on Hopper then has 8 KB on their way, a third of its [share](#work-on-a-window-of-tokens).
+So the window stays as it is, 8 tokens on Hopper and 16 on Blackwell, but with 8 heads a warp multiplies 4 of its tokens at once:
+
+- The keys of a part make room for those of the next window as soon as they are multiplied, so just as many loads are on their way.
+- The sums of two parts are combined as soon as both are there. That takes as many shuffles as to sum the whole window at once.
+- In the softmax, each value is replaced by the next one right after its use. Otherwise the compiler moved the additions behind all the loads, and kept 64 or 128 weights in registers until then.
+
+An earlier version took a window of 4 on Hopper instead. That halved the loads on their way, and on Blackwell some registers were still spilled.
+
+**Derived** from the assembled code of two attention layers of GPT-OSS's size, at batch 1, 4 and 16. Nothing spills there, and the megakernel for Blackwell takes 190 registers instead of all 255. No GPU has run them, so we don't know what it saves. With 8 tokens at once both still spill.
 
 ### A sliding window needs few parts
 
@@ -541,7 +549,7 @@ A query that attends to 128 tokens at most is not divided among 16 SMs.
 There are only as many parts as it takes to load all tokens at once, 64 on Hopper and 128 on Blackwell. That makes 2 parts on Hopper and a whole Task on Blackwell.
 Further parts would start no load earlier, and the merge would have more to read.
 
-**Derived.** Not run on a GPU. With the smaller window for 8 query heads, a part on Hopper loads its share in two rounds.
+**Derived.** Not run on a GPU.
 
 ## Between steps
 

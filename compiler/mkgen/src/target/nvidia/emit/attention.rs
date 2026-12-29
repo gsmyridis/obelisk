@@ -16,7 +16,10 @@ use crate::{
     mojo,
     plan::{AttentionTask, BufferId, MegakernelPlan, Split},
     source::{SourceWriter, emit},
-    target::nvidia::{generation::Generation, limits::PAGE_POOL_BYTES},
+    target::nvidia::{
+        generation::Generation,
+        limits::{PAGE_POOL_BYTES, THREADS_PER_WARP},
+    },
 };
 
 /// The addresses of a family before its Events. Split Tasks add their partial results.
@@ -134,17 +137,28 @@ pub fn emit_describe_fn(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
     );
 }
 
-/// The number of pages and the window, as parameters of the kernels.
-fn ring_params(family: &LoweredFamily, a: &AttentionTask) -> String {
-    match family.cache_ring {
-        0 => {
-            let products = family.generation.attention_products();
-            let most = (products / a.config.group_size() as usize).max(1);
-            // The runtime needs a power of two.
-            format!("min(LOADS_IN_FLIGHT, {}), 0", 1 << most.ilog2())
-        }
-        depth => format!("{}, {depth}", CacheRing::WINDOW),
-    }
+/// The most registers of a thread for what attention keeps per query head: `regs_per_head` in
+/// [`window_params`], and one product for every token that is multiplied at once.
+///
+/// Found by assembling whole models for both generations. Qwen3-8B needs 108 on Blackwell, and
+/// its attention does not spill. GPT-OSS 20B would need 120 for 8 tokens at once, and then its megakernel or its
+/// attention kernels spill, on both. Nothing between the two was tried.
+const MAX_HEAD_REGS: usize = 108;
+
+/// The window, how many of its tokens are multiplied at once and the number of pages, as parameters of
+/// the kernels.
+fn window_params(family: &LoweredFamily, a: &AttentionTask) -> String {
+    let window = match family.cache_ring {
+        0 => "LOADS_IN_FLIGHT".to_string(),
+        _ => CacheRing::WINDOW.to_string(),
+    };
+    let elems = a.config.head_dim as usize / THREADS_PER_WARP as usize;
+    // Its query and its weighted sum, and the peak, the total and the current score of its softmax.
+    let regs_per_head = 2 * elems + 3;
+    let most = (MAX_HEAD_REGS / a.config.group_size() as usize).saturating_sub(regs_per_head);
+    // The runtime needs a power of two.
+    let most = 1 << most.max(1).ilog2();
+    format!("{window}, min({window}, {most}), {}", family.cache_ring)
 }
 
 /// The most tokens that the KV caches hold. A cache is `[rows, tokens, ..]`, or `[tokens, ..]`
@@ -242,7 +256,7 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, a: &AttentionTask
         scalars,
     } = CallArgs::new(family, a);
     let max_tokens = max_tokens(family.plan, a);
-    let ring = ring_params(family, a);
+    let ring = window_params(family, a);
     let grid_n = a.config.num_kv_heads;
     emit_task_loop(w, family, &a.grid_m, grid_n, a.tile_m, false, |w| {
         emit_wait_fn(w, family);
@@ -276,7 +290,7 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
         scalars,
     } = CallArgs::new(family, a);
     let max_tokens = max_tokens(family.plan, a);
-    let ring = ring_params(family, a);
+    let ring = window_params(family, a);
     let split = family.split;
     let grid = (&a.grid_m, a.config.num_kv_heads);
     let partials = address_pointer(DType::F32, family.part_counter_entry() - 1);
