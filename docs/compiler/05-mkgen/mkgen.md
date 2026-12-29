@@ -560,17 +560,18 @@ The GPU also has a timer that all SMs share, but it advances in steps, and how l
 We use both.
 Tasks read the counter of their SM.
 At the start and at the end of the megakernel, each SM waits for the shared timer to advance and reads its counter at that moment.
-Two such points give a line that converts cycles to shared time:
+Every Task also reads both when it starts, but does not wait, so its reading of the timer is up to one step old.
+Between two such points, a line converts cycles to shared time:
 
 ```text
 shared time = t0 + (cycles - c0) * (t1 - t0) / (c1 - c0)
 ```
 
-This assumes that the clock rate of the GPU does not change during one run.
+One line for a whole run was not enough, because the clock rate of an SM changes during a decode step.
+The timer advances by 32 ns on an H100 and on a B200.
 There is a check: a merge cannot start before its parts are done, so if it seems to, the conversion is off by at least that much.
 
-Recording takes time as well: 2.5 to 6.6% of a step of Qwen3-1.7B on an H100.
-It used to be less than 1%, before the Tasks of an SM overlapped.
+Recording takes time as well: 2.5 to 6.6% of a step of Qwen3-1.7B on an H100, and 2 to 5% of one of GPT-OSS 20B.
 A recorded megakernel shows where time goes, and the ordinary one shows how much there is.
 [Benchmarking](../../benchmarking/Benchmarking.md) explains how to read the result.
 

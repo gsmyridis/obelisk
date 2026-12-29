@@ -67,11 +67,42 @@ class RecordField(IntEnum):
     ENDED = 7
     EVENT_WAIT = 8
     PAGE_WAIT = 9
-    COUNT = 10
+    STARTED_NS = 10
+    COUNT = 11
 
 
 _STAMPS = slice(RecordField.STARTED, RecordField.ENDED + 1)
-_DURATIONS = slice(RecordField.EVENT_WAIT, RecordField.COUNT)
+_DURATIONS = slice(RecordField.EVENT_WAIT, RecordField.PAGE_WAIT + 1)
+
+_ANCHOR_STEPS = 50
+"""The fewest steps of the shared timer between two points at which the clock of an SM is aligned.
+
+A reading of the timer is up to one step old, so the rate of the clock between two points is off by
+up to one part in this number. More steps make rates more exact and follow changes less closely."""
+
+
+def _shared_ns(
+    header: np.ndarray, records: np.ndarray, cycles: np.ndarray
+) -> np.ndarray:
+    """Converts cycles of one SM since its start to nanoseconds since its start.
+
+    Args:
+        header: The first words of the SM, as signed integers.
+        records: Its task records, in the order in which they started, as signed integers.
+        cycles: What to convert.
+    """
+    step = header[HeaderField.TIMER_STEP_NS]
+    points = records[:, [RecordField.STARTED, RecordField.STARTED_NS]] - header[:2]
+    # A reading is half a step too low on average.
+    points[:, 1] += step // 2
+    last = header[2:4] - header[:2]
+    anchors = [np.zeros(2, np.int64)]
+    for point in points:
+        far_enough = point[1] - anchors[-1][1] >= _ANCHOR_STEPS * step
+        if far_enough and last[1] - point[1] >= _ANCHOR_STEPS * step:
+            anchors.append(point)
+    known_cycles, known_ns = np.array([*anchors, last]).T
+    return np.interp(cycles, known_cycles, known_ns)
 
 
 def _overlaps_previous(
@@ -153,8 +184,8 @@ class Timeline:
     """Its number within the parts or merges of the family."""
 
     times: np.ndarray
-    """``float64 [tasks, RecordField.COUNT]``, where a stage that a task lacks is NaN. The last
-    two columns are durations."""
+    """``float64 [tasks, RecordField.COUNT]``, where a stage that a task lacks is NaN.
+    ``EVENT_WAIT`` and ``PAGE_WAIT`` are durations."""
 
     starts: np.ndarray
     """When each SM started."""
@@ -198,11 +229,12 @@ class Timeline:
         ids = used[:, RecordField.ID]
         times = np.full(used.shape, np.nan)
         since_start = used[:, _STAMPS].astype(np.int64) - header[sm, None, 0]
-        times[:, _STAMPS] = np.where(
-            used[:, _STAMPS] != 0,
-            starts[sm, None] + since_start * ns_per_cycle[sm, None],
-            np.nan,
-        )
+        for i in range(len(words)):
+            mine = sm == i
+            times[mine, _STAMPS] = starts[i] + _shared_ns(
+                header[i], used[mine].astype(np.int64), since_start[mine]
+            )
+        times[:, _STAMPS][used[:, _STAMPS] == 0] = np.nan
         times[:, _DURATIONS] = used[:, _DURATIONS] * ns_per_cycle[sm, None]
         # Thread 0 stamps the end of a task right after a barrier. On an H100 that stamp was up to
         # 4 us earlier than those of other roles from before the barrier, as if thread 0 had read

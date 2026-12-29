@@ -55,6 +55,7 @@ def decode(
                 *(s and first_cycles + (s - begin) * rate for s in stamps),
                 event * rate,
                 page * rate,
+                START_NS + stamps[0],
             ]
     return Timeline.from_words(words, FAMILIES)
 
@@ -195,10 +196,31 @@ class TimelineTests(unittest.TestCase):
         timeline.times[timeline.sm == 1, RecordField.STORED] += 50
         self.assertAlmostEqual(timeline.clock_error(), 30)
 
+    def test_follows_a_clock_that_changes_its_rate(self) -> None:
+        """Catches one straight line per SM: on an H100 that was up to 11 us off."""
+        starts = range(0, 20_000, 2000)
+        tasks: list[Record] = [
+            ((0, 0, 0), t + 1, 0, 0, 0, 0, 0, t + 1, 0, 0) for t in starts
+        ]
+        words = decode([tasks], [(0, 20_000)]).words.copy()
+        # From 10000 on, the SM counts twice as fast.
+        change = words[0, HeaderField.FIRST_CYCLES] + np.uint64(10_000)
+        records = words[0, HeaderField.COUNT :].reshape(-1, RecordField.COUNT)
+        for cycles in (
+            records[:, RecordField.STARTED],
+            records[:, RecordField.ENDED],
+            words[0, HeaderField.LAST_CYCLES : HeaderField.LAST_CYCLES + 1],
+        ):
+            late = cycles > change
+            cycles[late] += cycles[late] - change
+        started = Timeline.from_words(words, FAMILIES).at(RecordField.STARTED)
+        # One step of the timer, which is 32 ns in these records.
+        self.assertLess(np.abs(started - np.array(starts)).max(), 32)
+
     def test_rejects_a_run_that_did_not_finish(self) -> None:
         """Catches a timeline of zeros, read before the first run."""
         with self.assertRaisesRegex(ValueError, "finished"):
-            Timeline.from_words(np.zeros((2, 15), np.uint64), FAMILIES)
+            Timeline.from_words(np.zeros((2, 16), np.uint64), FAMILIES)
 
     def test_save_and_trace(self) -> None:
         """Catches records or families that get lost in the file, and slices that Perfetto would
