@@ -24,6 +24,7 @@ A counter alone orders nothing but itself. For the reader to see the tile, two m
 """
 
 from std.sys._assembly import inlined_assembly
+from max.gpu.memory import fence_async_view_proxy, fence_mbarrier_init
 from max.gpu.sync import cp_async_bulk_wait_group
 
 comptime _POLL_INTERVAL_NS = UInt32(64)
@@ -75,6 +76,18 @@ def event_wait_acquire(counters: MutPointer[UInt32, _], idx: Int, trigger: UInt3
             has_side_effect=True,
         ](_POLL_INTERVAL_NS)
     _fence_async_global()
+
+
+@inline(.always)
+def fence_new_mbarriers():
+    """Makes mbarriers that this thread initialized visible to TMA, which completes them through the
+    async proxy. Call before the `barrier()` that lets other threads use them.
+
+    Without it, a load that starts right after the `barrier()` may complete the mbarrier that was at
+    this address before, and whoever waits for the new one waits forever.
+    """
+    fence_mbarrier_init()
+    fence_async_view_proxy()
 
 
 @inline(.always)

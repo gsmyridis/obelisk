@@ -346,6 +346,7 @@ pub fn emit_loop(
             for channel in &family.channels {
                 channel.emit_init(w, family.generation, t, "st");
             }
+            emit!(w, "fence_new_mbarriers()");
         });
         emit!(w, "barrier()");
         emit!(

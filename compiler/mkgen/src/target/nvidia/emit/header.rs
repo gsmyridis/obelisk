@@ -88,6 +88,7 @@ fn emit_imports(w: &mut SourceWriter, e: &Emission) {
             event_signal_release,
             event_signal_release_add,
             event_wait_acquire,
+            fence_new_mbarriers,
             argmax_rows,
             argmax_rows_merge,
             argmax_rows_split,

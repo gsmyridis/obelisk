@@ -518,7 +518,8 @@ So the scores are multiplied by `log2(e)` as part of their scale, once, and the 
 
 Registers limit how many tokens can be on their way.
 If a Task may read more than 1024 tokens, they go through pages in SMEM instead.
-This starts with a trip to memory that is not hidden, so it does not pay off for short caches.
+This starts with a trip to memory, so it does not pay off for short caches.
+The first pages are requested before the wait for the queries, which hides a part of that trip. That made no clear difference (1369 against 1373 us per step for Qwen3-1.7B at batch 16).
 
 **Measured** on Qwen3-1.7B at batch 16 on a B200, in microseconds per step:
 
@@ -574,5 +575,4 @@ A slower host would make the wait longer.
 | General tiles for queries, keys and values at batch 16 on a B200 | Measured: 22 us slower. |
 | A pause of 8 ns between looks at an Event | Measured: no gain on a B200. |
 | Choosing the SM of a merge | See [above](#merges-get-no-special-place). |
-| Requesting the first pages of the attention cache before the wait | It saved 14 of 1696 us per step and hung in a small graph. The cause is [unknown](../Improvements.md#hide-the-start-of-streamed-attention). |
 | A faster conversion from `bf16` | We use a shift and a mask now. It made no measurable difference. |

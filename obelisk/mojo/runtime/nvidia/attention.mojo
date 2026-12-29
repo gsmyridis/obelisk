@@ -57,6 +57,7 @@ from max.gpu.sync import barrier, syncwarp
 
 from ..scalar import round_to, widen
 from .aligned import load_aligned, store_aligned
+from .events import fence_new_mbarriers
 
 comptime _LOG2_E = Float32(1.4426950408889634)
 """Turns a power of e into a power of two: the GPU has an instruction for `exp2` only."""
@@ -573,22 +574,17 @@ def _attend_to_slice[
     # A warp that does not compute has a window behind the last token, and loads nothing.
     var tokens = _TokenWindow[dtype, E, window](start + w if active else end, end)
     comptime if ring_depth > 0:
+        # Requested before the wait for the queries, which hides the trip to memory. The pages only
+        # hold cached tokens of earlier steps, so nothing in this step writes them.
         if w == 0 and lane == 0:
             Ring.init(mbars)
+            for page in range(min(ring_depth, ring.num_pages)):
+                ring.load(cache_descs, mbars, page)
         barrier()
     else:
         tokens.load_keys[kv_stride, num_warps](k_cache, cache_at)
         tokens.load_values[kv_stride, num_warps](v_cache, cache_at)
     wait_for_input()
-    comptime if ring_depth > 0:
-        # Requesting the pages before `wait_for_input` would hide a trip to memory. But a megakernel
-        # with two attention Tasks in a row on an SM then hung on a B200: the pages arrived, with
-        # the right contents, and yet `wait_full` never returned. The cause is unknown. Neither
-        # other addresses for the mbarriers and pages, nor an mbarrier arrival per copy, nor a
-        # pause after the initialization changed it. In this order the same graph ran 295,400 steps.
-        if w == 0 and lane == 0:
-            for page in range(min(ring_depth, ring.num_pages)):
-                ring.load(cache_descs, mbars, page)
 
     if active:
         var scale_log2 = scale * _LOG2_E
@@ -879,6 +875,7 @@ struct _CacheRing[dtype: DType, head_dim: Int, num_warps: Int, window: Int, dept
         comptime for i in range(Self.depth):
             mbars[unsafe_offset=i].init(1)
             mbars[unsafe_offset=Self.depth + i].init(Int32(Self.num_warps))
+        fence_new_mbarriers()
 
     @inline(.always)
     def keys(self, page: Int) -> Self.Page:

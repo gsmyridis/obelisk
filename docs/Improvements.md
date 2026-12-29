@@ -58,7 +58,6 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | [Batch sizes with an upper bound](#batch-sizes-with-an-upper-bound) | batches of changing size | suspected | idea |
 | [Tell L2 not to keep weights](#tell-l2-not-to-keep-weights) (SG, MAX) | small batches | suspected | easy to try |
 | **Attention** | | | |
-| [Hide the start of streamed attention](#hide-the-start-of-streamed-attention) | batch 16, B200 | measured | blocked by a hang |
 | [Three small savings](#three-small-savings-in-attention) (MK) | attention | others' numbers | idea |
 | [Fewer registers for all attention](#fewer-registers-for-all-attention) | attention | suspected | needs a GPU |
 | [Short caches for sliding windows](#short-caches-for-sliding-windows) | memory | calculated | idea |
@@ -307,13 +306,6 @@ Attention is the exception, because its Tasks depend on the number of rows.
 A few programs, such as for up to 1, 4 and 16 sequences, could then serve batches whose size changes.
 
 ### Attention
-
-#### Hide the start of streamed attention
-
-Where attention streams its cache through SMEM, each layer starts about 3 us later than its bandwidth explains.
-The first pages could be requested before the wait for the queries.
-That saved only 14 of 1696 us per step, and a small graph hung for a reason that we did not find.
-The gain is small, but the hang may point to an error that matters elsewhere, so its cause is worth knowing.
 
 #### Three small savings in attention
 

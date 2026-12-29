@@ -30,6 +30,7 @@ pub fn emit_mbarrier_init(w: &mut SourceWriter, family: &LoweredFamily, t: &Gemm
         channel.emit_init(w, family.generation, t, page);
     }
     family.generation.emit_extra_mbarrier_init(w, t);
+    emit!(w, "fence_new_mbarriers()");
 }
 
 /// Emits the loads of the right operands that need not wait for the Events, into all pages there

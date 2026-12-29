@@ -30,6 +30,7 @@ from .events import (
     event_signal_release,
     event_signal_release_add,
     event_wait_acquire,
+    fence_new_mbarriers,
     wait_store_read,
     wait_store_visible,
 )
