@@ -166,6 +166,15 @@ def mixture_of_experts(
     return out
 
 
+def expert_margins(
+    x: np.ndarray, w: Mapping[str, np.ndarray], *, experts_per_token: int
+) -> np.ndarray:
+    """By how much the lowest score of an expert that is used exceeds the highest of one that is
+    not, for each row of ``x``."""
+    scores = np.sort(x @ w["router_weight"] + w["router_bias"], -1)[:, ::-1]
+    return scores[:, experts_per_token - 1] - scores[:, experts_per_token]
+
+
 type Mlp = Callable[[np.ndarray, Mapping[str, np.ndarray]], np.ndarray]
 """A feed-forward layer: its result from its input and its weights by name."""
 

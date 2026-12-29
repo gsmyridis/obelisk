@@ -15,6 +15,7 @@ The *memory limit* is the time to read the weights and the caches once at the pe
 | Qwen3-1.7B | fastest of the engines at every batch size | level with SGLang: 3% less time at batch 1, 1% less at 4 and 16 |
 | Llama 3.2 1B | fastest at batch 4, MegaKittens is faster at 1, level with vLLM and SGLang at 16 | fastest at every batch size, 29 to 35% less time than SGLang |
 | Llama 3.2 3B | timed, but not against other engines | not run |
+| GPT-OSS 20B | timed, but not against other engines | timed, but not against other engines |
 | Qwen3-8B | not run | not run |
 
 Three things limit what these numbers say:
@@ -102,6 +103,19 @@ Only Obelisk has been timed, on one H100 SXM on 27 December 2026, with one start
 | Obelisk `9ff7017` | 3.419 | 3.416 | 3.982 |
 
 Batch 4 became 8% slower between the two. Whether that is real is open ([Improvements](../Improvements.md#llama-32-3b-at-batch-4)).
+
+## GPT-OSS 20B
+
+Only Obelisk has been timed, on 29 December 2026. Prompts have 128 tokens, 256 tokens are generated, and the weights of the experts have 4 bits.
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| H100 SXM | 2.380 | 5.840 | 13.420 |
+| B200 | 2.107 | 4.380 | 11.972 |
+
+These are medians of a script that calls the compiled model directly, not of the benchmark. Before the last change of the kernels, the benchmark measured 2.535 and 4.777 ms at batch 1 and 4 on the same B200, and the script 2.532 and 4.778.
+All predictions were checked against HuggingFace ([Improvements](../Improvements.md#correctness)).
+The arithmetic of the experts limits both GPUs, not memory: at batch 1, reading the weights takes 1.115 ms on the H100 and 0.467 on the B200.
 
 ## Qwen3-8B
 

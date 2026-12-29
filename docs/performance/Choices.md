@@ -145,7 +145,7 @@ There the gains stay on `x`: the threads multiply the copy of `x` in SMEM by the
 Each thread has at most 24 of the 2880 elements of a row in GPT-OSS, and the gains are loaded while the kernel still waits for `x`.
 The alternative was to do it inside the product, where every thread would repeat it for its own few columns.
 
-**Derived.** Not run on a GPU.
+**Derived.** It runs in GPT-OSS 20B, but nobody timed the alternative.
 
 ### Fuse whatever can share a pass over the same data
 
@@ -184,7 +184,7 @@ It took a new kind of entry in the access maps of `mkf`, and no operation that k
 What it costs: two rows that chose the same expert both read its weights ([idea](../Improvements.md#group-rows-by-expert)).
 At batch 1 there are no such rows. At batch 16 more than half of the reads would be repeated.
 
-**Derived.** Not run on a GPU. We chose it over grouping the rows by expert, where the amount of work per expert is known only at run time.
+**Derived.** GPT-OSS 20B runs this way. We chose it over grouping the rows by expert, where the amount of work per expert is known only at run time.
 
 ### Weights of an expert are loaded as soon as the router is done
 
@@ -192,7 +192,7 @@ The down projection waits for two things: which expert, and the hidden values.
 The first is known much earlier. So its loader waits for the router alone, fills its pages of weights, and only then waits for the hidden values.
 This is [loading early](#load-the-weights-before-the-input-is-ready) as far as it is possible here.
 
-**Derived.** Not run on a GPU.
+**Derived.** Not compared with loading late.
 
 ### Views are folded into their readers
 
@@ -320,6 +320,8 @@ That was slower on both GPUs.
 | B200, Qwen3-1.7B, batch 1 | 1281 | | 1254 | 1239 | 1289 |
 | B200, Qwen3-1.7B, batch 4 | 1371 | | 1348 | 1354 | 1386 |
 | B200, Qwen3-1.7B, batch 16 | 1508 | | 1487 | 1500 | 1527 |
+
+For the 4-bit weights of GPT-OSS 20B it matters less: at batch 1 on an H100, at most 4, 6 and 8 pages took 2667, 2651 and 2689 us (29 December 2026).
 
 The reason is not known.
 It is not the size of the pool, which could have left too little of the SM's memory to its cache: 8 pages in a pool as large as for 16 were as fast as in their own.
@@ -574,7 +576,7 @@ So the window stays as it is, 8 tokens on Hopper and 16 on Blackwell, but with 8
 
 An earlier version took a window of 4 on Hopper instead. That halved the loads on their way, and on Blackwell some registers were still spilled.
 
-**Derived** from the assembled code of two attention layers of GPT-OSS's size, at batch 1, 4 and 16. Nothing spills there, and the megakernel for Blackwell takes 190 registers instead of all 255. With all 24 layers 4 to 32 bytes spill at batch 4 and 16, most of them used once per layer ([Improvements](../Improvements.md)). No GPU has run them, so we don't know what it saves. With 8 tokens at once both still spill.
+**Derived** from the assembled code of two attention layers of GPT-OSS's size, at batch 1, 4 and 16. Nothing spills there, and the megakernel for Blackwell takes 190 registers instead of all 255. With all 24 layers 4 to 32 bytes spill at batch 4 and 16, most of them used once per layer ([Improvements](../Improvements.md)). These kernels run on both GPUs since then, but were not timed against the ones that spill. With 8 tokens at once both still spill.
 
 ### A sliding window needs few parts
 
@@ -582,7 +584,7 @@ A query that attends to 128 tokens at most is not divided among 16 SMs.
 There are only as many parts as it takes to load all tokens at once, 64 on Hopper and 128 on Blackwell. That makes 2 parts on Hopper and a whole Task on Blackwell.
 Further parts would start no load earlier, and the merge would have more to read.
 
-**Derived.** Not run on a GPU.
+**Derived.** Not compared with more parts.
 
 ## Between steps
 
