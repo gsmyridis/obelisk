@@ -35,7 +35,7 @@ use dialect_mkt::BoundExpr;
 use super::{
     super::{
         events::{emit_cta_signals, emit_if_events, emit_task_waits_if},
-        family::{Address, LoweredFamily, address_pointer},
+        family::{Address, LoweredFamily},
         recording::{self, PAGE_WAITS},
     },
     channels::{
@@ -222,11 +222,10 @@ fn factors(t: &GemmTask) -> &[TileInput] {
 /// Emits `index<i>` for every index read `i`, whose Events the thread must have seen.
 fn emit_index_reads(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     for (i, read) in t.index_reads.iter().enumerate() {
-        let dtype = family.plan.buffer(read.buffer).dtype;
         emit!(
             w,
             "var index{i} = Int({}[unsafe_offset={}])",
-            address_pointer(dtype, t.side.len() + 1 + i),
+            family.pointer(read.buffer),
             mojo::index_element(read)
         );
     }
@@ -566,7 +565,7 @@ fn emit_consumer(
         emit_for_vectors(w, family, t, |w| {
             for (i, side) in t.side.iter().enumerate() {
                 let [_, cols] = mojo::matrix_dims(family.plan.buffer(side.load.buffer));
-                let pointer = address_pointer(side.channel.dtype, i);
+                let pointer = family.pointer(side.load.buffer);
                 let element = side_element(side, &cols);
                 if side.is_per_row() {
                     emit!(
@@ -628,11 +627,10 @@ fn emit_factors(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let id = family.id;
     for (i, factor) in factors(t).iter().enumerate() {
         let [_, cols] = mojo::matrix_dims(family.plan.buffer(factor.load.buffer));
-        let entry = t.side.len() + 1 + t.index_reads.len() + i;
         emit!(
             w,
             "var factor{i} = load_lhs_factor[K{id}_BK, K{id}_NUM_STEPS]({}, {cols}, tid_in_wg)",
-            address_pointer(factor.channel.dtype, entry),
+            family.pointer(factor.load.buffer),
         );
     }
 }
@@ -734,11 +732,7 @@ fn emit_epilogue(
         ));
     }
     args.extend((0..t.side.len()).map(|i| format!("side{i}[v]")));
-    emit!(
-        w,
-        "var out_ptr = {}",
-        address_pointer(t.out.dtype, t.side.len())
-    );
+    emit!(w, "var out_ptr = {}", family.pointer(t.store.buffer));
     emit_for_vectors(w, family, t, |w| {
         emit!(
             w,

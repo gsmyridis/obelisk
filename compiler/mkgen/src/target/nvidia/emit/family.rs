@@ -159,6 +159,22 @@ impl<'a> LoweredFamily<'a> {
         self.task.as_gemm().map_or(&[], |g| &g.step_waits)
     }
 
+    /// Mojo source of a pointer to `buffer`, which must be one of the family's
+    /// [`addresses`](Self::addresses).
+    pub fn pointer(&self, buffer: BufferId) -> String {
+        let is_buffer = |address: &Address| matches!(address, Address::Buffer(id) if *id == buffer);
+        let entry = self.addresses.iter().position(is_buffer);
+        let entry = entry.expect("a family lists every buffer that it uses without TMA");
+        address_pointer(self.plan.buffer(buffer).dtype, entry)
+    }
+
+    /// Mojo source of pointers to the [partial results](crate::plan::Split::partials) of a split
+    /// family, in their order.
+    pub fn partial_pointers(&self) -> Vec<String> {
+        let partials = self.task.split.iter().flat_map(|split| &split.partials);
+        partials.map(|&buffer| self.pointer(buffer)).collect()
+    }
+
     /// Position in the address table of the first entry of `task_waits`. The others follow it.
     pub fn task_wait_entry(&self) -> usize {
         self.step_wait_entry() - self.task.task_waits.len()

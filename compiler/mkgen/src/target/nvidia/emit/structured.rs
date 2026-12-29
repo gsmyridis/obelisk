@@ -9,7 +9,7 @@ use dialect_mkt::BoundExpr;
 
 use super::{
     events::{emit_cta_signals, emit_cta_waits, emit_part_signal, emit_parts_wait},
-    family::{Address, LoweredFamily, address_pointer},
+    family::{Address, LoweredFamily},
     recording,
 };
 use crate::{
@@ -56,13 +56,12 @@ pub fn emit_task_loop(
     });
 }
 
-/// The addresses of a row lookup before its Events, in the order in which [`emit_gather`] uses them.
+/// The addresses of a row lookup before its Events.
 pub fn gather_addresses(g: &GatherTask) -> Vec<Address> {
     [g.table, g.indices, g.out].map(Address::Buffer).into()
 }
 
-/// The addresses of an argmax before its Events, in the order in which [`emit_argmax`] and
-/// [`emit_argmax_split`] use them. Split Tasks add their partial results.
+/// The addresses of an argmax before its Events. Split Tasks add their partial results.
 pub fn argmax_addresses(a: &ArgmaxTask, split: Option<&Split>) -> Vec<Address> {
     let partials = split.into_iter().flat_map(|split| &split.partials);
     let buffers = [a.logits, a.out].into_iter().chain(partials.copied());
@@ -83,9 +82,9 @@ pub fn emit_gather(w: &mut SourceWriter, family: &LoweredFamily, g: &GatherTask)
             index_dtype = mojo::dtype(indices.dtype),
             width = vector_width(table.dtype, &table.shape[1]),
             cols = mojo::dim(&table.shape[1]),
-            out = address_pointer(table.dtype, 2),
-            table = address_pointer(table.dtype, 0),
-            indices = address_pointer(indices.dtype, 1),
+            out = family.pointer(g.out),
+            table = family.pointer(g.table),
+            indices = family.pointer(g.indices),
         );
     });
 }
@@ -105,14 +104,13 @@ pub fn emit_argmax(w: &mut SourceWriter, family: &LoweredFamily, a: &ArgmaxTask)
             dtype = mojo::dtype(logits.dtype),
             width = vector_width(logits.dtype, &logits.shape[1]),
             cols = mojo::dim(&logits.shape[1]),
-            out = address_pointer(DType::SI32, 1),
-            logits = address_pointer(logits.dtype, 0),
+            out = family.pointer(a.out),
+            logits = family.pointer(a.logits),
         );
     });
 }
 
-/// The addresses of a top-k softmax before its Events, in the order in which [`emit_top_k_softmax`]
-/// uses them.
+/// The addresses of a top-k softmax before its Events.
 pub fn top_k_softmax_addresses(t: &TopKSoftmaxTask) -> Vec<Address> {
     [t.logits, t.probs, t.indices].map(Address::Buffer).into()
 }
@@ -130,9 +128,9 @@ pub fn emit_top_k_softmax(w: &mut SourceWriter, family: &LoweredFamily, t: &TopK
             dtype = mojo::dtype(logits.dtype),
             cols = mojo::dim(&logits.shape[1]),
             k = mojo::dim(&family.plan.buffer(t.probs).shape[1]),
-            logits = address_pointer(logits.dtype, 0),
-            probs = address_pointer(DType::F32, 1),
-            indices = address_pointer(DType::SI32, 2),
+            logits = family.pointer(t.logits),
+            probs = family.pointer(t.probs),
+            indices = family.pointer(t.indices),
         );
     });
 }
@@ -144,10 +142,11 @@ pub fn emit_argmax_split(w: &mut SourceWriter, family: &LoweredFamily, a: &Argma
     let width = vector_width(logits.dtype, &logits.shape[1]);
     let cols = mojo::dim(&logits.shape[1]);
     let split = family.split;
-    let logits_ptr = address_pointer(logits.dtype, 0);
-    let out_ptr = address_pointer(DType::SI32, 1);
-    let pvals = address_pointer(DType::F32, 2);
-    let pidxs = address_pointer(DType::SI32, 3);
+    let logits_ptr = family.pointer(a.logits);
+    let out_ptr = family.pointer(a.out);
+    let [pvals, pidxs] = &family.partial_pointers()[..] else {
+        unreachable!("the parts of an argmax store values and indices");
+    };
     let grid_m = mojo::bound(&a.grid_m);
     emit_split_task_loops(
         w,

@@ -4,7 +4,7 @@
 //! are independent, so they are under way together.
 
 use super::{
-    family::{Address, LoweredFamily, address_pointer},
+    family::{Address, LoweredFamily},
     structured::emit_task_loop,
 };
 use crate::{
@@ -79,12 +79,9 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, e: &ElementwiseTa
     let out = plan.buffer(e.out);
     let cols = mojo::dim(&out.shape[1]);
     let width = vector_width(family, e);
-    let load = |i: usize, input: &ElementInput| {
+    let load = |_, input: &ElementInput| {
         let buffer = plan.buffer(input.buffer);
-        let (pointer, at) = (
-            address_pointer(buffer.dtype, i),
-            mojo::element(buffer, input),
-        );
+        let (pointer, at) = (family.pointer(input.buffer), mojo::element(buffer, input));
         if input.axes.last() == Some(&ElementAxis::Column) {
             format!("widen(load_aligned[{width}]({pointer}, {at}))")
         } else {
@@ -113,7 +110,7 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, e: &ElementwiseTa
                 store_aligned[{width}]({out_ptr}, gr * {cols} + gc, value.cast[{dtype}]())
                 idx += STRUCTURED_WARPS * WARP_SIZE
                 "#,
-                out_ptr = address_pointer(out.dtype, e.summed.len() + e.inputs.len()),
+                out_ptr = family.pointer(e.out),
                 dtype = mojo::dtype(out.dtype),
             );
         });

@@ -4,12 +4,12 @@
 //! Each part writes, for every query head of the group, its peak score, its total weight and
 //! its weighted sum of values; the merge combines them into one softmax.
 
-use common::{AttentionConfig, DType, Dim, OptionalInputs};
+use common::{AttentionConfig, Dim, OptionalInputs};
 
 use super::{
     bool_literal,
     events::emit_cta_waits,
-    family::{Address, LoweredFamily, address_pointer},
+    family::{Address, LoweredFamily},
     structured::{emit_split_task_loops, emit_task_loop},
 };
 use crate::{
@@ -24,7 +24,6 @@ use crate::{
 
 /// The addresses of a family before its Events. Split Tasks add their partial results.
 pub fn addresses(a: &AttentionTask, split: Option<&Split>) -> Vec<Address> {
-    // `OUT_ENTRY` and `CallArgs` rely on this order.
     let i = &a.inputs;
     let optional = OptionalInputs {
         qk_norm: i.qk_norm,
@@ -38,8 +37,6 @@ pub fn addresses(a: &AttentionTask, split: Option<&Split>) -> Vec<Address> {
         .map(Address::Buffer)
         .collect()
 }
-
-const OUT_ENTRY: usize = 6;
 
 /// The pages of SMEM through which the cached tokens of a Task go by, each with the keys and the
 /// values of as many tokens as all warps process at once.
@@ -173,64 +170,62 @@ pub fn sliding_window(config: AttentionConfig) -> i64 {
     config.sliding_window.unwrap_or(0)
 }
 
-/// Mojo source of the arguments that whole and split Tasks have in common.
-struct CallArgs {
-    /// The dtype and the number and size of the heads, which are the first parameters.
-    shape: String,
-    has_qk_norm: &'static str,
-    has_sinks: &'static str,
-    sliding_window: i64,
-    /// Pointers to the projections and to both caches.
-    qkv_and_caches: String,
-    /// Pointers to the rotary factors and to the positions.
-    rope: String,
-    /// Pointers to the gains of the query and key norms, and to the sinks.
-    optional: String,
-    out: String,
-    /// The scale of the scores and the epsilon of the norms.
-    scalars: String,
+/// Emits a call of `kernel`, which computes a Task or a part of one.
+///
+/// `parts` follows the parameters that both have, `out` is what the kernel writes, and `rows` and
+/// `slice` are its arguments before and after the length of the caches and the KV head.
+fn emit_call(
+    w: &mut SourceWriter,
+    family: &LoweredFamily,
+    a: &AttentionTask,
+    [kernel, parts]: [&str; 2],
+    out: &str,
+    [rows, slice]: [&str; 2],
+) {
+    let (i, config) = (&a.inputs, a.config);
+    let pointers = |buffers: &[BufferId]| {
+        let each = buffers.iter().map(|&buffer| family.pointer(buffer));
+        each.collect::<Vec<_>>().join(", ")
+    };
+    // The kernel never reads an input that is not there, so any address will do.
+    let (q_gain, k_gain) = i.qk_norm.unwrap_or((i.qkv, i.qkv));
+    let sinks = i.sinks.unwrap_or(i.qkv);
+    emit!(
+        w,
+        r#"
+        {kernel}[{shape}, {has_qk_norm}, {has_sinks}, {sliding_window}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {ring}{parts}](
+            {qkv_and_caches},
+            {rope},
+            {optional}, {out},
+            descs.unsafe_offset(desc_at), mbars,
+            pages.unsafe_bitcast[Float32](), {rows}, {max_tokens}, tj{slice},
+            Float32({scale:e}), Float32({eps:e}), tid, wait_for_input,
+        )
+        "#,
+        shape = shape_params(family, a),
+        has_qk_norm = bool_literal(i.qk_norm.is_some()),
+        has_sinks = bool_literal(i.sinks.is_some()),
+        sliding_window = sliding_window(config),
+        ring = window_params(family, a),
+        qkv_and_caches = pointers(&[i.qkv, i.k_cache, i.v_cache]),
+        rope = pointers(&[i.cos, i.sin, i.pos]),
+        optional = pointers(&[q_gain, k_gain, sinks]),
+        max_tokens = max_tokens(family.plan, a),
+        scale = config.scale,
+        eps = config.rms_norm_eps,
+    );
 }
 
-impl CallArgs {
-    fn new(family: &LoweredFamily, a: &AttentionTask) -> Self {
-        let config = a.config;
-        let dtype = family.plan.buffer(a.inputs.qkv).dtype;
-        let pointers = |addresses: &[(DType, usize)]| {
-            let each = addresses
-                .iter()
-                .map(|&(dtype, i)| address_pointer(dtype, i));
-            each.collect::<Vec<_>>().join(", ")
-        };
-        // The kernel never reads an input that is not there, so any address will do.
-        let has_qk_norm = a.inputs.qk_norm.is_some();
-        let (q_gain, k_gain) = if has_qk_norm { (7, 8) } else { (0, 0) };
-        let has_sinks = a.inputs.sinks.is_some();
-        let sinks = match (has_sinks, has_qk_norm) {
-            (false, _) => 0,
-            (true, false) => 7,
-            (true, true) => 9,
-        };
-        Self {
-            shape: format!(
-                "{}, {}, {}, {}",
-                mojo::dtype(dtype),
-                config.num_heads,
-                config.num_kv_heads,
-                config.head_dim
-            ),
-            has_qk_norm: bool_literal(has_qk_norm),
-            has_sinks: bool_literal(has_sinks),
-            sliding_window: sliding_window(config),
-            qkv_and_caches: pointers(&[(dtype, 0), (dtype, 1), (dtype, 2)]),
-            rope: pointers(&[(DType::F32, 3), (DType::F32, 4), (DType::SI32, 5)]),
-            optional: pointers(&[(dtype, q_gain), (dtype, k_gain), (dtype, sinks)]),
-            out: address_pointer(dtype, OUT_ENTRY),
-            scalars: format!(
-                "Float32({:e}), Float32({:e})",
-                config.scale, config.rms_norm_eps
-            ),
-        }
-    }
+/// The dtype and the number and size of the heads, which are the first parameters of every kernel.
+fn shape_params(family: &LoweredFamily, a: &AttentionTask) -> String {
+    let config = a.config;
+    format!(
+        "{}, {}, {}, {}",
+        mojo::dtype(family.plan.buffer(a.inputs.qkv).dtype),
+        config.num_heads,
+        config.num_kv_heads,
+        config.head_dim
+    )
 }
 
 /// Emits `wait_for_input`, which the kernel calls once it has started its loads of cached tokens.
@@ -244,56 +239,22 @@ fn emit_wait_fn(w: &mut SourceWriter, family: &LoweredFamily) {
 
 /// Emits the loop over whole Tasks.
 pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, a: &AttentionTask) {
-    let CallArgs {
-        shape,
-        has_qk_norm,
-        has_sinks,
-        sliding_window,
-        qkv_and_caches,
-        rope,
-        optional,
-        out,
-        scalars,
-    } = CallArgs::new(family, a);
-    let max_tokens = max_tokens(family.plan, a);
-    let ring = window_params(family, a);
+    let out = family.pointer(a.out);
     let grid_n = a.config.num_kv_heads;
     emit_task_loop(w, family, &a.grid_m, grid_n, a.tile_m, false, |w| {
         emit_wait_fn(w, family);
-        emit!(
-            w,
-            r#"
-            decode_attention[{shape}, {has_qk_norm}, {has_sinks}, {sliding_window}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {ring}](
-                {qkv_and_caches},
-                {rope},
-                {optional}, {out},
-                descs.unsafe_offset(desc_at), mbars,
-                pages.unsafe_bitcast[Float32](), row0, row1, {max_tokens}, tj,
-                {scalars}, tid, wait_for_input,
-            )
-            "#
-        );
+        let kernel = ["decode_attention", ""];
+        emit_call(w, family, a, kernel, &out, ["row0, row1", ""]);
     });
 }
 
 /// Emits both phases of split Tasks: the loop over parts, then the loop over merges.
 pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &AttentionTask) {
-    let CallArgs {
-        shape,
-        has_qk_norm,
-        has_sinks,
-        sliding_window,
-        qkv_and_caches,
-        rope,
-        optional,
-        out,
-        scalars,
-    } = CallArgs::new(family, a);
-    let max_tokens = max_tokens(family.plan, a);
-    let ring = window_params(family, a);
     let split = family.split;
     let grid = (&a.grid_m, a.config.num_kv_heads);
-    let partials = address_pointer(DType::F32, family.part_counter_entry() - 1);
+    let [partials] = &family.partial_pointers()[..] else {
+        unreachable!("the parts of an attention share one buffer");
+    };
     let header = format!(
         "Split-KV decode attention: base=[{}, {}], split_kv={split}",
         mojo::bound(grid.0),
@@ -306,19 +267,9 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
         grid,
         |w| {
             emit_wait_fn(w, family);
-            emit!(
-                w,
-                r#"
-                decode_attention_split[{shape}, {has_qk_norm}, {has_sinks}, {sliding_window}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {ring}, {split}](
-                    {qkv_and_caches},
-                    {rope},
-                    {optional}, {partials},
-                    descs.unsafe_offset(desc_at), mbars,
-                    pages.unsafe_bitcast[Float32](), ti, {max_tokens}, tj, tile_idx, split_idx,
-                    {scalars}, tid, wait_for_input,
-                )
-                "#
-            );
+            let kernel = ["decode_attention_split", &format!(", {split}")];
+            let slice = ", tile_idx, split_idx";
+            emit_call(w, family, a, kernel, partials, ["ti", slice]);
         },
         |w| {
             emit!(
@@ -327,7 +278,9 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
                 decode_attention_merge[{shape}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {split}](
                     {partials}, {out}, pages.unsafe_bitcast[Float32](), ti, tj, mtask, tid,
                 )
-                "#
+                "#,
+                shape = shape_params(family, a),
+                out = family.pointer(a.out),
             );
         },
     );
