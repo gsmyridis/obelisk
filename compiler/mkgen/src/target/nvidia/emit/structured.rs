@@ -2,8 +2,6 @@
 //! has the loops around the calls, and all the calls but that of attention, which is in
 //! `attention.rs`.
 
-use std::fmt::Display;
-
 use common::{DType, Dim};
 use dialect_mkt::BoundExpr;
 
@@ -18,19 +16,18 @@ use crate::{
     source::{SourceWriter, emit},
 };
 
-/// Emits the loop over a structured family's Tasks: wait, `call`, signal. The grid is
-/// `[grid_m, grid_n]`, and `call` works on the rows `row0..row1` of Task `(ti, tj)`. It must end
-/// with a barrier. If not `wait_first`, `call` has to wait for the Events itself.
+/// Emits the loop over a structured family's Tasks: wait, `call`, signal. `call` works on
+/// the rows `row0..row1` of Task `(ti, tj)`. It must end with a barrier. If not `wait_first`, `call`
+/// has to wait for the Events itself.
 pub fn emit_task_loop(
     w: &mut SourceWriter,
     family: &LoweredFamily,
-    grid_m: &BoundExpr,
-    grid_n: impl Display,
     tile_m: i64,
     wait_first: bool,
     call: impl FnOnce(&mut SourceWriter),
 ) {
     let result = family.plan.buffer(family.task.outputs()[0]);
+    let [grid_m, grid_n] = family.task.grid.each_ref().map(mojo::bound);
     emit!(
         w,
         r#"
@@ -41,7 +38,6 @@ pub fn emit_task_loop(
             var row0 = ti * {tile_m}
             var row1 = min(row0 + {tile_m}, {total_rows})
         "#,
-        grid_m = mojo::bound(grid_m),
         total_rows = mojo::dim(&result.shape[0]),
     );
     w.indented(|w| {
@@ -70,7 +66,7 @@ pub fn argmax_addresses(a: &ArgmaxTask, split: Option<&Split>) -> Vec<Address> {
 
 pub fn emit_gather(w: &mut SourceWriter, family: &LoweredFamily, g: &GatherTask) {
     let (table, indices) = (family.plan.buffer(g.table), family.plan.buffer(g.indices));
-    emit_task_loop(w, family, &g.grid_m, 1, g.tile_m, true, |w| {
+    emit_task_loop(w, family, g.tile_m, true, |w| {
         emit!(
             w,
             r#"
@@ -91,7 +87,7 @@ pub fn emit_gather(w: &mut SourceWriter, family: &LoweredFamily, g: &GatherTask)
 
 pub fn emit_argmax(w: &mut SourceWriter, family: &LoweredFamily, a: &ArgmaxTask) {
     let logits = family.plan.buffer(a.logits);
-    emit_task_loop(w, family, &a.grid_m, 1, a.tile_m, true, |w| {
+    emit_task_loop(w, family, a.tile_m, true, |w| {
         emit!(
             w,
             r#"
@@ -117,7 +113,7 @@ pub fn top_k_softmax_addresses(t: &TopKSoftmaxTask) -> Vec<Address> {
 
 pub fn emit_top_k_softmax(w: &mut SourceWriter, family: &LoweredFamily, t: &TopKSoftmaxTask) {
     let logits = family.plan.buffer(t.logits);
-    emit_task_loop(w, family, &t.grid_m, 1, t.tile_m, true, |w| {
+    emit_task_loop(w, family, t.tile_m, true, |w| {
         emit!(
             w,
             r#"
@@ -147,12 +143,11 @@ pub fn emit_argmax_split(w: &mut SourceWriter, family: &LoweredFamily, a: &Argma
     let [pvals, pidxs] = &family.partial_pointers()[..] else {
         unreachable!("the parts of an argmax store values and indices");
     };
-    let grid_m = mojo::bound(&a.grid_m);
+    let grid_m = mojo::bound(&family.task.grid[0]);
     emit_split_task_loops(
         w,
         family,
         &format!("Split-Argmax: base=[{grid_m}], split={split}"),
-        (&a.grid_m, 1),
         |w| {
             emit_cta_waits(w, family);
             emit!(
@@ -181,7 +176,7 @@ pub fn emit_argmax_split(w: &mut SourceWriter, family: &LoweredFamily, a: &Argma
 
 /// Emits both phases of split structured Tasks: the loop over parts, then the loop over merges.
 ///
-/// `grid` is that of the whole Tasks. `part` waits for the Events of the Task and computes a part,
+/// `part` waits for the Events of the Task and computes a part,
 /// and `merge` runs when all parts of its Task are done. Both can use the coordinates `ti` and `tj`.
 /// The number of the Task is `tile_idx` in a part and `mtask` in a merge, and that of the part
 /// `split_idx`.
@@ -189,21 +184,20 @@ pub fn emit_split_task_loops(
     w: &mut SourceWriter,
     family: &LoweredFamily,
     header: &str,
-    (grid_m, grid_n): (&BoundExpr, i64),
     part: impl FnOnce(&mut SourceWriter),
     merge: impl FnOnce(&mut SourceWriter),
 ) {
-    let grid_m = mojo::bound(grid_m);
-    let coords = |task: &str| match grid_n {
-        1 => (task.to_string(), "0".to_string()),
-        _ => (
-            format!("Int(UInt({task}) // UInt({grid_n}))"),
-            format!("Int(UInt({task}) % UInt({grid_n}))"),
-        ),
-    };
-    let base_tasks = match grid_n {
-        1 => grid_m,
-        _ => format!("{grid_m} * {grid_n}"),
+    let grid = &family.task.grid;
+    let base_tasks = mojo::num_tasks(grid);
+    let coords = |task: &str| match &grid[1] {
+        BoundExpr::Static(1) => (task.to_string(), "0".to_string()),
+        n => {
+            let n = mojo::bound(n);
+            (
+                format!("Int(UInt({task}) // UInt({n}))"),
+                format!("Int(UInt({task}) % UInt({n}))"),
+            )
+        }
     };
     let split = family.split;
     let (ti, tj) = coords("tile_idx");

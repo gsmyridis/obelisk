@@ -119,10 +119,10 @@ pub fn read_task(
     let sums = sums.unwrap_or_default();
     Ok(TaskFamily {
         index,
+        grid: [grid_m.clone(), grid_n.clone()],
         task_waits,
         signals,
         kind: TaskKind::Elementwise(ElementwiseTask {
-            grid: [grid_m.clone(), grid_n.clone()],
             bm,
             bn,
             num_summed: sums.len,

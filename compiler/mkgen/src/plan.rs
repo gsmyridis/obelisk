@@ -129,6 +129,9 @@ pub struct TaskFamily {
     /// Position in [`MegakernelPlan::tasks`].
     pub index: usize,
     pub name: String,
+    /// Tasks along each axis of the grid, before they are split. The second is 1 if the IR has only
+    /// one axis.
+    pub grid: [BoundExpr; 2],
     /// Events a Task awaits before it starts (`wait = task`).
     pub task_waits: Vec<EventRef>,
     /// Events a Task signals after its writes reach memory.
@@ -196,20 +199,6 @@ impl TaskFamily {
         self.outputs().into_iter().chain(self.updated())
     }
 
-    /// Tasks along each axis of the grid, before they are split.
-    pub fn grid(&self) -> Vec<BoundExpr> {
-        match &self.kind {
-            TaskKind::Gemm(g) => g.grid.to_vec(),
-            TaskKind::Elementwise(e) => e.grid.to_vec(),
-            TaskKind::Gather(g) => vec![g.grid_m.clone()],
-            TaskKind::Attention(a) => {
-                vec![a.grid_m.clone(), BoundExpr::Static(a.config.num_kv_heads)]
-            }
-            TaskKind::Argmax(a) => vec![a.grid_m.clone()],
-            TaskKind::TopKSoftmax(t) => vec![t.grid_m.clone()],
-        }
-    }
-
     pub fn as_gemm(&self) -> Option<&GemmTask> {
         match &self.kind {
             TaskKind::Gemm(g) => Some(g),
@@ -228,8 +217,6 @@ impl TaskFamily {
 /// ```
 #[derive(Debug, Clone)]
 pub struct GemmTask {
-    /// Number of tiles along the rows and the columns of the result.
-    pub grid: [BoundExpr; 2],
     /// Number of stream steps.
     pub num_steps: BoundExpr,
     /// Tile sizes: rows of the result, columns of the result, and the summed axis per step.
@@ -417,7 +404,6 @@ pub struct IndexRead {
 /// ```
 #[derive(Debug, Clone)]
 pub struct ElementwiseTask {
-    pub grid: [BoundExpr; 2],
     pub bm: i64,
     pub bn: i64,
     /// Length of the axis `s`, or 0 without `sums`.
@@ -451,7 +437,6 @@ pub enum ElementAxis {
 /// normalization of queries and keys (`mkt.decode_attn`).
 #[derive(Debug, Clone)]
 pub struct AttentionTask {
-    pub grid_m: BoundExpr,
     pub tile_m: i64,
     pub config: AttentionConfig,
     pub inputs: AttentionInputs,
@@ -476,7 +461,6 @@ pub struct AttentionInputs {
 /// Row lookup, as in an embedding (`mkt.gather_rows`).
 #[derive(Debug, Clone)]
 pub struct GatherTask {
-    pub grid_m: BoundExpr,
     pub tile_m: i64,
     pub table: BufferId,
     pub indices: BufferId,
@@ -486,7 +470,6 @@ pub struct GatherTask {
 /// Position of the largest element of each row (`mkt.argmax_rows`).
 #[derive(Debug, Clone)]
 pub struct ArgmaxTask {
-    pub grid_m: BoundExpr,
     pub tile_m: i64,
     pub logits: BufferId,
     pub out: BufferId,
@@ -496,7 +479,6 @@ pub struct ArgmaxTask {
 /// positions (`mkt.top_k_softmax_rows`).
 #[derive(Debug, Clone)]
 pub struct TopKSoftmaxTask {
-    pub grid_m: BoundExpr,
     pub tile_m: i64,
     pub logits: BufferId,
     /// `[rows, k]`, like `indices`.

@@ -341,7 +341,7 @@ pub fn emit_loop(
     products: FewRowProducts,
 ) {
     let id = family.id;
-    let [grid_m, grid_n] = t.grid.each_ref().map(mojo::bound);
+    let [grid_m, grid_n] = family.task.grid.each_ref().map(mojo::bound);
     emit!(
         w,
         r#"

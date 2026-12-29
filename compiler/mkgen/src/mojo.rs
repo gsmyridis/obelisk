@@ -59,6 +59,14 @@ pub fn bound(bound: &BoundExpr) -> String {
     }
 }
 
+/// The number of Tasks in `grid`.
+pub fn num_tasks(grid: &[BoundExpr; 2]) -> String {
+    match grid {
+        [m, BoundExpr::Static(1)] => bound(m),
+        grid => grid.each_ref().map(bound).join(" * "),
+    }
+}
+
 /// A Task coordinate, in terms of the loop variables that hold them.
 fn coord(coord: TaskCoord) -> String {
     match coord {

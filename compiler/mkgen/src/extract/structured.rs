@@ -29,12 +29,18 @@ pub fn read_task(
     grid: &[BoundExpr],
     bindings: &Bindings,
 ) -> Result<TaskFamily, CodegenErr> {
+    let grid = match grid {
+        [m, n] => [m.clone(), n.clone()],
+        [m] => [m.clone(), BoundExpr::Static(1)],
+        _ => unreachable!("the caller reads grids of one or two axes"),
+    };
     let place = format!("structured task `@{name}`");
-    let read = |op| read_structured_op(ctx, op, &grid[0], bindings);
+    let read = |op| read_structured_op(ctx, op, bindings);
     let (task_waits, kind, signals) = read_only_op(ctx, [&name, &place], task, bindings, read)?;
     Ok(TaskFamily {
         index,
         name,
+        grid,
         task_waits,
         signals,
         kind,
@@ -72,14 +78,11 @@ pub fn read_only_op<T>(
 fn read_structured_op(
     ctx: &Context,
     op: Ptr<Operation>,
-    grid_m: &BoundExpr,
     bindings: &Bindings,
 ) -> Result<Option<TaskKind>, CodegenErr> {
     let buffer = |value| bindings.buffer(value);
-    let grid_m = grid_m.clone();
     let kind = if let Some(op) = Operation::get_op::<GatherRowsOp>(op, ctx) {
         TaskKind::Gather(GatherTask {
-            grid_m,
             tile_m: op.tile_m(ctx),
             table: buffer(op.get_operand_table(ctx))?,
             indices: buffer(op.get_operand_indices(ctx))?,
@@ -87,7 +90,6 @@ fn read_structured_op(
         })
     } else if let Some(op) = Operation::get_op::<DecodeAttentionOp>(op, ctx) {
         TaskKind::Attention(AttentionTask {
-            grid_m,
             tile_m: op.tile_m(ctx),
             config: op.config(ctx),
             inputs: attention_inputs(bindings, &op.inputs(ctx))?,
@@ -95,14 +97,12 @@ fn read_structured_op(
         })
     } else if let Some(op) = Operation::get_op::<ArgmaxRowsOp>(op, ctx) {
         TaskKind::Argmax(ArgmaxTask {
-            grid_m,
             tile_m: op.tile_m(ctx),
             logits: buffer(op.get_operand_logits(ctx))?,
             out: buffer(op.get_operand_out(ctx))?,
         })
     } else if let Some(op) = Operation::get_op::<TopKSoftmaxRowsOp>(op, ctx) {
         TaskKind::TopKSoftmax(TopKSoftmaxTask {
-            grid_m,
             tile_m: op.tile_m(ctx),
             logits: buffer(op.get_operand_logits(ctx))?,
             probs: buffer(op.get_operand_probs(ctx))?,

@@ -88,8 +88,7 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, e: &ElementwiseTa
             format!("SIMD[DType.float32, {width}](widen(load_aligned[1]({pointer}, {at})))")
         }
     };
-    let [grid_m, grid_n] = &e.grid;
-    emit_task_loop(w, family, grid_m, mojo::bound(grid_n), e.bm, true, |w| {
+    emit_task_loop(w, family, e.bm, true, |w| {
         emit!(
             w,
             r#"

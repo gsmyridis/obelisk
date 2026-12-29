@@ -66,7 +66,6 @@ pub fn read_task(
     }
     .finish(
         &name,
-        [grid_m.clone(), grid_n.clone()],
         Epilogue {
             side,
             out: shell.channels[consumer.out].clone(),
@@ -78,6 +77,7 @@ pub fn read_task(
     Ok(TaskFamily {
         index,
         name,
+        grid: [grid_m.clone(), grid_n.clone()],
         task_waits,
         signals: stored.signals,
         kind: TaskKind::Gemm(Box::new(gemm)),
@@ -105,12 +105,7 @@ pub struct Epilogue {
 
 impl Products<'_> {
     /// Joins both halves of a Task, once the loads of all other channels are taken.
-    pub fn finish(
-        mut self,
-        name: &str,
-        grid: [BoundExpr; 2],
-        epilogue: Epilogue,
-    ) -> Result<GemmTask, CodegenErr> {
+    pub fn finish(mut self, name: &str, epilogue: Epilogue) -> Result<GemmTask, CodegenErr> {
         let unsupported =
             |detail: &str| CodegenErr::unsupported(format!("task `@{name}` {detail}"));
         let mut take = |channel| self.loader.take_input(name, self.channels, channel, true);
@@ -172,7 +167,6 @@ impl Products<'_> {
         };
         let [loader, consumer] = self.budgets;
         Ok(GemmTask {
-            grid,
             num_steps: self.stream.num_steps,
             bm,
             bn,

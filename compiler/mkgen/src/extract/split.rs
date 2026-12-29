@@ -166,6 +166,7 @@ impl Halves {
         Ok(TaskFamily {
             index,
             name: name.to_string(),
+            grid: self.grid,
             task_waits: self.part_waits,
             signals: self.merge_signals,
             kind: self.kind,
@@ -220,7 +221,6 @@ impl SplitTasks<'_> {
         }
         Ok(Halves {
             kind: TaskKind::Attention(AttentionTask {
-                grid_m: grid[0].clone(),
                 tile_m: 1,
                 config,
                 inputs: attention_inputs(parts, &part_op.inputs(ctx))?,
@@ -266,7 +266,6 @@ impl SplitTasks<'_> {
         }
         Ok(Halves {
             kind: TaskKind::Argmax(ArgmaxTask {
-                grid_m: grid[0].clone(),
                 tile_m: 1,
                 logits: parts.buffer(part_op.get_operand_logits(ctx))?,
                 out: merge.buffer(merge_op.get_operand_out(ctx))?,
@@ -420,7 +419,7 @@ impl SplitTasks<'_> {
             channels: &shell.channels,
             budgets: [shell.loader.budget, shell.consumer.budget],
         };
-        let gemm = products.finish(name, grid.clone(), merged.epilogue)?;
+        let gemm = products.finish(name, merged.epilogue)?;
         self.check_layout(name, &gemm, &partials)?;
         Ok(Halves {
             grid,

@@ -201,7 +201,7 @@ fn symbols(
     let steps = steps.map(|gemm| gemm.num_steps.clone());
     let event_bounds = events.iter().flat_map(|e| e.bounds.iter().cloned());
     let bounds = event_bounds
-        .chain(tasks.iter().flat_map(TaskFamily::grid))
+        .chain(tasks.iter().flat_map(|task| task.grid.clone()))
         .chain(steps);
     let in_bounds = bounds.filter_map(|bound| match bound {
         BoundExpr::CeilDiv { sym, .. } => Some(sym.to_string()),

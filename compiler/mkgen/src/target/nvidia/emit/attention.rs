@@ -240,8 +240,7 @@ fn emit_wait_fn(w: &mut SourceWriter, family: &LoweredFamily) {
 /// Emits the loop over whole Tasks.
 pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, a: &AttentionTask) {
     let out = family.pointer(a.out);
-    let grid_n = a.config.num_kv_heads;
-    emit_task_loop(w, family, &a.grid_m, grid_n, a.tile_m, false, |w| {
+    emit_task_loop(w, family, a.tile_m, false, |w| {
         emit_wait_fn(w, family);
         let kernel = ["decode_attention", ""];
         emit_call(w, family, a, kernel, &out, ["row0, row1", ""]);
@@ -251,20 +250,15 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, a: &AttentionTask
 /// Emits both phases of split Tasks: the loop over parts, then the loop over merges.
 pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &AttentionTask) {
     let split = family.split;
-    let grid = (&a.grid_m, a.config.num_kv_heads);
+    let [grid_m, grid_n] = family.task.grid.each_ref().map(mojo::bound);
     let [partials] = &family.partial_pointers()[..] else {
         unreachable!("the parts of an attention share one buffer");
     };
-    let header = format!(
-        "Split-KV decode attention: base=[{}, {}], split_kv={split}",
-        mojo::bound(grid.0),
-        grid.1
-    );
+    let header = format!("Split-KV decode attention: base=[{grid_m}, {grid_n}], split_kv={split}");
     emit_split_task_loops(
         w,
         family,
         &header,
-        grid,
         |w| {
             emit_wait_fn(w, family);
             let kernel = ["decode_attention_split", &format!(", {split}")];

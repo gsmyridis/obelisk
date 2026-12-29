@@ -48,7 +48,7 @@ pub fn emit_loops(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let split = family.split;
     let num_steps = static_bound(&t.num_steps);
     let steps_per_part = num_steps / split;
-    let [grid_m, grid_n] = t.grid.each_ref().map(mojo::bound);
+    let [grid_m, grid_n] = family.task.grid.each_ref().map(mojo::bound);
     emit!(
         w,
         r#"
