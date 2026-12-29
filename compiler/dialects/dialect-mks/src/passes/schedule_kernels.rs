@@ -6,10 +6,11 @@
 
 use std::collections::HashMap;
 
-use common::{Dim, TypeExt, ceil_div};
+use common::{DType, Dim, TypeExt, ceil_div};
 use dialect_mkf::{
     axis::{AxisId, AxisSet},
     ops::{ContractOp, kernel::KernelOp},
+    types::FieldType,
 };
 use dialect_mkg::{
     interfaces::{GridTile, StructuredOpInterface},
@@ -120,8 +121,9 @@ pub struct FewRowTiles {
     pub max_tile_n: i64,
     /// The most steps of the reduction axis that are streamed at once.
     pub max_tile_k: i64,
-    /// The most elements of a tile of the right operand. Wide Tasks stream fewer steps at once.
-    pub max_rhs_elems: i64,
+    /// The most bytes of a tile of the right operand. Wide Tasks stream half of `max_tile_k` at
+    /// once, or a quarter, until a tile fits.
+    pub max_rhs_bytes: usize,
     /// The most steps for each column of a Task.
     ///
     /// A Task with few columns and many steps loads and multiplies its weights in small pieces,
@@ -177,7 +179,7 @@ impl ScheduleConfig {
                 ("few_rows.tile_n_step", few.tile_n_step),
                 ("few_rows.max_tile_n", few.max_tile_n),
                 ("few_rows.max_tile_k", few.max_tile_k),
-                ("few_rows.max_rhs_elems", few.max_rhs_elems),
+                ("few_rows.max_rhs_bytes", few.max_rhs_bytes as i64),
                 ("few_rows.max_steps_per_column", few.max_steps_per_column),
                 (
                     "few_rows.max_lhs_elems_per_column",
@@ -361,8 +363,12 @@ fn few_row_tiles(
     }
     let op = kernel.get_operation();
     let body = kernel.get_body_block(ctx).iter(ctx);
-    let products = body.filter(|op| Operation::is_op::<ContractOp>(*op, ctx));
-    if products.count() == 0 {
+    let products = body.filter_map(|op| Operation::get_op::<ContractOp>(op, ctx));
+    let rhs_dtypes = products
+        .map(|product| FieldType::of_value(ctx, product.get_operand_rhs(ctx)).map(|ty| ty.dtype()))
+        .collect::<Result<Vec<DType>>>()
+        .ok()?;
+    if rhs_dtypes.is_empty() {
         return None;
     }
     // Whatever is streamed without the rows is a right operand.
@@ -404,11 +410,18 @@ fn few_row_tiles(
     {
         return None;
     }
-    // The largest power of two that keeps a tile of the right operand within its limit.
-    let tile_k = 1 << (few.max_rhs_elems / tile_n).max(1).ilog2();
+    let fits = |tile_k: i64| {
+        let elements = (tile_n * tile_k) as usize;
+        let mut dtypes = rhs_dtypes.iter();
+        dtypes.all(|dtype| dtype.bytes_of(elements) <= few.max_rhs_bytes)
+    };
+    let mut tile_k = few.max_tile_k;
+    while tile_k > 1 && !fits(tile_k) {
+        tile_k /= 2;
+    }
     let rows = rows.iter().map(|&row| AxisTile::new(row, rows_per_task));
     let grid = rows.chain([AxisTile::new(n, tile_n)]).collect();
-    Some((grid, AxisTile::new(k, few.max_tile_k.min(tile_k))))
+    Some((grid, AxisTile::new(k, tile_k)))
 }
 
 /// Builds the schedule of a structured op, which has one grid axis per result dimension and no

@@ -15,7 +15,7 @@ Each entry says how sure we are.
 4. **On a B200, only the decode graphs of two models and the small test graphs have run** (27 and 28 December 2026). Qwen3-1.7B and Llama 3.2 1B matched HuggingFace at batch 1, 4 and 16, Llama only on the 27th. Other tile sizes and page counts than theirs were only assembled. Kernels in which several Tasks of one SM overlap have not run on one, because the test graphs have fewer Tasks than SMs.
    Only the two models at batch 16 stream the attention cache through SMEM. No small test graph does, because its cache is too short.
 5. **Kernels with a bias have not run on a GPU.** Their CPU reference matches numpy, and their PTX was assembled for both targets on 29 December 2026. `test_megakernels` has a graph for them. With 4 rows of 256 and 512 columns, Blackwell spills one register (4 bytes); wider products do not.
-6. **GPT-OSS and its mixture of experts have not run on an NVIDIA GPU**, and nobody compared its tokens with HuggingFace. On the CPU the reference of a small model matches numpy, and the top-k kernel matches it on the Mac's GPU. `test_megakernels` has a graph for it. Two layers of the size of GPT-OSS 20B, with the embedding and the LM head, were assembled for both targets at batch 1 and 16 on 29 December 2026. Nothing spills on Hopper. On Blackwell the megakernel spills two registers (8 bytes) at batch 1, and attention as a kernel of its own one register at batch 16. We do not know which values these are. Kernels that sum over an axis without a matrix product have run only as their CPU reference.
+6. **GPT-OSS and its mixture of experts have not run on an NVIDIA GPU**, and nobody compared its tokens with HuggingFace. On the CPU the reference of a small model matches numpy, and the top-k kernel matches it on the Mac's GPU. `test_megakernels` has a graph for it. Two layers of the size of GPT-OSS 20B with 4-bit experts, the embedding and the LM head were assembled for both targets at batch 1 and 16 on 29 December 2026. Nothing spills on Hopper. On Blackwell the megakernel spills two registers (8 bytes) at batch 1, and attention as a kernel of its own one register at batch 16. We do not know which values these are. Kernels that sum over an axis without a matrix product have run only as their CPU reference.
 7. **Attention with sinks, a sliding window or 8 query heads per KV head has not run on an NVIDIA GPU.** On the Mac's GPU it matches the CPU reference, but groups of 8 only with one token at a time: with 4 or more, results there are wrong, with the older kernels too. We take that for the fault of the Metal compiler that `structured_kernels.mojo` describes for wide heads, because one and two tokens at a time are right and nothing else differs. It is not proven, so check these kernels first on the next NVIDIA GPU.
 8. **The timeline aligns the clocks of SMs with one straight line per SM, which is too coarse for a whole model.** On Qwen3-1.7B (H100, 27 December 2026) the clock rate differed between groups of SMs and changed during a step, and merges seemed to start up to 11 us before their parts were done. Times within one SM are off by a few percent at most, but the spans of kernels and the bandwidth over time are not reliable to better than that. The shared timer advanced by 32 to 128 ns, so reading it in every Task would be enough. Recording made a step 2.5 to 6.6% slower since the Tasks of an SM overlap, and less than 1% before. Why it costs more now is not known.
    The stamp right after the barrier that ends a Task came up to 4 us too early, and it is not known why. The analysis ends a Task at its last other stamp instead, so a `store` time leaves out the barrier itself. Parts of a split Task stamp `STORED` after a barrier too, so the check of the clocks may miss an error.
@@ -75,6 +75,7 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | **Mixture of experts** | | | |
 | [Group rows by expert](#group-rows-by-expert) (MAX) | experts at batch 4 and more | calculated | idea |
 | [Sum the experts inside the last product](#sum-the-experts-inside-the-last-product) | experts | suspected | idea |
+| [Decode 4-bit weights for the tensor cores](#decode-4-bit-weights-for-the-tensor-cores) | experts, B200 | estimated | idea |
 | **Larger projects** | | | |
 | [A graph for the prompt](#a-graph-for-the-prompt) | time to the first token | known gap | design proposed |
 | [Fewer bytes per token](#fewer-bytes-per-token) (SG, MAX) | the limit itself | estimated | idea |
@@ -417,6 +418,17 @@ That saves the last kernel, its wait and four `f32` values of traffic per elemen
 It needs a stream over two axes, and the weight `p` of an expert has to move from after the product to before it.
 There would be a quarter of the Tasks, each four times as long, so at batch 1 it needs a split.
 
+#### Decode 4-bit weights for the tensor cores
+
+Threads decode 4-bit weights and multiply them in `f32`, at about 4 to 5 operations per weight and row.
+That is about 28 weights per clock and SM. The memory of an H100 delivers about as many, but that of a B200 twice as many, so there the arithmetic is probably the limit.
+Threads could instead only decode, from the ring of 4-bit pages into a second ring of `bf16` pages, and tensor cores could multiply those with the operands swapped, as they do for [few rows](./performance/Choices.md#few-rows-tasks-are-as-wide-as-it-takes) of 16-bit weights.
+Decoding to `bf16` takes 1.5 to 2 operations per weight, because two weights fit in a register, and does not grow with the number of rows.
+We estimate 45 to 55 weights per clock and SM.
+The scales can be put into the exponent of the `bf16` numbers, as long as they are not too small.
+
+*First step:* time the experts of GPT-OSS on a B200, to see whether the threads or the memory limit them.
+
 ### Larger projects
 
 #### A graph for the prompt
@@ -432,7 +444,7 @@ A design exists and waits for a decision.
 All of the above brings us closer to the limit that the memory sets.
 Only two things move the limit:
 
-- **Smaller weights.** With 8 bits per weight instead of 16, a step has half the bytes to read. It changes results, so it is a property of the model and not of a schedule.
+- **Smaller weights.** With 8 bits per weight instead of 16, a step has half the bytes to read. It changes results, so it is a property of the model and not of a schedule. The compiler takes weights of [4 bits](./performance/Choices.md#4-bit-weights-stay-4-bits-until-a-thread-multiplies-them) for models that are published with them, and no format of 8 bits yet.
 - **Several tokens per step.** A small model or a lookup guesses a few tokens, and one step checks them all. The weights are read once for all of them, and tiles for few rows compute the extra rows cheaply. How often a guess is right depends on the text.
 
 ### Llama 3.2 3B at batch 4
@@ -463,6 +475,7 @@ This is a proposal and not a decision.
 - The scan of a row for its largest element is written twice in `runtime/nvidia/argmax.mojo`, for whole rows and for a part of one.
 - Attention compiles only with one sequence of steps in front of it: slices of one product, an optional RMSNorm on queries and keys, RoPE and the appends. A model without RoPE, with another norm or with separate products for queries, keys and values is refused. `fuse_attention` recognizes the norm by the exact ops that `ops.rms_norm` writes, so a change there must be made in both places. The attention Task could carry its steps as a body of ops instead, from which `mkgen` emits the code, as it does for epilogues.
 - `mkg.slice`, `mkg.reshape`, `mkg.rope` and `mkg.cache_append` compile only in front of attention, because no lowering to `mkf` exists for them.
+- Weights of 4 bits (`mxfp4`) and functions of a left operand, such as the gains of a norm that no weight can take, compile only in products with few rows. The templates for tensor cores refuse them.
 - A purely elementwise kernel lowers to Stage A but cannot be specialized for warps.
 - `mks` accepts several stream axes and several passes over one, which `mkt` cannot lower yet.
 

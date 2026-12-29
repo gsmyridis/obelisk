@@ -55,6 +55,10 @@ mkg.tensor <[], f32, cpu:0>             // rank 0
   or that a symbol is 1 ([ADR 1](#adr-1-ranks-are-known-and-symbols-are-never-guessed)).
 - **The parser accepts a negative size** and the verifier rejects it. That way the error says which
   dimension is wrong, instead of where the text stopped making sense.
+- **`mxfp4` is an element type for weights only.** Its elements are real numbers of 4 bits, but 32 of them along
+  the second-to-last dimension share a scale, so none can be read alone. The graph's verifier accepts such a
+  tensor only as the right operand of a product, directly or after a `take`. The type says nothing about where
+  the scales are stored: that is a layout, and belongs to `mkgen`.
 - **A size of 0 is valid here.** An empty tensor is sound mathematics; `mks` requires positive sizes for
   what it schedules.
 

@@ -29,6 +29,7 @@ class ExpertLinear(Module[[Tensor, Tensor], Tensor]):
         num_experts: The number of projections.
         in_dim: The size of the last dimension of the input.
         out_dim: The size of the last dimension of the result.
+        weight_dtype: The dtype of the projection matrices. Defaults to that of other parameters.
         out_dtype: The dtype of the result. Defaults to that of the input.
     """
 
@@ -47,9 +48,10 @@ class ExpertLinear(Module[[Tensor, Tensor], Tensor]):
         in_dim: DimLike,
         out_dim: DimLike,
         *,
+        weight_dtype: DType | None = None,
         out_dtype: DType | None = None,
     ) -> None:
-        self.weight = Tensor.declare([num_experts, in_dim, out_dim])
+        self.weight = Tensor.declare([num_experts, in_dim, out_dim], weight_dtype)
         self.bias = Tensor.declare([num_experts, out_dim])
         self.out_dtype = out_dtype
 
@@ -59,6 +61,7 @@ class ExpertLinear(Module[[Tensor, Tensor], Tensor]):
         yield "num_experts", num_experts
         yield "in_dim", in_dim
         yield "out_dim", out_dim
+        yield "weight_dtype", self.weight.dtype
         yield "out_dtype", self.out_dtype, None
 
     def forward(self, x: Tensor, experts: Tensor) -> Tensor:

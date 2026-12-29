@@ -1,5 +1,6 @@
 //! `mkg.graph` and its terminator `mkg.output`.
 
+use common::DType;
 use pliron::{
     basic_block::BasicBlock,
     builtin::{
@@ -60,6 +61,10 @@ pub enum GraphErr {
     UnboundSymbol { symbol: Identifier },
     #[error("mkg.graph body uses `{value}`, which is defined outside the graph")]
     UsesOuterValue { value: String },
+    #[error(
+        "`{dtype}` holds weights in groups, so only a product can read them, as its right operand, directly or after an mkg.take"
+    )]
+    PackedValue { dtype: DType },
     #[error("mkg.output must be directly inside an mkg.graph")]
     OutputOutsideGraph,
 }

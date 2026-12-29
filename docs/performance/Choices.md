@@ -140,7 +140,12 @@ Scaling the rows of the weights instead gives the same product, and weights don'
 It removes a multiplication and a load from every step.
 The price is a second copy of a weight that something else uses too, such as a tied embedding.
 
-**Derived.**
+Weights of 4 bits cannot take the gains, because 32 of them share a scale while each row has a gain of its own.
+There the gains stay on `x`: the threads multiply the copy of `x` in SMEM by them, once, before the product starts.
+Each thread has at most 24 of the 2880 elements of a row in GPT-OSS, and the gains are loaded while the kernel still waits for `x`.
+The alternative was to do it inside the product, where every thread would repeat it for its own few columns.
+
+**Derived.** Not run on a GPU.
 
 ### Fuse whatever can share a pass over the same data
 
@@ -318,6 +323,24 @@ That was slower on both GPUs.
 
 The reason is not known.
 It is not the size of the pool, which could have left too little of the SM's memory to its cache: 8 pages in a pool as large as for 16 were as fast as in their own.
+
+### 4-bit weights stay 4 bits until a thread multiplies them
+
+GPT-OSS publishes the weights of its experts in the format MXFP4: 4 bits per weight, and a scale of one byte for 32 of them.
+Reading weights is what takes the time of a small batch, and this is 0.53 bytes per weight instead of 2.
+At batch 1, the experts of all 24 layers are 1.27 GB per step instead of 4.78, which an H100 reads in about 0.4 ms instead of 1.4.
+So the pages hold the 4-bit form, and nothing is unpacked in HBM or in SMEM.
+
+How they are stored follows from how a kernel reads them:
+
+- **Codes and scales of 128 steps lie together**, as 17 rows of 32-bit words. A stream step is one copy, and needs no second ring for the scales.
+- **A word has 8 consecutive steps of one column.** A thread computes 4 columns, so one load of 16 bytes brings it 32 weights.
+- **Decoding takes a few shifts and masks.** The 3 bits of a magnitude, put at the right place of an `f32`, are the number itself, up to a factor that is the same for all codes. The factor and the scale are applied once per 32 weights, to the sum.
+
+The threads always compute these products, also on a B200 at batch 16, where tensor cores would take over with 16-bit weights.
+They need about 4 to 5 operations per weight and row. By our estimate that keeps up with the memory of an H100 at batch 1, but not with that of a B200 ([idea](../Improvements.md#decode-4-bit-weights-for-the-tensor-cores)).
+
+**Derived.** Not run on a GPU. At the size of GPT-OSS 20B, two layers were assembled for both GPUs at batch 1 and 16. As kernels of their own, these products do not spill.
 
 ### Hopper: 128 columns where every SM still has two Tasks
 

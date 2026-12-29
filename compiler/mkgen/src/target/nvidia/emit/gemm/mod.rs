@@ -59,7 +59,7 @@ pub fn emit_loops(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
 }
 
 /// Emits the elementwise math of a family, which the kernels and the CPU reference both call:
-/// `k<id>_row_sum<i>` and `k<id>_epilogue`.
+/// `k<id>_row_sum<i>`, `k<id>_lhs_map` and `k<id>_epilogue`.
 pub fn emit_math(w: &mut SourceWriter, id: usize, t: &GemmTask) -> Result<(), CodegenErr> {
     for (i, f) in t.row_sums.iter().enumerate() {
         let name = format!("k{id}_row_sum{i}");
@@ -68,6 +68,13 @@ pub fn emit_math(w: &mut SourceWriter, id: usize, t: &GemmTask) -> Result<(), Co
         w.blank();
     }
     let numbered = |name, count| (0..count).map(move |i| format!("{name}{i}"));
+    if let Some(map) = &t.lhs_map {
+        let factors = numbered("factor", map.factors.len());
+        let params: Vec<String> = std::iter::once("a".to_string()).chain(factors).collect();
+        mojo::emit_elementwise_fn(w, &format!("k{id}_lhs_map"), &params, &map.function)?;
+        w.blank();
+        w.blank();
+    }
     let params: Vec<String> = numbered("product", t.b.len())
         .chain(numbered("row_sum", t.row_sums.len()))
         .chain(numbered("side", t.side.len()))

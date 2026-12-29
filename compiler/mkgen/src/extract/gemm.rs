@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use common::TypeExt;
+use common::{DType, TypeExt};
 use dialect_mkt::{
     BoundExpr, ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelReleaseOp,
     ChannelTxType, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, PartStepOp, ReadIndexOp,
@@ -21,14 +21,14 @@ use pliron::{
 use super::{
     bindings::{Binding, Bindings},
     consumer::{StreamLoop, read_consumer},
-    set_once, unexpected_op,
+    mxfp4, set_once, unexpected_op,
 };
 use crate::{
     CodegenErr,
     elementwise::ElementwiseFn,
     plan::{
-        Channel, EventRef, GemmTask, IndexRead, TaskCoord, TaskFamily, TaskKind, TileInput,
-        TileTransfer,
+        Channel, EventRef, GemmTask, IndexRead, LhsMap, RhsFormat, TaskCoord, TaskFamily, TaskKind,
+        TileInput, TileTransfer,
     },
 };
 
@@ -117,6 +117,14 @@ impl Products<'_> {
         let a = take(self.stream.a)?;
         let b = self.stream.b.iter().map(|&channel| take(channel));
         let b = b.collect::<Result<Vec<_>, _>>()?;
+        let lhs_map = match self.stream.lhs_map {
+            Some((function, channels)) => {
+                let factors = channels.into_iter().map(&mut take);
+                let factors = factors.collect::<Result<Vec<_>, _>>()?;
+                Some(LhsMap { function, factors })
+            }
+            None => None,
+        };
         if !self.loader.loads.is_empty() {
             return Err(unsupported("fills a channel that @consumer never pops"));
         }
@@ -124,8 +132,8 @@ impl Products<'_> {
         let Epilogue { side, out, .. } = &epilogue;
         let [bm, bk] = a.channel.shape;
         let bn = b[0].channel.shape[1];
-        let is_rhs =
-            |b: &TileInput| b.channel.shape == [bk, bn] && b.channel.dtype == a.channel.dtype;
+        let rhs_dtype = b[0].channel.dtype;
+        let is_rhs = |b: &TileInput| b.channel.shape == [bk, bn] && b.channel.dtype == rhs_dtype;
         let is_side = |s: &TileInput| {
             if s.is_per_column() {
                 s.channel.shape == [1, bn]
@@ -139,6 +147,29 @@ impl Products<'_> {
         if !b.iter().all(is_rhs) || !side.iter().all(is_side) || out.shape != [bm, bn] {
             return Err(unsupported("mixes tile shapes or product dtypes"));
         }
+        if let Some(map) = &lhs_map {
+            let is_factor = |f: &TileInput| {
+                f.channel.shape == [1, bk]
+                    && f.load.offsets == [None, Some((TaskCoord::StreamStep, bk))]
+            };
+            if !map.factors.iter().all(is_factor) || map.function.result_dtype() != a.channel.dtype
+            {
+                return Err(unsupported(
+                    "changes the left operand by more than a value per column, or changes its dtype",
+                ));
+            }
+        }
+        let (rhs, b) = if rhs_dtype == DType::MXFP4 {
+            let stored = b.iter().map(mxfp4::stored_tile).collect::<Option<_>>();
+            let stored = stored.ok_or_else(|| {
+                unsupported("streams 4-bit weights in tiles that are no multiple of 128 steps")
+            })?;
+            (RhsFormat::Mxfp4, stored)
+        } else if rhs_dtype == a.channel.dtype {
+            (RhsFormat::Plain, b)
+        } else {
+            return Err(unsupported("multiplies operands of two dtypes"));
+        };
         let [loader, consumer] = self.budgets;
         Ok(GemmTask {
             grid,
@@ -148,7 +179,9 @@ impl Products<'_> {
             bk,
             accum_dtype: self.stream.accum_dtype,
             a,
+            lhs_map,
             b,
+            rhs,
             side: epilogue.side,
             out: epilogue.out,
             row_sums: self.stream.row_sums,

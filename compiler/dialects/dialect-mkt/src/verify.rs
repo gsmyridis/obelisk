@@ -357,12 +357,12 @@ fn is_shared_op(ctx: &Context, op: Ptr<Operation>) -> bool {
         || Operation::is_op::<PartStepOp>(op, ctx)
         || Operation::is_op::<ReadIndexOp>(op, ctx)
         || Operation::is_op::<StoreTileOp>(op, ctx)
+        || Operation::is_op::<MmaOp>(op, ctx)
 }
 
 fn is_stage_a_op(ctx: &Context, op: Ptr<Operation>) -> bool {
     is_shared_op(ctx, op)
         || Operation::is_op::<LoadTileOp>(op, ctx)
-        || Operation::is_op::<MmaOp>(op, ctx)
         || is_structured_task_op(ctx, op)
 }
 

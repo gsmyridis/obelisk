@@ -7,12 +7,16 @@
 //!
 //! This file reads the graph and the shell of every Task family. `gemm.rs` and `consumer.rs`
 //! read the roles of a warp-specialized Task, and `structured.rs` the single op of a structured
-//! one. `elementwise.rs` reads a Task that has neither roles nor such an op. `split.rs` reads a family whose Tasks are shared by several SMs. `bindings.rs` keeps track of what a value inside them stands for.
+//! one. `elementwise.rs` reads a Task that has neither roles nor such an op, and `split.rs` a family
+//! whose Tasks are shared by several SMs.
+//! `mxfp4.rs` says how 4-bit weights are stored, and `bindings.rs` keeps track of what a value
+//! inside a Task stands for.
 
 mod bindings;
 mod consumer;
 mod elementwise;
 mod gemm;
+mod mxfp4;
 mod split;
 mod structured;
 
@@ -115,10 +119,11 @@ fn read_buffer(ctx: &Context, value: Value, name: String) -> Result<Buffer, Code
     if ty.shape().is_empty() {
         return Err(CodegenErr::unsupported(format!("`{name}` has rank 0")));
     }
+    let (shape, dtype) = mxfp4::stored(&name, ty.shape(), ty.dtype())?;
     Ok(Buffer {
         name,
-        shape: ty.shape().to_vec(),
-        dtype: ty.dtype(),
+        shape,
+        dtype,
         device: ty.device(),
     })
 }

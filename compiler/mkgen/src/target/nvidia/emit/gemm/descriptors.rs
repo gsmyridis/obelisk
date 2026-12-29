@@ -58,7 +58,7 @@ fn box_params(t: &GemmTask, c: &PlacedChannel) -> String {
             panel_elems(c.channel.dtype)
         ),
         ChannelUse::ResidentLhs => plain_box([bm, bk]),
-        ChannelUse::PlainRhs => plain_box([bk, bn]),
+        ChannelUse::PlainRhs => plain_box(c.channel.shape),
         ChannelUse::SwappedLhs => format!(
             "Coord(Idx[{bm}], Idx[{}]), k_major_tma=True, swizzle_mode=TensorMapSwizzle.SWIZZLE_128B",
             panel_elems(c.channel.dtype)

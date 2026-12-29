@@ -116,6 +116,20 @@ fn verify_rejects_value_defined_outside_graph() {
     ));
 }
 
+/// Such an op would read the elements as if each had an address of its own.
+#[test]
+fn verify_rejects_elementwise_op_on_packed_value() {
+    let ctx = &mut Context::new();
+    let packed = "mkg.tensor <[4096, 64], mxfp4, gpu:0>";
+    let g = graph(ctx, &[packed]);
+    let w = input(ctx, g, 0);
+    let y = append_relu(ctx, g, w, packed);
+    g.set_output(ctx, vec![y]).expect_ok(ctx);
+
+    let dtype = DType::MXFP4;
+    assert_eq!(graph_error(ctx, g), GraphErr::PackedValue { dtype });
+}
+
 #[test]
 fn verify_rejects_output_outside_graph() {
     let ctx = &mut Context::new();

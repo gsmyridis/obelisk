@@ -77,10 +77,11 @@ LLAMA3 = Llama3Config(
     rope_scaling=Llama3Config.llama3_2_3b().rope_scaling,
 )
 # Groups of 8, as in GPT-OSS 20B, and one layer of each kind. The window is shorter than the
-# sequence that the tests decode.
+# sequence that the tests decode. As in GPT-OSS 20B, the last of the groups in which 4-bit weights
+# are stored is not full.
 GPT_OSS = GptOssConfig(
     hidden_size=DIM,
-    intermediate_size=DIM,
+    intermediate_size=DIM + 64,
     num_hidden_layers=2,
     num_attention_heads=16,
     num_key_value_heads=2,
@@ -212,8 +213,9 @@ class EmittedMojoTests(unittest.TestCase):
         self.check_logits(Llama3ForCausalLM(LLAMA3, return_logits=True))
 
     def test_gpt_oss_logits(self) -> None:
-        """Catches a window on the wrong layers or of the wrong length, a missing bias or sink, and
-        a mixture of experts that a whole model fuses differently than a block."""
+        """Catches a window on the wrong layers or of the wrong length, a missing bias or sink, a
+        mixture of experts that a whole model fuses differently than a block, and 4-bit weights
+        that are read at the wrong place."""
         config = GPT_OSS
         experts = partial(
             reference.mixture_of_experts,

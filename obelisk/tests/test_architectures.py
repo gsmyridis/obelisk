@@ -17,6 +17,7 @@ from typing import Any
 
 import numpy as np
 
+from obelisk import mxfp4
 from obelisk.artifact import BufferRole
 from obelisk.compiler import parse_ir
 from obelisk.dtype import DType
@@ -128,7 +129,9 @@ class FakeCheckpoint(Mapping[str, np.ndarray]):
         rng = np.random.default_rng(0)
         self.arrays = {
             name: rng.integers(0, 1 << 8, shape, np.uint8)
-            if name.endswith(("_blocks", "_scales"))
+            if name.endswith("_blocks")
+            else rng.integers(100, 140, shape, np.uint8)
+            if name.endswith("_scales")
             else rng.integers(0, 1 << 16, shape, np.uint16)
             for name, shape in shapes.items()
         }
@@ -143,6 +146,15 @@ class FakeCheckpoint(Mapping[str, np.ndarray]):
 
     def __len__(self) -> int:
         return len(self.arrays)
+
+
+def stored_shape(type: TensorType) -> list[int]:
+    """The shape of the array that the engine takes for a tensor of ``type``."""
+    shape = [int(d) for d in type.shape]
+    if type.dtype is DType.mxfp4:
+        # 128 rows of 4-bit elements take 17 of 32-bit words.
+        shape[-2] = math.ceil(shape[-2] / 128) * 17
+    return shape
 
 
 class CheckpointTests(unittest.TestCase):
@@ -163,7 +175,7 @@ class CheckpointTests(unittest.TestCase):
                 arrays = dict(converted)
                 self.assertEqual(
                     {name: list(array.shape) for name, array in arrays.items()},
-                    {name: list(type.shape) for name, type in types.items()},
+                    {name: stored_shape(type) for name, type in types.items()},
                 )
                 self.assertEqual(set(checkpoint.read), set(checkpoint.arrays))
 
@@ -183,11 +195,9 @@ class CheckpointTests(unittest.TestCase):
         gate and up projections that are not taken apart, which have the same shape."""
         checkpoint = FakeCheckpoint(TINY_GPT_OSS)
         experts = "model.layers.1.mlp.experts.gate_up_proj"
-        # Scales that keep every value within the range of bfloat16.
-        checkpoint.arrays[f"{experts}_scales"] %= 128
         arrays = convert(checkpoint, TINY_GPT_OSS)
-        gate = reference.from_bf16(arrays["layers_1_mlp_gate_proj_weight"])
-        up = reference.from_bf16(arrays["layers_1_mlp_up_proj_weight"])
+        gate = reference.from_mxfp4(arrays["layers_1_mlp_gate_proj_weight"])
+        up = reference.from_mxfp4(arrays["layers_1_mlp_up_proj_weight"])
 
         def value(e: int, i: int, o: int) -> float:
             """One element of the checkpoint by the definition of MXFP4."""
@@ -208,6 +218,13 @@ class CheckpointTests(unittest.TestCase):
             with self.subTest(expert=e, input=i, output=o):
                 self.assertEqual(gate[e, i, o], value(e, i, 2 * o))
                 self.assertEqual(up[e, i, o], value(e, i, 2 * o + 1))
+
+    def test_rejects_scales_that_kernels_cannot_decode(self) -> None:
+        """Catches an exponent that wraps around in the kernel, which gives wrong numbers."""
+        blocks = np.zeros([1, 4, 16], np.uint8)
+        mxfp4.pack(blocks, np.full([1, 4], 228, np.uint8))
+        with self.assertRaisesRegex(ValueError, "scale byte is 229"):
+            mxfp4.pack(blocks, np.full([1, 4], 229, np.uint8))
 
     def test_rejects_a_checkpoint_with_other_hyperparameters(self) -> None:
         """Catches a wrong `rope_theta` that is ignored because transformers 5 nests it: no

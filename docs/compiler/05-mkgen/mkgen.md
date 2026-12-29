@@ -499,6 +499,26 @@ Only the router's Event has to be there before the weights can come. The Event o
 
 If `K` is not a multiple of the step, the last page reaches into the weights of the next expert. The TMA fills the missing columns of the left operand with zeros, so those rows do not count.
 
+### Weights of 4 bits
+
+A weight of type `mxfp4` has 4 bits, and 32 of them along `K` share a scale of one byte.
+From here on such a tensor is a matrix of 32-bit words, so buffers, descriptors and pages need nothing new.
+128 steps of `K` take 17 rows of words, and that is always the step of the stream:
+
+```text
+rows 0..16    one word per column: the codes of 8 consecutive steps
+row  16       one word per column: the scales of steps 0..32, 32..64, 64..96 and 96..128
+```
+
+Only the code that multiplies knows what is in the words. It turns a code into an `f32` with shifts and masks, and applies the scale to the sum of 32 products.
+`extract/mxfp4.rs` describes the format, `obelisk/mxfp4.py` packs a checkpoint into it, and `runtime/nvidia/mxfp4.mojo` decodes it.
+
+### A left operand that is changed first
+
+The gains of a norm are usually part of the weights by now, but 4-bit weights cannot take them.
+Then the Task has to multiply `gain * x` by the weights.
+When `x` is in SMEM, the threads first add up its squares for the norm, then replace each element by its product with the gain, wait for each other, and start with the weights.
+
 ## Tasks without a matrix product
 
 The results of a row's experts still have to be added up. Such a Task has no use for tensor cores or pages: each thread loads elements straight from HBM, does the arithmetic and stores the result.

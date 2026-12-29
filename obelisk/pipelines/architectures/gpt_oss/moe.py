@@ -34,6 +34,8 @@ class MixtureOfExperts(Module[[Tensor], Tensor]):
         num_experts: The number of experts.
         experts_per_token: How many of them each token goes to.
         clamp: The largest absolute value of ``up``, and the largest value of ``gate``.
+        expert_dtype: The dtype of the projection matrices of the experts. Defaults to that of
+            other parameters.
     """
 
     router: Linear
@@ -62,12 +64,21 @@ class MixtureOfExperts(Module[[Tensor], Tensor]):
         num_experts: int,
         experts_per_token: int,
         clamp: float,
+        expert_dtype: DType | None = None,
     ) -> None:
-        f32 = DType.float32
+        def expert_linear(in_dim: int, out_dim: int) -> ExpertLinear:
+            return ExpertLinear(
+                num_experts,
+                in_dim,
+                out_dim,
+                weight_dtype=expert_dtype,
+                out_dtype=DType.float32,
+            )
+
         self.router = Linear(dim, num_experts, bias=True)
-        self.gate_proj = ExpertLinear(num_experts, dim, hidden_dim, out_dtype=f32)
-        self.up_proj = ExpertLinear(num_experts, dim, hidden_dim, out_dtype=f32)
-        self.down_proj = ExpertLinear(num_experts, hidden_dim, dim, out_dtype=f32)
+        self.gate_proj = expert_linear(dim, hidden_dim)
+        self.up_proj = expert_linear(dim, hidden_dim)
+        self.down_proj = expert_linear(hidden_dim, dim)
         self.experts_per_token = experts_per_token
         self.clamp = clamp
 

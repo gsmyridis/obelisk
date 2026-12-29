@@ -267,6 +267,9 @@ pub(super) fn emit_consumer(
 
 /// Adds the stream loop. One step pops every page, starts every MMA, does the other tile math
 /// while they run, and then waits for them and releases the pages.
+///
+/// An MMA whose left operand is computed in this step, such as a tile times the gains of a norm,
+/// has no page to start on. It stays a `mkt.mma` of tiles, after the math it depends on.
 fn emit_consumer_loop(
     ctx: &mut Context,
     role: &mut RoleBuilder,
@@ -298,12 +301,16 @@ fn emit_consumer_loop(
     // Start the MMAs. A page that several of them read passes through each one.
     let mut last_reader = vec![None; pages.len()];
     let mut in_flight = Vec::with_capacity(stream.mmas.len());
-    for (index, mma) in stream.mmas.iter().enumerate() {
-        let (Some(lhs), Some(rhs)) = (
-            stream.load_index(ctx, mma.get_operand_lhs(ctx)),
-            stream.load_index(ctx, mma.get_operand_rhs(ctx)),
-        ) else {
-            return unsupported("mkt.mma operands must come directly from mkt.load_tile");
+    let mut of_tiles = Vec::new();
+    for mma in &stream.mmas {
+        let Some(rhs) = stream.load_index(ctx, mma.get_operand_rhs(ctx)) else {
+            return unsupported(
+                "the right operand of mkt.mma must come directly from mkt.load_tile",
+            );
+        };
+        let Some(lhs) = stream.load_index(ctx, mma.get_operand_lhs(ctx)) else {
+            of_tiles.push(mma.get_operation());
+            continue;
         };
         if lhs == rhs {
             return unsupported("mkt.mma cannot read one page as both operands");
@@ -313,25 +320,28 @@ fn emit_consumer_loop(
         start.get_operation().insert_at_back(body, ctx);
         pages[lhs] = start.get_result_out_lhs(ctx);
         pages[rhs] = start.get_result_out_rhs(ctx);
+        let index = in_flight.len();
         (last_reader[lhs], last_reader[rhs]) = (Some(index), Some(index));
-        in_flight.push((start.get_result_token(ctx), start.get_result_out_accum(ctx)));
+        let (token, acc) = (start.get_result_token(ctx), start.get_result_out_accum(ctx));
+        in_flight.push((mma, token, acc));
     }
 
     for (load, page) in stream.loads.iter().zip(&mut pages) {
         let old_tile = load.get_result_tile(ctx);
         let uses = old_tile.uses(ctx);
-        if uses.iter().any(|u| stream.math.contains(&u.user_op())) {
+        let is_read = |op| stream.math.contains(&op) || of_tiles.contains(&op);
+        if uses.iter().any(|u| is_read(u.user_op())) {
             let (new_page, tile) = emit_read(ctx, body, *page)?;
             *page = new_page;
             role.map.map_value(old_tile, tile);
         }
     }
-    for &op in &stream.math {
+    for &op in stream.math.iter().chain(&of_tiles) {
         role.copy(ctx, body, op)?;
     }
 
     // The wait for an MMA returns its accumulator and the pages that no later MMA reads.
-    for (index, (token, acc)) in in_flight.into_iter().enumerate() {
+    for (index, (mma, token, acc)) in in_flight.into_iter().enumerate() {
         let done: Vec<usize> = (0..pages.len())
             .filter(|&page| last_reader[page] == Some(index))
             .collect();
@@ -343,8 +353,7 @@ fn emit_consumer_loop(
             pages[*page] = ready;
         }
         let acc = wait_op.get_result(done.len());
-        role.map
-            .map_value(stream.mmas[index].get_result_res(ctx), acc);
+        role.map.map_value(mma.get_result_res(ctx), acc);
     }
     for (&rx, page) in step_rxs.iter().zip(pages) {
         let release = ChannelReleaseOp::new(ctx, role.get(rx)?, page)?;

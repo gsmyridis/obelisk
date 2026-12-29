@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     mojo,
-    plan::GemmTask,
+    plan::{GemmTask, RhsFormat},
     source::{SourceWriter, emit},
     target::nvidia::limits::{THREADS_PER_WG, WARPS_PER_WG},
 };
@@ -52,7 +52,7 @@ pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
         }
     }
     for channel in &family.channels {
-        emit_channel_constants(w, id, channel);
+        emit_channel_constants(w, id, t, channel);
     }
     match few_rows {
         Some(products) => few_rows::emit_constants(w, family, t, products),
@@ -61,7 +61,7 @@ pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
     w.blank();
 }
 
-fn emit_channel_constants(w: &mut SourceWriter, id: usize, c: &PlacedChannel) {
+fn emit_channel_constants(w: &mut SourceWriter, id: usize, t: &GemmTask, c: &PlacedChannel) {
     let up = c.upper();
     let panel = panel_elems(c.channel.dtype);
     emit!(
@@ -93,14 +93,20 @@ fn emit_channel_constants(w: &mut SourceWriter, id: usize, c: &PlacedChannel) {
         ),
         ChannelUse::ResidentLhs | ChannelUse::PlainRhs => {
             let [rows, cols] = match c.usage {
-                ChannelUse::PlainRhs => ["BK", "BN"],
-                _ => ["BM", "BK"],
+                ChannelUse::PlainRhs => {
+                    let rows = match t.rhs {
+                        RhsFormat::Plain => format!("K{id}_BK"),
+                        RhsFormat::Mxfp4 => c.channel.shape[0].to_string(),
+                    };
+                    [rows, format!("K{id}_BN")]
+                }
+                _ => [format!("K{id}_BM"), format!("K{id}_BK")],
             };
             emit!(
                 w,
                 r#"
-                comptime K{id}_{up}_SMEM_LAYOUT = row_major[K{id}_{rows}, K{id}_{cols}]()
-                comptime K{id}_TMA_{up}_T = TMATensorTile[K{id}_{up}_DTYPE, Coord(Idx[K{id}_{rows}], Idx[K{id}_{cols}]), Coord(Idx[K{id}_{rows}], Idx[K{id}_{cols}]), is_k_major=True]
+                comptime K{id}_{up}_SMEM_LAYOUT = row_major[{rows}, {cols}]()
+                comptime K{id}_TMA_{up}_T = TMATensorTile[K{id}_{up}_DTYPE, Coord(Idx[{rows}], Idx[{cols}]), Coord(Idx[{rows}], Idx[{cols}]), is_k_major=True]
                 "#
             );
         }

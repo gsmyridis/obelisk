@@ -51,6 +51,8 @@ Generic building blocks, such as linear layers and normalizations, live in `obel
 Complete models, such as Qwen3, Llama 3 and GPT-OSS, live in `obelisk.pipelines.architectures`.
 Many models are the same decoder with other sizes and small variations, so what they share is written once, and an architecture only says what differs: Qwen3 normalizes the heads of queries and keys, and Llama 3.2 slows down some of the rotations that encode positions.
 
+A parameter may have another dtype than the rest of the model. GPT-OSS declares the weights of its experts as `DType.mxfp4`, with 4 bits per element. Only a product can read these, and `obelisk.mxfp4.pack` brings those of a checkpoint into the form that kernels read.
+
 ## Tracing
 
 **Tracing** means running `forward` once with symbols instead of numbers.

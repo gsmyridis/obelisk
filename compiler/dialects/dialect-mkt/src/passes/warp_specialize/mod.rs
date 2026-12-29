@@ -228,7 +228,7 @@ fn tile_bytes(ctx: &Context, tiles: &[Value]) -> Result<u64> {
     tiles.iter().try_fold(0, |sum, &tile| {
         let tile = TileType::of_value(ctx, tile)?;
         let elements: i64 = tile.shape().iter().product();
-        Ok(sum + elements as u64 * tile.dtype().size_bytes() as u64)
+        Ok(sum + tile.dtype().bytes_of(elements as usize) as u64)
     })
 }
 

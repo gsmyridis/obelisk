@@ -42,10 +42,11 @@ pub fn few_row_tiles(max_rows: i64, num_sms: u32) -> FewRowTiles {
         // 32 bytes of f16, the least that a read from HBM transfers.
         tile_n_step: 16,
         max_tile_n: TMA_MAX_BOX,
+        // The group in which 4-bit weights are stored, too.
         max_tile_k: 128,
-        // Pages of 32 KB of f16, so that the widest Tasks still stream 64 steps, and a single
-        // row of them takes the 128 bytes that TMA aligns to. Never tuned.
-        max_rhs_elems: 16 * 1024,
+        // The widest Tasks still stream 64 steps of f16, and a single row of them takes the 128
+        // bytes that TMA aligns to. Of 4-bit weights they stream a group of 128. Never tuned.
+        max_rhs_bytes: 32 * 1024,
         // Both lie between products that got faster and products that got slower with general
         // tiles. Down-projection of Qwen3-1.7B, 384 steps per column: 26 us less per step of
         // the model at batch 1. Output projection of its attention, 128 steps per column:

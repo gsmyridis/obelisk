@@ -27,6 +27,30 @@ def from_bf16(bits: np.ndarray) -> np.ndarray:
     return (bits.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
 
 
+def from_mxfp4(words: np.ndarray) -> np.ndarray:
+    """The float64 values of ``[..., 17 * groups, columns]`` words with 4-bit elements, of shape
+    ``[..., 128 * groups, columns]``."""
+    *stack, _, cols = words.shape
+    groups = words.reshape(*stack, -1, 17, 1, cols)
+    codes = groups[..., :16, :, :] >> np.arange(0, 32, 4, dtype=np.uint32)[:, None] & 15
+    scales = (
+        groups[..., 16:, :, :] >> np.arange(0, 32, 8, dtype=np.uint32)[:, None] & 255
+    )
+    magnitudes = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6])[codes & 7]
+    values = np.where(codes & 8, -magnitudes, magnitudes)
+    values = values.reshape(*stack, -1, 4, 32, cols)
+    scales = scales.reshape(*stack, -1, 4, 1, cols).astype(np.float64)
+    return (values * 2.0 ** (scales - 127)).reshape(*stack, -1, cols)
+
+
+def weight_values(bits: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """The float64 values of weights by name, given as the engine takes them."""
+    return {
+        name: from_mxfp4(array) if array.dtype == np.uint32 else from_bf16(array)
+        for name, array in bits.items()
+    }
+
+
 def assert_rows_close(got: np.ndarray, expected: np.ndarray, tol: float) -> None:
     """Fails unless ``got`` is within ``tol`` of ``expected``, relative to the RMS of each row.
 
@@ -45,7 +69,7 @@ def assert_rows_close(got: np.ndarray, expected: np.ndarray, tol: float) -> None
 def random_weights(
     emitted: EmittedMojo, rng: np.random.Generator
 ) -> dict[str, np.ndarray]:
-    """Random bf16 weights: the gains of norms around 1, and everything else around 0.
+    """Random weights of bf16 or 4 bits: the gains of norms around 1, and everything else around 0.
 
     Biases and the sinks of attention are of the size of what they are added to or compared with, so
     that a result without them is far off.
@@ -54,8 +78,15 @@ def random_weights(
     for spec in (*emitted.buffers, *emitted.init_buffers):
         if spec.role is not BufferRole.WEIGHT:
             continue
-        assert spec.dtype is DType.bfloat16
         shape = tuple(int(d) for d in spec.shape)
+        if spec.dtype is DType.uint32:
+            # Any codes, and scales for elements up to 0.1. The last word of 17 has the scales.
+            words = rng.integers(0, 1 << 32, shape, np.uint32)
+            scales = rng.integers(119, 122, (*shape, 4), np.uint8).view(np.uint32)
+            words[..., 16::17, :] = scales[..., 16::17, :, 0]
+            weights[spec.name] = words
+            continue
+        assert spec.dtype is DType.bfloat16
         if spec.name.endswith("norm_weight"):
             low, high = 0.5, 1.5
         elif spec.name.endswith("weight"):
@@ -72,7 +103,7 @@ def rms_norm(x: np.ndarray, gain: np.ndarray, eps: float) -> np.ndarray:
 
 def biased_mlp(x: np.ndarray, bits: Mapping[str, np.ndarray]) -> np.ndarray:
     """Two linear layers with a bias each and ReLU in between, in a ``Sequential``."""
-    w = {name: from_bf16(value) for name, value in bits.items()}
+    w = weight_values(bits)
     h = np.maximum(x @ w["p_0_weight"] + w["p_0_bias"], 0)
     return h @ w["p_2_weight"] + w["p_2_bias"]
 
@@ -96,7 +127,7 @@ def mixture_of_experts(
     x: np.ndarray, w: Mapping[str, np.ndarray], *, experts_per_token: int, clamp: float
 ) -> np.ndarray:
     """What the mixture of experts of GPT-OSS returns for each row of ``x``, one token and one
-    expert after the other."""
+    expert after the other. Matrices of 4-bit elements may have more rows, which are padding."""
     scores = x @ w["router_weight"] + w["router_bias"]
     out = np.zeros_like(x)
     for row, token in enumerate(x):
@@ -105,13 +136,15 @@ def mixture_of_experts(
         weights /= weights.sum()
         for weight, e in zip(weights, best, strict=True):
             gate, up = (
-                token @ w[f"{part}_proj_weight"][e] + w[f"{part}_proj_bias"][e]
+                token @ w[f"{part}_proj_weight"][e][: len(token)]
+                + w[f"{part}_proj_bias"][e]
                 for part in ("gate", "up")
             )
             gate, up = np.minimum(gate, clamp), np.clip(up, -clamp, clamp)
             hidden = gate / (1 + np.exp(-1.702 * gate)) * (up + 1)
             out[row] += weight * (
-                hidden @ w["down_proj_weight"][e] + w["down_proj_bias"][e]
+                hidden @ w["down_proj_weight"][e][: len(hidden)]
+                + w["down_proj_bias"][e]
             )
     return out
 
@@ -165,7 +198,7 @@ def decoder_logits(
     ``mlp`` computes a feed-forward layer from its input ``[tokens, hidden_size]`` and its
     weights by name. The default is a SwiGLU.
     """
-    w = {name: from_bf16(value) for name, value in bits.items()}
+    w = weight_values(bits)
     batch, length = tokens.shape
     heads, kv_heads, dim = (
         config.num_attention_heads,

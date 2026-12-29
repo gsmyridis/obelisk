@@ -5,6 +5,7 @@ be in both. They round to the kernel's dtype where the kernel does (`round_to`),
 tolerance of a comparison small. All tensors are lists of `Float32`, integers included.
 """
 
+from std.memory import bitcast
 from std.math import cos, exp, max as math_max, rsqrt, sin
 from max.gpu.host import DeviceBuffer
 
@@ -36,6 +37,27 @@ def reference_matmul_row(
         var av = a[row * k + kk]
         for j in range(n):
             out[j] += av * b[(first_row + kk) * n + j]
+    return out^
+
+
+def reference_mxfp4_row(
+    a: List[Float32], b: List[Float32], k: Int, n: Int, row: Int, first_row: Int = 0
+) -> List[Float32]:
+    """As `reference_matmul_row`, for a right operand of 4-bit elements. `b` has the 32-bit words
+    in which they are stored, as the bits of its elements."""
+    var magnitudes: List[Float32] = [0, 0.5, 1, 1.5, 2, 3, 4, 6]
+    var out = List[Float32](length=n, fill=0.0)
+    for kk in range(k):
+        # 128 steps take 16 words of codes and one of scales.
+        var group = first_row + kk // 128 * 17
+        var step = kk % 128
+        for j in range(n):
+            var codes = bitcast[.uint32](b[(group + step // 8) * n + j])
+            var code = Int(codes >> UInt32(step % 8 * 4)) & 15
+            var scales = bitcast[.uint32](b[(group + 16) * n + j])
+            var scale = Int(scales >> UInt32(step // 32 * 8)) & 255
+            var value = magnitudes[code % 8] * Float32(2.0) ** (scale - 127)
+            out[j] += a[row * k + kk] * (-value if code >= 8 else value)
     return out^
 
 

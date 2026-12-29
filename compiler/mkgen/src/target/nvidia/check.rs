@@ -20,7 +20,7 @@ use super::{
 use crate::{
     CodegenErr, mojo,
     plan::{
-        AttentionTask, Buffer, BufferId, GemmTask, MegakernelPlan, TaskKind, TileInput,
+        AttentionTask, Buffer, BufferId, GemmTask, MegakernelPlan, RhsFormat, TaskKind, TileInput,
         TopKSoftmaxTask,
     },
 };
@@ -156,6 +156,11 @@ fn check_gemm(
             "task `@{task_name}` reads weights chosen at run time, or a value per row, which takes tiles with few rows"
         )));
     }
+    if t.rhs != RhsFormat::Plain || t.lhs_map.is_some() {
+        return Err(CodegenErr::unsupported(format!(
+            "task `@{task_name}` has 4-bit weights, or changes its left operand before it multiplies, which takes tiles with few rows"
+        )));
+    }
     check_tile(task_name, t)?;
     generation.check_gemm(task_name, t)?;
 
@@ -206,7 +211,9 @@ fn check_dtypes(
     if !is_float(t.out.dtype) {
         return unsupported("output", t.out.dtype, "f16, bf16 or f32");
     }
-    match t.side.iter().find(|s| !is_float(s.channel.dtype)) {
+    let factors = t.lhs_map.iter().flat_map(|map| &map.factors);
+    let mut read_in_f32 = t.side.iter().chain(factors);
+    match read_in_f32.find(|s| !is_float(s.channel.dtype)) {
         Some(s) => unsupported("side input", s.channel.dtype, "f16, bf16 or f32"),
         None => Ok(()),
     }

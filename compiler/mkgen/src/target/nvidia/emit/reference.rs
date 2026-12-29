@@ -13,7 +13,10 @@ use super::{
 };
 use crate::{
     BufferAccess, mojo,
-    plan::{BufferId, ElementwiseTask, GemmTask, MegakernelPlan, TaskCoord, TaskFamily, TaskKind},
+    plan::{
+        BufferId, ElementwiseTask, GemmTask, MegakernelPlan, RhsFormat, TaskCoord, TaskFamily,
+        TaskKind,
+    },
     source::{SourceWriter, emit},
 };
 
@@ -70,6 +73,10 @@ fn emit_gemm_reference(w: &mut SourceWriter, plan: &MegakernelPlan, id: usize, t
     let tensors: String = std::iter::once("a: List[Float32], ".to_string())
         .chain(numbered("b", t.b.len()))
         .chain(numbered("s", t.side.len()))
+        .chain(numbered(
+            "f",
+            t.lhs_map.as_ref().map_or(0, |map| map.factors.len()),
+        ))
         .chain(numbered("i", t.index_reads.len()))
         .collect();
     emit!(
@@ -89,13 +96,30 @@ fn emit_gemm_reference(w: &mut SourceWriter, plan: &MegakernelPlan, id: usize, t
                 emit!(w, "var index{i} = Int(i{i}[{element}])");
             }
             let a_row = row_of(t.a.load.offsets[0], t.bm);
+            // The rows of the left operand that the products read, and which of them is this one.
+            let (lhs, lhs_row) = match &t.lhs_map {
+                None => ("a", a_row.as_str()),
+                Some(map) => {
+                    let factors: String =
+                        (0..map.factors.len()).map(|i| format!(", f{i}[c]")).collect();
+                    emit!(
+                        w,
+                        "var lhs = [k{id}_lhs_map[1](a[{a_row} * k + c]{factors}) for c in range(k)]"
+                    );
+                    ("lhs", "0")
+                }
+            };
             for (i, b) in t.b.iter().enumerate() {
                 let first_row = b.load.matrix.map_or(String::new(), |matrix| {
                     format!(", index{} * {}", matrix.index_read, matrix.rows)
                 });
+                let multiply = match t.rhs {
+                    RhsFormat::Plain => "reference_matmul_row",
+                    RhsFormat::Mxfp4 => "reference_mxfp4_row",
+                };
                 emit!(
                     w,
-                    "var product{i} = reference_matmul_row(a, b{i}, k, n, {a_row}{first_row})"
+                    "var product{i} = {multiply}({lhs}, b{i}, k, n, {lhs_row}{first_row})"
                 );
                 args.push(format!("product{i}[j]"));
             }
@@ -318,7 +342,8 @@ fn reference_rows(plan: &MegakernelPlan) -> Vec<ReferenceRows> {
                 for read in &t.index_reads {
                     need(read.buffer, ReferenceRows::All);
                 }
-                for b in &t.b {
+                let factors = t.lhs_map.iter().flat_map(|map| &map.factors);
+                for b in t.b.iter().chain(factors) {
                     need(b.load.buffer, ReferenceRows::All);
                 }
             }

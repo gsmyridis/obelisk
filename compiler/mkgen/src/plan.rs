@@ -69,7 +69,8 @@ impl MegakernelPlan {
 // Buffers and Events
 // =======================================================================
 
-/// A tensor in HBM, stored row-major.
+/// A tensor in HBM, stored row-major. `shape` and `dtype` say what is stored, which for 4-bit
+/// weights is a matrix of 32-bit words.
 #[derive(Debug, Clone)]
 pub struct Buffer {
     /// Its name in emitted code.
@@ -221,7 +222,7 @@ impl TaskFamily {
 /// `[bm, bn]` streamed over `k`:
 ///
 /// ```text
-/// product_i[m, n] = sum_k  A_k @ B_i_k
+/// product_i[m, n] = sum_k  A_k @ B_i_k, or lhs_map(A_k) @ B_i_k
 /// row_sum_j[m]    = sum_k,c  row_sums_j(A_k[m, c])
 /// out[m, n]       = epilogue(product_*[m, n], row_sum_*[m], side_*[m, n], side_*[n] or side_*[m])
 /// ```
@@ -238,8 +239,13 @@ pub struct GemmTask {
     pub accum_dtype: DType,
     /// Left operand `[bm, bk]` of every product, loaded once per stream step.
     pub a: TileInput,
-    /// Right operands `[bk, bn]`, one per product, loaded once per stream step.
+    /// What is done to the left operand before it is multiplied, if anything. The row sums do not
+    /// see it.
+    pub lhs_map: Option<LhsMap>,
+    /// Right operands `[bk, bn]`, one per product, loaded once per stream step. If `rhs` is not
+    /// [`RhsFormat::Plain`], their channels and loads are in stored words.
     pub b: Vec<TileInput>,
+    pub rhs: RhsFormat,
     /// Tiles the epilogue reads, loaded once per Task, after the loads of the stream. Each is
     /// `[bm, bn]`, `[1, bn]` if it holds a value per column, such as a bias, or `[1, bm]` if it holds
     /// one per row.
@@ -265,10 +271,33 @@ pub struct GemmTask {
     pub storer: Option<RoleBudget>,
 }
 
+/// An elementwise function of the left operand.
+#[derive(Debug, Clone)]
+pub struct LhsMap {
+    /// Inputs: an element of the left operand, then the one of each of `factors` in its column.
+    pub function: ElementwiseFn,
+    /// Tiles `[1, bk]` with a value per column of the left operand, such as the gains of a norm,
+    /// loaded once per stream step.
+    pub factors: Vec<TileInput>,
+}
+
+/// What the pages of the right operands hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RhsFormat {
+    /// The elements, in the dtype of the left operand.
+    Plain,
+    /// 32-bit words with 4-bit elements and their scales. See `extract/mxfp4.rs`.
+    Mxfp4,
+}
+
 impl GemmTask {
     /// Every `loader -> consumer` channel, in SMEM pool order.
     pub fn inputs(&self) -> impl Iterator<Item = &TileInput> {
-        std::iter::once(&self.a).chain(&self.b).chain(&self.side)
+        let factors = self.lhs_map.iter().flat_map(|map| &map.factors);
+        std::iter::once(&self.a)
+            .chain(&self.b)
+            .chain(&self.side)
+            .chain(factors)
     }
 
     /// Every channel, in SMEM pool order. `out` is last.

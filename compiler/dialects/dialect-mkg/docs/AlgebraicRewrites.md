@@ -173,8 +173,9 @@ can be computed once. The matmul then reads `x` from shared memory exactly as it
 the rewrite, every stream step would multiply the page by `gamma` and write it back before the tensor
 cores could start.
 
-**Preconditions:** `g` is a rank-1 parameter broadcast along `K`, `W` is a parameter, and `x * g`
-feeds the left operand. The rounding moves from `x * g` to `g * W`.
+**Preconditions:** `g` is a rank-1 parameter broadcast along `K`, `W` is a parameter of the same dtype,
+and `x * g` feeds the left operand. So a gain in front of 4-bit weights (`mxfp4`) stays where it is: 32 rows
+of `W` share a scale there and cannot take a factor each. The rounding moves from `x * g` to `g * W`.
 
 ### The init graph (`split_init`)
 

@@ -21,6 +21,10 @@
 //! to know which. It then waits for that alone before it fills the rings, because the left operand
 //! may take longer to be ready.
 //!
+//! If the products multiply a function of the left operand ([`LhsMap`](crate::plan::LhsMap)), such as
+//! one that applies the gains of a norm, the consumer first replaces the elements in SMEM by it. That
+//! is once per element, and not again for every vector of columns that a thread sums.
+//!
 //! `obelisk/mojo/runtime/nvidia/few_rows.mojo` does the arithmetic. The epilogue uses plain loads
 //! and stores: a tile of a few hundred elements is not worth a descriptor.
 
@@ -40,7 +44,7 @@ use super::{
 };
 use crate::{
     CodegenErr, mojo,
-    plan::{BufferId, GemmTask},
+    plan::{BufferId, GemmTask, RhsFormat, TileInput},
     source::{SourceWriter, emit},
     target::nvidia::{
         generation::Generation,
@@ -79,7 +83,8 @@ impl FewRowProducts {
     /// How `t` is computed, or `None` if it has enough rows for tensor cores.
     pub fn of(generation: &dyn Generation, t: &GemmTask) -> Option<Self> {
         (t.bm < MIN_MMA_ROWS).then(|| {
-            if generation.swaps_few_rows(t) {
+            let is_plain = t.rhs == RhsFormat::Plain && t.lhs_map.is_none();
+            if is_plain && generation.swaps_few_rows(t) {
                 Self::Swapped
             } else {
                 Self::Plain
@@ -152,9 +157,19 @@ fn num_shares(products: FewRowProducts, t: &GemmTask) -> i64 {
         return 1;
     }
     let vecs_per_row = (t.bn / SUM_COLUMNS).max(1) as u32;
-    (THREADS_PER_WG / vecs_per_row)
+    let shares = (THREADS_PER_WG / vecs_per_row)
         .checked_ilog2()
-        .map_or(0, |log| 1 << log)
+        .map_or(0, |log| 1 << log);
+    shares.min(t.bk / steps_at_once(t.rhs))
+}
+
+/// The steps that a thread multiplies at once, which it cannot share with another.
+fn steps_at_once(rhs: RhsFormat) -> i64 {
+    match rhs {
+        RhsFormat::Plain => 4,
+        // The codes in a word.
+        RhsFormat::Mxfp4 => 8,
+    }
 }
 
 fn num_steps(t: &GemmTask) -> Option<i64> {
@@ -182,13 +197,19 @@ pub fn num_mbarriers(products: FewRowProducts, t: &GemmTask) -> u32 {
     2 * (1 + t.b.len() * SmemLayout::of(products, t).depth) as u32
 }
 
-/// The addresses that a Task uses without TMA: the side buffers, the result, and what the index
-/// reads read.
+/// The addresses that a Task uses without TMA: the side buffers, the result, what the index reads
+/// read, and the factors of the left operand.
 pub fn addresses(t: &GemmTask) -> Vec<Address> {
     let sides = t.side.iter().map(|side| side.load.buffer);
     let indices = t.index_reads.iter().map(|read| read.buffer);
-    let buffers = sides.chain([t.store.buffer]).chain(indices);
+    let factors = factors(t).iter().map(|factor| factor.load.buffer);
+    let buffers = sides.chain([t.store.buffer]).chain(indices).chain(factors);
     buffers.map(Address::Buffer).collect()
+}
+
+/// The tiles that the left operand is combined with before it is multiplied.
+fn factors(t: &GemmTask) -> &[TileInput] {
+    t.lhs_map.as_ref().map_or(&[], |map| &map.factors)
 }
 
 /// Emits `index<i>` for every index read `i`, whose Events the thread must have seen.
@@ -203,8 +224,8 @@ fn emit_index_reads(w: &mut SourceWriter, t: &GemmTask) {
     }
 }
 
-/// Checks the tile sizes, the sizes in SMEM, and that no Task in `written` computes a right
-/// operand, since those are loaded before the wait.
+/// Checks the tile sizes, the sizes in SMEM, and that no Task in `written` computes a right operand
+/// or a factor of the left one, since those are loaded before the wait.
 pub fn check(
     products: FewRowProducts,
     task_name: &str,
@@ -226,9 +247,8 @@ pub fn check(
             "with few rows, BK must be 64, 128 or 256, whole panels of the left operand",
         );
     }
-    let num_shares = num_shares(products, t);
-    if t.bk % (num_shares * 4).max(1) != 0 || num_shares == 0 {
-        return invalid("with few rows, the threads must be able to divide BK in vectors of 4");
+    if t.rhs == RhsFormat::Mxfp4 && t.bk != 128 {
+        return invalid("4-bit weights are streamed in groups of 128 steps");
     }
     if t.consumer.warps != WARPS_PER_WG {
         return Err(unsupported("has few rows, which one warpgroup multiplies"));
@@ -238,9 +258,13 @@ pub fn check(
             "has few rows, so it must have static stream steps, wait once and not be split",
         ));
     }
-    if t.b.iter().any(|b| written.contains(&b.load.buffer)) {
+    let loaded_early = t.b.iter().chain(factors(t));
+    if loaded_early
+        .into_iter()
+        .any(|input| written.contains(&input.load.buffer))
+    {
         return Err(unsupported(
-            "has few rows and a right operand that another task writes; it is loaded before the wait",
+            "has few rows and a right operand, or a factor of the left one, that another task writes; those are loaded before the wait",
         ));
     }
     let needed_bytes = SmemLayout::of(products, t).total_bytes
@@ -272,13 +296,17 @@ pub fn emit_constants(
         w,
         r#"
         comptime K{id}_NUM_STEPS = {num_steps}
-        comptime K{id}_SUMS_T = FewRowSums[K{id}_BM, K{id}_BN, K{id}_BK, {products}]
+        comptime K{id}_SUMS_T = FewRowSums[K{id}_BM, K{id}_BN, K{id}_BK, {products}{steps_at_once}]
         comptime K{id}_VECS_PER_ROW = K{id}_BN // SUM_COLUMNS
         # Vectors of the result that one consumer thread computes.
         comptime K{id}_VECS_PER_THREAD = ceildiv(K{id}_BM * K{id}_VECS_PER_ROW, K{id}_CONSUMER_THREADS)
         "#,
         num_steps = layout.num_steps,
         products = t.b.len(),
+        steps_at_once = match t.rhs {
+            RhsFormat::Plain => String::new(),
+            rhs => format!(", steps_at_once={}", steps_at_once(rhs)),
+        },
     );
 }
 
@@ -512,6 +540,9 @@ fn emit_consumer(
 ) {
     let id = family.id;
     let lhs = &family.channels[0];
+    if t.lhs_map.is_some() {
+        emit_factors(w, family, t);
+    }
     emit!(w, "{}.wait(0)", lhs.full());
     if !t.side.is_empty() {
         // The loader waited for the Events of the side tiles, and of what the index reads read,
@@ -559,6 +590,9 @@ fn emit_consumer(
             "#
         );
     }
+    if t.lhs_map.is_some() {
+        emit_lhs_map(w, family, t, &lhs_start);
+    }
     if products == FewRowProducts::Swapped {
         emit!(w, "{}.wait(0)", lhs.empty());
         emit!(w, "tcgen05_fence_after()");
@@ -570,14 +604,58 @@ fn emit_consumer(
             );
         }
     } else {
-        emit_plain_products(w, family);
+        emit_plain_products(w, family, t.rhs);
     }
     recording::emit_computed(w, family);
 }
 
-/// Emits the products of one Task in plain arithmetic, for all threads of the consumer.
-fn emit_plain_products(w: &mut SourceWriter, family: &LoweredFamily) {
+/// Emits the loads of the factors of the left operand, for all threads of the consumer. No Event
+/// is needed for them, so they are issued before the left operand is there.
+fn emit_factors(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let id = family.id;
+    for (i, factor) in factors(t).iter().enumerate() {
+        let [_, cols] = mojo::matrix_dims(family.plan.buffer(factor.load.buffer));
+        let entry = t.side.len() + 1 + t.index_reads.len() + i;
+        emit!(
+            w,
+            "var factor{i} = load_lhs_factor[K{id}_BK, K{id}_NUM_STEPS]({}, {cols}, tid_in_wg)",
+            address_pointer(factor.channel.dtype, entry),
+        );
+    }
+}
+
+/// Emits what replaces the left operand in SMEM by a function of it, for all threads of the
+/// consumer. A thread writes only what it alone has read for the row sums, so those need no barrier
+/// before this.
+fn emit_lhs_map(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, lhs_start: &str) {
+    let id = family.id;
+    let args: String = (0..factors(t).len())
+        .map(|i| format!(", factor{i}[v]"))
+        .collect();
+    emit!(
+        w,
+        r#"
+        var smem_lhs = {lhs_start}.unsafe_bitcast[Scalar[K{id}_A_DTYPE]]()
+        comptime for v in range(lhs_vecs_per_thread[K{id}_BK, K{id}_NUM_STEPS]()):
+            var col = lhs_column(v, tid_in_wg)
+            if col < K{id}_NUM_STEPS * K{id}_BK:
+                comptime for row in range(K{id}_BM):
+                    var at = lhs_offset[K{id}_BM, K{id}_BK](row, col)
+                    var mapped = k{id}_lhs_map[LHS_COLUMNS](widen(load_aligned[LHS_COLUMNS](smem_lhs, at)){args})
+                    store_aligned[LHS_COLUMNS](smem_lhs, at, mapped.cast[K{id}_A_DTYPE]())
+        # The products read what other threads wrote. The service warps take no part.
+        named_barrier[K{id}_CONSUMER_THREADS](1)
+        "#
+    );
+}
+
+/// Emits the products of one Task in plain arithmetic, for all threads of the consumer.
+fn emit_plain_products(w: &mut SourceWriter, family: &LoweredFamily, rhs: RhsFormat) {
+    let id = family.id;
+    let add_page = match rhs {
+        RhsFormat::Plain => "add_page",
+        RhsFormat::Mxfp4 => "add_mxfp4_page",
+    };
     let lhs = &family.channels[0];
     for channel in streamed(&family.channels) {
         channel.emit_cursor(w, 0);
@@ -592,15 +670,20 @@ fn emit_plain_products(w: &mut SourceWriter, family: &LoweredFamily) {
             emit!(
                 w,
                 r#"
-                sums.add_page[i={i}](
+                sums.{add_page}[i={i}](
                     pages.unsafe_offset({lhs}).unsafe_bitcast[Scalar[K{id}_A_DTYPE]](),
-                    pages.unsafe_offset({page}).unsafe_bitcast[Scalar[K{id}_A_DTYPE]](),
+                    pages.unsafe_offset({page}).unsafe_bitcast[Scalar[K{id}_{rhs}_DTYPE]](),
                 )
                 syncwarp()
                 if tid_in_wg % WARP_SIZE == 0:
                     _ = {empty}.arrive()
                 "#,
                 lhs = lhs.page_offset_at("k"),
+                rhs = if rhs == RhsFormat::Plain {
+                    "A".to_string()
+                } else {
+                    channel.upper()
+                },
                 page = channel.page_offset_at(&format!("{}_stage", channel.label)),
                 empty = channel.empty(),
             );

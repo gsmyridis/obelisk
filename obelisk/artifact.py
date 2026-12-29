@@ -57,10 +57,10 @@ class BufferSpec:
     """The name of the input or parameter it holds, or ``output_i``."""
 
     dtype: DType
-    """The type of its elements."""
+    """The type of its elements. A weight of type ``mxfp4`` has 32-bit words instead."""
 
     shape: tuple[int | str, ...]
-    """Its row-major shape. A string is a symbolic dimension."""
+    """Its row-major shape, as it is stored. A string is a symbolic dimension."""
 
     role: BufferRole
     """Who fills it."""

@@ -31,6 +31,7 @@ pub fn dtype(dtype: DType) -> &'static str {
         DType::F64 => "DType.float64",
         DType::F8E4M3FN => "DType.float8_e4m3fn",
         DType::F8E5M2 => "DType.float8_e5m2",
+        DType::MXFP4 => unreachable!("a plan stores 4-bit elements as 32-bit words"),
     }
 }
 

@@ -57,7 +57,7 @@ fn emit_imports(w: &mut SourceWriter, e: &Emission) {
         from max.gpu import MAX_THREADS_PER_BLOCK_METADATA, WARP_SIZE, warp_id
         from max.gpu.host import DeviceContext, DeviceBuffer
         from max.gpu.memory import AddressSpace, fence_async_view_proxy, external_memory
-        from max.gpu.sync import barrier, syncwarp
+        from max.gpu.sync import barrier, named_barrier, syncwarp
         from max.gpu.primitives import elect_one_sync, warp
         from max.gpu.host.nvidia.tma import TMADescriptor, TensorMapSwizzle
         from layout import TileTensor, Coord, Idx, row_major
@@ -78,7 +78,12 @@ fn emit_imports(w: &mut SourceWriter, e: &Emission) {
             swapped_atom,
             swapped_panel,
             swapped_swizzle,
+            LHS_COLUMNS,
             few_row_sum,
+            lhs_column,
+            lhs_offset,
+            lhs_vecs_per_thread,
+            load_lhs_factor,
             event_counters,
             event_signal_release,
             event_signal_release_add,
@@ -136,6 +141,7 @@ fn emit_imports(w: &mut SourceWriter, e: &Emission) {
                 reference_decode_attn,
                 reference_gather_rows,
                 reference_matmul_row,
+                reference_mxfp4_row,
                 reference_top_k_indices,
                 reference_top_k_probs,
                 sample_rows,

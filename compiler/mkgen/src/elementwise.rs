@@ -69,6 +69,15 @@ impl ElementwiseFn {
     pub fn result_dtype(&self) -> DType {
         self.ops[self.result].dtype
     }
+
+    /// One more than the largest input that it reads, or 0 if it reads none.
+    pub fn num_inputs(&self) -> usize {
+        let inputs = self.ops.iter().filter_map(|op| match op.op {
+            ElementwiseOp::Input(i) => Some(i + 1),
+            _ => None,
+        });
+        inputs.max().unwrap_or(0)
+    }
 }
 
 /// The elementwise ops of one scope, keyed by the SSA value each one defines.

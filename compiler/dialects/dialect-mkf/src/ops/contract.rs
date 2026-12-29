@@ -29,7 +29,9 @@ use crate::{
 /// Errors from building or verifying an `mkf.contract`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ContractErr {
-    #[error("mkf.contract operands must have matching dtypes: ({lhs}, {rhs})")]
+    #[error(
+        "mkf.contract cannot multiply {lhs} by {rhs}: the dtypes must match, or the right one be packed"
+    )]
     DTypeMismatch { lhs: DType, rhs: DType },
     #[error("mkf.contract is missing `reduce_axes` attribute")]
     MissingReduceAxes,
@@ -54,11 +56,11 @@ pub enum ContractErr {
 /// for the whole and no later pass should have to recognise it again (criterion 1 in
 /// `CLAUDE.md`).
 ///
-/// Both operands have one dtype. The result's dtype is the accumulation dtype, which may be
+/// Both operands have one dtype, or the right one a packed dtype such as `mxfp4`. The result's dtype is the accumulation dtype, which may be
 /// wider; storing a narrower result takes an [`CastOp`](crate::ops::CastOp).
 ///
 /// Together with [`ReduceOpInterface`], the verifier checks that:
-/// - the operands have one dtype;
+/// - the operands have one dtype, or the right one is packed ([`DType::multiplies`]);
 /// - at least one axis is reduced, and each reduced axis appears in both operands. An axis of
 ///   only one operand could be summed before the product, which is an `mkf.reduce`;
 /// - the result's axes are the union of the operands' axes minus the reduced ones.
@@ -120,7 +122,7 @@ fn check_operands(
     rhs: FieldType,
     reduced: AxisSet,
 ) -> std::result::Result<(), ContractErr> {
-    if lhs.dtype() != rhs.dtype() {
+    if !lhs.dtype().multiplies(rhs.dtype()) {
         return Err(ContractErr::DTypeMismatch {
             lhs: lhs.dtype(),
             rhs: rhs.dtype(),

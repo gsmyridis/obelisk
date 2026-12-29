@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use common::{Combiner, DType, TypeExt};
 use dialect_mkt::{
     BoundExpr, ChannelAcquireOp, ChannelPopOp, ChannelPushOp, ChannelReleaseOp, ForOp, MmaAsyncOp,
-    ReadPageOp, RoleEndOp, RoleOp, TileBroadcastOp, TileCastOp, TileConstOp, TileReduceOp,
+    MmaOp, ReadPageOp, RoleEndOp, RoleOp, TileBroadcastOp, TileCastOp, TileConstOp, TileReduceOp,
     TileType, TileZeroOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
 };
 use pliron::{
@@ -35,11 +35,14 @@ pub struct Consumer {
 }
 
 /// The consumer's stream loop. Every carried tile is `acc += pop(A) @ pop(B_i)` or
-/// `acc += sum over a row of f(pop(A))`.
+/// `acc += sum over a row of f(pop(A))`. Instead of `pop(A)`, all products may multiply
+/// `g(pop(A), pop(F_0), ...)`, where a tile `F_j` has a value per column of `A`.
 pub struct StreamLoop {
     pub num_steps: BoundExpr,
     /// Channel of the left operand, which all products share.
     pub a: usize,
+    /// `g`, and the channels of the tiles `F_j`.
+    pub lhs_map: Option<(ElementwiseFn, Vec<usize>)>,
     /// Channels of the right operands, one per product.
     pub b: Vec<usize>,
     pub row_sums: Vec<ElementwiseFn>,
@@ -211,9 +214,20 @@ fn read_stream_loop(
     let mut pages = PageOrigins::default();
     let mut popped: Vec<usize> = Vec::new();
     let mut scope = TileScope::default();
+    // The left operands of the products: pages of a channel, or functions of its tiles.
     let mut lhs: Option<usize> = None;
+    let mut lhs_functions: Vec<ElementwiseFn> = Vec::new();
     let mut rhs: Vec<usize> = Vec::new();
+    // Tiles are the right operands of these products, the left operand, or factors of it.
+    let products_of_tiles = body
+        .iter(ctx)
+        .filter_map(|op| Operation::get_op::<MmaOp>(op, ctx));
+    let rhs_tiles: Vec<Value> = products_of_tiles
+        .map(|mma| mma.get_operand_rhs(ctx))
+        .collect();
+    let mut rhs_channels: HashMap<Value, usize> = HashMap::new();
     let mut read_channels: Vec<usize> = Vec::new();
+    let mut factors: Vec<usize> = Vec::new();
     let mut row_sums: Vec<ElementwiseFn> = Vec::new();
     // For a value that holds an accumulator plus this step's share: the position of that
     // accumulator, and what it accumulates. A product is in flight until its `mkt.wait`.
@@ -249,11 +263,35 @@ fn read_stream_loop(
             let channel = pages
                 .channel(read.get_operand_page(ctx))
                 .ok_or_else(|| unsupported("mkt.read_page of an unknown page"))?;
-            read_channels.push(channel);
-            // The left operand is 2D, so there is no axis to say.
-            define_input_tile(ctx, &mut scope, read.get_result_tile(ctx), 0, 0)
-                .ok_or_else(|| unsupported("mkt.read_page result is not mkt.tile"))?;
+            let tile = read.get_result_tile(ctx);
+            if rhs_tiles.contains(&tile) {
+                rhs_channels.insert(tile, channel);
+            } else {
+                // The left operand is 2D, and a 1D tile has a value for each of its columns.
+                let is_1d = TileType::of_value(ctx, tile).is_ok_and(|ty| ty.shape().len() == 1);
+                let input = if is_1d {
+                    factors.push(channel);
+                    factors.len()
+                } else {
+                    read_channels.push(channel);
+                    0
+                };
+                define_input_tile(ctx, &mut scope, tile, input, 1)
+                    .ok_or_else(|| unsupported("mkt.read_page result is not mkt.tile"))?;
+            }
             pages.visit(ctx, op, bindings);
+        } else if let Some(mma) = Operation::get_op::<MmaOp>(op, ctx) {
+            let at = position(mma.get_operand_accum(ctx))
+                .ok_or_else(|| unsupported("a product must add to a carried accumulator"))?;
+            let function = scope.function(mma.get_operand_lhs(ctx)).ok_or_else(|| {
+                unsupported("a left operand must be elementwise in the tiles of this step")
+            })?;
+            let channel = rhs_channels.get(&mma.get_operand_rhs(ctx)).ok_or_else(|| {
+                unsupported("a right operand must be popped in the same iteration")
+            })?;
+            done.insert(mma.get_result_res(ctx), (at, Carried::Product(rhs.len())));
+            lhs_functions.push(function);
+            rhs.push(*channel);
         } else if let Some(sum) = Operation::get_op::<TileReduceOp>(op, ctx) {
             let Combiner::Add = sum.combiner(ctx);
             let at = position(sum.get_operand_accum(ctx))
@@ -263,6 +301,9 @@ fn read_stream_loop(
                 .ok_or_else(|| unsupported("a row sum must be elementwise in the left operand"))?;
             if sum.dims(ctx) != [1] || f.result_dtype() != DType::F32 {
                 return Err(unsupported("only f32 sums along a row are supported"));
+            }
+            if f.num_inputs() > 1 {
+                return Err(unsupported("a row sum must read the left operand alone"));
             }
             done.insert(
                 sum.get_result_res(ctx),
@@ -297,9 +338,20 @@ fn read_stream_loop(
         }
     }
 
-    let lhs = lhs.ok_or_else(|| unsupported("missing mkt.mma_async"))?;
+    let lhs_map = match (lhs, lhs_functions.pop()) {
+        (_, None) => None,
+        (None, Some(function)) if lhs_functions.iter().all(|other| *other == function) => {
+            Some((function, factors))
+        }
+        _ => return Err(unsupported("all products must share their left operand")),
+    };
+    let lhs = lhs
+        .or_else(|| lhs_map.as_ref().and(read_channels.first().copied()))
+        .ok_or_else(|| unsupported("missing a product"))?;
     if read_channels.iter().any(|&channel| channel != lhs) {
-        return Err(unsupported("only the left operand can be read as a tile"));
+        return Err(unsupported(
+            "reads a 2D tile that is neither operand of a product",
+        ));
     }
     // A step that is computed but not carried on would silently disappear.
     let mut carried = Vec::with_capacity(accums.len());
@@ -329,6 +381,7 @@ fn read_stream_loop(
             .bound()
             .clone(),
         a: lhs,
+        lhs_map,
         b: rhs,
         row_sums,
         accum_dtype: accum_dtype.ok_or_else(|| unsupported("carries no accumulator"))?,

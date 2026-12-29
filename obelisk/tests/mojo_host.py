@@ -135,8 +135,12 @@ def run_reference(
     (output,) = (spec for spec in emitted.buffers if spec.role is BufferRole.OUTPUT)
 
     def write(file: str, spec: BufferSpec, array: np.ndarray) -> None:
-        values = from_bf16(array) if spec.dtype is DType.bfloat16 else array
-        values.astype(np.float32).tofile(directory / file)
+        if spec.dtype is DType.uint32:
+            # Words with 4-bit weights, which the reference takes bit by bit.
+            values = array.view(np.float32)
+        else:
+            values = from_bf16(array) if spec.dtype is DType.bfloat16 else array
+        values.astype(np.float32, copy=False).tofile(directory / file)
 
     for i, spec in enumerate(emitted.init_buffers):
         write(f"param_{i}", spec, weights[spec.name])

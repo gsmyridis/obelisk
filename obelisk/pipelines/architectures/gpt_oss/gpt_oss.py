@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from obelisk.dtype import DType
+
 from ..decoder_common import DecoderForCausalLM
 from .model_config import GptOssConfig
 from .moe import MixtureOfExperts
@@ -9,6 +11,8 @@ from .moe import MixtureOfExperts
 
 class GptOssForCausalLM(DecoderForCausalLM):
     """A GPT-OSS model that reads one token per sequence and predicts the next.
+
+    The weights of the experts have 4 bits, as in the published checkpoints.
 
     .. code-block:: python
 
@@ -31,4 +35,5 @@ class GptOssForCausalLM(DecoderForCausalLM):
             num_experts=config.num_local_experts,
             experts_per_token=config.num_experts_per_tok,
             clamp=config.swiglu_limit,
+            expert_dtype=DType.mxfp4,
         )

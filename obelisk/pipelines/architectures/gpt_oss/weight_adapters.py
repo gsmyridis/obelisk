@@ -10,16 +10,11 @@ from functools import partial
 
 import numpy as np
 
+from obelisk import mxfp4
+
 from ..decoder_common import weight_adapters
 from ..decoder_common.weight_adapters import LazyArrays, packed
 from .model_config import GptOssConfig
-
-_MXFP4_MAGNITUDES = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], np.float32)
-MXFP4_VALUES = np.concatenate([_MXFP4_MAGNITUDES, -_MXFP4_MAGNITUDES])
-"""The value of each of the 16 codes of MXFP4, before the scale of its block."""
-
-_SCALE_BIAS = 127
-"""What is subtracted from a scale byte to get the power of two that it stands for."""
 
 
 def convert_state_dict(
@@ -41,28 +36,6 @@ def convert_state_dict(
     )
 
 
-def mxfp4_to_bfloat16(blocks: np.ndarray, scales: np.ndarray) -> np.ndarray:
-    """Decodes MXFP4, without rounding.
-
-    Args:
-        blocks: The 4-bit codes, of shape ``[..., num_blocks, 16]``. A block has 32, and the first
-            of the two in a byte is in its low bits.
-        scales: The power of two of each block, of shape ``[..., num_blocks]``.
-
-    Returns:
-        The bits of the values in bfloat16, of shape ``[..., num_blocks * 32]``.
-    """
-    # Every value of a code times every scale, so that decoding is one lookup per element.
-    # The largest scales give values beyond float32, which become infinite.
-    exponents = np.arange(256, dtype=np.int32) - _SCALE_BIAS
-    with np.errstate(over="ignore"):
-        values = np.ldexp(MXFP4_VALUES, exponents[:, None])
-    table = (values.view(np.uint32) >> 16).astype(np.uint16)
-    codes = np.stack([blocks & 0xF, blocks >> 4], axis=-1)
-    decoded = table[scales[..., None, None], codes]
-    return decoded.reshape(*scales.shape[:-1], -1)
-
-
 def _convert_mlp(
     checkpoint: Mapping[str, np.ndarray], theirs: str, ours: str
 ) -> LazyArrays:
@@ -73,7 +46,7 @@ def _convert_mlp(
             checkpoint[f"{theirs}.experts.{part}_{kind}"][:, outputs]
             for kind in ("blocks", "scales")
         )
-        return mxfp4_to_bfloat16(blocks, scales).swapaxes(1, 2)
+        return mxfp4.pack(blocks, scales)
 
     def bias(part: str, outputs: slice) -> np.ndarray:
         return checkpoint[f"{theirs}.experts.{part}_bias"][:, outputs]
