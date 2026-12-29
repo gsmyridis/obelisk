@@ -89,6 +89,23 @@ fn grid_axis_missing_from_one_output_rejected() {
     );
 }
 
+/// A tile of two rows would come from two places of the table, and be loaded as one.
+#[test]
+fn several_read_positions_per_task_rejected() {
+    let ctx = &mut Context::new();
+    let inputs = [("[32, 64], f16", "in1, d1"), ("[B], si32", "d0")];
+    let body = "y = mkf.relu (in0) : mkf.field <{d0, d1}, f16>; mkf.yield (y)";
+    let kernel = parse_kernel(ctx, &inputs, &[("[B, 64], f16", "d0, d1")], body);
+    let err = verify_with(ctx, kernel, "grid = [d0: 2, d1: 64], stream = []").unwrap_err();
+    assert_eq!(
+        cause::<ScheduleVerifyErr>(err),
+        ScheduleVerifyErr::PositionAxisNotSingle {
+            axis: AxisId::id(0)
+        }
+    );
+    verify_with(ctx, kernel, "grid = [d0: 1, d1: 64], stream = []").expect_ok(ctx);
+}
+
 #[rstest]
 #[case::graph_input_has_no_event(
     "grid = [d0: 128, d1: 128], stream = [d2: 64], wait = {in 1: stream_step}",

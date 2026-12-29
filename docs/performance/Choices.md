@@ -152,6 +152,34 @@ The bias is stored in `f32`, so the kernel does not have to widen it. It takes 4
 
 **Derived.** No kernel with a bias has run on a GPU. At the sizes of GPT-OSS's layers (2880 and 5760 columns, 1, 4 and 16 rows) `ptxas` reports no spills.
 
+### A small shared result is computed again by each reader
+
+The RMSNorm in front of a mixture of experts gives one scale per row to two kernels: the router, and the gate and up projections of the experts.
+Fusion copies the kernel of the scale into both. This is allowed only if it has no matrix product, and if every tensor that it reads is one that the readers read anyway.
+So it costs no trip to HBM, and saves a kernel and a wait before both.
+
+**Derived** from the traffic.
+
+### Experts are chosen through the address of their weights
+
+Each pair of a row and a chosen expert is a row of the result, computed by Tasks of its own.
+A Task first reads which expert it works for, and then loads the tiles of that expert's weights.
+Nothing else depends on the router: the number of experts per row is fixed, so all Tasks, Events and trigger counts are known at compile time.
+It took a new kind of entry in the access maps of `mkf`, and no operation that knows about experts.
+
+What it costs: two rows that chose the same expert both read its weights ([idea](../Improvements.md#group-rows-by-expert)).
+At batch 1 there are no such rows. At batch 16 more than half of the reads would be repeated.
+
+**Derived.** Not run on a GPU. We chose it over grouping the rows by expert, where the amount of work per expert is known only at run time.
+
+### Weights of an expert are loaded as soon as the router is done
+
+The down projection waits for two things: which expert, and the hidden values.
+The first is known much earlier. So its loader waits for the router alone, fills its pages of weights, and only then waits for the hidden values.
+This is [loading early](#load-the-weights-before-the-input-is-ready) as far as it is possible here.
+
+**Derived.** Not run on a GPU.
+
 ### Views are folded into their readers
 
 A view changes where an element is found, not its value, so it becomes part of the access of the kernel that reads it.
@@ -349,6 +377,14 @@ Parts of a split Task don't overlap, since an SM rarely has two.
 
 **Measured together** with the split search for the best token and the single signal per row: 2 to 12% less time on Qwen3-1.7B and Llama 3.2 1B on an H100.
 In a recorded run, the last projection alone changed little: from 303 to 310 us at batch 1, and from 267 to 255 at batch 16.
+
+### Kernels without a matrix product read HBM directly
+
+A sum over the four experts of a row does little arithmetic, and no thread would have something else to do while the data is on its way.
+So these Tasks have no roles and no pages. Every thread loads its own elements, four at a time, and stores the result.
+Finding the top experts is similar: a warp keeps the 32 scores of a row in registers, and needs one reduction over its lanes per expert.
+
+**Derived.** Not run on an NVIDIA GPU.
 
 ### Hopper: start the next multiplication before the last one is confirmed
 

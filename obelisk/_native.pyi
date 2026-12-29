@@ -43,6 +43,14 @@ class NativeContext:
         result_dtype: str | None = None,
         loc_name: str | None = None,
     ) -> int: ...
+    def add_vecmat(
+        self,
+        graph_handle: int,
+        lhs_handle: int,
+        rhs_handle: int,
+        result_dtype: str | None = None,
+        loc_name: str | None = None,
+    ) -> int: ...
     def add_unary(
         self,
         graph_handle: int,
@@ -104,6 +112,13 @@ class NativeContext:
         indices_handle: int,
         loc_name: str | None = None,
     ) -> int: ...
+    def add_take(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        indices_handle: int,
+        loc_name: str | None = None,
+    ) -> int: ...
     def add_slice(
         self,
         graph_handle: int,
@@ -156,6 +171,13 @@ class NativeContext:
         input_handle: int,
         loc_name: str | None = None,
     ) -> int: ...
+    def add_top_k_softmax(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        k: int,
+        loc_name: str | None = None,
+    ) -> tuple[int, int]: ...
     def set_output(self, graph_handle: int, outputs: Sequence[int]) -> None: ...
     def verify_graph(self, graph_handle: int) -> None: ...
     def print_ir(self, graph_handle: int) -> str: ...

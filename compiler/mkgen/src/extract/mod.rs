@@ -7,10 +7,11 @@
 //!
 //! This file reads the graph and the shell of every Task family. `gemm.rs` and `consumer.rs`
 //! read the roles of a warp-specialized Task, and `structured.rs` the single op of a structured
-//! one. `split.rs` reads a family whose Tasks are shared by several SMs. `bindings.rs` keeps track of what a value inside them stands for.
+//! one. `elementwise.rs` reads a Task that has neither roles nor such an op. `split.rs` reads a family whose Tasks are shared by several SMs. `bindings.rs` keeps track of what a value inside them stands for.
 
 mod bindings;
 mod consumer;
+mod elementwise;
 mod gemm;
 mod split;
 mod structured;
@@ -20,7 +21,7 @@ use std::collections::BTreeSet;
 use common::{Dim, TypeExt};
 use dialect_mkt::{
     AllocBufferOp, BoundExpr, EventsOp, EventsType, GraphOp, HbmBufferType, TasksOp,
-    is_task_structured, is_task_warp_specialized, verify_mkt_graph,
+    is_task_product, is_task_structured, is_task_warp_specialized, verify_mkt_graph,
 };
 use pliron::{
     builtin::op_interfaces::SymbolOpInterface,
@@ -36,7 +37,7 @@ use self::{
 };
 use crate::{
     CodegenErr,
-    plan::{Buffer, BufferId, EventFamily, MegakernelPlan, TaskFamily},
+    plan::{Buffer, BufferId, EventFamily, MegakernelPlan, TaskCoord, TaskFamily},
 };
 
 /// Verifies `graph` and reads it into a plan.
@@ -142,21 +143,49 @@ fn read_task(
     outer: &Bindings,
 ) -> Result<TaskFamily, CodegenErr> {
     let name = task.get_symbol_name(ctx).to_string();
-    let is_structured = is_task_structured(ctx, task);
-    if !is_structured && !is_task_warp_specialized(ctx, task) {
-        return Err(CodegenErr::NotWarpSpecialized { task: name });
-    }
     let grid = task
         .get_attr_grid(ctx)
         .ok_or_else(|| CodegenErr::unsupported(format!("task `@{name}` missing grid attribute")))?
         .bounds()
         .to_vec();
-    let bindings = outer.enter_task(ctx, task, grid.len(), &name)?;
-    if is_structured {
+    let (grid, coords) = as_matrix_grid(&name, grid)?;
+    let bindings = outer.enter_task(ctx, task, &coords, &name)?;
+    if is_task_structured(ctx, task) {
         structured::read_task(ctx, index, name, task, &grid, &bindings)
-    } else {
+    } else if is_task_warp_specialized(ctx, task) {
         gemm::read_task(ctx, index, name, task, &grid, bindings)
+    } else if is_task_product(ctx, task) {
+        Err(CodegenErr::NotWarpSpecialized { task: name })
+    } else {
+        elementwise::read_task(ctx, index, name, task, &grid, bindings)
     }
+}
+
+/// `grid` as at most rows and columns, with what each of its coordinates then stands for. The result
+/// of a 3D grid `[b, n, _]` counts as a matrix of `b * n` rows.
+fn as_matrix_grid(
+    task_name: &str,
+    grid: Vec<BoundExpr>,
+) -> Result<(Vec<BoundExpr>, Vec<Binding>), CodegenErr> {
+    use TaskCoord::{GridColumn, GridRow, RowQuotient, RowRemainder};
+    let (grid, coords) = match &grid[..] {
+        [_] | [_, _] => {
+            let coords = [GridRow, GridColumn];
+            let coords = coords[..grid.len()].to_vec();
+            (grid, coords)
+        }
+        [BoundExpr::Static(b), BoundExpr::Static(n), cols] => (
+            vec![BoundExpr::Static(b * n), cols.clone()],
+            vec![RowQuotient(*n), RowRemainder(*n), GridColumn],
+        ),
+        _ => {
+            return Err(CodegenErr::unsupported(format!(
+                "task `@{task_name}` has a {}D grid; it must be 1D or 2D, or 3D with static rows",
+                grid.len()
+            )));
+        }
+    };
+    Ok((grid, coords.into_iter().map(Binding::Coord).collect()))
 }
 
 /// Every symbolic size the plan mentions, sorted.

@@ -31,7 +31,7 @@
 //! # From a fused graph to `mkt`
 //!
 //! 1. [`schedule_graph`] attaches a schedule to every op.
-//! 2. [`verify_scheduled_graph`] checks the rules S1 to S5, listed in [`verify`], and returns the
+//! 2. [`verify_scheduled_graph`] checks the rules S1 to S6, listed in [`verify`], and returns the
 //!    [`EventPlan`]: which Events order the Tasks, with trigger counts that are constant for every
 //!    value of the symbolic sizes.
 //! 3. The lowering to `mkt` calls [`derive_phases`] to learn what a Task runs before, inside and
@@ -53,7 +53,7 @@
 pub mod analysis;
 pub use analysis::{
     DimEvents, DimTriggerCount, EdgeEvents, EventPlan, EventPlanErr, EventSpan, GatedEdge,
-    PhaseBody, StreamPass, StreamPhases, derive_phases, is_schedulable_op,
+    PhaseBody, StreamPass, StreamPhases, derive_phases, is_schedulable_op, position_axes,
 };
 
 pub mod attributes;

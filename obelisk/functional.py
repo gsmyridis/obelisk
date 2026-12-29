@@ -40,6 +40,8 @@ __all__ = [
     "functional",
     "gather",
     "matmul",
+    "max",
+    "min",
     "mul",
     "relu",
     "reshape",
@@ -49,7 +51,10 @@ __all__ = [
     "silu",
     "split",
     "sum",
+    "take",
+    "top_k_softmax",
     "transpose",
+    "vecmat",
 ]
 
 
@@ -90,6 +95,8 @@ cache_append = functional(ops.cache_append)
 cast = functional(ops.cast)
 gather = functional(ops.gather)
 matmul = functional(ops.matmul)
+max = functional(ops.max)
+min = functional(ops.min)
 mul = functional(ops.mul)
 relu = functional(ops.relu)
 reshape = functional(ops.reshape)
@@ -98,7 +105,9 @@ rope = functional(ops.rope)
 rsqrt = functional(ops.rsqrt)
 silu = functional(ops.silu)
 sum = functional(ops.sum)
+take = functional(ops.take)
 transpose = functional(ops.transpose)
+vecmat = functional(ops.vecmat)
 
 
 def split(
@@ -106,6 +115,15 @@ def split(
 ) -> list[Tensor]:
     """Cuts a tensor into parts. See :func:`obelisk.graph.ops.split`."""
     return [Tensor.from_graph_value(part) for part in ops.split(x, split_sizes, axis)]
+
+
+def top_k_softmax(x: StrongTensorValueLike, k: int) -> tuple[Tensor, Tensor]:
+    """Finds the ``k`` largest elements of each row, and the softmax over only those.
+
+    See :func:`obelisk.graph.ops.top_k_softmax`.
+    """
+    probs, indices = ops.top_k_softmax(x, k)
+    return Tensor.from_graph_value(probs), Tensor.from_graph_value(indices)
 
 
 def constant(

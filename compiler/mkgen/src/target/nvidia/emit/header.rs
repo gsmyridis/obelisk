@@ -99,6 +99,7 @@ fn emit_imports(w: &mut SourceWriter, e: &Emission) {
             grouped_task_coord,
             store_aligned,
             tensor_bytes,
+            top_k_softmax_rows,
             wait_store_read,
             wait_store_visible,
         )
@@ -135,6 +136,8 @@ fn emit_imports(w: &mut SourceWriter, e: &Emission) {
                 reference_decode_attn,
                 reference_gather_rows,
                 reference_matmul_row,
+                reference_top_k_indices,
+                reference_top_k_probs,
                 sample_rows,
             )
             "#,

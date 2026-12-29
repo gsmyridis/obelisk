@@ -90,7 +90,7 @@ pub fn is_tile_math(ctx: &Context, op: Ptr<Operation>) -> bool {
 }
 
 // =======================================================================
-// Elementwise Ops That Keep the Type: ReLU, SiLU, rsqrt, Add and Mul
+// Elementwise Ops That Keep the Type
 // =======================================================================
 
 macro_rules! unary_op {
@@ -173,9 +173,19 @@ binary_op! {
     TileMulOp = "mkt.tile_mul"
 }
 
+binary_op! {
+    /// The smaller element of two tiles of one type.
+    TileMinOp = "mkt.tile_min"
+}
+
+binary_op! {
+    /// The larger element of two tiles of one type.
+    TileMaxOp = "mkt.tile_max"
+}
+
 impl_elementwise_ops! {
     Unary { Relu => TileReluOp, Silu => TileSiluOp, Rsqrt => TileRsqrtOp }
-    Binary { Add => TileAddOp, Mul => TileMulOp }
+    Binary { Add => TileAddOp, Mul => TileMulOp, Min => TileMinOp, Max => TileMaxOp }
 }
 
 // =======================================================================

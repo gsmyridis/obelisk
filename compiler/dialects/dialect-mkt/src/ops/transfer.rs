@@ -4,6 +4,7 @@
 //! | --- | --- | --- |
 //! | HBM to chip | `mkt.load_tile` | `mkt.load_async` |
 //! | chip to HBM | `mkt.store_tile` | `mkt.store_async` |
+//! | one index of HBM to a coordinate | `mkt.read_index` | `mkt.read_index` |
 //!
 //! The Stage A ops finish before the next op runs and move tile values. The Stage B ops only start
 //! a transfer to or from an SMEM page, and return a token for it.
@@ -26,10 +27,10 @@ use thiserror::Error;
 use crate::{
     attributes::{DimTileOffset, TileOffsetAttr},
     ops::coords::verify_coords,
-    types::{HbmBufferType, PageType, TileType, TokenType},
+    types::{CoordType, HbmBufferType, PageType, TileType, TokenType},
 };
 
-// Shared by the four ops. The op macro would define them once per op.
+// Shared by all ops of this file. The op macro would define them once per op.
 pliron::dict_key!(ATTR_KEY_OFFSET, "offset");
 
 // =======================================================================
@@ -63,6 +64,8 @@ pub enum TransferErr {
         tile_shape: Vec<i64>,
         extents: Vec<Dim>,
     },
+    #[error("mkt.read_index reads one 32- or 64-bit integer, got a tile of the buffer")]
+    NotOneIndex,
 }
 
 // =======================================================================
@@ -156,6 +159,76 @@ fn verify_buffer_tile(
         );
     }
     Ok(())
+}
+
+// =======================================================================
+// ReadIndexOp (`mkt.read_index`)
+// =======================================================================
+
+/// Reads one element of an integer buffer, as the position of a load in another buffer. Operands:
+/// buffer, coordinates.
+///
+/// ```text
+/// e = mkt.read_index (ids, b, s) <offset = [c0, c1]> : mkt.coord ;
+/// w = mkt.load_tile (experts, e, k, n) <offset = [c0, c1 * 64, c2 * 128]> : ...
+/// ```
+///
+/// Its value is not known before the graph runs. So the verifier takes a load at this position for
+/// one of the whole dimension, and rejects any other use of it.
+#[pliron_op(
+    name = "mkt.read_index",
+    format = "`(` operands(CharSpace(`,`)) `) <offset = ` attr($offset, $TileOffsetAttr) `> : ` type($0)",
+    results = (index: CoordType),
+    interfaces = [OneResultInterface],
+)]
+#[derive(Debug)]
+pub struct ReadIndexOp;
+
+impl_transfer_accessors!(ReadIndexOp, buffer = 0, coords = 1);
+
+impl ReadIndexOp {
+    /// Creates the op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `buffer` does not hold integers, or `offset` does not select one of them.
+    pub fn new(
+        ctx: &mut Context,
+        buffer: Value,
+        coords: Vec<Value>,
+        offset: TileOffsetAttr,
+    ) -> Result<Self> {
+        let operands = [buffer].into_iter().chain(coords).collect();
+        let results = vec![CoordType::get(ctx).into()];
+        let info = Self::get_concrete_op_info();
+        let op = Operation::new(ctx, info, results, operands, vec![], 0);
+        let read = Self { op };
+        read.set_attr_offset(ctx, offset);
+        read.verify(ctx)?;
+        Ok(read)
+    }
+}
+
+impl Verify for ReadIndexOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let op = self.get_operation();
+        let dtype = match op.deref(ctx).operands().next() {
+            Some(buffer) => HbmBufferType::of_value(ctx, buffer).map(|ty| ty.dtype()),
+            None => {
+                let op_name = Operation::get_opid(op, ctx).to_string();
+                return verify_err!(self.loc(ctx), TransferErr::ExpectedBuffer { op_name });
+            }
+        }?;
+        let offset = self.get_attr_offset(ctx);
+        let is_one = |entry: &DimTileOffset| {
+            matches!(entry, DimTileOffset::Index { .. } | DimTileOffset::Zero)
+        };
+        if !dtype.is_index() || offset.iter().any(|o| !o.entries().iter().all(is_one)) {
+            return verify_err!(self.loc(ctx), TransferErr::NotOneIndex);
+        }
+        let coords = self.coord_operands(ctx);
+        verify_buffer_tile(ctx, op, self.buffer(ctx), (&[], dtype), &coords, offset)
+    }
 }
 
 // =======================================================================

@@ -48,11 +48,20 @@ pub(super) fn fuse_pair(
     let num_p_inputs = inputs.len();
     // For each operand of the consumer, the body argument that replaces it. The shared one is
     // replaced by what the producer yields.
-    let c_slots: Vec<Option<usize>> = translated_inputs(ctx, consumer, &axes.consumer)
-        .into_iter()
-        .enumerate()
-        .map(|(j, input)| (j != opd_idx).then(|| index_or_push(&mut inputs, input)))
-        .collect();
+    let c_inputs = translated_inputs(ctx, consumer, &axes.consumer);
+    let mut c_slots: Vec<Option<usize>> = vec![None; c_inputs.len()];
+    // An operand that positions are read from does not read positions itself. With those first, the
+    // others can say where their positions are now.
+    let (gathering, plain): (Vec<_>, Vec<_>) = (0..c_inputs.len())
+        .filter(|&j| j != opd_idx)
+        .partition(|&j| c_inputs[j].1.index_operands().next().is_some());
+    for j in plain.into_iter().chain(gathering) {
+        let (value, map) = &c_inputs[j];
+        let map = map.with_index_operands(|operand| {
+            c_slots[operand].expect("the fused operand is not one that positions are read from")
+        });
+        c_slots[j] = Some(index_or_push(&mut inputs, (*value, map)));
+    }
 
     let (operands, in_maps) = inputs.into_iter().unzip();
     let out_maps = translate(&consumer.out_maps(ctx), &axes.consumer);

@@ -5,12 +5,13 @@
 
 use std::{collections::HashMap, path::Path};
 
-use common::{Dim, ElementwiseKind, TypeExt};
+use common::{DType, Dim, ElementwiseKind, TypeExt};
 use dialect_mkg::{
     attributes::SliceAttr,
     ops::{
         ArgmaxOp, AttentionOp, BroadcastOp, CacheAppendOp, CastOp, ConstOp, GatherOp, GraphOp,
-        MatmulOp, ReduceOp, ReshapeOp, RopeOp, SliceOp, TransposeOp, build_elementwise,
+        MatmulOp, ReduceOp, ReshapeOp, RopeOp, SliceOp, TakeOp, TopKSoftmaxOp, TransposeOp,
+        VecmatOp, build_elementwise,
     },
     passes::InitSplit,
     types::TensorType,
@@ -79,7 +80,17 @@ impl NativeContext {
             .ok_or_else(|| GraphBuildError::new_err("type is not an mkg.tensor"))
     }
 
-    /// Appends the op that `build` creates to `graph_handle` and returns its result.
+    /// The dtype called `name`, or that of `value` if there is no name.
+    fn dtype_or_that_of(&self, name: Option<&str>, value: Value) -> PyResult<DType> {
+        match name {
+            Some(name) => parse_dtype(name),
+            None => Ok(TensorType::of_value(&self.ctx, value)
+                .map_err(|e| build_error(&self.ctx, e))?
+                .dtype()),
+        }
+    }
+
+    /// Appends the op that `build` creates to `graph_handle` and returns its first result.
     fn append<F>(&mut self, graph_handle: u32, loc_name: Option<&str>, build: F) -> PyResult<u32>
     where
         F: FnOnce(&mut Context) -> pliron::result::Result<Ptr<Operation>>,
@@ -228,15 +239,28 @@ impl NativeContext {
     ) -> PyResult<u32> {
         let lhs = self.values.get(lhs_handle)?;
         let rhs = self.values.get(rhs_handle)?;
-        let res_dtype = match result_dtype {
-            Some(kw) => parse_dtype(kw)?,
-            None => TensorType::of_value(&self.ctx, lhs)
-                .map_err(|e| build_error(&self.ctx, e))?
-                .dtype(),
-        };
-
+        let res_dtype = self.dtype_or_that_of(result_dtype, lhs)?;
         self.append(graph_handle, loc_name, |ctx| {
             Ok(MatmulOp::new(ctx, lhs, rhs, res_dtype)?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.vecmat(lhs, rhs)` to `graph_handle`. The result has the dtype of `lhs` unless
+    /// `result_dtype` names another.
+    #[pyo3(signature = (graph_handle, lhs_handle, rhs_handle, result_dtype=None, loc_name=None))]
+    fn add_vecmat(
+        &mut self,
+        graph_handle: u32,
+        lhs_handle: u32,
+        rhs_handle: u32,
+        result_dtype: Option<&str>,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let lhs = self.values.get(lhs_handle)?;
+        let rhs = self.values.get(rhs_handle)?;
+        let res_dtype = self.dtype_or_that_of(result_dtype, lhs)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(VecmatOp::new(ctx, lhs, rhs, res_dtype)?.get_operation())
         })
     }
 
@@ -375,6 +399,22 @@ impl NativeContext {
         })
     }
 
+    /// Appends `mkg.take(input, indices)` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, indices_handle, loc_name=None))]
+    fn add_take(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
+        indices_handle: u32,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let input = self.values.get(input_handle)?;
+        let indices = self.values.get(indices_handle)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(TakeOp::new(ctx, input, indices)?.get_operation())
+        })
+    }
+
     /// Appends `mkg.slice(input) <dim, start, size>` to `graph_handle`.
     #[pyo3(signature = (graph_handle, input_handle, dim, start, size, loc_name=None))]
     fn add_slice(
@@ -489,6 +529,26 @@ impl NativeContext {
         self.append(graph_handle, loc_name, |ctx| {
             Ok(ArgmaxOp::new(ctx, x)?.get_operation())
         })
+    }
+
+    /// Appends `mkg.top_k_softmax(input)` to `graph_handle`. Returns the handles of the
+    /// probabilities and of the indices.
+    #[pyo3(signature = (graph_handle, input_handle, k, loc_name=None))]
+    fn add_top_k_softmax(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
+        k: i64,
+        loc_name: Option<&str>,
+    ) -> PyResult<(u32, u32)> {
+        let input = self.values.get(input_handle)?;
+        let probs = self.append(graph_handle, loc_name, |ctx| {
+            Ok(TopKSoftmaxOp::new(ctx, input, k)?.get_operation())
+        })?;
+        let op = self.values.get(probs)?.defining_op();
+        let op = op.expect("`append` returns the first result of the op");
+        let indices = op.deref(&self.ctx).get_result(1);
+        Ok((probs, self.values.add(indices)))
     }
 
     /// Terminates `graph_handle` with `mkg.output(outputs...)`.

@@ -124,7 +124,7 @@ boundaries) from **target-neutral IR and verifiers** (shared across all GPUs eve
 - **mks (`mksched`):** separate **target-neutral** scheduling dialect (following IREE's
   `#iree_codegen.lowering_config` pattern) that composes onto `mkf.kernel` without duplicating
   `mkf` ops or types. Defines `#mks.schedule` (grid/stream tile sizes, wait granularity)
-  and owns schedule verification (S1–S5), demand-driven phase derivation, and box-footprint
+  and owns schedule verification (S1–S6), demand-driven phase derivation, and box-footprint
   / static-event analysis. Full spec in
   [`compiler/dialects/dialect-mks/docs/Design.md`](compiler/dialects/dialect-mks/docs/Design.md).
 - **mkt (`mktgraph`):** megakernel task-graph execution on a **target-neutral** abstract machine

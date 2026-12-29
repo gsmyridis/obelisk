@@ -1,13 +1,17 @@
 //! Lowers an `mkf.kernel` to Tasks that load tiles, compute on them and store tiles.
 
+use std::collections::{BTreeSet, HashMap};
+
 use common::{Combiner, Dim};
 use dialect_mkf::{
     access::{AccessEntry, AccessMap},
-    axis::AxisId,
+    axis::{AxisId, AxisSet},
     interfaces::ReduceOpInterface,
     ops::{kernel::KernelOp, reduce::ReduceOp},
 };
-use dialect_mks::{PhaseBody, ScheduleAttr, StreamPhases, WaitGranularity, derive_phases};
+use dialect_mks::{
+    PhaseBody, ScheduleAttr, StreamPhases, WaitGranularity, derive_phases, position_axes,
+};
 use pliron::{
     basic_block::BasicBlock,
     context::{Context, Ptr},
@@ -27,14 +31,14 @@ use super::{
 };
 use crate::{
     attributes::{BoundExpr, DimTileOffset, TileOffsetAttr},
-    ops::{ForOp, LoadTileOp, StoreTileOp, TileZeroOp, YieldOp},
+    ops::{ForOp, LoadTileOp, ReadIndexOp, StoreTileOp, TileZeroOp, YieldOp},
 };
 
 /// Adds the `mkt.tasks` for `kernel` to `entry`.
 ///
 /// Every Task runs these steps in order:
 ///
-/// 1. Wait for the inputs that it waits for once.
+/// 1. Wait for the inputs that it waits for once, and read the positions that loads need.
 /// 2. Load, compute and reduce as the phases of the schedule say (see
 ///    [`KernelTask::lower_stream`] and [`KernelTask::lower_flat`]).
 /// 3. Store every output.
@@ -73,6 +77,8 @@ pub(super) fn lower_kernel(
         in_fields: kernel.get_body_block(ctx).deref(ctx).arguments().collect(),
         in_accesses,
         tiles,
+        position_axes: position_axes(ctx, kernel),
+        positions: HashMap::new(),
     };
 
     let grid_coords = lowering.task.grid_coords.clone();
@@ -80,6 +86,7 @@ pub(super) fn lower_kernel(
     for input in 0..lowering.in_fields.len() {
         lowering.wait_for_input(ctx, body, WaitGranularity::Task, input, &grid_coords)?;
     }
+    lowering.read_positions(ctx)?;
     match &phases {
         PhaseBody::Stream(stream) => {
             lowering.lower_stream(ctx, stream, &axis_extents[stream.axis.index()])?;
@@ -87,10 +94,22 @@ pub(super) fn lower_kernel(
         PhaseBody::Flat(ops) => lowering.lower_flat(ctx, ops)?,
     }
 
-    let KernelTask { task, tiles, .. } = lowering;
+    let KernelTask {
+        task,
+        tiles,
+        position_axes,
+        positions,
+        ..
+    } = lowering;
     for (output, (&field, access)) in out_fields.iter().zip(&out_accesses).enumerate() {
         let tile = tiles.get(ctx, body, field, &access.axis_ids())?;
-        let (coords, offset) = tile_offset(access, &task.schedule, &grid_coords)?;
+        let (coords, offset) = tile_offset(
+            access,
+            &task.schedule,
+            &grid_coords,
+            position_axes,
+            &positions,
+        )?;
         let buffer = task.output(ctx, output);
         let store = StoreTileOp::new(ctx, tile, buffer, coords, offset)?;
         store.get_operation().insert_at_back(body, ctx);
@@ -110,6 +129,10 @@ struct KernelTask<'a> {
     /// How each input is indexed.
     in_accesses: Vec<AccessMap>,
     tiles: FieldTiles,
+    /// The axes that select the positions which are read at run time.
+    position_axes: AxisSet,
+    /// The position that the Task has read from each input that others take theirs from.
+    positions: HashMap<usize, Value>,
 }
 
 impl KernelTask<'_> {
@@ -219,6 +242,37 @@ impl KernelTask<'_> {
         Ok(())
     }
 
+    /// Reads the positions that the loads of the Task need. The schedule gives each Task one per
+    /// input, so this happens once, before the loop.
+    fn read_positions(&mut self, ctx: &mut Context) -> Result<()> {
+        let indices: BTreeSet<usize> = self
+            .in_accesses
+            .iter()
+            .flat_map(AccessMap::index_operands)
+            .collect();
+        for input in indices {
+            let coords = &self.task.grid_coords;
+            let mut operands = Vec::new();
+            let mut entries = Vec::new();
+            for axis in axis_per_dim(&self.in_accesses[input]) {
+                entries.push(match axis {
+                    None => DimTileOffset::Zero,
+                    Some(axis) => {
+                        operands.push(coord_along(coords, axis)?);
+                        DimTileOffset::Index {
+                            arg_idx: operands.len() - 1,
+                        }
+                    }
+                });
+            }
+            let buffer = self.task.input(ctx, input);
+            let read = ReadIndexOp::new(ctx, buffer, operands, TileOffsetAttr::new(entries))?;
+            read.get_operation().insert_at_back(self.task.body, ctx);
+            self.positions.insert(input, read.get_result_index(ctx));
+        }
+        Ok(())
+    }
+
     /// Adds the wait for `input` to `block`, if there is one per `granularity`.
     fn wait_for_input(
         &self,
@@ -242,7 +296,14 @@ impl KernelTask<'_> {
         coords: &AxisCoords,
     ) -> Result<()> {
         let access = &self.in_accesses[input];
-        let (coords, offset) = tile_offset(access, &self.task.schedule, coords)?;
+        let schedule = &self.task.schedule;
+        let (coords, offset) = tile_offset(
+            access,
+            schedule,
+            coords,
+            self.position_axes,
+            &self.positions,
+        )?;
         let field = self.in_fields[input];
         let tile_ty = self.tiles.tile_type(ctx, field)?;
         let buffer = self.task.input(ctx, input);
@@ -255,21 +316,38 @@ impl KernelTask<'_> {
 
 /// Where the tile at `coords` starts in a buffer that is indexed by `access`: the coordinate
 /// operands, and how to compute the offset from them.
+///
+/// Of the dimensions that `position_axes` index, the tile has only the last one, as
+/// [`FieldTiles`] explains. `positions` are those that were read for each input.
 fn tile_offset(
     access: &AccessMap,
     schedule: &ScheduleAttr,
     coords: &AxisCoords,
+    position_axes: AxisSet,
+    positions: &HashMap<usize, Value>,
 ) -> Result<(Vec<Value>, TileOffsetAttr)> {
+    let is_position_axis = |entry: &AccessEntry| match entry {
+        AccessEntry::Axis(axis) => position_axes.contains(*axis),
+        AccessEntry::PinnedZero | AccessEntry::Gathered { .. } => false,
+    };
+    let last = access.entries().iter().rposition(is_position_axis);
     let mut operands = Vec::new();
     let mut entries = Vec::with_capacity(access.entries().len());
-    for axis in axis_per_dim(access) {
-        entries.push(match axis {
-            None => DimTileOffset::Zero,
-            Some(axis) => {
+    for (dim, entry) in access.entries().iter().enumerate() {
+        let arg_idx = operands.len();
+        entries.push(match *entry {
+            AccessEntry::PinnedZero => DimTileOffset::Zero,
+            AccessEntry::Gathered { operand } => {
+                operands.push(positions[&operand]);
+                DimTileOffset::Index { arg_idx }
+            }
+            AccessEntry::Axis(axis) => {
                 operands.push(coord_along(coords, axis)?);
-                DimTileOffset::Scaled {
-                    arg_idx: operands.len() - 1,
-                    stride: tile_size(schedule, axis)?,
+                if is_position_axis(entry) && Some(dim) != last {
+                    DimTileOffset::Index { arg_idx }
+                } else {
+                    let stride = tile_size(schedule, axis)?;
+                    DimTileOffset::Scaled { arg_idx, stride }
                 }
             }
         });
@@ -277,14 +355,14 @@ fn tile_offset(
     Ok((operands, TileOffsetAttr::new(entries)))
 }
 
-/// The axis that indexes each tensor dimension, or `None` for a dimension of size 1 that no axis
-/// indexes.
+/// The axis that indexes each tensor dimension, or `None` if none does: the dimension has size 1, or
+/// its positions are read.
 fn axis_per_dim(access: &AccessMap) -> Vec<Option<AxisId>> {
     let entries = access.entries().iter();
     entries
         .map(|&entry| match entry {
             AccessEntry::Axis(axis) => Some(axis),
-            AccessEntry::PinnedZero => None,
+            AccessEntry::PinnedZero | AccessEntry::Gathered { .. } => None,
         })
         .collect()
 }

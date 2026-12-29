@@ -1,6 +1,8 @@
 //! Structured Task families: each Task is one call of a kernel in `runtime.nvidia`. This file
-//! has the loops around the calls, and the calls of the row lookup and of argmax; `attention.rs`
-//! has the third.
+//! has the loops around the calls, and all the calls but that of attention, which is in
+//! `attention.rs`.
+
+use std::fmt::Display;
 
 use common::{DType, Dim};
 use dialect_mkt::BoundExpr;
@@ -12,7 +14,7 @@ use super::{
 };
 use crate::{
     mojo,
-    plan::{ArgmaxTask, GatherTask, Split},
+    plan::{ArgmaxTask, GatherTask, Split, TopKSoftmaxTask},
     source::{SourceWriter, emit},
 };
 
@@ -23,12 +25,12 @@ pub fn emit_task_loop(
     w: &mut SourceWriter,
     family: &LoweredFamily,
     grid_m: &BoundExpr,
-    grid_n: i64,
+    grid_n: impl Display,
     tile_m: i64,
     wait_first: bool,
     call: impl FnOnce(&mut SourceWriter),
 ) {
-    let result = family.plan.buffer(family.task.output());
+    let result = family.plan.buffer(family.task.outputs()[0]);
     emit!(
         w,
         r#"
@@ -105,6 +107,32 @@ pub fn emit_argmax(w: &mut SourceWriter, family: &LoweredFamily, a: &ArgmaxTask)
             cols = mojo::dim(&logits.shape[1]),
             out = address_pointer(DType::SI32, 1),
             logits = address_pointer(logits.dtype, 0),
+        );
+    });
+}
+
+/// The addresses of a top-k softmax before its Events, in the order in which [`emit_top_k_softmax`]
+/// uses them.
+pub fn top_k_softmax_addresses(t: &TopKSoftmaxTask) -> Vec<Address> {
+    [t.logits, t.probs, t.indices].map(Address::Buffer).into()
+}
+
+pub fn emit_top_k_softmax(w: &mut SourceWriter, family: &LoweredFamily, t: &TopKSoftmaxTask) {
+    let logits = family.plan.buffer(t.logits);
+    emit_task_loop(w, family, &t.grid_m, 1, t.tile_m, true, |w| {
+        emit!(
+            w,
+            r#"
+            top_k_softmax_rows[{dtype}, {cols}, {k}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP](
+                {logits}, {probs}, {indices}, row0, row1, tid
+            )
+            "#,
+            dtype = mojo::dtype(logits.dtype),
+            cols = mojo::dim(&logits.shape[1]),
+            k = mojo::dim(&family.plan.buffer(t.probs).shape[1]),
+            logits = address_pointer(logits.dtype, 0),
+            probs = address_pointer(DType::F32, 1),
+            indices = address_pointer(DType::SI32, 2),
         );
     });
 }

@@ -114,14 +114,19 @@ shaped them:
   they are written once. Three things do: the value an accumulator starts from, the rewrites that may
   move an op past the reduction, and the emitted code. `mkf.reduce` and `mkt.tile_reduce` carry the same
   attribute. `mkg.argmax` is its own op, because it returns a position and not a combined element.
-- **`gather`, `decode_attention` and `argmax` are structured ops.** No `mkf.kernel` can express them, so they
+- **`gather`, `decode_attention`, `argmax` and `top_k_softmax` are structured ops.** No `mkf.kernel` can express them, so they
   describe how they split into Tasks through `StructuredOpInterface` and keep their form down to `mks`.
 
 - **Attention is written as separate ops and compiled as one** (ADR 7). `slice`, `reshape`, `rope`,
   `cache_append` and `attention` exist for the front end, and `fuse_attention` replaces them.
 
-`mkg` grows when a workload needs it. `reduce <max>` is planned. Dynamic routing for mixture-of-experts
-models will be a region op with static shapes at its boundary (Criterion 6).
+- **A mixture of experts is written with `take` and `vecmat`.** `take` selects slices along the first dimension
+  by a tensor of positions, and is a view: lowering folds it into the access map of the kernel that reads it, as a
+  [gathered entry](../../dialect-mkf/docs/Design.md). `vecmat` multiplies each row by a matrix of its own, which
+  `matmul` cannot say without a dimension of size 1 per row. Both are general, and nothing in the compiler knows
+  about experts. `gather` stays for copying rows of a table.
+
+`mkg` grows when a workload needs it. `reduce <max>` is planned.
 
 ### Verification
 

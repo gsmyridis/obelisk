@@ -1,17 +1,21 @@
 //! Views: ops that only say how to read another value, and compute nothing.
 //!
-//! `mkg.broadcast`, `mkg.transpose` and `mkg.const` get no kernel of their own. An elementwise kernel
-//! reads through all of them, and any other kernel through transposes. A kernel that reads through a
-//! view reads the value behind it instead, with a different access map:
+//! `mkg.broadcast`, `mkg.transpose`, `mkg.take` and `mkg.const` get no kernel of their own. An
+//! elementwise kernel reads through all of them, a product through all but constants, and a
+//! reduction through transposes. A kernel that reads through a view reads the value behind it
+//! instead, with a different access map:
 //!
 //! ```text
 //! b = mkg.broadcast (v) dims [1] : ([64]) -> ([B, 64])
 //! y = mkg.mul (x, b)     ->     y = mkf.kernel (x, v) [in [[d0, d1], [d1]], out [[d0, d1]]]
+//!
+//! b = mkg.take (v, ids) : ([32, 64], [B]) -> ([B, 64])
+//! y = mkg.mul (x, b)     ->     y = mkf.kernel (x, ids, v) [in [[d0, d1], [d0], [in1, d1]], ...]
 //! ```
 
 use common::{DType, Dim, TypeExt};
 use dialect_mkg::{
-    ops::{BroadcastOp, ConstOp, TransposeOp},
+    ops::{BroadcastOp, ConstOp, TakeOp, TransposeOp},
     types::TensorType,
 };
 use pliron::{
@@ -22,11 +26,12 @@ use pliron::{
     value::Value,
 };
 
-use super::first_axes;
+use super::{first_axes, unsupported};
 use crate::{
     access::{AccessEntry, AccessMap},
     attributes::AccessesAttr,
     ops::KernelOp,
+    passes::index_or_push,
 };
 
 /// Whether `op` only says how to read another value.
@@ -34,6 +39,7 @@ pub(super) fn is_view(ctx: &Context, op: Ptr<Operation>) -> bool {
     Operation::is_op::<BroadcastOp>(op, ctx)
         || Operation::is_op::<ConstOp>(op, ctx)
         || Operation::is_op::<TransposeOp>(op, ctx)
+        || Operation::is_op::<TakeOp>(op, ctx)
 }
 
 /// What stands behind a chain of views.
@@ -62,10 +68,13 @@ pub(super) fn resolve_transposes(
 
 /// Follows `value` back through views to its source. `entries[i]` is what indexes dimension `i`
 /// of `value`; each view on the way turns them into the entries of its own operand.
+///
+/// `inputs` are those that the new kernel has so far. The indices of an `mkg.take` are added to them.
 pub(super) fn resolve_views(
     ctx: &Context,
     mut value: Value,
     mut entries: Vec<AccessEntry>,
+    inputs: &mut Vec<(Value, AccessMap)>,
 ) -> Result<ViewSource> {
     loop {
         (value, entries) = resolve_transposes(ctx, value, entries);
@@ -86,6 +95,16 @@ pub(super) fn resolve_views(
                 .map(|(&d, size)| broadcast_entry(size, &to.shape()[d], entries[d]))
                 .collect();
             value = input;
+        } else if let Some(take) = Operation::get_op::<TakeOp>(op, ctx) {
+            let indices = take.get_operand_indices(ctx);
+            let rank = TensorType::of_value(ctx, indices)?.rank();
+            let slice = entries.split_off(rank);
+            let operand = match resolve_views(ctx, indices, entries, inputs)? {
+                ViewSource::Tensor(indices, map) => index_or_push(inputs, (indices, map)),
+                ViewSource::Const(..) => return unsupported(ctx, op),
+            };
+            entries = [&[AccessEntry::Gathered { operand }], &slice[..]].concat();
+            value = take.get_operand_input(ctx);
         } else {
             break;
         }

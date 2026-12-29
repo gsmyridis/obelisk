@@ -17,7 +17,7 @@ With `ScheduleConfig::many_cols`, a kernel with many columns gets wider tiles in
 
 ## 1. Policy and Mechanism
 
-- **Mechanism** (`dialect-mks`): represents a schedule, checks the rules S1 to S5, derives phases, and
+- **Mechanism** (`dialect-mks`): represents a schedule, checks the rules S1 to S6, derives phases, and
   computes constant trigger counts. It knows nothing about SMEM, instructions, warps or SM counts.
 - **Policy** (a heuristic or an autotuner): picks the numbers `(BM, BN, BK)` and the wait granularity. It
   needs both the limits of the hardware and those of the runtime, such as register budgets and page size.

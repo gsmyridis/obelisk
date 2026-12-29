@@ -6,10 +6,11 @@
 
 use std::collections::HashSet;
 
-use common::{DType, Dim};
+use common::DType;
 
 use super::{
     attention::{self, CacheRing},
+    elementwise,
     gemm::{self, GemmForm, channels::PlacedChannel, few_rows},
     recording, structured,
 };
@@ -46,6 +47,9 @@ pub struct LoweredFamily<'a> {
     pub profile: bool,
     /// Whether the loader of a GEMM fills the pages of the right operands before it waits.
     pub early_weight_loads: bool,
+    /// The `task_waits` for what a GEMM's index reads need, by position. The others are only for its
+    /// tiles.
+    pub index_waits: Vec<usize>,
 }
 
 /// What the families of a megakernel have in common.
@@ -87,8 +91,10 @@ impl<'a> LoweredFamily<'a> {
                 ),
             },
             TaskKind::Attention(a) => (Vec::new(), attention::addresses(a, split)),
+            TaskKind::Elementwise(e) => (Vec::new(), elementwise::addresses(e)),
             TaskKind::Gather(g) => (Vec::new(), structured::gather_addresses(g)),
             TaskKind::Argmax(a) => (Vec::new(), structured::argmax_addresses(a, split)),
+            TaskKind::TopKSoftmax(t) => (Vec::new(), structured::top_k_softmax_addresses(t)),
         };
         let cache_ring = match &task.kind {
             TaskKind::Attention(a) => {
@@ -110,6 +116,7 @@ impl<'a> LoweredFamily<'a> {
             cache_ring,
             addresses,
             profile: options.profile,
+            index_waits: index_waits(plan, task),
             // Tasks with two products load twice as much. Doing that early for the gate and up
             // projections at batch 16 on an H100 made a decode step of Llama 3.2 1B 40 us slower,
             // and one of Qwen3-1.7B 7 us, while single products made both faster.
@@ -180,6 +187,9 @@ impl<'a> LoweredFamily<'a> {
         if let TaskKind::Gemm(g) = &self.task.kind {
             gemm::emit_math(&mut w, self.id, g)?;
         }
+        if let TaskKind::Elementwise(e) = &self.task.kind {
+            elementwise::emit_math(&mut w, self.id, e)?;
+        }
         self.emit_tasks_fn(&mut w);
         w.blank();
         if let TaskKind::Gemm(g) = &self.task.kind {
@@ -226,9 +236,11 @@ impl<'a> LoweredFamily<'a> {
             TaskKind::Gemm(g) => gemm::emit_loops(w, self, g),
             TaskKind::Attention(a) if self.split > 1 => attention::emit_split_loops(w, self, a),
             TaskKind::Attention(a) => attention::emit_loop(w, self, a),
+            TaskKind::Elementwise(e) => elementwise::emit_loop(w, self, e),
             TaskKind::Gather(g) => structured::emit_gather(w, self, g),
             TaskKind::Argmax(a) if self.split > 1 => structured::emit_argmax_split(w, self, a),
             TaskKind::Argmax(a) => structured::emit_argmax(w, self, a),
+            TaskKind::TopKSoftmax(t) => structured::emit_top_k_softmax(w, self, t),
         });
     }
 
@@ -239,16 +251,22 @@ impl<'a> LoweredFamily<'a> {
             TaskKind::Attention(_) => "attention",
             TaskKind::Gather(_) => "gather",
             TaskKind::Argmax(_) => "argmax",
+            TaskKind::Elementwise(_) => "elementwise",
+            TaskKind::TopKSoftmax(_) => "top_k_softmax",
         };
         let rhs = self.task.as_gemm().map_or(&[][..], |g| &g.b);
         let bytes = rhs.iter().map(|b| {
             let buffer = self.plan.buffer(b.load.buffer);
-            let elems = buffer.shape.iter().map(|dim| match dim {
-                Dim::Static(n) => Some(*n as u64),
-                Dim::Symbolic(_) => None,
-            });
-            let elems = elems.product::<Option<u64>>()?;
-            Some(elems * buffer.dtype.size_bytes() as u64)
+            let [rows, cols] = mojo::static_matrix(buffer);
+            let rows = match b.load.matrix {
+                // Each row of the result reads a matrix of its own.
+                Some(matrix) => {
+                    let result = self.plan.buffer(self.task.outputs()[0]);
+                    matrix.rows * mojo::static_matrix(result)[0]?
+                }
+                None => rows?,
+            };
+            Some((rows * cols?) as u64 * buffer.dtype.size_bytes() as u64)
         });
         TaskFamilyInfo {
             name: self.task.name.clone(),
@@ -270,6 +288,24 @@ impl<'a> LoweredFamily<'a> {
             recording::argument(self)
         )
     }
+}
+
+/// The waits of `task` for the Tasks that write what its index reads read. They may include more
+/// than are needed, if such a Task writes other tensors too.
+fn index_waits(plan: &MegakernelPlan, task: &TaskFamily) -> Vec<usize> {
+    let reads = task.as_gemm().map_or(&[][..], |g| &g.index_reads);
+    let writes_index = |writer: &&TaskFamily| {
+        writer
+            .written()
+            .any(|b| reads.iter().any(|r| r.buffer == b))
+    };
+    let writers = plan.tasks.iter().filter(writes_index);
+    let signalled: HashSet<usize> = writers.flat_map(|t| &t.signals).map(|e| e.family).collect();
+    let waits = task.task_waits.iter().enumerate();
+    waits
+        .filter(|(_, wait)| signalled.contains(&wait.family))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// Address `i` of the running family, as a pointer to `dtype`.

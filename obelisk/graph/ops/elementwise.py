@@ -55,6 +55,38 @@ def mul(lhs: TensorValueLike, rhs: TensorValueLike) -> TensorValue:
     return _add_binary("mul", lhs, rhs)
 
 
+def max(lhs: TensorValueLike, rhs: TensorValueLike) -> TensorValue:
+    """Takes the larger element of two tensors, element by element.
+
+    Args:
+        lhs: The left operand.
+        rhs: The right operand. Numbers and missing dimensions work as in :func:`add`.
+
+    Returns:
+        A tensor with the shape of the operand that has more dimensions.
+
+    Raises:
+        GraphBuildError: If the dtypes, the devices or the aligned dimensions differ.
+    """
+    return _add_binary("max", lhs, rhs)
+
+
+def min(lhs: TensorValueLike, rhs: TensorValueLike) -> TensorValue:
+    """Takes the smaller element of two tensors, element by element.
+
+    Args:
+        lhs: The left operand.
+        rhs: The right operand. Numbers and missing dimensions work as in :func:`add`.
+
+    Returns:
+        A tensor with the shape of the operand that has more dimensions.
+
+    Raises:
+        GraphBuildError: If the dtypes, the devices or the aligned dimensions differ.
+    """
+    return _add_binary("min", lhs, rhs)
+
+
 def relu(x: StrongTensorValueLike) -> TensorValue:
     """Computes the rectified linear unit, ``max(x, 0)``, of each element.
 

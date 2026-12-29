@@ -5,7 +5,7 @@
 //! | Section | Emitted names | File |
 //! |---|---|---|
 //! | Imports and CTA constants | `NUM_SMS`, `SMEM_BYTES`, ... | `header.rs` |
-//! | Task families | `k<id>_tasks`, `k<id>_epilogue`, `k<id>_describe` | `family.rs`, `gemm/`, `structured.rs`, `attention.rs` |
+//! | Task families | `k<id>_tasks`, `k<id>_epilogue`, `k<id>_describe` | `family.rs`, `gemm/`, `elementwise.rs`, `structured.rs`, `attention.rs` |
 //! | Kernels | `<graph>_megakernel`, `<graph>_baseline_k<id>` | `kernels.rs` |
 //! | Host code | `prepare_<graph>`, `launch_<graph>_*` | `launch.rs` |
 //! | Python module | `Program`, `PyInit_<graph>` | `python_module.rs` |
@@ -26,6 +26,7 @@
 
 pub mod attention;
 mod audit;
+mod elementwise;
 mod events;
 pub mod family;
 pub mod gemm;
@@ -131,7 +132,7 @@ pub fn emit_source(
 
 /// How the megakernel uses a buffer.
 fn access(plan: &MegakernelPlan, buffer: BufferId) -> BufferAccess {
-    if plan.tasks.iter().any(|t| t.output() == buffer) {
+    if plan.tasks.iter().any(|t| t.outputs().contains(&buffer)) {
         BufferAccess::Write
     } else if plan.tasks.iter().any(|t| t.updated().contains(&buffer)) {
         BufferAccess::ReadWrite

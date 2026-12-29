@@ -13,10 +13,11 @@ use crate::{
     test_util::{body_op_names, kernels, parse_graph, verify},
 };
 
-const TYPES: [(&str, &str); 4] = [
+const TYPES: [(&str, &str); 5] = [
     ("X", "mkg.tensor <[B, 64], f16, gpu:0>"),
     ("W", "mkg.tensor <[64, 64], f16, gpu:0>"),
     ("S", "mkg.tensor <[B], f16, gpu:0>"),
+    ("I", "mkg.tensor <[B], si32, gpu:0>"),
     ("E", "mkg.tensor <[H, B, 64], f16, gpu:0>"),
 ];
 
@@ -143,6 +144,44 @@ fn shared_stream_declines_another_axis() {
     );
 }
 
+/// Catches a sum that gets a kernel, a buffer and an Event of its own because two products of the
+/// same rows need it, as the router and the experts of a mixture of experts do.
+#[test]
+fn a_shared_sum_is_computed_by_each_reader() {
+    let ctx = &mut Context::new();
+    let kernels = fuse(
+        ctx,
+        "mkg.graph @g: builtin.function <(X, W, W) -> (X, X)> { ^entry(x: X, u: W, v: W):
+            s = mkg.reduce <add> (x) dims [1] : (X) -> (S);
+            b = mkg.broadcast (s) dims [0] : (S) -> (X);
+            m = mkg.matmul (x, u) : (X, W) -> (X);
+            y = mkg.mul (m, b) : X;
+            n = mkg.matmul (x, v) : (X, W) -> (X);
+            z = mkg.mul (n, b) : X;
+            mkg.output (y, z)
+        }",
+    );
+    let bodies: Vec<_> = kernels.iter().map(|&k| body_op_names(ctx, k)).collect();
+    let body = vec!["reduce", "contract", "cast", "mul"];
+    assert_eq!(bodies, [body.clone(), body]);
+}
+
+/// Catches copies that read a tensor from HBM once per reader, where one kernel reads it once.
+#[test]
+fn a_shared_sum_of_what_the_readers_do_not_read_keeps_its_kernel() {
+    let ctx = &mut Context::new();
+    let kernels = fuse(
+        ctx,
+        "mkg.graph @g: builtin.function <(X) -> (S, S)> { ^entry(x: X):
+            s = mkg.reduce <add> (x) dims [1] : (X) -> (S);
+            y = mkg.relu (s) : S;
+            z = mkg.silu (s) : S;
+            mkg.output (y, z)
+        }",
+    );
+    assert_eq!(kernels.len(), 3);
+}
+
 /// Edges that no rule may fuse.
 #[rstest]
 // `h` is returned too, so fusing would compute it twice or lose it.
@@ -175,6 +214,15 @@ fn shared_stream_declines_another_axis() {
             r = mkf.relu (a) : mkf.field <{d0, d1}, f16>;
             mkf.yield (r)
         };
+        mkg.output (y)
+    }"
+)]
+// The fused kernel would have to read positions that it computes itself.
+#[case::positions_from_the_producer(
+    "mkg.graph @g: builtin.function <(I, W) -> (X)> { ^entry(i: I, w: W):
+        j = mkg.add (i, i) : I;
+        t = mkg.take (w, j) : (W, I) -> (X);
+        y = mkg.relu (t) : X;
         mkg.output (y)
     }"
 )]

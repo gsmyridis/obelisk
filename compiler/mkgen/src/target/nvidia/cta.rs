@@ -156,7 +156,7 @@ impl CtaLayout {
                 Some(products) => few_rows::SmemLayout::of(products, g).total_bytes,
                 None => g.page_bytes(),
             },
-            TaskKind::Gather(_) => 0,
+            TaskKind::Elementwise(_) | TaskKind::Gather(_) | TaskKind::TopKSoftmax(_) => 0,
             TaskKind::Attention(a) => {
                 let ring = CacheRing::of(generation, plan, a, task.split.as_ref(), warps);
                 ring.offset + ring.total_bytes()

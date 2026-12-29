@@ -1,4 +1,4 @@
-//! The rules that make a scheduled graph legal: S1 to S5 for each op, and constant trigger counts
+//! The rules that make a scheduled graph legal: S1 to S6 for each op, and constant trigger counts
 //! for each gated edge.
 //!
 //! | Rule | Says | Without it |
@@ -8,6 +8,7 @@
 //! | S3 | Every grid axis is in every output | Several Tasks write the same output tile |
 //! | S4 | Extents and tile sizes are positive | Tile counts are undefined |
 //! | S5 | `wait` names operands for which it has an effect | The clause is silently ignored |
+//! | S6 | Axes that index a read position are in `grid`, with tile size 1 | One tile would come from several places of the buffer |
 //!
 //! [`ScheduleAttr`] checks the parts of S1 and S4 that need no op. The checks
 //! look at each op and each edge once and need no solver. `docs/Design.md` §7 is the
@@ -33,9 +34,9 @@ use thiserror::Error;
 use crate::{
     analysis::{
         events::{EventPlan, plan_events},
-        footprint::{GatedEdge, reduced_axes, streams_over_producer_tiles},
+        footprint::{GatedEdge, position_axes, reduced_axes, streams_over_producer_tiles},
     },
-    attributes::{ScheduleAttr, WaitGranularity, op_schedule},
+    attributes::{AxisPlacement, ScheduleAttr, WaitGranularity, op_schedule},
 };
 
 #[cfg(test)]
@@ -80,6 +81,11 @@ pub enum ScheduleVerifyErr {
     )]
     StreamStepWaitWithoutMatchingProducerGrid { operand_index: usize },
     #[error(
+        "axis `{axis}` selects a position that is read at run time, so it must be placed in \
+         `grid` with tile size 1"
+    )]
+    PositionAxisNotSingle { axis: AxisId },
+    #[error(
         "schedule of a structured op must have one `grid` axis per result dimension, tiled the way \
          the op allows, and nothing else"
     )]
@@ -94,7 +100,7 @@ pub enum ScheduleVerifyErr {
 ///
 /// # Errors
 ///
-/// Returns a [`ScheduleVerifyErr`] for a violation of S1 to S5, a
+/// Returns a [`ScheduleVerifyErr`] for a violation of S1 to S6, a
 /// [`ScheduleAttrErr`](crate::ScheduleAttrErr) for a schedule that is illegal by itself, or an
 /// [`EventPlanErr`](crate::EventPlanErr) for an edge without constant trigger counts.
 pub fn verify_scheduled_graph(ctx: &Context, graph: GraphOp) -> Result<EventPlan> {
@@ -194,7 +200,7 @@ fn verify_structured_schedule(ctx: &Context, op: Ptr<Operation>, axes: &[GridTil
 // Kernels
 // =======================================================================
 
-/// Checks S1 to S5 on one kernel, except for the part of S5 that concerns its producers.
+/// Checks S1 to S6 on one kernel, except for the part of S5 that concerns its producers.
 fn verify_kernel_schedule(ctx: &Context, kernel: KernelOp) -> Result<()> {
     let schedule = verified_schedule(ctx, kernel.get_operation())?;
     let Some(axis_dims) = kernel.axis_dims(ctx) else {
@@ -202,6 +208,7 @@ fn verify_kernel_schedule(ctx: &Context, kernel: KernelOp) -> Result<()> {
     };
     verify_axes(ctx, kernel, &schedule, &axis_dims)?;
     verify_disjoint_writes(ctx, kernel, &schedule)?;
+    verify_position_axes(ctx, kernel, &schedule)?;
     verify_wait_operands(ctx, kernel, &schedule)
 }
 
@@ -257,6 +264,19 @@ fn verify_disjoint_writes(ctx: &Context, kernel: KernelOp, schedule: &ScheduleAt
                 ScheduleVerifyErr::GridAxisMissingFromOutput { axis, output_index }
             );
         }
+    }
+    Ok(())
+}
+
+/// S6: a Task reads one position from each operand that positions come from.
+fn verify_position_axes(ctx: &Context, kernel: KernelOp, schedule: &ScheduleAttr) -> Result<()> {
+    let single = AxisPlacement::Grid { tile: 1 };
+    let mut axes = position_axes(ctx, kernel).iter();
+    if let Some(axis) = axes.find(|&axis| schedule.placement(axis) != Some(single)) {
+        return verify_err!(
+            kernel.loc(ctx),
+            ScheduleVerifyErr::PositionAxisNotSingle { axis }
+        );
     }
     Ok(())
 }

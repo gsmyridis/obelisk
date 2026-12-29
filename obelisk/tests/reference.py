@@ -82,6 +82,30 @@ def swiglu_block(
     return x + swiglu(rms_norm(x, from_bf16(bits["norm_weight"]), eps), *parts)
 
 
+def mixture_of_experts(
+    x: np.ndarray, w: Mapping[str, np.ndarray], *, experts_per_token: int, clamp: float
+) -> np.ndarray:
+    """What the mixture of experts of GPT-OSS returns for each row of ``x``, one token and one
+    expert after the other."""
+    scores = x @ w["router_weight"] + w["router_bias"]
+    out = np.zeros_like(x)
+    for row, token in enumerate(x):
+        best = np.argsort(-scores[row], kind="stable")[:experts_per_token]
+        weights = np.exp(scores[row, best] - scores[row, best].max())
+        weights /= weights.sum()
+        for weight, e in zip(weights, best, strict=True):
+            gate, up = (
+                token @ w[f"{part}_proj_weight"][e] + w[f"{part}_proj_bias"][e]
+                for part in ("gate", "up")
+            )
+            gate, up = np.minimum(gate, clamp), np.clip(up, -clamp, clamp)
+            hidden = gate / (1 + np.exp(-1.702 * gate)) * (up + 1)
+            out[row] += weight * (
+                hidden @ w["down_proj_weight"][e] + w["down_proj_bias"][e]
+            )
+    return out
+
+
 def rope_frequencies(config: DecoderConfig) -> np.ndarray:
     """The angle per position of each pair of a head, by the case distinction that defines
     the RoPE type ``llama3``."""

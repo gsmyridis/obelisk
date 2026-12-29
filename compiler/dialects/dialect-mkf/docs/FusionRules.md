@@ -17,7 +17,7 @@ Terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md), the IR in [`Design.
 ## Where fusion runs
 
 1. **Lowering** (`lower_graph`) turns each `mkg` op into a kernel and folds views (see below).
-2. **Fusion** (`fuse_graph`) applies SF1 to SF3.
+2. **Fusion** (`fuse_graph`) applies SF1 to SF3, and copies producers with several users.
 3. **Scheduling** (`mks`) attaches a schedule to each kernel.
 
 Fusion needs lowering first, because `mkf.kernel` is the op that can hold several ops. It runs before
@@ -38,8 +38,20 @@ scheduling, because a fused kernel gets one schedule.
   producer, so the fused kernel can stand where the consumer stood and no cycle can arise.
 - **Both kernels are on one device.**
 
-A producer with several users would have to be duplicated, or its result kept as a second output of the
-fused kernel. Neither is implemented.
+### Several users
+
+If a producer has several users, each of them gets its own copy when all of this holds:
+
+- One of the rules fuses each user with the producer.
+- Each user already reads every operand of the producer, so the copies add no traffic to HBM.
+- The producer has no contraction. A repeated contraction costs as many FLOPs as a whole matmul, and
+  anything else only a few per element read.
+
+This is the case for the scale of an RMSNorm in front of a mixture of experts: the router and the experts
+both stream `x`, and both need its sum of squares. With a copy in each, the sum needs no Task, no buffer
+and no Event that the others wait for.
+
+The other way to share a value, a fused kernel with a second output, is not implemented.
 
 Ops that nobody reads are removed first. A dead reader would otherwise count as a use.
 

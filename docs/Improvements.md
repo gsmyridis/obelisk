@@ -15,8 +15,9 @@ Each entry says how sure we are.
 4. **On a B200, only the decode graphs of two models and the small test graphs have run** (27 and 28 December 2026). Qwen3-1.7B and Llama 3.2 1B matched HuggingFace at batch 1, 4 and 16, Llama only on the 27th. Other tile sizes and page counts than theirs were only assembled. Kernels in which several Tasks of one SM overlap have not run on one, because the test graphs have fewer Tasks than SMs.
    Only the two models at batch 16 stream the attention cache through SMEM. No small test graph does, because its cache is too short.
 5. **Kernels with a bias have not run on a GPU.** Their CPU reference matches numpy, and their PTX was assembled for both targets on 29 December 2026. `test_megakernels` has a graph for them. With 4 rows of 256 and 512 columns, Blackwell spills one register (4 bytes); wider products do not.
-6. **Attention with sinks, a sliding window or 8 query heads per KV head has not run on an NVIDIA GPU.** On the Mac's GPU it matches the CPU reference, but groups of 8 only with one token at a time: with 4 or more, results there are wrong, with the older kernels too. We take that for the fault of the Metal compiler that `structured_kernels.mojo` describes for wide heads, because one and two tokens at a time are right and nothing else differs. It is not proven, so check these kernels first on the next NVIDIA GPU.
-7. **The timeline aligns the clocks of SMs with one straight line per SM, which is too coarse for a whole model.** On Qwen3-1.7B (H100, 27 December 2026) the clock rate differed between groups of SMs and changed during a step, and merges seemed to start up to 11 us before their parts were done. Times within one SM are off by a few percent at most, but the spans of kernels and the bandwidth over time are not reliable to better than that. The shared timer advanced by 32 to 128 ns, so reading it in every Task would be enough. Recording made a step 2.5 to 6.6% slower since the Tasks of an SM overlap, and less than 1% before. Why it costs more now is not known.
+6. **A mixture of experts has not run on an NVIDIA GPU.** On the CPU its reference matches numpy, and the top-k kernel matches it on the Mac's GPU. The kernels of a layer of GPT-OSS's size were assembled for both targets at batch 1, 4 and 16 on 29 December 2026. On Blackwell at batch 1 the megakernel of that layer alone spills two registers (8 bytes), and otherwise nothing spills. Kernels that sum over an axis without a matrix product have run only as their CPU reference.
+7. **Attention with sinks, a sliding window or 8 query heads per KV head has not run on an NVIDIA GPU.** On the Mac's GPU it matches the CPU reference, but groups of 8 only with one token at a time: with 4 or more, results there are wrong, with the older kernels too. We take that for the fault of the Metal compiler that `structured_kernels.mojo` describes for wide heads, because one and two tokens at a time are right and nothing else differs. It is not proven, so check these kernels first on the next NVIDIA GPU.
+8. **The timeline aligns the clocks of SMs with one straight line per SM, which is too coarse for a whole model.** On Qwen3-1.7B (H100, 27 December 2026) the clock rate differed between groups of SMs and changed during a step, and merges seemed to start up to 11 us before their parts were done. Times within one SM are off by a few percent at most, but the spans of kernels and the bandwidth over time are not reliable to better than that. The shared timer advanced by 32 to 128 ns, so reading it in every Task would be enough. Recording made a step 2.5 to 6.6% slower since the Tasks of an SM overlap, and less than 1% before. Why it costs more now is not known.
    The stamp right after the barrier that ends a Task came up to 4 us too early, and it is not known why. The analysis ends a Task at its last other stamp instead, so a `store` time leaves out the barrier itself. Parts of a split Task stamp `STORED` after a barrier too, so the check of the clocks may miss an error.
    In a Task with two consumer warpgroups only the first is recorded, and the loads of attention are not told apart from its arithmetic.
 
@@ -73,6 +74,7 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | [Pairs of SMs](#pairs-of-sms) (SG, MAX) | large tiles, shared loads | suspected | idea |
 | **Mixture of experts** | | | |
 | [Group rows by expert](#group-rows-by-expert) (MAX) | experts at batch 4 and more | calculated | idea |
+| [Sum the experts inside the last product](#sum-the-experts-inside-the-last-product) | experts | suspected | idea |
 | **Larger projects** | | | |
 | [A graph for the prompt](#a-graph-for-the-prompt) | time to the first token | known gap | design proposed |
 | [Fewer bytes per token](#fewer-bytes-per-token) (SG, MAX) | the limit itself | estimated | idea |
@@ -405,6 +407,15 @@ MAX does this: it sorts the picks, runs one grouped product per expert, and then
 The difficulty is that the size of a group changes with every step, while Tasks and trigger counts are fixed at compile time.
 One idea is a Task for every expert that only signals if no row picked it. Nobody has tried it.
 The repeated reads may also hit the L2 cache, which would make them cheaper than the table suggests. That needs a measurement.
+
+#### Sum the experts inside the last product
+
+Each chosen expert writes its result to HBM, and a last kernel adds up the four results of a row and the residual.
+One Task could instead go through the four experts of its row, and stream the weights of each into the same sum:
+`out[b, n] = sum over s and k of (p[b, s] * y[b, s, k]) * W[ids[b, s], k, n]`.
+That saves the last kernel, its wait and four `f32` values of traffic per element of the result.
+It needs a stream over two axes, and the weight `p` of an expert has to move from after the product to before it.
+There would be a quarter of the Tasks, each four times as long, so at batch 1 it needs a split.
 
 ### Larger projects
 

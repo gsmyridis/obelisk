@@ -9,18 +9,18 @@
 //!
 //! | `mkg` op                               | becomes                                      | in               |
 //! | -------------------------------------- | -------------------------------------------- | ---------------- |
-//! | `matmul`                               | `mkf.contract`, and a cast to the result     | `matmul.rs`      |
+//! | `matmul`, `vecmat`                     | `mkf.contract`, and a cast to the result     | `matmul.rs`      |
 //! | `reduce`                               | `mkf.reduce`                                 | `reduce.rs`      |
-//! | `relu`, `silu`, `rsqrt`, `cast`, `add`, `mul` | the `mkf` op of the same name         | `elementwise.rs` |
-//! | `broadcast`, `transpose`, `const`      | nothing: folded into the kernels that read it | `views.rs`      |
-//! | structured ops (`attention`, `gather`, `argmax`) | itself: no kernel can express it   |                  |
+//! | `relu`, `silu`, `rsqrt`, `cast`, `add`, `mul`, `min`, `max` | the `mkf` op of the same name         | `elementwise.rs` |
+//! | `broadcast`, `transpose`, `take`, `const` | nothing: folded into the kernels that read it | `views.rs`      |
+//! | structured ops (`attention`, `gather`, `argmax`, `top_k_softmax`) | itself: no kernel can express it   |                  |
 
 use common::DType;
 use dialect_mkg::{
     interfaces::StructuredOpInterface,
     ops::{
         GraphOp, MatmulOp as MkgMatmulOp, OutputOp, ReduceOp as MkgReduceOp,
-        TransposeOp as MkgTransposeOp,
+        TransposeOp as MkgTransposeOp, VecmatOp,
     },
 };
 use pliron::{
@@ -34,10 +34,16 @@ use pliron::{
     op::{Op, op_impls},
     operation::Operation,
     result::Result,
+    value::Value,
 };
 use thiserror::Error;
 
-use crate::{axis::AxisId, ops::KernelOp, passes::remove_dead_ops};
+use crate::{
+    access::AccessMap,
+    axis::{AxisId, AxisSet},
+    ops::KernelOp,
+    passes::remove_dead_ops,
+};
 
 mod elementwise;
 mod matmul;
@@ -48,7 +54,7 @@ mod views;
 mod tests;
 
 use elementwise::{is_elementwise, lower_elementwise};
-use matmul::lower_matmul;
+use matmul::{lower_matmul, lower_vecmat};
 use reduce::lower_reduce;
 use views::{is_view, lower_transpose};
 
@@ -76,7 +82,7 @@ impl Default for LowerOptions {
 pub enum LowerErr {
     #[error("unsupported op `{op_name}` in mkg -> mkf lowering")]
     UnsupportedOp { op_name: String },
-    #[error("mixed operand dtypes ({lhs}, {rhs}) in mkg.matmul are not supported in V1")]
+    #[error("mixed operand dtypes ({lhs}, {rhs}) in a matrix product are not supported in V1")]
     MixedMatmulInputDtypes { lhs: DType, rhs: DType },
     #[error("operands of `{op_name}` are all broadcast along result dimension {dim}")]
     BroadcastResult { op_name: String, dim: usize },
@@ -99,7 +105,7 @@ pub enum LowerErr {
 /// # Errors
 ///
 /// Returns [`LowerErr::UnsupportedOp`] for an op that is not in the table, and for a broadcast or
-/// constant whose reader is not an elementwise op. The other variants of [`LowerErr`] say which
+/// constant whose reader cannot read through it (see [`views`]). The other variants of [`LowerErr`] say which
 /// op they reject.
 pub fn lower_graph(ctx: &mut Context, graph: GraphOp, opts: &LowerOptions) -> Result<IRStatus> {
     let dce_status = remove_dead_ops(ctx, graph)?;
@@ -139,6 +145,8 @@ fn lower_op(
 ) -> Result<Option<KernelOp>> {
     if let Some(matmul) = Operation::get_op::<MkgMatmulOp>(op, ctx) {
         lower_matmul(ctx, matmul, opts).map(Some)
+    } else if let Some(vecmat) = Operation::get_op::<VecmatOp>(op, ctx) {
+        lower_vecmat(ctx, vecmat, opts).map(Some)
     } else if let Some(reduce) = Operation::get_op::<MkgReduceOp>(op, ctx) {
         lower_reduce(ctx, reduce).map(Some)
     } else if is_elementwise(ctx, op) {
@@ -185,6 +193,25 @@ fn first_axes(count: usize) -> Result<Vec<AxisId>> {
         return input_err_noloc!(LowerErr::TooManyAxes { count });
     }
     Ok((0..count).map(|i| AxisId::id(i as u8)).collect())
+}
+
+/// Checks that every one of `axes`, which index the result of `op`, indexes one of the `inputs` of
+/// its kernel. A field has an axis only if some input has it, so a dimension along which every
+/// operand is repeated would be missing from the result.
+fn check_covered(
+    ctx: &Context,
+    op: Ptr<Operation>,
+    axes: &[AxisId],
+    inputs: &[(Value, AccessMap)],
+) -> Result<()> {
+    let covered = inputs
+        .iter()
+        .fold(AxisSet::EMPTY, |axes, (_, map)| axes.union(map.axis_set()));
+    if let Some(dim) = axes.iter().position(|&axis| !covered.contains(axis)) {
+        let op_name = Operation::get_opid(op, ctx).to_string();
+        return input_err_noloc!(LowerErr::BroadcastResult { op_name, dim });
+    }
+    Ok(())
 }
 
 fn unsupported<T>(ctx: &Context, op: Ptr<Operation>) -> Result<T> {

@@ -1,4 +1,4 @@
-//! Elementwise ops on two tensors of the same type: `add` and `mul`.
+//! Elementwise ops on two tensors of the same type: `add`, `mul`, `min` and `max`.
 
 use common::{TypeExt, impl_no_side_effects};
 use pliron::{
@@ -87,4 +87,14 @@ binary_op! {
     /// v2 = mkg.mul (v0, v1) : mkg.tensor <[B, 2048], bf16, gpu:0>
     /// ```
     MulOp = "mkg.mul"
+}
+
+binary_op! {
+    /// The smaller element of two tensors of the same type.
+    MinOp = "mkg.min"
+}
+
+binary_op! {
+    /// The larger element of two tensors of the same type.
+    MaxOp = "mkg.max"
 }

@@ -6,7 +6,10 @@ use dialect_mkt::{BoundExpr, DimTriggerCount};
 use crate::{
     CodegenErr,
     elementwise::{ElementwiseFn, ElementwiseOp},
-    plan::{Buffer, EventFamily, EventRef, TaskCoord, TileTransfer},
+    plan::{
+        Buffer, ElementAxis, ElementInput, EventFamily, EventRef, IndexRead, TaskCoord,
+        TileTransfer,
+    },
     source::{SourceWriter, emit},
 };
 
@@ -55,27 +58,65 @@ pub fn bound(bound: &BoundExpr) -> String {
     }
 }
 
-/// Loop variable that holds a Task coordinate.
-fn coord(coord: TaskCoord) -> &'static str {
+/// A Task coordinate, in terms of the loop variables that hold them.
+fn coord(coord: TaskCoord) -> String {
     match coord {
-        TaskCoord::GridRow => "ti",
-        TaskCoord::GridColumn => "tj",
-        TaskCoord::StreamStep => "k",
+        TaskCoord::GridRow => "ti".to_string(),
+        TaskCoord::GridColumn => "tj".to_string(),
+        TaskCoord::StreamStep => "k".to_string(),
+        TaskCoord::RowQuotient(n) => format!("(ti // {n})"),
+        TaskCoord::RowRemainder(n) => format!("(ti % {n})"),
     }
 }
 
-/// First row and first column of the tile that `transfer` moves.
-pub fn tile_origin(transfer: &TileTransfer) -> [String; 2] {
-    transfer.offsets.map(|offset| match offset {
+/// `c * s` for `Some((c, s))`.
+fn scaled(offset: Option<(TaskCoord, i64)>) -> String {
+    match offset {
         Some((c, stride)) => format!("{} * {stride}", coord(c)),
         None => "0".to_string(),
-    })
+    }
+}
+
+/// First row and first column of the tile that `transfer` moves. The variable `index<i>` must hold
+/// what index read `i` gave.
+pub fn tile_origin(transfer: &TileTransfer) -> [String; 2] {
+    let [row, col] = transfer.offsets.map(scaled);
+    let row = match (transfer.matrix, transfer.offsets[0]) {
+        (None, _) => row,
+        (Some(matrix), None) => format!("index{} * {}", matrix.index_read, matrix.rows),
+        (Some(matrix), Some(_)) => format!("index{} * {} + {row}", matrix.index_read, matrix.rows),
+    };
+    [row, col]
+}
+
+/// The element that `read` reads.
+pub fn index_element(read: &IndexRead) -> String {
+    scaled(read.element)
+}
+
+/// The element of `buffer` that `input` reads for row `gr` and column `gc` of the result, at
+/// position `gs` of the summed axis.
+pub fn element(buffer: &Buffer, input: &ElementInput) -> String {
+    let mut at = String::new();
+    for (axis, size) in input.axes.iter().zip(&buffer.shape) {
+        let position = match axis {
+            ElementAxis::Row => "gr",
+            ElementAxis::Column => "gc",
+            ElementAxis::Summed => "gs",
+        };
+        at = if at.is_empty() {
+            position.to_string()
+        } else {
+            format!("({at}) * {} + {position}", dim(size))
+        };
+    }
+    at
 }
 
 /// Coordinate of an Event along one dimension of its grid.
 fn event_coord(entry: Option<(TaskCoord, i64)>) -> String {
     match entry {
-        Some((c, 1)) => coord(c).to_string(),
+        Some((c, 1)) => coord(c),
         Some((c, divisor)) => format!("({} // {divisor})", coord(c)),
         None => "0".to_string(),
     }
@@ -152,17 +193,42 @@ pub fn num_elems(buffer: &Buffer) -> String {
     dims.join(" * ")
 }
 
-/// Row-major layout of `buffer` as a matrix, where a 1D buffer has one row: fully static when its
-/// shape is, otherwise built from runtime coordinates.
+/// Rows and columns of `buffer` as the matrix that [`TileTransfer`] describes, with `None` for a
+/// number of rows that is not known at compile time.
+pub fn static_matrix(buffer: &Buffer) -> [Option<i64>; 2] {
+    let (cols, leading) = buffer
+        .shape
+        .split_last()
+        .expect("no buffer of a plan has rank 0");
+    let size = |dim: &Dim| match dim {
+        Dim::Static(n) => Some(*n),
+        Dim::Symbolic(_) => None,
+    };
+    [leading.iter().map(size).product(), size(cols)]
+}
+
+/// As [`static_matrix`], as expressions.
+pub fn matrix_dims(buffer: &Buffer) -> [String; 2] {
+    let (cols, leading) = buffer
+        .shape
+        .split_last()
+        .expect("no buffer of a plan has rank 0");
+    let rows = static_matrix(buffer)[0].map(|rows| rows.to_string());
+    let rows = rows.unwrap_or_else(|| leading.iter().map(dim).collect::<Vec<_>>().join(" * "));
+    [rows, dim(cols)]
+}
+
+/// Row-major layout of `buffer` as a matrix: fully static when its shape is, otherwise built from
+/// runtime coordinates.
 pub fn matrix_layout(buffer: &Buffer) -> String {
-    let one_row = (buffer.shape.len() == 1).then_some(Dim::Static(1));
-    let shape: Vec<&Dim> = one_row.iter().chain(&buffer.shape).collect();
-    let is_static = shape.iter().all(|d| matches!(d, Dim::Static(_)));
-    let dims: Vec<String> = shape
+    let sizes = static_matrix(buffer);
+    let is_static = sizes.iter().all(Option::is_some);
+    let dims: Vec<String> = sizes
         .into_iter()
-        .map(|d| match d {
-            Dim::Static(n) if !is_static => format!("Idx[{n}]"),
-            d => dim(d),
+        .zip(matrix_dims(buffer))
+        .map(|(size, text)| match size {
+            Some(n) if !is_static => format!("Idx[{n}]"),
+            _ => text,
         })
         .collect();
     let dims = dims.join(", ");
@@ -180,7 +246,7 @@ pub fn matrix_layout(buffer: &Buffer) -> String {
 /// has more than twice their precision.
 ///
 /// The body only calls `round_to`, `relu`, `silu` and `rsqrt`, which each target's runtime
-/// provides, so it runs in kernels and on the host alike.
+/// provides, and `min` and `max` of Mojo, so it runs in kernels and on the host alike.
 pub fn emit_elementwise_fn(
     w: &mut SourceWriter,
     name: &str,
@@ -216,6 +282,9 @@ pub fn emit_elementwise_fn(
             ElementwiseOp::Unary(kind, x) => format!("{}(v{x})", kind.name()),
             ElementwiseOp::Binary(BinaryKind::Add, x, y) => format!("v{x} + v{y}"),
             ElementwiseOp::Binary(BinaryKind::Mul, x, y) => format!("v{x} * v{y}"),
+            ElementwiseOp::Binary(kind @ (BinaryKind::Min | BinaryKind::Max), x, y) => {
+                format!("{}(v{x}, v{y})", kind.name())
+            }
         };
         // An input already is a value of its dtype.
         let is_rounded = typed.dtype == DType::F32 || matches!(typed.op, ElementwiseOp::Input(_));

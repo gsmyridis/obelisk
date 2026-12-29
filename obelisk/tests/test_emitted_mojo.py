@@ -20,14 +20,26 @@ from pathlib import Path
 
 import numpy as np
 
+from obelisk import functional as F
 from obelisk.artifact import EmittedMojo
 from obelisk.compiler import Target
+from obelisk.dtype import DType
 from obelisk.engine import InferenceSession
 from obelisk.graph import TensorType
-from obelisk.nn import Linear, ReLU, Sequential, SwiGLUBlock, rope_tables
+from obelisk.nn import (
+    Linear,
+    Module,
+    ReLU,
+    RMSNorm,
+    Sequential,
+    SwiGLUBlock,
+    rope_tables,
+)
 from obelisk.pipelines.architectures.decoder_common import DecoderForCausalLM
+from obelisk.pipelines.architectures.gpt_oss import MixtureOfExperts
 from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
+from obelisk.tensor import Tensor
 from obelisk.tests import reference
 from obelisk.tests.mojo_host import (
     MOJO,
@@ -65,6 +77,17 @@ LLAMA3 = Llama3Config(
 
 ACCELERATORS = {Target.HOPPER: "sm_90", Target.BLACKWELL: "sm_100"}
 """What Mojo calls the GPU of each target."""
+
+
+class _ResidualBlock(Module[[Tensor], Tensor]):
+    """``x + mlp(norm(x))``, for a layer that returns float32."""
+
+    def __init__(self, mlp: MixtureOfExperts, norm: RMSNorm) -> None:
+        self.mlp = mlp
+        self.norm = norm
+
+    def forward(self, x: Tensor) -> Tensor:
+        return F.cast(F.cast(x, DType.float32) + self.mlp(self.norm(x)), x.dtype)
 
 
 @unittest.skipIf(MOJO is None, "mojo is not on PATH; use `pixi run`")
@@ -134,6 +157,33 @@ class EmittedMojoTests(unittest.TestCase):
         (got,) = run_reference(emitted, self.dir, bits, [{"x": x}], {})
         expected = reference.biased_mlp(from_bf16(x), bits)
         reference.assert_rows_close(got, expected, 2e-2)
+
+    def test_mixture_of_experts(self) -> None:
+        """Catches rows that read the weights or the bias of another expert, a weighted sum over
+        the wrong axis, and a gate or a clamp that is not GPT-OSS's."""
+        moe = MixtureOfExperts(
+            DIM, HIDDEN, num_experts=32, experts_per_token=4, clamp=0.5
+        )
+        block = _ResidualBlock(moe, RMSNorm(DIM, 1e-5))
+        # More than one row, because with one every expert's row is that of the token.
+        rows = 5
+        x_type = TensorType(block.dtype, [rows, DIM], device=block.device)
+        graph = block.trace(x_type, name="moe")
+        for target in Target:
+            with self.subTest(target):
+                audit_ptx(graph.emit_mojo(target=target, emit_checks=True), self.dir)
+
+        emitted = graph.emit_mojo(emit_checks=True)
+        bits = reference.random_weights(emitted, self.rng)
+        x = self.rng.uniform(-1, 1, (rows, DIM))
+        (got,) = run_reference(emitted, self.dir, bits, [{"x": to_bf16(x)}], {})
+        w = {name: from_bf16(value) for name, value in bits.items()}
+        h = reference.rms_norm(x, w["norm_weight"], 1e-5)
+        parts = {k.removeprefix("mlp_"): v for k, v in w.items()}
+        expected = x + reference.mixture_of_experts(
+            h, parts, experts_per_token=4, clamp=0.5
+        )
+        reference.assert_rows_close(got, expected, 3e-2)
 
     def test_qwen3_logits(self) -> None:
         """Catches bugs in gather, QK-norm, RoPE, the write to the KV cache, grouped-query

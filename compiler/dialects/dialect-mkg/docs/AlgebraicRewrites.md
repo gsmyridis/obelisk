@@ -63,9 +63,10 @@ With both `K`-reductions independent, `mkf` `SF2` + `SF3` fuse them into a singl
 
 ### Pattern & preconditions
 
-**Implemented:** the left operand of `mkg.matmul`, where the scale is `mkg.broadcast` repeated along
+**Implemented:** the left operand of `mkg.matmul` or `mkg.vecmat`, where the scale is `mkg.broadcast` repeated along
 the last dimension. The scale may pass float casts and other multiplications on its way to the
-matmul. The other forms below are not implemented.
+matmul, and broadcasts that keep `K` last, such as one copy of a row per expert. The other forms below are not
+implemented.
 
 In general the rule applies to any linear consumer $L$ contracting/reducing dimension $K$:
 

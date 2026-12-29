@@ -30,7 +30,7 @@ use thiserror::Error;
 use crate::{
     analysis::{
         events::align_edge,
-        footprint::{GatedEdge, reduced_axes, streams_over_producer_tiles},
+        footprint::{GatedEdge, position_axes, reduced_axes, streams_over_producer_tiles},
     },
     attributes::{
         AxisTile, ScheduleAttr, WaitGranularity, op_schedule, remove_op_schedule, set_op_schedule,
@@ -290,7 +290,8 @@ fn build_schedule(
 
 /// Puts every axis into `grid` that may go there, and the others into `stream`.
 ///
-/// A grid axis must be in every output (rule S3) and must not be reduced (rule S2).
+/// A grid axis must be in every output (rule S3) and must not be reduced (rule S2). One that selects
+/// a position read at run time has tile size 1 (rule S6).
 fn build_kernel_schedule(
     ctx: &Context,
     kernel: KernelOp,
@@ -317,17 +318,18 @@ fn build_kernel_schedule(
     });
     if many_cols.is_none()
         && let Some(few) = &config.few_rows
-        && let ([m, n], [k]) = (&grid_axes[..], &stream_axes[..])
-        && let Some(tiles) = few_row_tiles(ctx, kernel, [*m, *n, *k], few)
+        && let ([rows @ .., n], [k]) = (&grid_axes[..], &stream_axes[..])
+        && let Some((grid, k)) = few_row_tiles(ctx, kernel, rows, [*n, *k], few)
     {
-        let [m, n, k] = tiles;
-        return Ok(ScheduleAttr::new(vec![m, n], vec![k]));
+        return Ok(ScheduleAttr::new(grid, vec![k]));
     }
+    let single = position_axes(ctx, kernel);
 
     let tile_n = many_cols.map_or(config.tile_n, |many| many.tile_n);
     let mut grid = Vec::with_capacity(grid_axes.len());
     for (i, &axis) in grid_axes.iter().enumerate() {
         let tile = match grid_axes.len() - i {
+            _ if single.contains(axis) => 1,
             1 if i > 0 => tile_n,
             1 | 2 => config.tile_m,
             _ => config.tile_batch,
@@ -340,13 +342,23 @@ fn build_kernel_schedule(
     Ok(ScheduleAttr::new(grid, stream.collect()))
 }
 
-/// The tiles of the axes `[M, N, K]` of `kernel`, if it is a matrix product that `few` applies to.
+/// The tiles of `kernel`, for its grid and for its stream axis `k`, if it is a matrix product that
+/// `few` applies to. Its grid axes are `rows` and then `n`.
+///
+/// If each row has a right operand of its own, at a position that is read at run time, a Task
+/// computes one row. Otherwise there must be a single axis of rows, and a Task computes all of them.
 fn few_row_tiles(
     ctx: &Context,
     kernel: KernelOp,
-    [m, n, k]: [AxisId; 3],
+    rows: &[AxisId],
+    [n, k]: [AxisId; 2],
     few: &FewRowTiles,
-) -> Option<[AxisTile; 3]> {
+) -> Option<(Vec<AxisTile>, AxisTile)> {
+    let single = position_axes(ctx, kernel);
+    let is_single = !single.is_empty() && rows.iter().all(|&axis| single.contains(axis));
+    if rows.is_empty() || (rows.len() > 1 && !is_single) {
+        return None;
+    }
     let op = kernel.get_operation();
     let body = kernel.get_body_block(ctx).iter(ctx);
     let products = body.filter(|op| Operation::is_op::<ContractOp>(*op, ctx));
@@ -357,7 +369,9 @@ fn few_row_tiles(
     let accesses = kernel.get_attr_in_accesses(ctx)?;
     let mut inputs = accesses.accesses().iter().map(|a| a.axis_set()).enumerate();
     if inputs.any(|(i, axes)| {
-        axes.contains(k) && !axes.contains(m) && GatedEdge::into_operand(ctx, op, i).is_some()
+        axes.contains(k)
+            && !rows.iter().any(|&row| axes.contains(row))
+            && GatedEdge::into_operand(ctx, op, i).is_some()
     }) {
         return None;
     }
@@ -367,27 +381,34 @@ fn few_row_tiles(
         Dim::Static(extent) => Some(extent),
         Dim::Symbolic(_) => None,
     };
-    let (rows, cols, steps) = (extent(m)?, extent(n)?, extent(k)?);
+    let (cols, steps) = (extent(n)?, extent(k)?);
+    let num_rows = rows
+        .iter()
+        .try_fold(1i64, |product, &row| product.checked_mul(extent(row)?))?;
+    let (rows_per_task, row_tiles) = if is_single {
+        (1, num_rows)
+    } else {
+        (num_rows, 1)
+    };
     let ceil_div = |num: i64, den: i64| ceil_div(num.into(), den.into()) as i64;
-    if rows > few.max_rows || rows.checked_mul(steps)? > few.max_lhs_elems {
+    if rows_per_task > few.max_rows || rows_per_task.checked_mul(steps)? > few.max_lhs_elems {
         return None;
     }
     // Rounds up, so that the last round of Tasks is not only for the columns that are left over.
-    let tasks_per_sm = ceil_div(cols, few.max_tile_n.checked_mul(few.num_sms)?);
-    let tile_n = ceil_div(cols, tasks_per_sm * few.num_sms);
+    let all_cols = cols.checked_mul(row_tiles)?;
+    let tasks_per_sm = ceil_div(all_cols, few.max_tile_n.checked_mul(few.num_sms)?);
+    let tile_n = ceil_div(all_cols, tasks_per_sm * few.num_sms);
     let tile_n = ceil_div(tile_n, few.tile_n_step) * few.tile_n_step;
     if steps > few.max_steps_per_column.checked_mul(tile_n)?
-        || rows * steps > few.max_lhs_elems_per_column.checked_mul(tile_n)?
+        || rows_per_task * steps > few.max_lhs_elems_per_column.checked_mul(tile_n)?
     {
         return None;
     }
     // The largest power of two that keeps a tile of the right operand within its limit.
     let tile_k = 1 << (few.max_rhs_elems / tile_n).max(1).ilog2();
-    Some([
-        AxisTile::new(m, rows),
-        AxisTile::new(n, tile_n),
-        AxisTile::new(k, few.max_tile_k.min(tile_k)),
-    ])
+    let rows = rows.iter().map(|&row| AxisTile::new(row, rows_per_task));
+    let grid = rows.chain([AxisTile::new(n, tile_n)]).collect();
+    Some((grid, AxisTile::new(k, few.max_tile_k.min(tile_k))))
 }
 
 /// Builds the schedule of a structured op, which has one grid axis per result dimension and no

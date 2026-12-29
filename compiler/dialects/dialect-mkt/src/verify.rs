@@ -43,8 +43,8 @@ use crate::{
     ops::{
         AllocBufferOp, ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp,
         ChannelPushOp, ChannelReleaseOp, EventSignalOp, EventWaitOp, EventsOp, ForOp, GraphOp,
-        LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, PartStepOp, ReadPageOp, RoleEndOp, RoleOp,
-        StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TasksOp, TileZeroOp, WaitOp,
+        LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, PartStepOp, ReadIndexOp, ReadPageOp, RoleEndOp,
+        RoleOp, StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TasksOp, TileZeroOp, WaitOp,
         WritePageOp, YieldOp, is_tile_math,
     },
     types::ChannelTxType,
@@ -144,6 +144,8 @@ pub enum GraphVerifyErr {
     UpdatedBufferIsShared,
     #[error("T4: an mkt.tasks cannot load from a buffer it also stores to")]
     TaskReadsOwnOutput,
+    #[error("T4: a position from mkt.read_index can only say where a load reads")]
+    MisusedReadIndex,
     #[error("T4: no earlier mkt.event_wait guarantees that every tile this load touches is stored")]
     LoadNotCovered,
 }
@@ -167,6 +169,17 @@ pub fn is_task_warp_specialized(ctx: &Context, tasks: TasksOp) -> bool {
 pub fn is_task_structured(ctx: &Context, tasks: TasksOp) -> bool {
     let mut ops = tasks.get_body_block(ctx).deref(ctx).iter(ctx);
     ops.any(|op| is_structured_task_op(ctx, op))
+}
+
+/// Whether the Tasks of `tasks`, in Stage A, multiply matrices. Warp specialization is for these.
+pub fn is_task_product(ctx: &Context, tasks: TasksOp) -> bool {
+    let is_mma = |op: Ptr<Operation>| Operation::is_op::<MmaOp>(op, ctx);
+    let body = tasks.get_body_block(ctx).deref(ctx);
+    body.iter(ctx)
+        .any(|op| match Operation::get_op::<ForOp>(op, ctx) {
+            Some(for_op) => for_op.get_body_block(ctx).deref(ctx).iter(ctx).any(is_mma),
+            None => is_mma(op),
+        })
 }
 
 fn is_structured_task_op(ctx: &Context, op: Ptr<Operation>) -> bool {
@@ -342,6 +355,7 @@ fn is_shared_op(ctx: &Context, op: Ptr<Operation>) -> bool {
         || Operation::is_op::<EventWaitOp>(op, ctx)
         || Operation::is_op::<EventSignalOp>(op, ctx)
         || Operation::is_op::<PartStepOp>(op, ctx)
+        || Operation::is_op::<ReadIndexOp>(op, ctx)
         || Operation::is_op::<StoreTileOp>(op, ctx)
 }
 

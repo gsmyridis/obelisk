@@ -38,6 +38,9 @@ impl AxisRemap {
                     table[from.index()] = Some(*to);
                 }
                 (AccessEntry::PinnedZero, AccessEntry::PinnedZero) => {}
+                // Which position is read depends on the index operands. Their own maps say how the
+                // axes behind it correspond.
+                (AccessEntry::Gathered { .. }, AccessEntry::Gathered { .. }) => {}
                 _ => return None,
             }
         }
@@ -72,15 +75,15 @@ impl AxisRemap {
         })
     }
 
-    /// `map` with every axis replaced, or `None` if the target of one is not known. Pinned
-    /// zeros stay.
+    /// `map` with every axis replaced, or `None` if the target of one is not known. The other
+    /// entries stay.
     pub(super) fn map_access(&self, map: &AccessMap) -> Option<AccessMap> {
         let entries = map
             .entries()
             .iter()
             .map(|entry| match entry {
-                AccessEntry::PinnedZero => Some(AccessEntry::PinnedZero),
                 AccessEntry::Axis(axis) => self.map_axis(*axis).map(AccessEntry::Axis),
+                AccessEntry::PinnedZero | AccessEntry::Gathered { .. } => Some(*entry),
             })
             .collect::<Option<_>>()?;
         Some(AccessMap::new(entries).expect("an injective remap repeats no axis"))

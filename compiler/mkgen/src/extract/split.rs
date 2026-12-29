@@ -23,7 +23,7 @@ use pliron::{
 use super::{
     bindings::{Binding, Bindings},
     consumer::{
-        Carried, ConsumerBody, StreamLoop, TileScope, define_accums, define_input_tile,
+        Carried, ConsumerBody, StreamLoop, TileScope, axis_of_1d, define_accums, define_input_tile,
         define_tile_math, read_consumer_loop,
     },
     gemm::{Epilogue, Products, matrix_shape, read_loader, read_shell},
@@ -72,8 +72,13 @@ impl SplitTasks<'_> {
             return Err(unsupported(name, "needs one merge per Task"));
         }
 
-        let parts = self.outer.enter_task(ctx, self.parts, 3, name)?;
-        let merge = self.outer.enter_task(ctx, self.merge, 2, name)?;
+        let coords = [
+            Binding::Coord(TaskCoord::GridRow),
+            Binding::Coord(TaskCoord::GridColumn),
+            Binding::Part,
+        ];
+        let parts = self.outer.enter_task(ctx, self.parts, &coords, name)?;
+        let merge = self.outer.enter_task(ctx, self.merge, &coords[..2], name)?;
         let grid = [m.clone(), n.clone()];
         let is_structured = [self.parts, self.merge].map(|tasks| is_task_structured(ctx, tasks));
         let halves = match is_structured {
@@ -528,15 +533,17 @@ fn read_merge(
         } else if let Some(load) = Operation::get_op::<LoadTileOp>(op, ctx) {
             let tile = load.get_result_tile(ctx);
             let input = stream.num_accums() + side.len();
-            define_input_tile(ctx, &mut scope, tile, input)
+            let transfer = bindings.transfer(
+                ctx,
+                load.buffer(ctx),
+                &load.coord_operands(ctx),
+                load.get_attr_offset(ctx),
+            )?;
+            define_input_tile(ctx, &mut scope, tile, input, axis_of_1d(&transfer))
                 .ok_or_else(|| unsupported(name, "loads something else than a tile"))?;
             side.push(TileInput {
                 channel: channel_without_pages(ctx, name, tile)?,
-                load: bindings.transfer(
-                    load.buffer(ctx),
-                    &load.coord_operands(ctx),
-                    load.get_attr_offset(ctx),
-                )?,
+                load: transfer,
             });
         } else if let Some(store) = Operation::get_op::<StoreTileOp>(op, ctx) {
             let tile = store.tile(ctx);
@@ -544,6 +551,7 @@ fn read_merge(
                 .function(tile)
                 .ok_or_else(|| unsupported(name, "stores an unknown tile"))?;
             let transfer = bindings.transfer(
+                ctx,
                 store.buffer(ctx),
                 &store.coord_operands(ctx),
                 store.get_attr_offset(ctx),

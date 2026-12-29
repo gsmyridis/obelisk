@@ -51,10 +51,11 @@
 //! | `mkt.for`, `mkt.yield` | both | A loop over stream steps that carries tiles |
 //! | `mkt.part_step` | both | Which step of a whole Task a step of one of its parts is |
 //! | `mkt.event_wait`, `mkt.event_signal` | both | Wait for an Event, or advance it |
+//! | `mkt.read_index` | both | Read one integer from HBM, as the position of a load |
 //! | `mkt.tile_*` | both | Math on tiles ([`TileMathOpInterface`]), and `mkt.tile_zero` |
 //! | `mkt.load_tile`, `mkt.mma` | A | Load and multiply, one after the other |
 //! | `mkt.store_tile` | both | Store a tile. In Stage B only partial results, which need no SMEM page |
-//! | `mkt.gather_rows`, `mkt.decode_attn`, `mkt.argmax_rows` | A | A whole Task in one op ([`StructuredTaskOpInterface`]). They are not specialized |
+//! | `mkt.gather_rows`, `mkt.decode_attn`, `mkt.argmax_rows`, `mkt.top_k_softmax_rows` | A | A whole Task in one op ([`StructuredTaskOpInterface`]). They are not specialized |
 //! | `mkt.decode_attn_part`, `mkt.decode_attn_merge` | A | The same for an `mkt.decode_attn` that several SMs share |
 //! | `mkt.channel`, `mkt.role`, `mkt.role_end` | B | A FIFO of pages, and the roles it connects |
 //! | `mkt.ch_acquire`, `ch_push`, `ch_push_async`, `ch_pop`, `ch_release` | B | Take a page from an end of a channel, and give it back |
@@ -67,7 +68,7 @@
 //! | --- | --- |
 //! | `mkt.gbuffer` ([`HbmBufferType`]) | A logical HBM buffer. Its shape may have symbols |
 //! | `mkt.events` ([`EventsType`]) | A grid of Events. Its shape may have symbols |
-//! | `mkt.coord` ([`CoordType`]) | A coordinate of a Task in its grid, or a stream step |
+//! | `mkt.coord` ([`CoordType`]) | A coordinate of a Task in its grid, a stream step, or a position read from HBM |
 //! | `mkt.tile` ([`TileType`]) | A tile in registers, or wherever the target keeps accumulators |
 //! | `mkt.page` ([`PageType`]) | The right to use one SMEM page. Linear: used exactly once |
 //! | `mkt.token` ([`TokenType`]) | The receipt of an asynchronous op. Linear |
@@ -119,10 +120,10 @@ pub use ops::{
     ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp, ChannelReleaseOp,
     DecodeAttentionOp, DimFootprint, EventSignalOp, EventWaitOp, EventsOp, ForOp, GatherRowsOp,
     GraphOp, HbmAccess, HbmAccessKind, LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, PartStepOp,
-    ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TasksOp,
-    TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMathOpInterface, TileMulOp,
-    TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp, WaitOp, WritePageOp, YieldOp,
-    is_tile_math,
+    ReadIndexOp, ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp,
+    StructuredTaskOpInterface, TasksOp, TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp,
+    TileMathOpInterface, TileMaxOp, TileMinOp, TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp,
+    TileSiluOp, TileZeroOp, TopKSoftmaxRowsOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
 };
 
 pub mod passes;
@@ -141,4 +142,6 @@ pub use types::{
 };
 
 pub mod verify;
-pub use verify::{GraphVerifyErr, is_task_structured, is_task_warp_specialized, verify_mkt_graph};
+pub use verify::{
+    GraphVerifyErr, is_task_product, is_task_structured, is_task_warp_specialized, verify_mkt_graph,
+};

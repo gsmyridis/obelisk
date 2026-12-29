@@ -19,7 +19,7 @@ use pliron::{
 use crate::attributes::ScheduleAttr;
 
 /// A tensor at the boundary of a kernel: its shape and dtype, and the axes that index it, e.g.
-/// `("[B, 4096], f16", "d0, d1")`.
+/// `("[B, 4096], f16", "d0, d1")`. An index `inN` is the position that input `N` holds.
 pub type Boundary<'a> = (&'a str, &'a str);
 
 /// The boundaries of the matrix product `(x, w) -> y`.
@@ -59,7 +59,13 @@ pub fn parse_kernel(
     let results = list(outputs, |i, _| format!("y{i}"));
     let body_args = list(inputs, |i, (tensor, axes)| {
         let (_, dtype) = tensor.rsplit_once(", ").expect("shape, dtype");
-        format!("in{i}: mkf.field <{{{axes}}}, {dtype}>")
+        // A read position depends on the axes of the input that holds it.
+        let axes = axes.split(", ").map(|axis| match axis.strip_prefix("in") {
+            Some(input) => inputs[input.parse::<usize>().expect("inN")].1,
+            None => axis,
+        });
+        let axes: Vec<&str> = axes.collect();
+        format!("in{i}: mkf.field <{{{}}}, {dtype}>", axes.join(", "))
     });
     let text = format!(
         "mkg.graph @test: builtin.function <({in_types}) -> ({out_types})>

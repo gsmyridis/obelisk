@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use common::TypeExt;
 use dialect_mkt::{
     BoundExpr, ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelReleaseOp,
-    ChannelTxType, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, PartStepOp, RoleBudget,
-    RoleEndOp, RoleKind, RoleOp, StoreAsyncOp, TasksOp, WaitOp, YieldOp,
+    ChannelTxType, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, PartStepOp, ReadIndexOp,
+    RoleBudget, RoleEndOp, RoleKind, RoleOp, StoreAsyncOp, TasksOp, WaitOp, YieldOp,
 };
 use pliron::{
     context::{Context, Ptr},
@@ -26,7 +26,10 @@ use super::{
 use crate::{
     CodegenErr,
     elementwise::ElementwiseFn,
-    plan::{Channel, EventRef, GemmTask, TaskCoord, TaskFamily, TaskKind, TileInput, TileTransfer},
+    plan::{
+        Channel, EventRef, GemmTask, IndexRead, TaskCoord, TaskFamily, TaskKind, TileInput,
+        TileTransfer,
+    },
 };
 
 pub fn read_task(
@@ -45,8 +48,8 @@ pub fn read_task(
     let storer = shell
         .storer
         .ok_or_else(|| unsupported("missing @storer role"))?;
-    let consumer = read_consumer(ctx, &name, shell.consumer.op, &shell.bindings)?;
     let mut loader = read_loader(ctx, &name, shell.loader.op, &shell.bindings, false)?;
+    let consumer = read_consumer(ctx, &name, shell.consumer.op, &shell.bindings, &loader)?;
     let stored = read_storer(ctx, &name, storer.op, &shell.bindings, consumer.out)?;
 
     let side = consumer
@@ -127,6 +130,8 @@ impl Products<'_> {
             if s.is_per_column() {
                 s.channel.shape == [1, bn]
                     && s.load.offsets == [None, Some((TaskCoord::GridColumn, bn))]
+            } else if s.is_per_row() {
+                s.channel.shape == [1, bm]
             } else {
                 s.channel.shape == [bm, bn]
             }
@@ -148,6 +153,7 @@ impl Products<'_> {
             out: epilogue.out,
             row_sums: self.stream.row_sums,
             epilogue: epilogue.function,
+            index_reads: self.loader.index_reads,
             step_waits: self.loader.step_waits,
             store: epilogue.store,
             loader,
@@ -252,11 +258,12 @@ pub fn read_shell(
 // Loader
 // =======================================================================
 
-/// What `@loader` does, in the order of its template: the waits of the Task, the stream loop, and
-/// then the loads that run once per Task.
+/// What `@loader` does, in the order of its template: the waits of the Task, the reads that say where
+/// tiles are, the stream loop, and then the loads that run once per Task.
 #[derive(Default)]
 pub struct Loader {
     pub task_waits: Vec<EventRef>,
+    index_reads: Vec<IndexRead>,
     step_waits: Vec<EventRef>,
     /// The one load that fills each channel.
     loads: HashMap<usize, Load>,
@@ -283,10 +290,18 @@ pub fn read_loader(
         if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {
             set_once(&mut stream, for_op, "mkt.for in @loader", task_name)?;
         } else if !Operation::is_op::<RoleEndOp>(op, ctx) {
-            if Operation::is_op::<EventWaitOp>(op, ctx) == stream.is_some() {
+            let read_index = Operation::get_op::<ReadIndexOp>(op, ctx);
+            let is_first = read_index.is_some() || Operation::is_op::<EventWaitOp>(op, ctx);
+            if is_first == stream.is_some() {
                 return Err(CodegenErr::unsupported(format!(
-                    "@loader of `@{task_name}` must wait before its mkt.for and load once-per-Task tiles after it"
+                    "@loader of `@{task_name}` must wait and read indices before its mkt.for and load once-per-Task tiles after it"
                 )));
+            }
+            if let Some(read) = read_index {
+                let index = Binding::Index(loader.index_reads.len());
+                loader.index_reads.push(bindings.index_read(ctx, read)?);
+                bindings.bind(read.get_result_index(ctx), index);
+                continue;
             }
             loader.read_op(ctx, task_name, op, &bindings, false)?;
         }
@@ -327,6 +342,11 @@ pub fn read_loader(
 }
 
 impl Loader {
+    /// The load that fills `channel`.
+    pub fn transfer(&self, channel: usize) -> Option<&TileTransfer> {
+        self.loads.get(&channel).map(|load| &load.transfer)
+    }
+
     /// Joins a channel with the load that fills it, which must run once per step or once per Task.
     fn take_input(
         &mut self,
@@ -377,6 +397,7 @@ impl Loader {
                 .and_then(|acquire| bindings.written_channel(acquire.get_operand_tx(ctx)))
                 .ok_or_else(|| unsupported("load_async uses unknown page"))?;
             let transfer = bindings.transfer(
+                ctx,
                 load.buffer(ctx),
                 &load.coord_operands(ctx),
                 load.get_attr_offset(ctx),
@@ -427,6 +448,7 @@ fn read_storer(
             }
         } else if let Some(op) = Operation::get_op::<StoreAsyncOp>(op, ctx) {
             let transfer = bindings.transfer(
+                ctx,
                 op.buffer(ctx),
                 &op.coord_operands(ctx),
                 op.get_attr_offset(ctx),

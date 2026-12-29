@@ -1,4 +1,4 @@
-//! Elementwise ops on two fields, broadcasting by axis: `add` and `mul`.
+//! Elementwise ops on two fields, broadcasting by axis: `add`, `mul`, `min` and `max`.
 
 use common::{TypeExt, impl_no_side_effects};
 use pliron::{
@@ -104,4 +104,14 @@ binary_op! {
     /// v2 = mkf.mul (acc, inv_rms) : mkf.field <{d0, d1}, f32>
     /// ```
     MulOp = "mkf.mul"
+}
+
+binary_op! {
+    /// The smaller element of two fields, broadcasting by axis.
+    MinOp = "mkf.min"
+}
+
+binary_op! {
+    /// The larger element of two fields, broadcasting by axis.
+    MaxOp = "mkf.max"
 }

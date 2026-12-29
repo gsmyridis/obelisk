@@ -5,11 +5,18 @@
 //! each axis at most once and never adds axes together. A tile of the iteration space therefore
 //! always touches an exact box of each tensor, one interval per dimension, which is what lets
 //! later levels count the Tasks a consumer waits for without approximating.
+//!
+//! The one exception is a dimension whose position is read from another operand, as in
+//! `W[ids[d0, d1], d2, d3]`. Nothing is known about it before the kernel runs, so later levels take
+//! it that any position may be read.
 
 use std::fmt;
 
 use pliron::{
-    combine::{self, Parser, choice},
+    combine::{
+        self, Parser, choice, many1,
+        parser::char::{digit, string},
+    },
     impl_printable_for_display, input_err_noloc, input_error,
     irfmt::parsers::{delimited_list_parser, location, number_as_string_parser},
     location::Location,
@@ -30,6 +37,12 @@ pub enum AccessEntry {
     /// Always position 0 of a size-1 dimension, written `0`. It keeps the dimension out of the
     /// iteration space, which would otherwise have an axis that never moves.
     PinnedZero,
+    /// The position is an element of integer operand `operand` of the same kernel, the one that the
+    /// access map of that operand selects. Written `in1`, `in2`, ...
+    ///
+    /// With `[d0, d1]` as the map of operand 1, `[in1, d2, d3]` reads
+    /// `W[ids[d0, d1], d2, d3]`. A position outside of the dimension is not checked.
+    Gathered { operand: usize },
 }
 
 impl AccessEntry {
@@ -44,6 +57,7 @@ impl fmt::Display for AccessEntry {
         match self {
             Self::Axis(id) => write!(f, "{id}"),
             Self::PinnedZero => write!(f, "0"),
+            Self::Gathered { operand } => write!(f, "in{operand}"),
         }
     }
 }
@@ -72,7 +86,19 @@ impl Parsable for AccessEntry {
                     })
                 });
 
-        choice((AxisId::parser(()).map(Self::Axis), pinned_zero))
+        let gathered = location()
+            .and(string("in").with(many1::<String, _, _>(digit())))
+            .then(|(loc, digits): (Location, String)| {
+                combine::parser(move |_: &mut StateStream<'a>| {
+                    digits
+                        .parse()
+                        .map(|operand| Self::Gathered { operand })
+                        .map_err(|_| input_error!(loc.clone(), "`in{digits}` is out of range"))
+                        .into_parse_result()
+                })
+            });
+
+        choice((AxisId::parser(()).map(Self::Axis), gathered, pinned_zero))
             .parse_stream(state_stream)
             .into()
     }
@@ -115,23 +141,60 @@ impl AccessMap {
         self.entries.len()
     }
 
-    /// The axes in the order of the tensor's dimensions, without pinned zeros: `[0, d2, d0]`
-    /// gives `d2, d0`.
+    /// The axes in the order of the tensor's dimensions, without the dimensions that no axis
+    /// indexes directly: `[0, d2, in1, d0]` gives `d2, d0`.
     pub fn axis_ids(&self) -> Vec<AxisId> {
         self.entries
             .iter()
             .filter_map(|entry| match entry {
                 AccessEntry::Axis(axis) => Some(*axis),
-                AccessEntry::PinnedZero => None,
+                AccessEntry::PinnedZero | AccessEntry::Gathered { .. } => None,
             })
             .collect()
     }
 
-    /// The axes as a set, which is what the tensor's `mkf.field` inside the kernel varies over:
-    /// `[0, d2, d0]` gives `{d0, d2}`.
+    /// The axes as a set: `[0, d2, d0]` gives `{d0, d2}`.
+    ///
+    /// If the map gathers, the tensor's `mkf.field` has more axes than these. See
+    /// [`field_axes`].
     pub fn axis_set(&self) -> AxisSet {
         AxisSet::from_axes(&self.axis_ids())
     }
+
+    /// The operands that positions are read from, by index.
+    pub fn index_operands(&self) -> impl Iterator<Item = usize> {
+        self.entries.iter().filter_map(|entry| match entry {
+            AccessEntry::Gathered { operand } => Some(*operand),
+            AccessEntry::Axis(_) | AccessEntry::PinnedZero => None,
+        })
+    }
+
+    /// The map of the same tensor in a kernel where operand `i` of this one is operand
+    /// `position(i)`.
+    pub fn with_index_operands(&self, position: impl Fn(usize) -> usize) -> Self {
+        let entries = self.entries.iter().map(|entry| match *entry {
+            AccessEntry::Gathered { operand } => AccessEntry::Gathered {
+                operand: position(operand),
+            },
+            entry => entry,
+        });
+        Self {
+            entries: entries.collect(),
+        }
+    }
+}
+
+/// What the `mkf.field` of operand `index` varies over, where `maps` are the access maps of all
+/// operands: the axes of its own map and those of the operands that its positions are read from.
+///
+/// An index operand that does not exist adds nothing. The verifier of the kernel rejects it.
+pub fn field_axes(maps: &[AccessMap], index: usize) -> AxisSet {
+    let read = maps[index]
+        .index_operands()
+        .filter_map(|operand| maps.get(operand));
+    read.fold(maps[index].axis_set(), |axes, map| {
+        axes.union(map.axis_set())
+    })
 }
 
 /// The first axis that repeats an earlier one, and the dimension where it does.

@@ -7,7 +7,7 @@
 
 use crate::{
     mojo,
-    plan::{Channel, GemmTask, TileInput, TileTransfer},
+    plan::{Channel, GemmTask, TaskCoord, TileInput, TileTransfer},
     source::{SourceWriter, emit},
     target::nvidia::generation::Generation,
 };
@@ -150,10 +150,24 @@ pub fn sides<'c, 'a>(
     channels.iter().filter(|c| c.usage == ChannelUse::Side)
 }
 
-/// Where the epilogue finds `side` in its buffer, without SMEM: the element that belongs to row `gr`
-/// and column `gc` of the result, whose own element is `goff`.
-pub fn side_element(side: &TileInput) -> &'static str {
-    if side.is_per_column() { "gc" } else { "goff" }
+/// Where the epilogue finds `side` in its buffer, which has `cols` columns, without SMEM: the element
+/// that belongs to row `gr` and column `gc` of the result, whose own element is `goff`. The row in the
+/// tile is `lr`.
+pub fn side_element(side: &TileInput, cols: &str) -> String {
+    let [row, col] = mojo::tile_origin(&side.load);
+    if side.is_per_row() {
+        format!("({row}) * {cols} + {col} + lr")
+    } else if side.is_per_column() {
+        match side.load.matrix {
+            Some(_) => format!("({row}) * {cols} + gc"),
+            None => "gc".to_string(),
+        }
+    } else {
+        match side.load.offsets[0] {
+            Some((TaskCoord::GridRow, _)) => "goff".to_string(),
+            _ => format!("({row} + lr) * {cols} + gc"),
+        }
+    }
 }
 
 impl PlacedChannel<'_> {

@@ -1,11 +1,11 @@
 //! Structured ops: a whole Task body in one op with a fixed algorithm.
 //!
-//! `mkt.gather_rows`, `mkt.argmax_rows` and the ops of [`attention`](super::attention) read and write
+//! `mkt.gather_rows`, `mkt.argmax_rows`, `mkt.top_k_softmax_rows` and the ops of [`attention`](super::attention) read and write
 //! HBM buffers directly. They stay as they are in Stage B. A Task computes `tile_m` rows: the one at
 //! `b_coord` has the rows `[b_coord * tile_m, b_coord * tile_m + tile_m)`, fewer at the end of the
 //! buffer.
 
-use common::{DType, TypeExt};
+use common::{DType, Dim, TypeExt};
 use pliron::{
     builtin::op_interfaces::{NOpdsInterface, NResultsInterface},
     common_traits::Verify,
@@ -283,6 +283,108 @@ impl Verify for ArgmaxRowsOp {
             || out.dtype() != DType::SI32
         {
             return verify_err!(loc, "mkt.argmax_rows buffer shape/dtype mismatch");
+        }
+        Ok(())
+    }
+}
+
+// =======================================================================
+// TopKSoftmaxRowsOp (`mkt.top_k_softmax_rows`)
+// =======================================================================
+
+/// Finds the `k` largest elements of each row, the largest first and of equal ones the first column.
+/// Stores the softmax over them in `probs`, and their columns in `indices`.
+///
+/// The shapes are `logits [B, V]`, `probs [B, k]` in `f32` and `indices [B, k]` in `si32`.
+#[pliron_op(
+    name = "mkt.top_k_softmax_rows",
+    format = "`(` $0 `, ` $1 `, ` $2 `, ` $3 `) <tile_m = ` attr($top_k_tile_m, $TileSizeAttr) `>`",
+    attributes = (top_k_tile_m: TileSizeAttr),
+    operands = (
+        logits: HbmBufferType,
+        probs: HbmBufferType,
+        indices: HbmBufferType,
+        b_coord: CoordType
+    ),
+    interfaces = [NOpdsInterface<4>, NResultsInterface<0>],
+)]
+#[derive(Debug)]
+pub struct TopKSoftmaxRowsOp;
+
+#[op_interface_impl]
+impl StructuredTaskOpInterface for TopKSoftmaxRowsOp {
+    fn hbm_accesses(&self, ctx: &Context) -> Vec<HbmAccess> {
+        let rows = DimFootprint::Tile {
+            coord: self.get_operand_b_coord(ctx),
+            size: self.tile_m(ctx),
+        };
+        let access = |kind, buffer| HbmAccess {
+            kind,
+            buffer,
+            dims: vec![rows, DimFootprint::Whole],
+        };
+        vec![
+            access(HbmAccessKind::Load, self.get_operand_logits(ctx)),
+            access(HbmAccessKind::Store, self.get_operand_probs(ctx)),
+            access(HbmAccessKind::Store, self.get_operand_indices(ctx)),
+        ]
+    }
+}
+
+impl TopKSoftmaxRowsOp {
+    /// Creates the op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the shapes or dtypes of the buffers do not fit.
+    pub fn new(
+        ctx: &mut Context,
+        logits: Value,
+        [probs, indices]: [Value; 2],
+        b_coord: Value,
+        tile_m: i64,
+    ) -> Result<Self> {
+        let info = Self::get_concrete_op_info();
+        let operands = vec![logits, probs, indices, b_coord];
+        let op = Operation::new(ctx, info, vec![], operands, vec![], 0);
+        let this = Self { op };
+        this.set_attr_top_k_tile_m(ctx, TileSizeAttr::new(tile_m));
+        this.verify(ctx)?;
+        Ok(this)
+    }
+
+    /// The number of rows per Task.
+    pub fn tile_m(&self, ctx: &Context) -> i64 {
+        self.get_attr_top_k_tile_m(ctx)
+            .expect("verified TopKSoftmaxRowsOp")
+            .size()
+    }
+}
+
+impl Verify for TopKSoftmaxRowsOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
+        let Some(tile_m) = self.get_attr_top_k_tile_m(ctx) else {
+            return verify_err!(loc, "mkt.top_k_softmax_rows missing tile_m attribute");
+        };
+        tile_m.verify(ctx)?;
+        let logits = HbmBufferType::of_value(ctx, self.get_operand_logits(ctx))?;
+        let probs = HbmBufferType::of_value(ctx, self.get_operand_probs(ctx))?;
+        let indices = HbmBufferType::of_value(ctx, self.get_operand_indices(ctx))?;
+        let _ = CoordType::of_value(ctx, self.get_operand_b_coord(ctx))?;
+        let fits = match (logits.shape(), probs.shape()) {
+            ([rows, Dim::Static(cols)], [out_rows, Dim::Static(k)]) => {
+                rows == out_rows && k <= cols
+            }
+            _ => false,
+        };
+        if !fits
+            || indices.shape() != probs.shape()
+            || !logits.dtype().is_float()
+            || probs.dtype() != DType::F32
+            || indices.dtype() != DType::SI32
+        {
+            return verify_err!(loc, "mkt.top_k_softmax_rows buffer shape/dtype mismatch");
         }
         Ok(())
     }

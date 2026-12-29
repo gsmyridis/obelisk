@@ -12,7 +12,7 @@ from .broadcast_to import broadcast_to
 from .cache_append import cache_append
 from .cast import cast
 from .constant import constant
-from .elementwise import add, mul, relu, rsqrt, silu
+from .elementwise import add, max, min, mul, relu, rsqrt, silu
 from .gather import gather
 from .matmul import matmul
 from .reduction import sum
@@ -20,7 +20,10 @@ from .reshape import reshape
 from .rms_norm import rms_norm
 from .rope import rope
 from .split import split
+from .take import take
+from .top_k_softmax import top_k_softmax
 from .transpose import transpose
+from .vecmat import vecmat
 
 __all__ = [
     "add",
@@ -32,6 +35,8 @@ __all__ = [
     "constant",
     "gather",
     "matmul",
+    "max",
+    "min",
     "mul",
     "relu",
     "reshape",
@@ -41,5 +46,8 @@ __all__ = [
     "silu",
     "split",
     "sum",
+    "take",
+    "top_k_softmax",
     "transpose",
+    "vecmat",
 ]

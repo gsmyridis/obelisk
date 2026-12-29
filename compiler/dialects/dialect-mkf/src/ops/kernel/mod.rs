@@ -24,7 +24,10 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    access::AccessMap, attributes::AccessesAttr, axis::AxisId, interfaces::ElementwiseOpInterface,
+    access::{AccessMap, field_axes},
+    attributes::AccessesAttr,
+    axis::AxisId,
+    interfaces::ElementwiseOpInterface,
     types::FieldType,
 };
 
@@ -96,6 +99,16 @@ pub enum KernelErr {
         dim_index: usize,
         got: Dim,
     },
+    #[error(
+        "dimension {dim_index} of mkf.kernel {side} {index} is indexed by `in{operand}`, {reason}"
+    )]
+    IllegalIndexOperand {
+        side: Boundary,
+        index: usize,
+        dim_index: usize,
+        operand: usize,
+        reason: &'static str,
+    },
     #[error("mkf.kernel skips axis {axis} (its axes must be d0..dN without gaps)")]
     AxisGap { axis: AxisId },
     #[error("mkf.kernel body arguments do not match `in_accesses` and the operand dtypes")]
@@ -147,6 +160,8 @@ pub enum KernelErr {
 /// - all operands and results are `mkg.tensor`s on one device;
 /// - each has an access map of its rank, a pinned `0` stands only at a size-1 dimension, and
 ///   every axis has the same size wherever it appears;
+/// - a position is read only for an operand, and only from an integer operand whose own positions
+///   are not read from another one;
 /// - the axes are `d0..dN` without gaps, counting those that the access maps use;
 /// - the body's arguments are the fields that the operands' maps and dtypes imply, and the body
 ///   ends in an [`YieldOp`] of the fields that the results imply;
@@ -200,12 +215,13 @@ impl KernelOp {
         }
 
         let mut arg_types = Vec::with_capacity(operands.len());
-        for (index, (&operand, access)) in operands.iter().zip(in_accesses.accesses()).enumerate() {
+        for (index, &operand) in operands.iter().enumerate() {
             let side = Boundary::Operand;
             let dtype = TensorType::of_value(ctx, operand)
                 .map_err(|_| input_error_noloc!(KernelErr::NotATensor { side, index }))?
                 .dtype();
-            arg_types.push(FieldType::get(ctx, access.axis_set(), dtype).into());
+            let axes = field_axes(in_accesses.accesses(), index);
+            arg_types.push(FieldType::get(ctx, axes, dtype).into());
         }
         if let Some(index) = result_types
             .iter()

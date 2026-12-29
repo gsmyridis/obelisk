@@ -6,6 +6,7 @@ A :class:`Module` holds parameters and other modules, and computes its result in
 
 from .activation import ReLU, SiLU
 from .embedding import Embedding
+from .expert_linear import ExpertLinear
 from .linear import Linear
 from .mlp import SwiGLU, SwiGLUBlock
 from .module import Module
@@ -15,6 +16,7 @@ from .sequential import ModuleList, Sequential
 
 __all__ = [
     "Embedding",
+    "ExpertLinear",
     "Linear",
     "Llama3RopeScaling",
     "Module",

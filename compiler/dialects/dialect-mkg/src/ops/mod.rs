@@ -11,14 +11,22 @@ pub use graph::{GraphErr, GraphOp, OutputOp};
 pub mod matmul;
 pub use matmul::MatmulOp;
 
+pub mod vecmat;
+pub use vecmat::VecmatOp;
+
 pub mod elementwise;
-pub use elementwise::{AddOp, CastOp, MulOp, ReluOp, RsqrtOp, SiluOp, build_elementwise};
+pub use elementwise::{
+    AddOp, CastOp, MaxOp, MinOp, MulOp, ReluOp, RsqrtOp, SiluOp, build_elementwise,
+};
 
 pub mod constant;
 pub use constant::ConstOp;
 
 pub mod broadcast;
 pub use broadcast::BroadcastOp;
+
+pub mod take;
+pub use take::TakeOp;
 
 pub mod reduce;
 pub use reduce::ReduceOp;
@@ -49,3 +57,6 @@ pub use decode_attention::DecodeAttentionOp;
 
 pub mod argmax;
 pub use argmax::ArgmaxOp;
+
+pub mod top_k_softmax;
+pub use top_k_softmax::TopKSoftmaxOp;

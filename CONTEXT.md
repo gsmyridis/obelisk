@@ -73,6 +73,11 @@ A constant `0` entry in an access map for a size-1 tensor dimension (e.g. `bias[
 `[1, 4096]` or a `keepdim` output `[d0, 0]` on `[B, 1]`). Always indexes that dimension at `0` and
 is dropped when forming the interior `mkf.field`, avoiding dummy size-1 axes in the iteration space.
 
+**Read position**:
+A position along a tensor dimension that another tensor holds, so that it is known only at run time,
+such as the expert that a row was routed to. In an access map it is a **gathered** entry `inN`.
+_Avoid_: dynamic index, indirect access
+
 **Elementwise op**:
 An op where each result element depends only on the same position of its inputs (broadcasting
 automatically by axis identity when operand axis sets differ).
@@ -154,6 +159,9 @@ _Avoid_: task type, task group
 
 **Structured Task**:
 A Task that is one whole operation, such as attention, instead of a stream of tiles. It has no Roles.
+
+**Elementwise Task**:
+A Task without a matrix product: elementwise math, and possibly sums over an axis. It has no Roles.
 
 **Partial Task**:
 A Task that computes only part of a result, because the stream axis was cut into pieces to occupy

@@ -4,7 +4,6 @@ use common::{DType, TypeExt, elementwise_kind};
 use dialect_mkg::{ops::CastOp as MkgCastOp, types::TensorType};
 use pliron::{
     context::{Context, Ptr},
-    input_err_noloc,
     op::Op,
     operation::Operation,
     result::Result,
@@ -13,13 +12,12 @@ use pliron::{
 };
 
 use super::{
-    LowerErr, first_axes,
+    check_covered, first_axes,
     views::{ViewSource, resolve_views},
 };
 use crate::{
     access::{AccessEntry, AccessMap},
     attributes::AccessesAttr,
-    axis::AxisSet,
     ops::{CastOp, ConstOp, KernelOp, build_elementwise},
     passes::index_or_push,
 };
@@ -48,24 +46,17 @@ pub(super) fn lower_elementwise(ctx: &mut Context, op: Ptr<Operation>) -> Result
     let mut inputs: Vec<(Value, AccessMap)> = Vec::new();
     let mut body_operands = Vec::new();
     for value in op.deref(ctx).operands() {
-        body_operands.push(match resolve_views(ctx, value, entries.clone())? {
-            ViewSource::Tensor(value, map) => {
-                BodyOperand::Input(index_or_push(&mut inputs, (value, map)))
-            }
-            ViewSource::Const(value, dtype) => BodyOperand::Const(value, dtype),
-        });
+        body_operands.push(
+            match resolve_views(ctx, value, entries.clone(), &mut inputs)? {
+                ViewSource::Tensor(value, map) => {
+                    BodyOperand::Input(index_or_push(&mut inputs, (value, map)))
+                }
+                ViewSource::Const(value, dtype) => BodyOperand::Const(value, dtype),
+            },
+        );
     }
 
-    // A field has an axis only if some input has it, so a dimension along which every operand is
-    // repeated would be missing from the result.
-    let covered = inputs
-        .iter()
-        .fold(AxisSet::EMPTY, |axes, (_, map)| axes.union(map.axis_set()));
-    if let Some(dim) = axes.iter().position(|&axis| !covered.contains(axis)) {
-        let op_name = Operation::get_opid(op, ctx).to_string();
-        return input_err_noloc!(LowerErr::BroadcastResult { op_name, dim });
-    }
-
+    check_covered(ctx, op, &axes, &inputs)?;
     let (values, maps) = inputs.into_iter().unzip();
     let kernel = KernelOp::new(
         ctx,

@@ -25,8 +25,19 @@ pub fn emit_if_events(w: &mut SourceWriter, body: impl FnOnce(&mut SourceWriter)
 
 /// Emits the waits of `wait = task`.
 pub fn emit_task_waits(w: &mut SourceWriter, family: &LoweredFamily) {
+    emit_task_waits_if(w, family, |_| true);
+}
+
+/// Emits those waits of `wait = task` whose position fulfils `condition`.
+pub fn emit_task_waits_if(
+    w: &mut SourceWriter,
+    family: &LoweredFamily,
+    condition: impl Fn(usize) -> bool,
+) {
     for (i, event) in family.task.task_waits.iter().enumerate() {
-        emit_wait(w, family, event, family.task_wait_entry() + i);
+        if condition(i) {
+            emit_wait(w, family, event, family.task_wait_entry() + i);
+        }
     }
 }
 

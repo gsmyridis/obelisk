@@ -2,7 +2,7 @@
 
 - `events`: signal and wait on Events, the counters that order Tasks across SMs.
 - `tiles`: which Task computes which tile, and which thread holds which element of it.
-- `gather`, `attention`, `argmax`: whole kernels for the ops that are not a GEMM. They use no
+- `gather`, `attention`, `argmax`, `top_k`: whole kernels for the ops that are not a GEMM. They use no
   tensor cores, so any GPU with 32-wide warps can run them.
 - `few_rows`: matrix products in plain arithmetic, for so few rows that tensor cores do not pay.
 - `launch`: host code that fills the tables of descriptors and addresses that Tasks read.
@@ -54,6 +54,8 @@ from .registers import (
 )
 
 from .records import RecordField, TaskRecorder, WaitTimer, record_words
+
+from .top_k import top_k_softmax_rows
 
 from .tiles import (
     half_row_offset,

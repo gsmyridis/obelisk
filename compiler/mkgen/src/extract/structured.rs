@@ -4,7 +4,7 @@
 use common::OptionalInputs;
 use dialect_mkt::{
     ArgmaxRowsOp, BoundExpr, DecodeAttentionOp, EventSignalOp, EventWaitOp, GatherRowsOp, TasksOp,
-    YieldOp,
+    TopKSoftmaxRowsOp, YieldOp,
 };
 use pliron::{
     context::{Context, Ptr},
@@ -15,7 +15,10 @@ use pliron::{
 use super::{bindings::Bindings, set_once, unexpected_op};
 use crate::{
     CodegenErr,
-    plan::{ArgmaxTask, AttentionInputs, AttentionTask, GatherTask, TaskFamily, TaskKind},
+    plan::{
+        ArgmaxTask, AttentionInputs, AttentionTask, GatherTask, TaskFamily, TaskKind,
+        TopKSoftmaxTask,
+    },
 };
 
 pub fn read_task(
@@ -90,6 +93,14 @@ fn read_structured_op(
             tile_m: op.tile_m(ctx),
             logits: buffer(op.get_operand_logits(ctx))?,
             out: buffer(op.get_operand_out(ctx))?,
+        })
+    } else if let Some(op) = Operation::get_op::<TopKSoftmaxRowsOp>(op, ctx) {
+        TaskKind::TopKSoftmax(TopKSoftmaxTask {
+            grid_m,
+            tile_m: op.tile_m(ctx),
+            logits: buffer(op.get_operand_logits(ctx))?,
+            probs: buffer(op.get_operand_probs(ctx))?,
+            indices: buffer(op.get_operand_indices(ctx))?,
         })
     } else {
         return Ok(None);

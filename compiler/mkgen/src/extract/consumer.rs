@@ -17,10 +17,11 @@ use pliron::{
     value::Value,
 };
 
-use super::{bindings::Bindings, set_once};
+use super::{bindings::Bindings, gemm::Loader, set_once};
 use crate::{
     CodegenErr,
     elementwise::{ElementwiseFn, ElementwiseOp, ElementwiseScope},
+    plan::TileTransfer,
 };
 
 /// The consumer of a whole Task: its math and the channels it uses, by index in the Task.
@@ -119,12 +120,13 @@ pub fn read_consumer_loop(
     })
 }
 
-/// Reads the consumer of a whole Task.
+/// Reads the consumer of a whole Task, whose channels `loader` fills.
 pub fn read_consumer(
     ctx: &Context,
     task_name: &str,
     role: RoleOp,
     task_bindings: &Bindings,
+    loader: &Loader,
 ) -> Result<Consumer, CodegenErr> {
     let bindings = task_bindings.enter_role(ctx, role);
     let unsupported =
@@ -154,7 +156,11 @@ pub fn read_consumer(
                 side.len() - 1
             });
             let input = stream.num_accums() + position;
-            define_input_tile(ctx, &mut scope, read.get_result_tile(ctx), input)
+            let load = loader
+                .transfer(channel)
+                .ok_or_else(|| unsupported("reads a page that @loader never fills"))?;
+            let tile = read.get_result_tile(ctx);
+            define_input_tile(ctx, &mut scope, tile, input, axis_of_1d(load))
                 .ok_or_else(|| unsupported("mkt.read_page result is not mkt.tile"))?;
             pages.visit(ctx, op, &bindings);
         } else if let Some(write) = Operation::get_op::<WritePageOp>(op, ctx) {
@@ -244,7 +250,8 @@ fn read_stream_loop(
                 .channel(read.get_operand_page(ctx))
                 .ok_or_else(|| unsupported("mkt.read_page of an unknown page"))?;
             read_channels.push(channel);
-            define_input_tile(ctx, &mut scope, read.get_result_tile(ctx), 0)
+            // The left operand is 2D, so there is no axis to say.
+            define_input_tile(ctx, &mut scope, read.get_result_tile(ctx), 0, 0)
                 .ok_or_else(|| unsupported("mkt.read_page result is not mkt.tile"))?;
             pages.visit(ctx, op, bindings);
         } else if let Some(sum) = Operation::get_op::<TileReduceOp>(op, ctx) {
@@ -411,20 +418,26 @@ pub fn define_accums(ctx: &Context, scope: &mut TileScope, stream: &StreamLoop, 
     }
 }
 
-/// Defines `tile`, which was loaded, as input `input`. If it is 1D, it holds a value per column: the
-/// templates load no other 1D tiles. Returns `None` if it is not a tile.
+/// The axis of the output tile that a 1D tile runs along if `load` fills it.
+pub fn axis_of_1d(load: &TileTransfer) -> usize {
+    if load.runs_along_rows() { 0 } else { 1 }
+}
+
+/// Defines `tile` as input `input`. If it is 1D, it runs along `axis` of the output tile. Returns
+/// `None` if it is not a tile.
 pub fn define_input_tile(
     ctx: &Context,
     scope: &mut TileScope,
     tile: Value,
     input: usize,
+    axis: usize,
 ) -> Option<()> {
     let ty = TileType::of_value(ctx, tile).ok()?;
     scope
         .math
         .define(tile, ElementwiseOp::Input(input), ty.dtype());
     if ty.shape().len() == 1 {
-        scope.axes.insert(tile, 1);
+        scope.axes.insert(tile, axis);
     }
     Some(())
 }

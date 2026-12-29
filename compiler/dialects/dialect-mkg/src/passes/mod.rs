@@ -19,17 +19,21 @@ pub use hoist_scale::{HoistScaleOptions, hoist_scales};
 pub mod split_init;
 pub use split_init::{InitSplit, InputSource, split_init};
 
+use common::DType;
 use pliron::{
     context::{Context, Ptr},
     irbuild::IRStatus,
-    op::Op,
+    op::{Op, op_cast, op_impls},
     operation::Operation,
     opts::dce::dce,
     result::Result,
     value::Value,
 };
 
-use crate::ops::{BroadcastOp, GraphOp, MulOp};
+use crate::{
+    interfaces::ProductOpInterface,
+    ops::{BroadcastOp, GraphOp, MulOp},
+};
 
 #[cfg(test)]
 mod tests;
@@ -78,6 +82,24 @@ pub fn rewrite_graph(
         changed |= fold_weight_scales(ctx, graph, params)?;
     }
     Ok(changed)
+}
+
+/// Whether `op` is a matmul or another product of its two operands.
+fn is_product(ctx: &Context, op: Ptr<Operation>) -> bool {
+    op_impls::<dyn ProductOpInterface>(&*Operation::get_op_dyn(op, ctx))
+}
+
+/// Creates the product `op` of other operands. See [`ProductOpInterface::with_operands`].
+fn product_of(
+    ctx: &mut Context,
+    op: Ptr<Operation>,
+    lhs: Value,
+    rhs: Value,
+    dtype: DType,
+) -> Result<Ptr<Operation>> {
+    let op = Operation::get_op_dyn(op, ctx);
+    let product = op_cast::<dyn ProductOpInterface>(&*op).expect("the caller checked `is_product`");
+    product.with_operands(ctx, lhs, rhs, dtype)
 }
 
 /// Inserts `op` before `mark` and gives it the source location of `like`, so

@@ -6,7 +6,9 @@
 //! three share data only through channels. `stage_a` takes a Task body apart, this file decides
 //! the channels and `roles` writes the roles.
 //!
-//! Tasks that are already specialized, and Tasks that run a structured op, stay as they are.
+//! Tasks that are already specialized stay as they are. So do Tasks without a matrix product, such as
+//! those of structured ops: they do little math per loaded byte, so there is nothing to hide the
+//! transfers behind, and going through SMEM would only add a copy.
 
 use common::TypeExt;
 use pliron::{
@@ -25,7 +27,7 @@ use crate::{
     attributes::RoleBudget,
     ops::{ChannelOp, GraphOp, LoadTileOp, TasksOp},
     types::{PageType, TileType},
-    verify::{is_task_structured, is_task_warp_specialized, verify_mkt_graph},
+    verify::{is_task_product, is_task_warp_specialized, verify_mkt_graph},
 };
 
 mod roles;
@@ -110,7 +112,7 @@ impl WarpSpecializeConfig {
 // Entry Point
 // =======================================================================
 
-/// Specializes every `mkt.tasks` in `graph` that is still in Stage A.
+/// Specializes every `mkt.tasks` in `graph` that is still in Stage A and multiplies matrices.
 ///
 /// # Errors
 ///
@@ -127,7 +129,7 @@ pub fn warp_specialize_graph(
     let ops = graph.get_entry_block(ctx).deref(ctx).iter(ctx);
     let stage_a_tasks: Vec<TasksOp> = ops
         .filter_map(|op| Operation::get_op::<TasksOp>(op, ctx))
-        .filter(|&t| !is_task_warp_specialized(ctx, t) && !is_task_structured(ctx, t))
+        .filter(|&t| !is_task_warp_specialized(ctx, t) && is_task_product(ctx, t))
         .collect();
     for &tasks in &stage_a_tasks {
         specialize_tasks(ctx, tasks, config)?;

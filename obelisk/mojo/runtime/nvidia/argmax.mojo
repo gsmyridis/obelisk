@@ -92,7 +92,7 @@ def argmax_rows[
                 if vec[back] == best:
                     index = Int32(best_vec * width + back)
             comptime for bit in range(_LOG2_WARP_SIZE):
-                _keep_better(
+                keep_better(
                     best,
                     index,
                     warp.shuffle_xor(best, UInt32(1 << bit)),
@@ -106,7 +106,7 @@ def argmax_rows[
             var best = smem_val[unsafe_offset=0]
             var index = smem_idx[unsafe_offset=0]
             for i in range(1, num_warps):
-                _keep_better(best, index, smem_val[unsafe_offset=i], smem_idx[unsafe_offset=i])
+                keep_better(best, index, smem_val[unsafe_offset=i], smem_idx[unsafe_offset=i])
             dst[unsafe_offset=r] = index
         barrier()
 
@@ -177,7 +177,7 @@ def argmax_rows_split[
                 if vec[back] == best:
                     index = Int32(best_vec * width + back)
         comptime for bit in range(_LOG2_WARP_SIZE):
-            _keep_better(
+            keep_better(
                 best,
                 index,
                 warp.shuffle_xor(best, UInt32(1 << bit)),
@@ -191,7 +191,7 @@ def argmax_rows_split[
         var best = smem_val[unsafe_offset=0]
         var index = smem_idx[unsafe_offset=0]
         for i in range(1, num_warps):
-            _keep_better(best, index, smem_val[unsafe_offset=i], smem_idx[unsafe_offset=i])
+            keep_better(best, index, smem_val[unsafe_offset=i], smem_idx[unsafe_offset=i])
         var out_at = r * num_splits + split_idx
         partial_vals[unsafe_offset=out_at] = best
         partial_idxs[unsafe_offset=out_at] = index
@@ -220,7 +220,7 @@ def argmax_rows_merge[
         var index = Int32(0x7FFFFFFF)
         var i = lane
         while i < num_splits:
-            _keep_better(
+            keep_better(
                 best,
                 index,
                 partial_vals[unsafe_offset=base + i],
@@ -228,7 +228,7 @@ def argmax_rows_merge[
             )
             i += WARP_SIZE
         comptime for bit in range(_LOG2_WARP_SIZE):
-            _keep_better(
+            keep_better(
                 best,
                 index,
                 warp.shuffle_xor(best, UInt32(1 << bit)),
@@ -240,7 +240,7 @@ def argmax_rows_merge[
 
 
 @inline(.always)
-def _keep_better(mut value: Float32, mut index: Int32, other_value: Float32, other_index: Int32):
+def keep_better(mut value: Float32, mut index: Int32, other_value: Float32, other_index: Int32):
     """Replaces the candidate `(value, index)` if the other is larger, or as large and earlier."""
     if other_value > value or (other_value == value and other_index < index):
         value = other_value

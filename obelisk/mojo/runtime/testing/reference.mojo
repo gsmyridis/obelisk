@@ -27,14 +27,15 @@ def fill_rope_tables(
 
 
 def reference_matmul_row(
-    a: List[Float32], b: List[Float32], k: Int, n: Int, row: Int
+    a: List[Float32], b: List[Float32], k: Int, n: Int, row: Int, first_row: Int = 0
 ) -> List[Float32]:
-    """Row `row` of `a @ b`, summed in f32 with a plain loop."""
+    """Row `row` of `a @ b`, summed in f32 with a plain loop. The right operand starts at row
+    `first_row` of `b`, which may be a stack of matrices."""
     var out = List[Float32](length=n, fill=0.0)
     for kk in range(k):
         var av = a[row * k + kk]
         for j in range(n):
-            out[j] += av * b[kk * n + j]
+            out[j] += av * b[(first_row + kk) * n + j]
     return out^
 
 
@@ -169,4 +170,39 @@ def reference_argmax_rows(logits: List[Float32], num_rows: Int, cols: Int) -> Li
                 best_val = v
                 best_idx = c
         out[r] = Float32(best_idx)
+    return out^
+
+
+def reference_top_k_indices(
+    logits: List[Float32], num_rows: Int, cols: Int, k: Int
+) -> List[Float32]:
+    """The columns of the `k` largest elements of each row, the largest first and of equal ones the
+    first."""
+    var out = List[Float32](capacity=num_rows * k)
+    for r in range(num_rows):
+        var is_taken = List[Bool](length=cols, fill=False)
+        for _ in range(k):
+            var best = -1
+            for c in range(cols):
+                if is_taken[c]:
+                    continue
+                if best < 0 or logits[r * cols + c] > logits[r * cols + best]:
+                    best = c
+            is_taken[best] = True
+            out.append(Float32(best))
+    return out^
+
+
+def reference_top_k_probs(logits: List[Float32], num_rows: Int, cols: Int, k: Int) -> List[Float32]:
+    """The softmax over the elements that `reference_top_k_indices` finds."""
+    var indices = reference_top_k_indices(logits, num_rows, cols, k)
+    var out = List[Float32](capacity=num_rows * k)
+    for r in range(num_rows):
+        var peak = logits[r * cols + Int(indices[r * k])]
+        var weights = [exp(logits[r * cols + Int(indices[r * k + i])] - peak) for i in range(k)]
+        var total = Float32(0.0)
+        for weight in weights:
+            total += weight
+        for weight in weights:
+            out.append(weight / total)
     return out^

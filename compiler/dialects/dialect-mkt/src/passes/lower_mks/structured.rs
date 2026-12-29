@@ -1,10 +1,10 @@
-//! Lowers `mkg.gather`, `mkg.decode_attention` and `mkg.argmax`, each to Tasks that run one structured op.
+//! Lowers `mkg.gather`, `mkg.decode_attention`, `mkg.argmax` and `mkg.top_k_softmax`, each to Tasks that run one structured op.
 
 use common::TypeExt;
 use dialect_mkf::axis::AxisId;
 use dialect_mkg::{
     interfaces::{DimRead, StructuredOpInterface},
-    ops::{ArgmaxOp, DecodeAttentionOp as MkgDecodeAttentionOp, GatherOp},
+    ops::{ArgmaxOp, DecodeAttentionOp as MkgDecodeAttentionOp, GatherOp, TopKSoftmaxOp},
     types::TensorType,
 };
 use dialect_mks::ScheduleAttr;
@@ -20,7 +20,7 @@ use pliron::{
 };
 
 use super::{BuffersAndEvents, LowerMksErr, task::TaskBuilder};
-use crate::ops::{ArgmaxRowsOp, DecodeAttentionOp, GatherRowsOp};
+use crate::ops::{ArgmaxRowsOp, DecodeAttentionOp, GatherRowsOp, TopKSoftmaxRowsOp};
 
 /// Adds the `mkt.tasks` for the structured op `source` to `entry`. The grid tiles the first
 /// dimensions of the result, in order.
@@ -46,7 +46,10 @@ pub(super) fn lower_structured_op(
     let op = structured_task_op(ctx, source, &task, &grid_axes)?;
     op.insert_at_back(task.body, ctx);
     let out_axes: Vec<Option<AxisId>> = grid_axes.into_iter().map(Some).collect();
-    task.signal_output(ctx, 0, &out_axes)?;
+    let num_outputs = source.deref(ctx).get_num_results();
+    for output in 0..num_outputs {
+        task.signal_output(ctx, output, &out_axes)?;
+    }
     task.finish(ctx);
     Ok(())
 }
@@ -102,6 +105,10 @@ fn structured_task_op(
     } else if Operation::is_op::<ArgmaxOp>(source, ctx) {
         let argmax = ArgmaxRowsOp::new(ctx, inputs[0], out, row_coord, rows_per_task)?;
         Ok(argmax.get_operation())
+    } else if Operation::is_op::<TopKSoftmaxOp>(source, ctx) {
+        let outs = [out, task.output(ctx, 1)];
+        let top_k = TopKSoftmaxRowsOp::new(ctx, inputs[0], outs, row_coord, rows_per_task)?;
+        Ok(top_k.get_operation())
     } else {
         let op_name = Operation::get_opid(source, ctx).to_string();
         input_err_noloc!(LowerMksErr::UnsupportedOp { op_name })

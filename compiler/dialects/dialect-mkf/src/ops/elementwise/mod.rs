@@ -8,7 +8,7 @@ pub mod unary;
 pub use unary::{ReluOp, RsqrtOp, SiluOp};
 
 pub mod binary;
-pub use binary::{AddOp, MulOp};
+pub use binary::{AddOp, MaxOp, MinOp, MulOp};
 
 pub mod cast;
 pub use cast::CastOp;
@@ -18,7 +18,7 @@ use thiserror::Error;
 
 impl_elementwise_ops! {
     Unary { Relu => ReluOp, Silu => SiluOp, Rsqrt => RsqrtOp }
-    Binary { Add => AddOp, Mul => MulOp }
+    Binary { Add => AddOp, Mul => MulOp, Min => MinOp, Max => MaxOp }
 }
 
 // =======================================================================

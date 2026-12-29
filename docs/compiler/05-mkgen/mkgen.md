@@ -489,6 +489,21 @@ On a B200 that made a step of the model 26 us shorter at batch 1, of about 1300.
 On Hopper, a product with so many columns that every SM gets at least two Tasks of 128 columns keeps the general tiles too, with that width (`ManyColumnTiles`).
 That is the last projection.
 
+### A matrix of its own for every row
+
+In a mixture of experts, each row is multiplied by the weights of the experts that the router picked for it.
+All experts' weights are one tensor `[E, K, N]`, which the TMA sees as a matrix with `E * K` rows. A Task reads its expert `e` from HBM, and starts loading at row `e * K` instead of 0.
+A result `[B, S, N]`, for `S` experts per row, is a matrix of `B * S` rows with one Task row each, so these are products with few rows as above.
+
+Only the router's Event has to be there before the weights can come. The Event of the left operand is waited for after the first pages are on their way.
+
+If `K` is not a multiple of the step, the last page reaches into the weights of the next expert. The TMA fills the missing columns of the left operand with zeros, so those rows do not count.
+
+## Tasks without a matrix product
+
+The results of a row's experts still have to be added up. Such a Task has no use for tensor cores or pages: each thread loads elements straight from HBM, does the arithmetic and stores the result.
+The same template covers a kernel of nothing but elementwise math.
+
 ## Checks before anything is emitted
 
 `mkgen` refuses to emit a program that the hardware cannot run as planned:

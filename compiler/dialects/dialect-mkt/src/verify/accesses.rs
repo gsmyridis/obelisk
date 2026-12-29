@@ -5,7 +5,7 @@
 //! from different Tasks and roles can be compared. Each sequential body is walked once, in order,
 //! to record which waits come before a load and which stores have completed before a signal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pliron::{
     basic_block::BasicBlock,
@@ -24,8 +24,8 @@ use crate::{
     attributes::{BoundExpr, DimEventCoord, DimTileOffset, EventCoordAttr, TileOffsetAttr},
     ops::{
         DimFootprint, EventSignalOp, EventWaitOp, ForOp, HbmAccess, HbmAccessKind, LoadAsyncOp,
-        LoadTileOp, PartStepOp, RoleOp, StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface,
-        TasksOp, WaitOp,
+        LoadTileOp, PartStepOp, ReadIndexOp, RoleOp, StoreAsyncOp, StoreTileOp,
+        StructuredTaskOpInterface, TasksOp, WaitOp,
     },
 };
 
@@ -180,9 +180,14 @@ impl TaskAccesses {
                 self.walk(ctx, for_op.get_body_block(ctx), scope, progress, true)?;
             } else if let Some(part_step) = Operation::get_op::<PartStepOp>(op, ctx) {
                 scope.enter_part_step(ctx, part_step)?;
+            } else if let Some(read) = Operation::get_op::<ReadIndexOp>(op, ctx) {
+                let (buffer, coords) = (read.buffer(ctx), read.coord_operands(ctx));
+                let tile = scope.tile(buffer, &coords, read.get_attr_offset(ctx), loc)?;
+                self.record_load(tile, progress);
+                scope.read_indices.insert(read.get_result_index(ctx));
             } else if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
                 let (events, coords) = (wait.event(ctx), wait.coord_operands(ctx));
-                let at = scope.event(events, &coords, wait.get_attr_coord(ctx), loc);
+                let at = scope.event(events, &coords, wait.get_attr_coord(ctx), loc)?;
                 progress.waits.push(at.clone());
                 self.waits.push(at);
             } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
@@ -192,25 +197,27 @@ impl TaskAccesses {
                 progress.has_signalled = true;
                 let (events, coords) = (signal.event(ctx), signal.coord_operands(ctx));
                 self.signals.push(Signal {
-                    at: scope.event(events, &coords, signal.get_attr_coord(ctx), loc),
+                    at: scope.event(events, &coords, signal.get_attr_coord(ctx), loc)?,
                     stored_buffers: progress.stored_buffers.clone(),
                 });
             } else if let Some(load) = Operation::get_op::<LoadTileOp>(op, ctx) {
                 let (buffer, coords) = (load.buffer(ctx), load.coord_operands(ctx));
-                let tile = scope.tile(buffer, &coords, load.get_attr_offset(ctx), loc);
+                let tile = scope.tile(buffer, &coords, load.get_attr_offset(ctx), loc)?;
                 self.record_load(tile, progress);
             } else if let Some(load) = Operation::get_op::<LoadAsyncOp>(op, ctx) {
                 let (buffer, coords) = (load.buffer(ctx), load.coord_operands(ctx));
-                let tile = scope.tile(buffer, &coords, load.get_attr_offset(ctx), loc);
+                let tile = scope.tile(buffer, &coords, load.get_attr_offset(ctx), loc)?;
                 self.record_load(tile, progress);
             } else if let Some(store) = Operation::get_op::<StoreTileOp>(op, ctx) {
                 let (buffer, coords) = (store.buffer(ctx), store.coord_operands(ctx));
-                let tile = scope.tile(buffer, &coords, store.get_attr_offset(ctx), loc);
+                scope.check_known(&coords, &loc)?;
+                let tile = scope.tile(buffer, &coords, store.get_attr_offset(ctx), loc)?;
                 progress.stored_buffers.push(tile.buffer);
                 self.record_store(tile, progress)?;
             } else if let Some(store) = Operation::get_op::<StoreAsyncOp>(op, ctx) {
                 let (buffer, coords) = (store.buffer(ctx), store.coord_operands(ctx));
-                let tile = scope.tile(buffer, &coords, store.get_attr_offset(ctx), loc);
+                scope.check_known(&coords, &loc)?;
+                let tile = scope.tile(buffer, &coords, store.get_attr_offset(ctx), loc)?;
                 let token = store.get_result_token(ctx);
                 progress.running_stores.insert(token, tile.buffer);
                 self.record_store(tile, progress)?;
@@ -219,7 +226,7 @@ impl TaskAccesses {
                 progress.stored_buffers.extend(stored);
             } else if let Some(structured) = structured {
                 for access in structured.hbm_accesses(ctx) {
-                    let tile = scope.structured_tile(&access, loc.clone());
+                    let tile = scope.structured_tile(&access, loc.clone())?;
                     match access.kind {
                         HbmAccessKind::Load => self.record_load(tile, progress),
                         HbmAccessKind::Store => {
@@ -274,6 +281,8 @@ struct Scope {
     /// From a block argument to the buffer or `mkt.events` of the graph.
     graph_values: HashMap<Value, Value>,
     coords: HashMap<Value, Coord>,
+    /// The coordinates whose value was read from HBM.
+    read_indices: HashSet<Value>,
 }
 
 impl Scope {
@@ -287,6 +296,7 @@ impl Scope {
                 .map(|(arg, (dim, bound))| (arg, Coord::Grid { dim, bound }))
                 .collect(),
             graph_values: graph_values.collect(),
+            read_indices: HashSet::new(),
         }
     }
 
@@ -332,42 +342,66 @@ impl Scope {
         Ok(())
     }
 
+    /// What `coord` stands for. An error if that is only known when the graph runs.
+    fn coord(&self, coord: Value, loc: &Location) -> Result<Coord> {
+        match self.coords.get(&coord) {
+            Some(known) => Ok(known.clone()),
+            None => verify_err!(loc.clone(), GraphVerifyErr::MisusedReadIndex),
+        }
+    }
+
+    /// Checks that no coordinate in `coords` was read from HBM.
+    fn check_known(&self, coords: &[Value], loc: &Location) -> Result<()> {
+        coords
+            .iter()
+            .try_for_each(|&coord| self.coord(coord, loc).map(|_| ()))
+    }
+
     fn tile(
         &self,
         buffer: Value,
         coords: &[Value],
         offset: Option<TileOffsetAttr>,
         loc: Location,
-    ) -> TileAccess {
+    ) -> Result<TileAccess> {
         let offset = offset.expect("verified transfer has an offset");
-        let dims = offset.entries().iter().map(|entry| match *entry {
-            DimTileOffset::Zero => DimBox::First,
-            DimTileOffset::All => DimBox::Whole,
-            DimTileOffset::Index { arg_idx } => {
-                DimBox::Tile(self.coords[&coords[arg_idx]].clone(), 1)
-            }
-            DimTileOffset::Scaled { arg_idx, stride } => {
-                DimBox::Tile(self.coords[&coords[arg_idx]].clone(), stride)
-            }
+        let dims = offset.entries().iter().map(|entry| {
+            Ok(match *entry {
+                DimTileOffset::Zero => DimBox::First,
+                DimTileOffset::All => DimBox::Whole,
+                DimTileOffset::Index { arg_idx }
+                    if self.read_indices.contains(&coords[arg_idx]) =>
+                {
+                    DimBox::Whole
+                }
+                DimTileOffset::Index { arg_idx } => {
+                    DimBox::Tile(self.coord(coords[arg_idx], &loc)?, 1)
+                }
+                DimTileOffset::Scaled { arg_idx, stride } => {
+                    DimBox::Tile(self.coord(coords[arg_idx], &loc)?, stride)
+                }
+            })
         });
-        TileAccess {
+        Ok(TileAccess {
             buffer: self.graph_values[&buffer],
-            dims: dims.collect(),
+            dims: dims.collect::<Result<_>>()?,
             loc,
-        }
+        })
     }
 
-    fn structured_tile(&self, access: &HbmAccess, loc: Location) -> TileAccess {
-        let dims = access.dims.iter().map(|dim| match *dim {
-            DimFootprint::Whole => DimBox::Whole,
-            DimFootprint::Tile { coord, size } => DimBox::Tile(self.coords[&coord].clone(), size),
-            DimFootprint::Slice { coord } => DimBox::Slice(self.coords[&coord].clone()),
+    fn structured_tile(&self, access: &HbmAccess, loc: Location) -> Result<TileAccess> {
+        let dims = access.dims.iter().map(|dim| {
+            Ok(match *dim {
+                DimFootprint::Whole => DimBox::Whole,
+                DimFootprint::Tile { coord, size } => DimBox::Tile(self.coord(coord, &loc)?, size),
+                DimFootprint::Slice { coord } => DimBox::Slice(self.coord(coord, &loc)?),
+            })
         });
-        TileAccess {
+        Ok(TileAccess {
             buffer: self.graph_values[&access.buffer],
-            dims: dims.collect(),
+            dims: dims.collect::<Result<_>>()?,
             loc,
-        }
+        })
     }
 
     fn event(
@@ -376,18 +410,20 @@ impl Scope {
         coords: &[Value],
         coord: Option<EventCoordAttr>,
         loc: Location,
-    ) -> EventAccess {
+    ) -> Result<EventAccess> {
         let coord = coord.expect("verified Event op has a coord");
-        let dims = coord.entries().iter().map(|entry| match *entry {
-            DimEventCoord::Zero => None,
-            DimEventCoord::Div { arg_idx, divisor } => {
-                Some((self.coords[&coords[arg_idx]].clone(), divisor))
-            }
+        let dims = coord.entries().iter().map(|entry| {
+            Ok(match *entry {
+                DimEventCoord::Zero => None,
+                DimEventCoord::Div { arg_idx, divisor } => {
+                    Some((self.coord(coords[arg_idx], &loc)?, divisor))
+                }
+            })
         });
-        EventAccess {
+        Ok(EventAccess {
             events: self.graph_values[&events],
-            dims: dims.collect(),
+            dims: dims.collect::<Result<_>>()?,
             loc,
-        }
+        })
     }
 }

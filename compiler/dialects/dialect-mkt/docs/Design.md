@@ -81,7 +81,7 @@ and `mkgen` read them directly and never have to recognize a pattern of scalar o
 | Rust type | Syntax | Meaning |
 |---|---|---|
 | `BoundExpr` | `32`, `cdiv(B, 128)` | A number of tiles. Used for the grid of `mkt.tasks`, the shape of `mkt.events` and the trip count of `mkt.for` |
-| `TileOffsetAttr` | `[c0 * 128, 0]` | Where a tile starts in each buffer dimension: a coordinate operand times a stride, or 0 for a dimension of size 1 |
+| `TileOffsetAttr` | `[c0 * 128, 0]`, `[c0, c1 * 64]` | Where a tile starts in each buffer dimension: a coordinate operand times a stride, 0 for a dimension of size 1, or a position that `mkt.read_index` read, without a stride |
 | `EventCoordAttr` | `[c0 / 1, c1 / 2]` | Which Event along each dimension: a coordinate operand divided by a constant, or 0 if one Event covers the dimension |
 | `TriggerCountsAttr` | `[uniform(1), with_tail(2, 1)]` | How many signals an Event takes, per dimension: the same everywhere, or fewer for the last Event |
 
@@ -99,6 +99,10 @@ implement `TileMathOpInterface`, so `warp_specialize_graph` moves them into the 
 | `mkt.tile_const <v>` | A tile filled with one constant |
 | `mkt.tile_broadcast (s) <dims = [0]>` | `res[m, n] = s[m]`. Says how `s` is indexed; no copy is made |
 | `mkt.tile_reduce (t, acc) <op = add, dims = [1]>` | `acc + sum of t over dims`: one step of a streamed reduction |
+
+`mkt.read_index (ids, b) <offset = [c0 * 1]>` reads one integer, a `mkt.coord`, that a later load uses as a
+position. So a Task can take its tiles from the weights of an expert that the router picked. It may only say where a
+load reads: an Event coordinate or the place of a store that depended on it could not be checked.
 
 `mkt.read_page (page) : (page, tile)` (Stage B) reads a page as a tile and hands the page back. It lets
 the consumer sum `x^2` over the same page of `x` that the tensor cores are reading, so RMSNorm costs no
@@ -254,13 +258,19 @@ wait (t1, b1', up');  wait (t2, a3, b2', gate')
 
 ### Structured Tasks
 
-`mkt.gather_rows`, `mkt.decode_attn` and `mkt.argmax_rows` are the whole body of their Task, apart from its
+`mkt.gather_rows`, `mkt.decode_attn`, `mkt.argmax_rows` and `mkt.top_k_softmax_rows` are the whole body of their Task, apart from its
 waits and signals. They read and write HBM buffers directly. `warp_specialize_graph` leaves them alone, so they
 have no roles, channels or asynchronous loads, and do not overlap with the Task before or after them.
 
 `StructuredTaskOpInterface::hbm_accesses` lists every buffer that the op loads, stores or updates, and which
 tile of it, so the verifier treats them like any `load_tile` or `store_tile`. An index that is only known at
 run time, such as a cache position, counts as the whole dimension.
+
+### Tasks Without a Matrix Product
+
+A kernel that only adds up an axis or does elementwise math stays in Stage A too: warp specialization
+overlaps loads with the tensor cores, and these Tasks do not use them. The sum over the experts of a row is
+one.
 
 ### Shared Tasks: `split_reductions`
 

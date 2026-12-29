@@ -1,4 +1,4 @@
-"""Checks the attention, argmax, gather and few-row product kernels on this machine's GPU against the CPU
+"""Checks the attention, argmax, top-k, gather and few-row product kernels on this machine's GPU against the CPU
 reference. They use no tensor cores, so any GPU with 32-wide warps will do.
 
 What can go wrong is which warp or lane handles which token, column or element, so the shapes
@@ -27,6 +27,7 @@ from runtime.nvidia import (
     gather_rows,
     load_aligned,
     store_aligned,
+    top_k_softmax_rows,
 )
 from runtime.host import read_as_f32
 from runtime.testing import (
@@ -35,6 +36,8 @@ from runtime.testing import (
     reference_argmax_rows,
     reference_decode_attn,
     reference_gather_rows,
+    reference_top_k_indices,
+    reference_top_k_probs,
 )
 
 comptime BF16 = DType.bfloat16
@@ -260,6 +263,12 @@ def argmax_merge[num_splits: Int](pvals: F32Ptr, pidxs: I32Ptr, dst: I32Ptr):
     argmax_rows_merge[FIRST_WARP, num_splits](pvals, pidxs, dst, block_idx.x, thread_idx.x)
 
 
+def top_k_softmax[cols: Int, k: Int, num_rows: Int](logits: BF16Ptr, probs: F32Ptr, dst: I32Ptr):
+    top_k_softmax_rows[BF16, cols, k, NUM_WARPS, FIRST_WARP](
+        logits, probs, dst, 0, num_rows, thread_idx.x
+    )
+
+
 def gather(table: BF16Ptr, indices: I32Ptr, dst: BF16Ptr, cols: Int64):
     var row = block_idx.x
     gather_rows[BF16, DType.int32, 8, NUM_WARPS, FIRST_WARP](
@@ -420,6 +429,27 @@ def check_argmax(ctx: DeviceContext, cols: Int) raises:
     ctx.synchronize()
     assert_equal(read_as_f32(dst), reference_argmax_rows(read_as_f32(logits), NUM_ROWS, cols))
     print("ok argmax", cols)
+
+
+def check_top_k_softmax[cols: Int, k: Int](ctx: DeviceContext) raises:
+    # More rows than warps, so that some warps have two.
+    comptime NUM_ROWS = NUM_WARPS + 3
+    var logits = random_buffer(ctx, NUM_ROWS * cols, 4.0)
+    with logits.map_to_host() as host:
+        # Equal elements, the largest of their row, in different lanes and in the same one.
+        for c in [3, 5, cols - 5]:
+            host[cols + c] = 5.0
+    var probs = ctx.enqueue_create_buffer[.float32](NUM_ROWS * k)
+    var indices = ctx.enqueue_create_buffer[.int32](NUM_ROWS * k)
+    comptime kernel = top_k_softmax[cols, k, NUM_ROWS]
+    ctx.enqueue_function[kernel](logits, probs, indices, grid_dim=1, block_dim=THREADS_PER_CTA)
+    ctx.synchronize()
+    var x = read_as_f32(logits)
+    assert_equal(read_as_f32(indices), reference_top_k_indices(x, NUM_ROWS, cols, k))
+    var rows = [r for r in range(NUM_ROWS)]
+    var expected = reference_top_k_probs(x, NUM_ROWS, cols, k)
+    assert_rows_close("top_k_softmax", read_as_f32(probs), expected, k, rows, 1e-5)
+    print("ok top_k_softmax", cols, "k", k)
 
 
 def check_argmax_split[num_splits: Int](ctx: DeviceContext, cols: Int) raises:
@@ -606,6 +636,9 @@ def main() raises:
     # Split-Argmax: empty slices (64 cols / 16 splits) and Qwen3's full vocabulary (64 splits).
     check_argmax_split[16](ctx, 64)
     check_argmax_split[64](ctx, 151936)
+    # A value per lane, and several with lanes that have fewer.
+    check_top_k_softmax[32, 4](ctx)
+    check_top_k_softmax[72, 7](ctx)
     check_gather(ctx)
     # Every thread busy, and columns that leave threads idle, with few and with many rows. An
     # M4 has 32 KB of shared memory, which 8 rows would exceed.

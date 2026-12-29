@@ -37,6 +37,10 @@ pub enum UnaryKind {
 pub enum BinaryKind {
     Add,
     Mul,
+    /// The smaller one.
+    Min,
+    /// The larger one.
+    Max,
 }
 
 impl UnaryKind {
@@ -58,13 +62,15 @@ impl UnaryKind {
 }
 
 impl BinaryKind {
-    const ALL: [Self; 2] = [Self::Add, Self::Mul];
+    const ALL: [Self; 4] = [Self::Add, Self::Mul, Self::Min, Self::Max];
 
     /// Its name in the front end and in the names of ops.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Add => "add",
             Self::Mul => "mul",
+            Self::Min => "min",
+            Self::Max => "max",
         }
     }
 
@@ -99,7 +105,7 @@ pub fn elementwise_kind(ctx: &Context, op: Ptr<Operation>) -> Option<Elementwise
 /// ```text
 /// impl_elementwise_ops! {
 ///     Unary { Relu => ReluOp, Silu => SiluOp, Rsqrt => RsqrtOp }
-///     Binary { Add => AddOp, Mul => MulOp }
+///     Binary { Add => AddOp, Mul => MulOp, Min => MinOp, Max => MaxOp }
 /// }
 /// ```
 #[macro_export]

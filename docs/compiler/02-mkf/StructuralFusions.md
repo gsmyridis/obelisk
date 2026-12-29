@@ -179,3 +179,9 @@ Both load all of `x`, and the second has to wait for the first. But a loop that 
 The fusion is only legal because `r` is used after both sums are complete. In `matmul(x * r, W)` the second sum needs the finished first one, so one kernel would have to stream `x` twice. The rewrite from that form to the one above changes how results are rounded, so it is not part of fusion but an explicit rewrite in `mkg`.
 
 For the same reason, two matmuls in sequence never fuse: every element of the second needs a whole row of the first.
+
+### Several readers
+
+A mixture of experts normalizes its input once and uses it twice: the router reads it, and so do the experts. After the rewrite above, the scale `r` has two readers, and a kernel can only be fused into one.
+
+So each reader gets a copy of the kernel that computes `r`. That is worth it because both readers stream `x` anyway: a copy adds a multiplication and an addition per element that is already in SMEM, and saves a kernel, its buffer and a wait. A kernel with a matrix product is never copied, nor one that reads something that its readers do not.

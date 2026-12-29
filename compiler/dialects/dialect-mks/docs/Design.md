@@ -89,8 +89,8 @@ a grid of Tasks into Partial Tasks and Tasks that merge them, in a fixed order
 
 ### Structured ops
 
-A lookup by a runtime index, decode attention with its KV-cache update, and argmax have no
-projected-permutation access maps, so no `mkf.kernel` can express them. They pass through `mkf` as
+A lookup that copies rows, decode attention with its KV-cache update, argmax, and top-k with a softmax are
+no sums of elementwise math, so no `mkf.kernel` can express them. They pass through `mkf` as
 they are and become one `mkt.tasks` each. `StructuredOpInterface` (in `mkg`) tells `mks` what it needs:
 
 | Method             | Says                                                                                          |
@@ -221,7 +221,8 @@ axis-aligned box: one interval per tensor dimension. For an axis with extent $E$
 - on a **grid axis** at coordinate $g$: $[g T, \min((g + 1) T, E))$,
 - on a **stream axis**, under `wait = task`: $[0, E)$, since one wait covers all steps,
 - on a **stream axis**, under `wait = stream_step`: $[k T, \min((k + 1) T, E))$ at step $k$,
-- on a **pinned zero**: $[0, 1)$.
+- on a **pinned zero**: $[0, 1)$,
+- on a **position that is read at run time**: $[0, E)$, since any element may be read.
 
 Boxes overlap if their intervals overlap in every dimension, so Events can be planned one dimension at a
 time. The rule is that **each producer Task signals one Event, each wait polls one Event, and the
@@ -273,6 +274,7 @@ structured op has a schedule. [`src/verify.rs`](../src/verify.rs) implements it.
 | **S3** Disjoint writes | Every grid axis appears in every output. |
 | **S4** Sizes | Static extents and tile sizes are positive. |
 | **S5** Operand clauses | Every `in <idx>` exists. `wait = stream_step` needs a gated operand and a stream axis over a dimension that the producer splits between Tasks. |
+| **S6** Read positions | Every axis of an operand that holds positions (`inN` in an access map) is in `grid`, with tile size 1. A Task then reads one position, and each of its tiles is one box. |
 
 A **structured op** must have no `stream` axes and one grid axis per result dimension, with the tile size
 that `grid_tiles` asks for. It has no stream steps, so it must not have a

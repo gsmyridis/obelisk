@@ -18,8 +18,11 @@ use super::{
     },
 };
 use crate::{
-    CodegenErr,
-    plan::{AttentionTask, Buffer, BufferId, GemmTask, MegakernelPlan, TaskKind},
+    CodegenErr, mojo,
+    plan::{
+        AttentionTask, Buffer, BufferId, GemmTask, MegakernelPlan, TaskKind, TileInput,
+        TopKSoftmaxTask,
+    },
 };
 
 /// Checks every buffer and Task family, then sizes the one CTA they all share.
@@ -45,7 +48,8 @@ pub fn check_plan(
                 check_attention(&task.name, a)?;
                 check_early_loads(&task.name, a, &written)?;
             }
-            TaskKind::Gather(_) | TaskKind::Argmax(_) => {}
+            TaskKind::TopKSoftmax(t) => check_top_k_softmax(plan, &task.name, t)?,
+            TaskKind::Elementwise(_) | TaskKind::Gather(_) | TaskKind::Argmax(_) => {}
         }
         written.extend(task.written());
     }
@@ -116,6 +120,25 @@ fn check_early_loads(
     Ok(())
 }
 
+/// One warp keeps a whole row in registers, and a lane of it for each position of the result.
+fn check_top_k_softmax(
+    plan: &MegakernelPlan,
+    task_name: &str,
+    task: &TopKSoftmaxTask,
+) -> Result<(), CodegenErr> {
+    // 16 values per lane. Never measured: the routers of known models have 8 to 256 columns.
+    const MAX_COLS: i64 = 512;
+    let [_, cols] = mojo::static_matrix(plan.buffer(task.logits));
+    let [_, k] = mojo::static_matrix(plan.buffer(task.probs));
+    let lanes = i64::from(THREADS_PER_WARP);
+    if cols.is_none_or(|cols| cols > MAX_COLS) || k.is_none_or(|k| k > lanes) {
+        return Err(CodegenErr::unsupported(format!(
+            "task `@{task_name}` looks for the largest of too many columns; the kernel takes the {lanes} largest of at most {MAX_COLS}, both known at compile time"
+        )));
+    }
+    Ok(())
+}
+
 fn check_gemm(
     generation: &dyn Generation,
     task_name: &str,
@@ -127,6 +150,11 @@ fn check_gemm(
     if let Some(products) = FewRowProducts::of(generation, t) {
         few_rows::check(products, task_name, t, written)?;
         return CtaLayout::for_gemm(t).check(generation, task_name);
+    }
+    if !t.index_reads.is_empty() || t.side.iter().any(TileInput::is_per_row) {
+        return Err(CodegenErr::unsupported(format!(
+            "task `@{task_name}` reads weights chosen at run time, or a value per row, which takes tiles with few rows"
+        )));
     }
     check_tile(task_name, t)?;
     generation.check_gemm(task_name, t)?;

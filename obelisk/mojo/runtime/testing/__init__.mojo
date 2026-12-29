@@ -13,4 +13,6 @@ from .reference import (
     reference_decode_attn,
     reference_gather_rows,
     reference_matmul_row,
+    reference_top_k_indices,
+    reference_top_k_probs,
 )

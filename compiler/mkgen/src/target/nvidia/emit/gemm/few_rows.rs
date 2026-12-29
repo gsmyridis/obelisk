@@ -17,16 +17,21 @@
 //! all threads                                                             barrier ┴▶ epilogue
 //! ```
 //!
+//! If each row has a right operand of its own, such as the weights of an expert, the loader first has
+//! to know which. It then waits for that alone before it fills the rings, because the left operand
+//! may take longer to be ready.
+//!
 //! `obelisk/mojo/runtime/nvidia/few_rows.mojo` does the arithmetic. The epilogue uses plain loads
 //! and stores: a tile of a few hundred elements is not worth a descriptor.
 
 use std::collections::HashSet;
 
+use common::DType;
 use dialect_mkt::BoundExpr;
 
 use super::{
     super::{
-        events::{emit_cta_signals, emit_if_events, emit_task_waits},
+        events::{emit_cta_signals, emit_if_events, emit_task_waits_if},
         family::{Address, LoweredFamily, address_pointer},
         recording::{self, PAGE_WAITS},
     },
@@ -177,10 +182,25 @@ pub fn num_mbarriers(products: FewRowProducts, t: &GemmTask) -> u32 {
     2 * (1 + t.b.len() * SmemLayout::of(products, t).depth) as u32
 }
 
-/// The addresses that the epilogue uses: the side buffers and the result.
+/// The addresses that a Task uses without TMA: the side buffers, the result, and what the index
+/// reads read.
 pub fn addresses(t: &GemmTask) -> Vec<Address> {
     let sides = t.side.iter().map(|side| side.load.buffer);
-    sides.chain([t.store.buffer]).map(Address::Buffer).collect()
+    let indices = t.index_reads.iter().map(|read| read.buffer);
+    let buffers = sides.chain([t.store.buffer]).chain(indices);
+    buffers.map(Address::Buffer).collect()
+}
+
+/// Emits `index<i>` for every index read `i`, whose Events the thread must have seen.
+fn emit_index_reads(w: &mut SourceWriter, t: &GemmTask) {
+    for (i, read) in t.index_reads.iter().enumerate() {
+        emit!(
+            w,
+            "var index{i} = Int({}[unsafe_offset={}])",
+            address_pointer(DType::SI32, t.side.len() + 1 + i),
+            mojo::index_element(read)
+        );
+    }
 }
 
 /// Checks the tile sizes, the sizes in SMEM, and that no Task in `written` computes a right
@@ -318,7 +338,7 @@ pub fn emit_loop(
             );
         }
         w.block("if wid == 0:", |w| {
-            w.block("if elect_one_sync():", |w| emit_loader(w, family, products));
+            w.block("if elect_one_sync():", |w| emit_loader(w, family, t, products));
         });
         if products == FewRowProducts::Swapped {
             w.block("elif wid == 2:", |w| {
@@ -335,7 +355,12 @@ pub fn emit_loop(
     });
 }
 
-fn emit_loader(w: &mut SourceWriter, family: &LoweredFamily, products: FewRowProducts) {
+fn emit_loader(
+    w: &mut SourceWriter,
+    family: &LoweredFamily,
+    t: &GemmTask,
+    products: FewRowProducts,
+) {
     let id = family.id;
     let lhs = &family.channels[0];
     emit_prefetches(w, family);
@@ -349,10 +374,23 @@ fn emit_loader(w: &mut SourceWriter, family: &LoweredFamily, products: FewRowPro
             }
         });
     };
-    emit!(w, "# Weights need no Event.");
+    let is_index_wait = |i: usize| family.index_waits.contains(&i);
+    if t.index_reads.is_empty() {
+        emit!(w, "# Weights need no Event.");
+    } else {
+        recording::emit_event_timer(w, family);
+        emit!(
+            w,
+            "# Which weights to load is all that the first loads wait for."
+        );
+        emit_if_events(w, |w| emit_task_waits_if(w, family, is_index_wait));
+        emit_index_reads(w, t);
+    }
     emit_steps(w, &format!("K{id}_DEPTH_B0"));
-    recording::emit_event_timer(w, family);
-    emit_if_events(w, |w| emit_task_waits(w, family));
+    if t.index_reads.is_empty() {
+        recording::emit_event_timer(w, family);
+    }
+    emit_if_events(w, |w| emit_task_waits_if(w, family, |i| !is_index_wait(i)));
     recording::emit_event_waits(w, family);
     emit!(
         w,
@@ -449,8 +487,7 @@ fn emit_for_vectors(
     body: impl FnOnce(&mut SourceWriter),
 ) {
     let id = family.id;
-    let shape = &family.plan.buffer(t.store.buffer).shape;
-    let [rows, cols] = [mojo::dim(&shape[0]), mojo::dim(&shape[1])];
+    let [rows, cols] = mojo::matrix_dims(family.plan.buffer(t.store.buffer));
     emit!(
         w,
         r#"
@@ -477,15 +514,27 @@ fn emit_consumer(
     let lhs = &family.channels[0];
     emit!(w, "{}.wait(0)", lhs.full());
     if !t.side.is_empty() {
-        // The loader waited for the Events of the side tiles before it loaded the left operand.
+        // The loader waited for the Events of the side tiles, and of what the index reads read,
+        // before it loaded the left operand.
+        if t.side.iter().any(|side| side.load.matrix.is_some()) {
+            emit_index_reads(w, t);
+        }
         emit_for_vectors(w, family, t, |w| {
             for (i, side) in t.side.iter().enumerate() {
-                emit!(
-                    w,
-                    "side{i}[v] = widen(load_aligned[SUM_COLUMNS]({}, {}))",
-                    address_pointer(side.channel.dtype, i),
-                    side_element(side)
-                );
+                let [_, cols] = mojo::matrix_dims(family.plan.buffer(side.load.buffer));
+                let pointer = address_pointer(side.channel.dtype, i);
+                let element = side_element(side, &cols);
+                if side.is_per_row() {
+                    emit!(
+                        w,
+                        "side{i}[v] = SIMD[DType.float32, SUM_COLUMNS](widen(load_aligned[1]({pointer}, {element})))"
+                    );
+                } else {
+                    emit!(
+                        w,
+                        "side{i}[v] = widen(load_aligned[SUM_COLUMNS]({pointer}, {element}))"
+                    );
+                }
             }
         });
     }

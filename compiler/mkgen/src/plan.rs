@@ -12,7 +12,9 @@
 //!     GemmTask           matrix products with a fused epilogue, run by three roles
 //!       TileInput          a Channel and the TileTransfer that fills its pages
 //!       ElementwiseFn      the math of a row sum or of the epilogue
-//!     GatherTask, AttentionTask, ArgmaxTask
+//!       IndexRead          which matrix of a stack, such as an expert, the Task takes its tiles from
+//!     ElementwiseTask    sums over an axis and elementwise math, without a matrix product
+//!     GatherTask, AttentionTask, ArgmaxTask, TopKSoftmaxTask
 //!                        structured ops: one runtime call per Task
 //!     Split              how several SMs share each Task
 //! ```
@@ -109,6 +111,11 @@ pub enum TaskCoord {
     /// Coordinate 1 of the grid.
     GridColumn,
     StreamStep,
+    /// `GridRow / n`. A result `[B, n, N]` counts as a matrix of `B * n` rows, one per Task, and
+    /// this is the position along `B`.
+    RowQuotient(i64),
+    /// `GridRow % n`: the position along the `n` of such a result.
+    RowRemainder(i64),
 }
 
 // =======================================================================
@@ -154,19 +161,24 @@ pub struct Split {
 #[derive(Debug, Clone)]
 pub enum TaskKind {
     Gemm(Box<GemmTask>),
+    Elementwise(ElementwiseTask),
     Gather(GatherTask),
     Attention(AttentionTask),
     Argmax(ArgmaxTask),
+    TopKSoftmax(TopKSoftmaxTask),
 }
 
 impl TaskFamily {
-    /// The buffer that the family fills. For the KV caches, see [`updated`](Self::updated).
-    pub fn output(&self) -> BufferId {
+    /// The buffers that the family fills, which have the same rows. For the KV caches, see
+    /// [`updated`](Self::updated).
+    pub fn outputs(&self) -> Vec<BufferId> {
         match &self.kind {
-            TaskKind::Gemm(g) => g.store.buffer,
-            TaskKind::Gather(g) => g.out,
-            TaskKind::Attention(a) => a.out,
-            TaskKind::Argmax(a) => a.out,
+            TaskKind::Gemm(g) => vec![g.store.buffer],
+            TaskKind::Elementwise(e) => vec![e.out],
+            TaskKind::Gather(g) => vec![g.out],
+            TaskKind::Attention(a) => vec![a.out],
+            TaskKind::Argmax(a) => vec![a.out],
+            TaskKind::TopKSoftmax(t) => vec![t.probs, t.indices],
         }
     }
 
@@ -174,24 +186,26 @@ impl TaskFamily {
     pub fn updated(&self) -> Vec<BufferId> {
         match &self.kind {
             TaskKind::Attention(a) => vec![a.inputs.k_cache, a.inputs.v_cache],
-            TaskKind::Gemm(_) | TaskKind::Gather(_) | TaskKind::Argmax(_) => vec![],
+            _ => vec![],
         }
     }
 
     /// Every buffer that the family writes.
     pub fn written(&self) -> impl Iterator<Item = BufferId> {
-        std::iter::once(self.output()).chain(self.updated())
+        self.outputs().into_iter().chain(self.updated())
     }
 
     /// Tasks along each axis of the grid, before they are split.
     pub fn grid(&self) -> Vec<BoundExpr> {
         match &self.kind {
             TaskKind::Gemm(g) => g.grid.to_vec(),
+            TaskKind::Elementwise(e) => e.grid.to_vec(),
             TaskKind::Gather(g) => vec![g.grid_m.clone()],
             TaskKind::Attention(a) => {
                 vec![a.grid_m.clone(), BoundExpr::Static(a.config.num_kv_heads)]
             }
             TaskKind::Argmax(a) => vec![a.grid_m.clone()],
+            TaskKind::TopKSoftmax(t) => vec![t.grid_m.clone()],
         }
     }
 
@@ -209,7 +223,7 @@ impl TaskFamily {
 /// ```text
 /// product_i[m, n] = sum_k  A_k @ B_i_k
 /// row_sum_j[m]    = sum_k,c  row_sums_j(A_k[m, c])
-/// out[m, n]       = epilogue(product_*[m, n], row_sum_*[m], side_*[m, n] or side_*[n])
+/// out[m, n]       = epilogue(product_*[m, n], row_sum_*[m], side_*[m, n], side_*[n] or side_*[m])
 /// ```
 #[derive(Debug, Clone)]
 pub struct GemmTask {
@@ -227,8 +241,11 @@ pub struct GemmTask {
     /// Right operands `[bk, bn]`, one per product, loaded once per stream step.
     pub b: Vec<TileInput>,
     /// Tiles the epilogue reads, loaded once per Task, after the loads of the stream. Each is
-    /// `[bm, bn]`, or `[1, bn]` if it holds a value per column, such as a bias.
+    /// `[bm, bn]`, `[1, bn]` if it holds a value per column, such as a bias, or `[1, bm]` if it holds
+    /// one per row.
     pub side: Vec<TileInput>,
+    /// What the loader reads after the Events and before the tiles, to know where they are.
+    pub index_reads: Vec<IndexRead>,
     /// `consumer -> storer` channel.
     ///
     /// If the Tasks are split, `side` and `out` have depth 0: the merge reads and writes those tiles
@@ -309,19 +326,96 @@ pub struct TileInput {
 }
 
 impl TileInput {
-    /// Whether all rows of the Tasks read the same row of this tile, the only one it has.
+    /// Whether all rows of the Task read the same row of this tile, the only one it has.
     pub fn is_per_column(&self) -> bool {
-        self.channel.shape[0] == 1 && self.load.offsets[0].is_none()
+        self.channel.shape[0] == 1 && self.load.offsets[0].is_none() && !self.is_per_row()
+    }
+
+    /// Whether the tile has one value for each row of the Task.
+    pub fn is_per_row(&self) -> bool {
+        self.load.runs_along_rows()
     }
 }
 
 /// A copy between an SMEM page and the tile of a buffer. Loads fill out-of-bounds elements with
-/// zero. A 1D buffer counts as a matrix with one row.
+/// zero.
+///
+/// Every buffer counts as a matrix: a 1D one has one row, and one with more than two dimensions has
+/// a row for each position along all but the last.
 #[derive(Debug, Clone)]
 pub struct TileTransfer {
     pub buffer: BufferId,
-    /// First row and first column of the tile: `Some((c, s))` for `c * s`, or `None` for `0`.
+    /// If the buffer is a stack of matrices, the one that the tile is in.
+    pub matrix: Option<StackedMatrix>,
+    /// First row, within `matrix` if there is one, and first column of the tile: `Some((c, s))` for
+    /// `c * s`, or `None` for `0`.
     pub offsets: [Option<(TaskCoord, i64)>; 2],
+}
+
+impl TileTransfer {
+    /// Whether the last dimension of the buffer is the rows of the result.
+    pub fn runs_along_rows(&self) -> bool {
+        use TaskCoord::{GridRow, RowQuotient, RowRemainder};
+        matches!(
+            self.offsets[1],
+            Some((GridRow | RowQuotient(_) | RowRemainder(_), _))
+        )
+    }
+}
+
+/// One matrix of a stack `[E, K, N]`, such as the weights of an expert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackedMatrix {
+    /// Which of [`GemmTask::index_reads`] has its position in the stack.
+    pub index_read: usize,
+    /// Rows of each matrix.
+    pub rows: i64,
+}
+
+/// The read of one integer that says where tiles are (`mkt.read_index`).
+#[derive(Debug, Clone)]
+pub struct IndexRead {
+    pub buffer: BufferId,
+    /// Which element of the buffer: `Some((c, s))` for `c * s`, or `None` for `0`.
+    pub element: Option<(TaskCoord, i64)>,
+}
+
+/// A Task without a matrix product. It computes each element of its tile `[bm, bn]` on its own:
+///
+/// ```text
+/// sum_i[m, n] = sum_s  sums_i(summed_*[m, s, n])
+/// out[m, n]   = epilogue(sum_*[m, n], inputs_*[m, n])
+/// ```
+#[derive(Debug, Clone)]
+pub struct ElementwiseTask {
+    pub grid: [BoundExpr; 2],
+    pub bm: i64,
+    pub bn: i64,
+    /// Length of the axis `s`, or 0 without `sums`.
+    pub num_summed: i64,
+    /// What the functions in `sums` read.
+    pub summed: Vec<ElementInput>,
+    pub sums: Vec<ElementwiseFn>,
+    /// What only the epilogue reads.
+    pub inputs: Vec<ElementInput>,
+    /// Inputs: the sums, then `inputs`.
+    pub epilogue: ElementwiseFn,
+    pub out: BufferId,
+}
+
+/// A buffer of which one element belongs to each element of the result, or to each `s`.
+#[derive(Debug, Clone)]
+pub struct ElementInput {
+    pub buffer: BufferId,
+    /// What selects the position along each dimension of the buffer.
+    pub axes: Vec<ElementAxis>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElementAxis {
+    Row,
+    Column,
+    Summed,
 }
 
 /// Decode attention over grouped queries, with RoPE, an append to the KV caches and optional
@@ -367,4 +461,16 @@ pub struct ArgmaxTask {
     pub tile_m: i64,
     pub logits: BufferId,
     pub out: BufferId,
+}
+
+/// The `k` largest elements of each row, the largest first, as a softmax over them and as their
+/// positions (`mkt.top_k_softmax_rows`).
+#[derive(Debug, Clone)]
+pub struct TopKSoftmaxTask {
+    pub grid_m: BoundExpr,
+    pub tile_m: i64,
+    pub logits: BufferId,
+    /// `[rows, k]`, like `indices`.
+    pub probs: BufferId,
+    pub indices: BufferId,
 }

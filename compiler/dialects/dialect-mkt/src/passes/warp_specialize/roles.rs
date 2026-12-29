@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! loader                     consumer                         storer
-//! event_wait                 acc = tile_zero                  p = ch_pop out
+//! event_wait; read_index     acc = tile_zero                  p = ch_pop out
 //! for {                      for {                            store_async p; wait
 //!   p = ch_acquire step        a = ch_pop step                ch_release p
 //!   load_async p               mma_async a, ..., acc          event_signal
@@ -140,18 +140,26 @@ pub(super) fn emit_loader(
         operands.push(wait.event(ctx));
         operands.extend(wait.coord_operands(ctx));
     }
+    for read in &task.reads {
+        operands.push(read.buffer(ctx));
+        operands.extend(read.coord_operands(ctx));
+    }
     for load in task.loads.iter().chain(&task.stream.loads) {
         operands.push(load.buffer(ctx));
         operands.extend(load.coord_operands(ctx));
     }
     operands.extend(step_txs.iter().chain(&once_txs));
-    // The role has a loop of its own.
-    operands.retain(|&operand| operand != old_step);
+    // The role has a loop of its own, and reads positions itself.
+    let reads: Vec<Value> = task.reads.iter().map(|r| r.get_result_index(ctx)).collect();
+    operands.retain(|operand| *operand != old_step && !reads.contains(operand));
     let mut role = RoleBuilder::new(ctx, RoleKind::Loader, budget, operands, task.end)?;
     let entry = role.entry;
 
     for wait in &task.waits {
         role.copy(ctx, entry, wait.get_operation())?;
+    }
+    for read in &task.reads {
+        role.copy(ctx, entry, read.get_operation())?;
     }
     let bound = task.stream.bound(ctx);
     let for_op = ForOp::new(ctx, bound, vec![])?;
