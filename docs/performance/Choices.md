@@ -440,7 +440,7 @@ A sum over the four experts of a row does little arithmetic, and no thread would
 So these Tasks have no roles and no pages. Every thread loads its own elements, four at a time, and stores the result.
 Finding the top experts is similar: a warp keeps the 32 scores of a row in registers, and needs one reduction over its lanes per expert.
 
-**Derived.** Not run on an NVIDIA GPU.
+**Derived.** GPT-OSS 20B runs such Tasks on an H100 and a B200. They were not compared with Tasks that have roles.
 
 ### Hopper: start the next multiplication before the last one is confirmed
 

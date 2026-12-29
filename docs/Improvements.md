@@ -14,7 +14,7 @@ Each entry says how sure we are.
 3. **Llama-3.2-3B and Qwen3-8B are tested less than the smaller models.** The kernels of 28 December 2026 match HuggingFace on Qwen3-1.7B on both GPUs. Those of Llama 3.2 1B were timed that day with weights of zero, which says nothing about their results; its last check, and that of 3B, was on 27 December with older kernels. The small Llama graph of the tests passes on both GPUs. No GPU has run the current kernels of Qwen3-8B.
 4. **On a B200, few shapes have run.** Qwen3-1.7B and GPT-OSS 20B matched HuggingFace at batch 1, 4 and 16 on 29 December 2026, and Llama 3.2 1B on 27 December with older kernels. The small test graphs pass, some with more Tasks than SMs and one that streams the attention cache in parts. Other tile sizes and page counts were only assembled.
 5. **Tiny products with a bias spill on Blackwell.** With 4 rows of a few hundred columns, as in the small graph of GPT-OSS, separate kernels spill 8 bytes on a B200. The products of real models do not, and neither does the megakernel of that graph. So `test_megakernels` checks for spills only in megakernels.
-6. **GPT-OSS 20B matches HuggingFace, but not in every token.** On both GPUs, 98.7% of 3328 predictions at batch 1, 98.6% of 13,312 at 4 and 98.9% of 53,248 at 16 are the same. The others are near-ties, with logits at most 0.81 below the best one. On 29 December 2026 the test graph showed one cause: where two experts score almost the same, rounding decides which one is picked. Kernels that sum over an axis without a matrix product have run only as their CPU reference.
+6. **GPT-OSS 20B matches HuggingFace, but not in every token.** On both GPUs, 98.7% of 3328 predictions at batch 1, 98.6% of 13,312 at 4 and 98.9% of 53,248 at 16 are the same. The others are near-ties, with logits at most 0.81 below the best one. On 29 December 2026 the test graph showed one cause: where two experts score almost the same, rounding decides which one is picked.
 7. **On the Mac's GPU, groups of 8 query heads are wrong with 4 or more tokens at a time**, with older kernels too. On NVIDIA GPUs the same kernels pass. We take it for the fault of the Metal compiler that `structured_kernels.mojo` describes for wide heads, because one and two tokens at a time are right and nothing else differs. It is not proven.
 8. **Some times of the timeline are not what they seem.** Every Task now reads the shared timer, so the clocks of SMs are aligned piece by piece, and no merge seems to start before its parts are done. The timer advances by 32 ns, and times are no more precise than that. Recording made a step of GPT-OSS 20B 2 to 5% slower on an H100.
    The stamp right after the barrier that ends a Task came up to 4 us too early, and it is not known why. The analysis ends a Task at its last other stamp instead, so a `store` time leaves out the barrier itself. Parts of a split Task stamp `STORED` after a barrier too, so the check of the clocks may miss an error.
@@ -373,7 +373,7 @@ Fusion rules would have to check that no cycle appears.
 - Fold views in a pass of their own, so that every rule sees the same graph (issue 12).
 - Reshape, slice and concatenate without copies, by reading and writing parts of a buffer (issues 15 to 17).
 
-Our two model families contain little of this, so it will matter for others.
+Our models contain little of this, so it will matter for others.
 
 ### Memory
 

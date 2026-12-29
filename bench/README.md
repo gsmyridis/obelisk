@@ -118,7 +118,8 @@ so the wrong tokens can be studied without a GPU.
 
 ### Which engines run GPT-OSS 20B
 
-Read in the source of the pinned versions, unless it says otherwise. None has run it here yet.
+Read in the source of the pinned versions, unless it says otherwise. None of them has been timed on it
+here yet. HuggingFace's model has run, for the reference tokens.
 
 | engine | GPT-OSS 20B |
 |---|---|

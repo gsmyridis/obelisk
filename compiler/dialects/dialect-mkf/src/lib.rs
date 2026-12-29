@@ -33,7 +33,7 @@
 //! | `mkf.contract`                      | multiplies two fields and sums over some axes            |
 //! | `mkf.reduce`                        | sums one field over some axes                            |
 //! | `mkf.relu`, `mkf.silu`, `mkf.rsqrt` | a function of each element                               |
-//! | `mkf.add`, `mkf.mul`                | two fields, matched by axis, so broadcasting is implied  |
+//! | `mkf.add`, `mkf.mul`, `mkf.min`, `mkf.max` | two fields, matched by axis, so broadcasting is implied |
 //! | `mkf.cast`                          | the same elements in another dtype                       |
 //! | `mkf.const`                         | a constant, which has no axes                            |
 //!

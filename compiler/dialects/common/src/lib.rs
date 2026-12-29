@@ -16,7 +16,7 @@
 //! | [`type`](mod@type) | [`TypeExt`]: reading an SSA value's type as a concrete IR type         |
 //! | [`math`]      | [`lcm`] and [`ceil_div`]                                                    |
 //! | [`ir`]        | def-use questions, building and copying ops, and macros for simple ops      |
-//! | [`parse`]     | parsing a whole string, and parsers for closed sets of keywords             |
+//! | [`parse`]     | parsing a whole string, and enums whose variants are keywords               |
 //! | [`viz`]       | Graphviz export of any IR, and the pass that snapshots a pipeline           |
 //! | [`test`](mod@test) | building types, shapes and values in tests                             |
 //!

@@ -56,7 +56,7 @@
 //! | `mkt.load_tile`, `mkt.mma` | A | Load and multiply, one after the other |
 //! | `mkt.store_tile` | both | Store a tile. In Stage B only partial results, which need no SMEM page |
 //! | `mkt.gather_rows`, `mkt.decode_attn`, `mkt.argmax_rows`, `mkt.top_k_softmax_rows` | A | A whole Task in one op ([`StructuredTaskOpInterface`]). They are not specialized |
-//! | `mkt.decode_attn_part`, `mkt.decode_attn_merge` | A | The same for an `mkt.decode_attn` that several SMs share |
+//! | `mkt.decode_attn_part`, `mkt.decode_attn_merge`, `mkt.argmax_part`, `mkt.argmax_merge` | A | The same for an `mkt.decode_attn` or `mkt.argmax_rows` that several SMs share |
 //! | `mkt.channel`, `mkt.role`, `mkt.role_end` | B | A FIFO of pages, and the roles it connects |
 //! | `mkt.ch_acquire`, `ch_push`, `ch_push_async`, `ch_pop`, `ch_release` | B | Take a page from an end of a channel, and give it back |
 //! | `mkt.load_async`, `mkt.mma_async`, `mkt.store_async`, `mkt.wait` | B | Start a transfer or MMA, and wait for its token |

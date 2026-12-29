@@ -11,7 +11,7 @@ A Task starts as soon as the data that it needs is ready, no matter what the res
 Obelisk plans the tiles, the memory and the dependencies at compile time, and checks in the task graph that no Task reads data too early or waits forever.
 
 It targets NVIDIA Hopper (H100, H200) and Blackwell for data centers (B200), and can compile a whole decode step of Qwen3 (1.7B and 8B), Llama 3.2 (1B and 3B) and GPT-OSS 20B, a mixture of experts.
-It is a research project: there is no prefill and no server, and tuning for Blackwell has only begun.
+It is a research project: there is no prefill and no server, and only a few models and tile sizes [have run on GPUs](docs/Improvements.md#correctness).
 
 ## Example
 
@@ -35,7 +35,7 @@ All of this runs without a GPU.
 
 `graph.emit_mojo(target=Target.BLACKWELL)`, with `Target` from `obelisk.compiler`, emits it for a B200 instead of an H100.
 
-On a machine with an H100 or H200, a session builds the program and runs it:
+On a machine with an H100 or H200, a session builds the program and runs it. On a B200, compile what `emit_mojo` emitted for Blackwell instead of `graph`:
 
 ```python
 from obelisk.engine import InferenceSession
@@ -86,7 +86,7 @@ Tests that need no GPU:
 cargo test --workspace
 pixi run python -m unittest obelisk.tests.test_frontend obelisk.tests.test_engine \
     obelisk.tests.test_emitted_mojo obelisk.tests.test_architectures obelisk.tests.test_timeline
-uv run --no-project --python 3.12 --with rich python -m unittest discover -s bench/tests -t bench
+uv run --no-project --python 3.12 --with rich --with numpy python -m unittest discover -s bench/tests -t bench
 ```
 
 Two mistakes only show when the kernels are assembled: registers that spill, and a register limit that

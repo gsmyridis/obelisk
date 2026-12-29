@@ -95,7 +95,7 @@ implement `TileMathOpInterface`, so `warp_specialize_graph` moves them into the 
 
 | Op | Meaning |
 |---|---|
-| `mkt.tile_cast`, `tile_relu`, `tile_silu`, `tile_rsqrt`, `tile_add`, `tile_mul` | Elementwise; the operands have one type |
+| `mkt.tile_cast`, `tile_relu`, `tile_silu`, `tile_rsqrt`, `tile_add`, `tile_mul`, `tile_min`, `tile_max` | Elementwise; the operands have one type |
 | `mkt.tile_const <v>` | A tile filled with one constant |
 | `mkt.tile_broadcast (s) <dims = [0]>` | `res[m, n] = s[m]`. Says how `s` is indexed; no copy is made |
 | `mkt.tile_reduce (t, acc) <op = add, dims = [1]>` | `acc + sum of t over dims`: one step of a streamed reduction |
@@ -293,7 +293,8 @@ Both halves say `split_from @k`, which is how `mkgen` knows that they belong tog
   `f32`, and the epilogue runs in the merge.
 - **Split-KV** shares the cached tokens of `mkt.decode_attn`, as `mkt.decode_attn_part` and
   `mkt.decode_attn_merge`.
-- **Split-Argmax** shares the columns of a row of `mkt.argmax_rows`. Each part stores the value and the column
+- **Split-Argmax** shares the columns of a row of `mkt.argmax_rows`, as `mkt.argmax_part` and
+  `mkt.argmax_merge`. Each part stores the value and the column
   of its largest element, and the merge picks the largest. The smaller column wins a tie, so the result is
   that of the whole Task. `SplitConfig` limits the number of parts and the columns of each from below.
 - The partial results are an ordinary `mkt.alloca` and the counters an ordinary `mkt.events`, so the verifier

@@ -45,7 +45,7 @@
 //! | [`analysis::footprint`] | Which part of each tensor one Task reads or writes |
 //! | [`analysis::events`] | Event spans and trigger counts of each producer-consumer edge |
 //! | [`analysis::phases`] | Prologue, passes, inter-pass phases and epilogue of a Task |
-//! | [`verify`] | The rules S1 to S5 |
+//! | [`verify`] | The rules S1 to S6 |
 //! | [`passes`] | [`schedule_graph`] |
 //!
 //! The specification is `docs/Design.md`. It links to one document per analysis.
