@@ -56,7 +56,6 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | [Stream the other axis](#stream-the-other-axis) (MK) | few rows, un-rewritten norms | suspected | idea |
 | [Constants that were never swept](#constants-that-were-never-swept) (SG, MAX) | everything | suspected | needs a GPU |
 | [Batch sizes with an upper bound](#batch-sizes-with-an-upper-bound) | batches of changing size | suspected | idea |
-| [Tell L2 not to keep weights](#tell-l2-not-to-keep-weights) (SG, MAX) | small batches | suspected | easy to try |
 | **Attention** | | | |
 | [Three small savings](#three-small-savings-in-attention) (MK) | attention | others' numbers | idea |
 | [Fewer registers for all attention](#fewer-registers-for-all-attention) | attention | suspected | needs a GPU |
@@ -97,7 +96,7 @@ The order weighs the likely gain for small batches against the effort.
 | 5 | Choose kernels by measuring them | both | [Cost model](#choose-sizes-with-a-cost-model), [sweeps](#constants-that-were-never-swept) |
 | 6 | Let work of two kernels share an SM | both | [Overlap](#overlap-two-kernels-on-an-sm) |
 | 7 | Compute one tile with a pair of SMs | both | [Pairs](#pairs-of-sms) |
-| 8 | Tell L2 not to keep weights | both | [L2](#tell-l2-not-to-keep-weights) |
+| 8 | Tell L2 to drop weights first | both | [done](./performance/Choices.md#l2-drops-weights-first) |
 | 9 | Weights and caches in 8 bits | both | [Fewer bytes](#fewer-bytes-per-token) |
 
 Neither has what a megakernel gives us: their next kernel waits until the whole one before is done, and our Tasks wait only for the tiles that they read.
@@ -287,14 +286,6 @@ The weights must not be in L2 when a kernel is timed alone, because they never a
 
 A number to test against: FlashInfer finds that reads from HBM [stop getting faster at about 96 KB on their way per SM](https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/flashinfer/gemm/kernels/dense_bf16_gemm_warp_splitk.py#L30), and that latency limits them below that.
 This is more than the 54 KB per SM that we computed for a B200 with a latency of 1 us.
-
-#### Tell L2 not to keep weights
-
-A weight is read once per step, and by the next step it has long left L2.
-Until then it takes space from results that other SMs are about to read.
-Loads can carry a hint not to keep the data.
-We have seen such hints added and removed again elsewhere, so we expect little, but it is easy to try along with a sweep.
-A tile that several SMs read at the same time must stay long enough for all of them.
 
 #### Batch sizes with an upper bound
 

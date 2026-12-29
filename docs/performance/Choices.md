@@ -487,6 +487,29 @@ With tiles for few rows and at most 6 pages:
 On the H100, the products with general tiles load early in both columns. On the B200, none does in the right one.
 With up to 16 pages, early loads cost 29 and 15 us on a B200 at batch 1 and 4 instead, so the two choices belong together.
 
+### L2 drops weights first
+
+A step reads each weight once, and by the next step it has long left L2.
+Until then it only takes space from results that other SMs are about to read.
+So every load of a right operand that no Task writes tells L2 to drop these bytes before others (`evict_first`, an option of the copy instruction).
+Several SMs may still read the same tile at nearly the same time. That was no problem in what we measured, not even for experts at batch 16, where rows pick the same expert.
+
+**Measured** on 29 December 2026 with real weights, in microseconds per step. On the H100 it is the median over two starts, and on the B200 one start:
+
+| Batch | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| H100, GPT-OSS 20B, before | 2671 | 6233 | 13656 |
+| H100, GPT-OSS 20B, dropped first | 2380 | 5840 | 13420 |
+| H100, Qwen3-1.7B, before | 1664 | 1790 | 1971 |
+| H100, Qwen3-1.7B, dropped first | 1634 | 1745 | 1996 |
+| B200, GPT-OSS 20B, before | 2532 | 4778 | 12515 |
+| B200, GPT-OSS 20B, dropped first | 2107 | 4380 | 11972 |
+| B200, Qwen3-1.7B, before | 1233 | 1298 | not timed |
+| B200, Qwen3-1.7B, dropped first | 1188 | 1294 | 1361 |
+
+Starts of the same Qwen3-1.7B kernels differed by up to 3% on that H100, so only GPT-OSS shows a clear gain there.
+We don't know why it gains so much more. Its experts read weights of a different place in every step.
+
 ### Row sums are kept on Hopper and computed again on Blackwell
 
 Several Tasks of an SM need the same sum over a row of `x`.

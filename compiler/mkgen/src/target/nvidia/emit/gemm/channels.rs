@@ -34,6 +34,13 @@ pub enum ChannelUse {
     Out,
 }
 
+impl ChannelUse {
+    /// Whether it carries the right operand of a product.
+    pub fn is_rhs(self) -> bool {
+        matches!(self, Self::Rhs | Self::PlainRhs | Self::SwappedRhs)
+    }
+}
+
 /// A channel with its place in the page pool, its mbarriers and its TMA descriptor.
 pub struct PlacedChannel<'a> {
     /// `a`, `b0`, `b1`, ..., `s0`, ..., `out`: part of the name of every variable about it.
@@ -43,6 +50,8 @@ pub struct PlacedChannel<'a> {
     /// Pages of the ring. At least as many as the plan asks for, which cannot cause a deadlock.
     pub depth: u32,
     pub transfer: &'a TileTransfer,
+    /// Whether it loads weights, which no Task writes.
+    pub is_weight: bool,
     /// Position among the family's TMA descriptors.
     pub descriptor: usize,
     /// Offset of its first page in the pool. In bytes, because the channels of one CTA may hold
@@ -82,6 +91,7 @@ pub fn place_channels(task: &GemmTask, id: usize) -> Vec<PlacedChannel<'_>> {
             channel,
             depth: channel.depth,
             transfer,
+            is_weight: false,
             descriptor,
             pool_offset,
             first_full: mbarrier,
@@ -111,6 +121,7 @@ pub fn place_few_row_channels(
         channel: &task.a.channel,
         depth: 1,
         transfer: &task.a.load,
+        is_weight: false,
         descriptor: 0,
         pool_offset: 0,
         first_full: 0,
@@ -126,6 +137,7 @@ pub fn place_few_row_channels(
             channel: &b.channel,
             depth,
             transfer: &b.load,
+            is_weight: false,
             descriptor: 1 + i,
             pool_offset,
             first_full: mbarrier,
@@ -340,11 +352,19 @@ impl PlacedChannel<'_> {
     pub fn emit_load(&self, w: &mut SourceWriter) {
         emit!(w, "{}.wait({}_phase)", self.empty(), self.label);
         self.emit_tile(w);
+        // The next step reads a weight again only after it has long left L2, so L2 should drop it first
+        // and keep the results that other Tasks are about to read. Tasks that read the same weights at
+        // about the same time, such as rows that pick the same expert, were still faster this way.
+        let policy = if self.is_weight {
+            "[eviction_policy=CacheEviction.EVICT_FIRST]"
+        } else {
+            ""
+        };
         emit!(
             w,
             r#"
             {full}.expect_bytes(K{id}_PAGE_{up}_BYTES)
-            {descriptor}.async_copy(smem_{label}, {full}, {at})
+            {descriptor}.async_copy{policy}(smem_{label}, {full}, {at})
             "#,
             full = self.full(),
             id = self.id,
