@@ -15,7 +15,7 @@
 //!
 //! The rounding moves from `x * g` to `g * W`, so this is an optional pass.
 
-use common::TypeExt;
+use common::{TypeExt, ir::producer};
 use pliron::{
     context::{Context, Ptr},
     irbuild::IRStatus,
@@ -120,9 +120,7 @@ fn find_gain(
     product: Ptr<Operation>,
 ) -> Option<Site> {
     let [mut lhs, mut weight] = [0, 1].map(|i| product.deref(ctx).get_operand(i));
-    let take = weight
-        .defining_op()
-        .and_then(|op| Operation::get_op::<TakeOp>(op, ctx));
+    let take = producer::<TakeOp>(ctx, weight);
     if let Some(take) = take {
         weight = take.get_operand_input(ctx);
     }
@@ -132,12 +130,11 @@ fn find_gain(
     if selects_vectors || !only_params(ctx, graph, params, weight) {
         return None;
     }
-    let repeat = Operation::get_op::<BroadcastOp>(lhs.defining_op()?, ctx)
-        .filter(|&repeat| keeps_last_dim(ctx, repeat));
+    let repeat = producer::<BroadcastOp>(ctx, lhs).filter(|&repeat| keeps_last_dim(ctx, repeat));
     if let Some(repeat) = repeat {
         lhs = repeat.get_operand_input(ctx);
     }
-    let mul = Operation::get_op::<MulOp>(lhs.defining_op()?, ctx)?;
+    let mul = producer::<MulOp>(ctx, lhs)?;
     let k = TensorType::of_value(ctx, lhs).ok()?.rank() - 1;
     // The gain moves to the other operand, so both must have one dtype.
     let same_dtype = TensorType::of_value(ctx, lhs).ok()?.dtype()

@@ -18,15 +18,12 @@
 //!                            ch_release s
 //! ```
 
+use common::ir::AppendTo;
 use pliron::{
     basic_block::BasicBlock,
     context::{Context, Ptr},
     identifier::Identifier,
-    irbuild::{
-        cloning::{IrMapping, clone_operation},
-        listener::DummyListener,
-        rewriter::IRRewriter,
-    },
+    irbuild::cloning::IrMapping,
     linked_list::ContainsLinkedList,
     op::Op,
     operation::Operation,
@@ -40,9 +37,9 @@ use crate::{
     ops::{
         ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp,
         ChannelReleaseOp, ForOp, LoadAsyncOp, LoadTileOp, MmaAsyncOp, ReadPageOp, RoleEndOp,
-        RoleOp, StoreAsyncOp, WaitOp, WritePageOp, YieldOp,
+        StoreAsyncOp, WaitOp, WritePageOp, YieldOp,
     },
-    passes::without_repeats,
+    passes::{copy, new_role},
 };
 
 // =======================================================================
@@ -66,19 +63,9 @@ impl RoleBuilder {
         end: Ptr<Operation>,
     ) -> Result<Self> {
         let name = Identifier::try_from(kind.keyword()).expect("valid identifier");
-        let operands = without_repeats(operands);
-        let role = RoleOp::new(
-            ctx,
-            name,
-            RoleConfigAttr::new(kind, budget),
-            operands.clone(),
-        )?;
+        let (role, map) = new_role(ctx, name, RoleConfigAttr::new(kind, budget), operands)?;
         role.get_operation().insert_before(ctx, end);
         let entry = role.get_entry_block(ctx);
-        let mut map = IrMapping::new();
-        for (outer, arg) in operands.into_iter().zip(entry.deref(ctx).arguments()) {
-            map.map_value(outer, arg);
-        }
         Ok(Self { entry, map })
     }
 
@@ -102,15 +89,13 @@ impl RoleBuilder {
         op: Ptr<Operation>,
     ) -> Result<()> {
         self.get_all(op.deref(ctx).operands().collect())?;
-        let mut rewriter = IRRewriter::<DummyListener>::default();
-        clone_operation(op, ctx, &mut rewriter, &mut self.map).insert_at_back(block, ctx);
+        copy(ctx, block, op, &mut self.map);
         Ok(())
     }
 
     /// Ends the role.
     fn finish(self, ctx: &mut Context) {
-        let end = RoleEndOp::new(ctx);
-        end.get_operation().insert_at_back(self.entry, ctx);
+        RoleEndOp::new(ctx).append_to(ctx, self.entry);
     }
 }
 
@@ -162,8 +147,7 @@ pub(super) fn emit_loader(
         role.copy(ctx, entry, read.get_operation())?;
     }
     let bound = task.stream.bound(ctx);
-    let for_op = ForOp::new(ctx, bound, vec![])?;
-    for_op.get_operation().insert_at_back(entry, ctx);
+    let for_op = ForOp::new(ctx, bound, vec![])?.append_to(ctx, entry);
     let body = for_op.get_body_block(ctx);
     role.map.map_value(old_step, for_op.step_coord(ctx));
     for wait in &task.stream.waits {
@@ -172,8 +156,7 @@ pub(super) fn emit_loader(
     for (load, &tx) in task.stream.loads.iter().zip(&step_txs) {
         emit_load(ctx, &role, body, load, tx)?;
     }
-    let end = YieldOp::new(ctx, vec![]);
-    end.get_operation().insert_at_back(body, ctx);
+    YieldOp::new(ctx, vec![]).append_to(ctx, body);
 
     // The once-per-Task transfers start last. If a target lets the loader run ahead into the next
     // Task, their single page is still in use by the epilogue of this one, and a loader that
@@ -201,14 +184,11 @@ fn emit_load(
     let coords = role.get_all(load.coord_operands(ctx))?;
     let offset = load.offset(ctx);
 
-    let acquire = ChannelAcquireOp::new(ctx, tx)?;
-    acquire.get_operation().insert_at_back(block, ctx);
+    let acquire = ChannelAcquireOp::new(ctx, tx)?.append_to(ctx, block);
     let page = acquire.get_result_page(ctx);
-    let start = LoadAsyncOp::new(ctx, buffer, page, coords, offset)?;
-    start.get_operation().insert_at_back(block, ctx);
+    let start = LoadAsyncOp::new(ctx, buffer, page, coords, offset)?.append_to(ctx, block);
     let (page, token) = (start.get_result_page(ctx), start.get_result_token(ctx));
-    let push = ChannelPushAsyncOp::new(ctx, tx, page, token)?;
-    push.get_operation().insert_at_back(block, ctx);
+    ChannelPushAsyncOp::new(ctx, tx, page, token)?.append_to(ctx, block);
     Ok(())
 }
 
@@ -239,8 +219,7 @@ pub(super) fn emit_consumer(
     let mut once_pages = Vec::with_capacity(once_rxs.len());
     for (load, &rx) in task.loads.iter().zip(&once_rxs) {
         let rx = role.get(rx)?;
-        let pop = ChannelPopOp::new(ctx, rx)?;
-        pop.get_operation().insert_at_back(entry, ctx);
+        let pop = ChannelPopOp::new(ctx, rx)?.append_to(ctx, entry);
         let (page, tile) = emit_read(ctx, entry, pop.get_result_page(ctx))?;
         role.map.map_value(load.get_result_tile(ctx), tile);
         once_pages.push((rx, page));
@@ -250,16 +229,13 @@ pub(super) fn emit_consumer(
     }
     for (store, &tx) in task.stores.iter().zip(&out_txs) {
         let (tx, tile) = (role.get(tx)?, role.get(store.tile(ctx))?);
-        let acquire = ChannelAcquireOp::new(ctx, tx)?;
-        acquire.get_operation().insert_at_back(entry, ctx);
-        let write = WritePageOp::new(ctx, tile, acquire.get_result_page(ctx))?;
-        write.get_operation().insert_at_back(entry, ctx);
-        let push = ChannelPushOp::new(ctx, tx, write.get_result_out_page(ctx))?;
-        push.get_operation().insert_at_back(entry, ctx);
+        let acquire = ChannelAcquireOp::new(ctx, tx)?.append_to(ctx, entry);
+        let write =
+            WritePageOp::new(ctx, tile, acquire.get_result_page(ctx))?.append_to(ctx, entry);
+        ChannelPushOp::new(ctx, tx, write.get_result_out_page(ctx))?.append_to(ctx, entry);
     }
     for (rx, page) in once_pages {
-        let release = ChannelReleaseOp::new(ctx, rx, page)?;
-        release.get_operation().insert_at_back(entry, ctx);
+        ChannelReleaseOp::new(ctx, rx, page)?.append_to(ctx, entry);
     }
     role.finish(ctx);
     Ok(())
@@ -280,8 +256,7 @@ fn emit_consumer_loop(
     let old_body = stream.op.get_body_block(ctx);
     let first_accs = role.get_all(stream.op.get_operation().deref(ctx).operands().collect())?;
     let bound = stream.bound(ctx);
-    let for_op = ForOp::new(ctx, bound, first_accs)?;
-    for_op.get_operation().insert_at_back(role.entry, ctx);
+    let for_op = ForOp::new(ctx, bound, first_accs)?.append_to(ctx, role.entry);
     let body = for_op.get_body_block(ctx);
     for (old, new) in old_body
         .deref(ctx)
@@ -293,8 +268,7 @@ fn emit_consumer_loop(
 
     let mut pages = Vec::with_capacity(step_rxs.len());
     for &rx in step_rxs {
-        let pop = ChannelPopOp::new(ctx, role.get(rx)?)?;
-        pop.get_operation().insert_at_back(body, ctx);
+        let pop = ChannelPopOp::new(ctx, role.get(rx)?)?.append_to(ctx, body);
         pages.push(pop.get_result_page(ctx));
     }
 
@@ -316,8 +290,7 @@ fn emit_consumer_loop(
             return unsupported("mkt.mma cannot read one page as both operands");
         }
         let acc = role.get(mma.get_operand_accum(ctx))?;
-        let start = MmaAsyncOp::new(ctx, pages[lhs], pages[rhs], acc)?;
-        start.get_operation().insert_at_back(body, ctx);
+        let start = MmaAsyncOp::new(ctx, pages[lhs], pages[rhs], acc)?.append_to(ctx, body);
         pages[lhs] = start.get_result_out_lhs(ctx);
         pages[rhs] = start.get_result_out_rhs(ctx);
         let index = in_flight.len();
@@ -346,8 +319,7 @@ fn emit_consumer_loop(
             .filter(|&page| last_reader[page] == Some(index))
             .collect();
         let carried = done.iter().map(|&page| pages[page]).chain([acc]).collect();
-        let wait = WaitOp::new(ctx, token, carried)?;
-        wait.get_operation().insert_at_back(body, ctx);
+        let wait = WaitOp::new(ctx, token, carried)?.append_to(ctx, body);
         let wait_op = wait.get_operation().deref(ctx);
         for (page, ready) in done.iter().zip(wait_op.results()) {
             pages[*page] = ready;
@@ -356,8 +328,7 @@ fn emit_consumer_loop(
         role.map.map_value(mma.get_result_res(ctx), acc);
     }
     for (&rx, page) in step_rxs.iter().zip(pages) {
-        let release = ChannelReleaseOp::new(ctx, role.get(rx)?, page)?;
-        release.get_operation().insert_at_back(body, ctx);
+        ChannelReleaseOp::new(ctx, role.get(rx)?, page)?.append_to(ctx, body);
     }
 
     let end = old_body.deref(ctx).get_tail();
@@ -374,8 +345,7 @@ fn emit_consumer_loop(
 
 /// Adds a read of `page` as a tile to `block`. Returns the page under its new name, and the tile.
 fn emit_read(ctx: &mut Context, block: Ptr<BasicBlock>, page: Value) -> Result<(Value, Value)> {
-    let read = ReadPageOp::new(ctx, page)?;
-    read.get_operation().insert_at_back(block, ctx);
+    let read = ReadPageOp::new(ctx, page)?.append_to(ctx, block);
     Ok((read.get_result_out_page(ctx), read.get_result_tile(ctx)))
 }
 
@@ -410,16 +380,13 @@ pub(super) fn emit_storer(
         let coords = role.get_all(store.coord_operands(ctx))?;
         let offset = store.offset(ctx);
 
-        let pop = ChannelPopOp::new(ctx, rx)?;
-        pop.get_operation().insert_at_back(entry, ctx);
-        let start = StoreAsyncOp::new(ctx, pop.get_result_page(ctx), buffer, coords, offset)?;
-        start.get_operation().insert_at_back(entry, ctx);
+        let pop = ChannelPopOp::new(ctx, rx)?.append_to(ctx, entry);
+        let start = StoreAsyncOp::new(ctx, pop.get_result_page(ctx), buffer, coords, offset)?
+            .append_to(ctx, entry);
         let (page, token) = (start.get_result_page(ctx), start.get_result_token(ctx));
-        let wait = WaitOp::new(ctx, token, vec![page])?;
-        wait.get_operation().insert_at_back(entry, ctx);
+        let wait = WaitOp::new(ctx, token, vec![page])?.append_to(ctx, entry);
         let page = wait.get_operation().deref(ctx).get_result(0);
-        let release = ChannelReleaseOp::new(ctx, rx, page)?;
-        release.get_operation().insert_at_back(entry, ctx);
+        ChannelReleaseOp::new(ctx, rx, page)?.append_to(ctx, entry);
     }
     for signal in &task.signals {
         role.copy(ctx, entry, signal.get_operation())?;

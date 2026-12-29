@@ -1,6 +1,6 @@
 //! Lowering of `mkg.matmul` and `mkg.vecmat`, and the choice of its accumulation dtype.
 
-use common::{DType, Dim, TypeExt};
+use common::{DType, Dim, TypeExt, ir::AppendTo};
 use dialect_mkg::{
     ops::{MatmulOp as MkgMatmulOp, VecmatOp},
     types::TensorType,
@@ -167,12 +167,11 @@ fn contraction_kernel(
     let body = kernel.get_body_block(ctx);
     let [a, b] = [factors[0], factors[1]].map(|i| body.deref(ctx).get_argument(i));
     let accum_dtype = opts.accum_dtype_for(lhs_dtype, res_dtype);
-    let contract = ContractOp::new(ctx, a, b, AxisSet::singleton(k), accum_dtype)?;
-    contract.get_operation().insert_at_back(body, ctx);
+    let contract =
+        ContractOp::new(ctx, a, b, AxisSet::singleton(k), accum_dtype)?.append_to(ctx, body);
     let mut yielded = contract.get_result_res(ctx);
     if accum_dtype != res_dtype {
-        let cast = CastOp::new(ctx, yielded, res_dtype)?;
-        cast.get_operation().insert_at_back(body, ctx);
+        let cast = CastOp::new(ctx, yielded, res_dtype)?.append_to(ctx, body);
         yielded = cast.get_result_res(ctx);
     }
     kernel.set_yield(ctx, vec![yielded])?;

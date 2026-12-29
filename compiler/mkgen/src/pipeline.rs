@@ -17,7 +17,7 @@
 
 use std::path::Path;
 
-use common::viz::DumpDot;
+use common::{ir::clone_op, viz::DumpDot};
 use dialect_mkf::{
     passes::{LowerOptions, fuse_graph, lower_graph},
     viz::kernel_bindings,
@@ -34,11 +34,7 @@ use dialect_mkt::{
 };
 use pliron::{
     context::{Context, Ptr},
-    irbuild::{
-        cloning::{IrMapping, clone_operation},
-        listener::DummyListener,
-        rewriter::IRRewriter,
-    },
+    irbuild::cloning::IrMapping,
     op::Op,
     operation::{Operation, verify_operation},
     pass::{AnalysisManager, Pass},
@@ -263,8 +259,6 @@ fn compile_with(
 
 /// Copies a graph of any dialect. The copy belongs to no block.
 pub(crate) fn clone_graph<G: Op>(ctx: &mut Context, graph: G) -> G {
-    let mut rewriter = IRRewriter::<DummyListener>::default();
-    let mut mapping = IrMapping::default();
-    let clone = clone_operation(graph.get_operation(), ctx, &mut rewriter, &mut mapping);
+    let clone = clone_op(ctx, graph.get_operation(), &mut IrMapping::default());
     Operation::get_op::<G>(clone, ctx).expect("a copy is of the same kind")
 }

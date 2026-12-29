@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use common::{DType, TypeExt};
+use common::{DType, TypeExt, ir::producer};
 use dialect_mkt::{
     BoundExpr, ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelReleaseOp,
     ChannelTxType, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, PartStepOp, ReadIndexOp,
@@ -421,10 +421,7 @@ impl Loader {
                 self.task_waits.push(event);
             }
         } else if let Some(load) = Operation::get_op::<LoadAsyncOp>(op, ctx) {
-            let channel = load
-                .page(ctx)
-                .defining_op()
-                .and_then(|def| Operation::get_op::<ChannelAcquireOp>(def, ctx))
+            let channel = producer::<ChannelAcquireOp>(ctx, load.page(ctx))
                 .and_then(|acquire| bindings.written_channel(acquire.get_operand_tx(ctx)))
                 .ok_or_else(|| unsupported("load_async uses unknown page"))?;
             let transfer = bindings.transfer(

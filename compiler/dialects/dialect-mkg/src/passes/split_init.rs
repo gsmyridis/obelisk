@@ -14,17 +14,14 @@
 //! It moves computation without changing it, so every bit of the result stays
 //! the same.
 
+use common::ir::clone_op;
 use pliron::{
     basic_block::BasicBlock,
     builtin::op_interfaces::SymbolOpInterface,
     common_traits::Named,
     context::{Context, Ptr},
     identifier::Identifier,
-    irbuild::{
-        cloning::{IrMapping, clone_operation},
-        listener::DummyListener,
-        rewriter::IRRewriter,
-    },
+    irbuild::cloning::IrMapping,
     operation::Operation,
     result::Result,
     r#type::Typed,
@@ -132,10 +129,8 @@ pub fn split_init(ctx: &mut Context, graph: GraphOp, params: &[bool]) -> Result<
         map.map_value(args[old], arg);
         copy_name(ctx, args[old], arg);
     }
-    let mut rewriter = IRRewriter::<DummyListener>::default();
     for op in cloned {
-        let new = clone_operation(op, ctx, &mut rewriter, &mut map);
-        new.insert_at_back(init_entry, ctx);
+        clone_op(ctx, op, &mut map).insert_at_back(init_entry, ctx);
     }
     let results = stored
         .iter()

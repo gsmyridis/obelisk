@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use common::{DType, Device, Dim, TypeExt};
+use common::{
+    DType, Device, Dim, TypeExt,
+    ir::{AppendTo, producer},
+};
 use pliron::{
     basic_block::BasicBlock,
     builtin::op_interfaces::SymbolOpInterface,
@@ -17,7 +20,7 @@ use pliron::{
 };
 
 use super::{
-    NewTasks, SplitConfig, add_buffer, add_part_events, copy, grid_2d, signal_part, values_used,
+    NewTasks, SplitConfig, add_buffer, add_part_events, grid_2d, signal_part, values_used,
     wait_for_parts,
 };
 use crate::{
@@ -28,7 +31,7 @@ use crate::{
         ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp, TasksOp, TileAddOp, TileZeroOp,
         WaitOp, WritePageOp, YieldOp, is_tile_math,
     },
-    passes::without_repeats,
+    passes::{copy, new_role},
     types::{HbmBufferType, PageType, TileType},
     verify::is_task_warp_specialized,
 };
@@ -143,8 +146,7 @@ impl WholeTask {
             if Operation::is_op::<EventWaitOp>(op, ctx) {
                 waits.push(op);
             } else if let Some(load) = Operation::get_op::<LoadAsyncOp>(op, ctx) {
-                let acquire = load.page(ctx).defining_op()?;
-                let acquire = Operation::get_op::<ChannelAcquireOp>(acquire, ctx)?;
+                let acquire = producer::<ChannelAcquireOp>(ctx, load.page(ctx))?;
                 let channel = outer.get(&acquire.get_operand_tx(ctx))?.defining_op()?;
                 once.insert(channel, load);
             } else if !(Operation::is_op::<ChannelAcquireOp>(op, ctx)
@@ -422,7 +424,7 @@ fn emit_parts(
     for old_use in old_uses {
         step.replace_use_with(ctx, old_use, &whole_step.get_result_whole_step(ctx));
     }
-    end_role(ctx, entry);
+    RoleEndOp::new(ctx).append_to(ctx, entry);
 
     let added = [&new.coords[..], &new.added].concat();
     let (entry, mut map) = add_role(ctx, whole, whole.consumer, &consumer_ops, &added, &new)?;
@@ -441,11 +443,10 @@ fn emit_parts(
     };
     for ((accum, partial), &buffer) in accums.into_iter().zip(&partials.buffers).zip(buffers) {
         let coords = vec![part, row, col];
-        let store = StoreTileOp::new(ctx, accum, buffer, coords, partial.offset.clone())?;
-        store.get_operation().insert_at_back(entry, ctx);
+        StoreTileOp::new(ctx, accum, buffer, coords, partial.offset.clone())?.append_to(ctx, entry);
     }
     signal_part(ctx, entry, events, [row, col])?;
-    end_role(ctx, entry);
+    RoleEndOp::new(ctx).append_to(ctx, entry);
 
     new.finish(ctx, tasks);
     Ok(())
@@ -468,20 +469,14 @@ fn add_role(
         .map(|(arg, outer)| (arg, outer.expect("the new Tasks get what their ops use")))
         .collect();
     let operands = kept.iter().map(|&(_, outer)| outer);
-    let operands = without_repeats(operands.chain(added.iter().copied()).collect());
-    let config = old.config(ctx);
-    let role = RoleOp::new(ctx, old.get_symbol_name(ctx), config, operands.clone())?;
-    role.get_operation().insert_at_back(new.body, ctx);
-
-    let entry = role.get_entry_block(ctx);
-    let mut map = IrMapping::new();
-    for (outer, arg) in operands.into_iter().zip(entry.deref(ctx).arguments()) {
-        map.map_value(outer, arg);
-    }
+    let operands = operands.chain(added.iter().copied()).collect();
+    let (name, config) = (old.get_symbol_name(ctx), old.config(ctx));
+    let (role, mut map) = new_role(ctx, name, config, operands)?;
+    role.append_to(ctx, new.body);
     for (old_arg, outer) in kept {
         map.map_value(old_arg, map.lookup_value_or_default(outer));
     }
-    Ok((entry, map))
+    Ok((role.get_entry_block(ctx), map))
 }
 
 fn copied_loop(ctx: &Context, old: ForOp, map: &IrMapping) -> ForOp {
@@ -489,11 +484,6 @@ fn copied_loop(ctx: &Context, old: ForOp, map: &IrMapping) -> ForOp {
     copied
         .and_then(|op| Operation::get_op::<ForOp>(op, ctx))
         .expect("the loop was copied, and a copy is of the same kind")
-}
-
-fn end_role(ctx: &mut Context, entry: Ptr<BasicBlock>) {
-    let end = RoleEndOp::new(ctx);
-    end.get_operation().insert_at_back(entry, ctx);
 }
 
 // =======================================================================
@@ -535,8 +525,8 @@ fn emit_merge(
     let zeros = zeros
         .into_iter()
         .map(|v| new.map.lookup_value_or_default(v));
-    let for_op = ForOp::new(ctx, BoundExpr::Static(parts), zeros.collect())?;
-    for_op.get_operation().insert_at_back(new.body, ctx);
+    let for_op =
+        ForOp::new(ctx, BoundExpr::Static(parts), zeros.collect())?.append_to(ctx, new.body);
     let body = for_op.get_body_block(ctx);
     let part = for_op.step_coord(ctx);
     let accums: Vec<Value> = body.deref(ctx).arguments().skip(1).collect();
@@ -545,14 +535,11 @@ fn emit_merge(
         let tile_ty = TypedHandle::<TileType>::from_handle(accum.get_type(ctx), ctx)?;
         let coords = vec![part, grid_coords[0], grid_coords[1]];
         let offset = partial.offset.clone();
-        let load = LoadTileOp::new(ctx, buffer, coords, offset, tile_ty)?;
-        load.get_operation().insert_at_back(body, ctx);
-        let sum = TileAddOp::new(ctx, accum, load.get_result_tile(ctx))?;
-        sum.get_operation().insert_at_back(body, ctx);
+        let load = LoadTileOp::new(ctx, buffer, coords, offset, tile_ty)?.append_to(ctx, body);
+        let sum = TileAddOp::new(ctx, accum, load.get_result_tile(ctx))?.append_to(ctx, body);
         sums.push(sum.get_result_res(ctx));
     }
-    let end = YieldOp::new(ctx, sums);
-    end.get_operation().insert_at_back(body, ctx);
+    YieldOp::new(ctx, sums).append_to(ctx, body);
     let old_accums: Vec<Value> = old_loop.deref(ctx).results().collect();
     let new_accums = for_op.get_operation().deref(ctx);
     for (old, sum) in old_accums.into_iter().zip(new_accums.results()) {
@@ -586,8 +573,8 @@ fn emit_epilogue(ctx: &mut Context, whole: &WholeTask, new: &mut NewTasks) -> Re
             let offset = load.offset(ctx);
             let tile = read.get_result_tile(ctx);
             let tile_ty = TypedHandle::<TileType>::from_handle(tile.get_type(ctx), ctx)?;
-            let load = LoadTileOp::new(ctx, buffer, coords, offset, tile_ty)?;
-            load.get_operation().insert_at_back(new.body, ctx);
+            let load =
+                LoadTileOp::new(ctx, buffer, coords, offset, tile_ty)?.append_to(ctx, new.body);
             new.map.map_value(tile, load.get_result_tile(ctx));
         } else if let Some(write) = Operation::get_op::<WritePageOp>(op, ctx) {
             let store = whole.store;
@@ -596,8 +583,7 @@ fn emit_epilogue(ctx: &mut Context, whole: &WholeTask, new: &mut NewTasks) -> Re
             let coords = store.coord_operands(ctx).into_iter();
             let coords = coords.map(|c| new.map.lookup_value_or_default(c)).collect();
             let offset = store.offset(ctx);
-            let store = StoreTileOp::new(ctx, tile, buffer, coords, offset)?;
-            store.get_operation().insert_at_back(new.body, ctx);
+            StoreTileOp::new(ctx, tile, buffer, coords, offset)?.append_to(ctx, new.body);
         } else if is_tile_math(ctx, op) || Operation::is_op::<TileZeroOp>(op, ctx) {
             copy(ctx, new.body, op, &mut new.map);
         }

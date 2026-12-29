@@ -1,6 +1,6 @@
 //! Lowering of the elementwise `mkg` ops.
 
-use common::{DType, TypeExt, elementwise_kind};
+use common::{DType, TypeExt, elementwise_kind, ir::AppendTo};
 use dialect_mkg::{ops::CastOp as MkgCastOp, types::TensorType};
 use pliron::{
     context::{Context, Ptr},
@@ -71,8 +71,7 @@ pub(super) fn lower_elementwise(ctx: &mut Context, op: Ptr<Operation>) -> Result
         args.push(match operand {
             BodyOperand::Input(index) => body.deref(ctx).get_argument(index),
             BodyOperand::Const(value, dtype) => {
-                let constant = ConstOp::new(ctx, value, dtype);
-                constant.get_operation().insert_at_back(body, ctx);
+                let constant = ConstOp::new(ctx, value, dtype).append_to(ctx, body);
                 constant.get_result_res(ctx)
             }
         });

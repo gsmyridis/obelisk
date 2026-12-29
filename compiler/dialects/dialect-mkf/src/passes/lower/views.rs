@@ -13,7 +13,7 @@
 //! y = mkg.mul (x, b)     ->     y = mkf.kernel (x, ids, v) [in [[d0, d1], [d0], [in1, d1]], ...]
 //! ```
 
-use common::{DType, Dim, TypeExt};
+use common::{DType, Dim, TypeExt, ir::producer};
 use dialect_mkg::{
     ops::{BroadcastOp, ConstOp, TakeOp, TransposeOp},
     types::TensorType,
@@ -57,9 +57,7 @@ pub(super) fn resolve_transposes(
     mut value: Value,
     mut entries: Vec<AccessEntry>,
 ) -> (Value, Vec<AccessEntry>) {
-    while let Some(op) = value.defining_op()
-        && let Some(transpose) = Operation::get_op::<TransposeOp>(op, ctx)
-    {
+    while let Some(transpose) = producer::<TransposeOp>(ctx, value) {
         entries = entries_before_transpose(&transpose.perm(ctx), &entries);
         value = transpose.get_operand_input(ctx);
     }

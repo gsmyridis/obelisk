@@ -15,8 +15,7 @@ use pliron::{
 };
 
 use super::{
-    NewTasks, SplitConfig, add_buffer, add_part_events, copy, signal_part, values_used,
-    wait_for_parts,
+    NewTasks, SplitConfig, add_buffer, add_part_events, signal_part, values_used, wait_for_parts,
 };
 use crate::{
     attributes::BoundExpr,
@@ -24,6 +23,7 @@ use crate::{
         ArgmaxMergeOp, ArgmaxPartOp, ArgmaxRowsOp, AttentionMergeOp, AttentionPartOp,
         DecodeAttentionOp, EventSignalOp, EventWaitOp, TasksOp, YieldOp, partials_shape,
     },
+    passes::copy,
     types::HbmBufferType,
 };
 

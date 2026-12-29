@@ -1,11 +1,17 @@
-//! Def-use questions that Pliron does not answer directly, and macros for the boilerplate of
-//! simple ops.
+//! Def-use questions that Pliron does not answer directly, short forms for building and copying
+//! ops, and macros for the boilerplate of simple ops.
 
 use std::cell::Ref;
 
 use pliron::{
     basic_block::BasicBlock,
     context::{Context, Ptr},
+    irbuild::{
+        cloning::{IrMapping, clone_operation},
+        listener::DummyListener,
+        rewriter::IRRewriter,
+    },
+    op::Op,
     operation::Operation,
     result::Result,
     value::Value,
@@ -17,6 +23,11 @@ use crate::TypeExt;
 // =======================================================================
 // Def-use helpers
 // =======================================================================
+
+/// The op that defines `value`, if it is a `T`.
+pub fn producer<T: Op>(ctx: &Context, value: Value) -> Option<T> {
+    Operation::get_op::<T>(value.defining_op()?, ctx)
+}
 
 /// The op directly inside `block` that defines `val`, and which of its results `val` is.
 ///
@@ -61,6 +72,30 @@ pub fn single_result_type<'a, T: TypeExt>(ctx: &'a Context, op: &Operation) -> R
         return verify_err!(op.loc().clone(), "op must have 1 result; found {n_results}");
     }
     T::of_value(ctx, op.get_result(0)).map_err(|e| verify_error!(op.loc().clone(), e))
+}
+
+// =======================================================================
+// Building and copying ops
+// =======================================================================
+
+/// Puts a new op at the end of a block.
+pub trait AppendTo: Op + Sized {
+    /// Inserts the op, which must not be in a block yet, as the last one of `block`.
+    fn append_to(self, ctx: &Context, block: Ptr<BasicBlock>) -> Self {
+        self.get_operation().insert_at_back(block, ctx);
+        self
+    }
+}
+
+impl<T: Op> AppendTo for T {}
+
+/// Copies `op` with its regions. The copy belongs to no block.
+///
+/// `map` says what stands for the operands of `op` in the copy, and those that it does not know
+/// stay as they are. It learns what stands for the results.
+pub fn clone_op(ctx: &mut Context, op: Ptr<Operation>, map: &mut IrMapping) -> Ptr<Operation> {
+    let mut rewriter = IRRewriter::<DummyListener>::default();
+    clone_operation(op, ctx, &mut rewriter, map)
 }
 
 // =======================================================================

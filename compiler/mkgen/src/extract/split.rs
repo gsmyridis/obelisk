@@ -7,7 +7,7 @@
 //! partial result is, that the merge adds the parts to its accumulators one by one, and which Event
 //! announces them.
 
-use common::{DType, Dim, TypeExt};
+use common::{DType, Dim, TypeExt, ir::producer};
 use dialect_mkt::{
     ArgmaxMergeOp, ArgmaxPartOp, AttentionMergeOp, AttentionPartOp, BoundExpr, DimTileOffset,
     EventSignalOp, EventWaitOp, ForOp, LoadTileOp, RoleEndOp, StoreTileOp, TasksOp, TileAddOp,
@@ -606,12 +606,8 @@ fn check_sums(
         return Err(unexpected());
     }
     for ((sum, &accum), &carried) in last.operands().zip(&accums).zip(&stream.carried) {
-        let add = sum.defining_op();
-        let add = add.and_then(|op| Operation::get_op::<TileAddOp>(op, ctx));
-        let add = add.ok_or_else(unexpected)?;
-        let load = add.get_operand_rhs(ctx).defining_op();
-        let load = load.and_then(|op| Operation::get_op::<LoadTileOp>(op, ctx));
-        let load = load.ok_or_else(unexpected)?;
+        let add = producer::<TileAddOp>(ctx, sum).ok_or_else(unexpected)?;
+        let load = producer::<LoadTileOp>(ctx, add.get_operand_rhs(ctx)).ok_or_else(unexpected)?;
         let buffer = tiles.buffer(
             bindings,
             carried,

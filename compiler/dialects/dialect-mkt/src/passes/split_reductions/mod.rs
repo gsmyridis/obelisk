@@ -32,19 +32,14 @@ mod split_structured;
 #[cfg(test)]
 mod tests;
 
-use common::{DType, Device, Dim};
+use common::{DType, Device, Dim, ir::AppendTo};
 use pliron::{
     basic_block::BasicBlock,
     builtin::{attributes::IdentifierAttr, op_interfaces::SymbolOpInterface},
     context::{Context, Ptr},
     identifier::Identifier,
     input_err_noloc,
-    irbuild::{
-        IRStatus,
-        cloning::{IrMapping, clone_operation},
-        listener::DummyListener,
-        rewriter::IRRewriter,
-    },
+    irbuild::{IRStatus, cloning::IrMapping},
     linked_list::ContainsLinkedList,
     op::Op,
     operation::Operation,
@@ -231,18 +226,10 @@ impl NewTasks {
     /// Ends the body. The Tasks get the location of `old`, so that an error about them leads to the
     /// same line of the model.
     fn finish(self, ctx: &mut Context, old: TasksOp) {
-        let end = YieldOp::new(ctx, vec![]);
-        end.get_operation().insert_at_back(self.body, ctx);
+        YieldOp::new(ctx, vec![]).append_to(ctx, self.body);
         let loc = old.loc(ctx);
         self.op.get_operation().deref_mut(ctx).set_loc(loc);
     }
-}
-
-/// Copies `op` to the end of `block`. `map` says what stands for its operands there, and learns what
-/// stands for its results.
-fn copy(ctx: &mut Context, block: Ptr<BasicBlock>, op: Ptr<Operation>, map: &mut IrMapping) {
-    let mut rewriter = IRRewriter::<DummyListener>::default();
-    clone_operation(op, ctx, &mut rewriter, map).insert_at_back(block, ctx);
 }
 
 /// What `ops` and the loops among them use, each value once.
@@ -318,8 +305,7 @@ fn signal_part(
     events: Value,
     [row, col]: [Value; 2],
 ) -> Result<()> {
-    let signal = EventSignalOp::new(ctx, events, vec![row, col], part_event_coord())?;
-    signal.get_operation().insert_at_back(block, ctx);
+    EventSignalOp::new(ctx, events, vec![row, col], part_event_coord())?.append_to(ctx, block);
     Ok(())
 }
 
@@ -329,8 +315,7 @@ fn wait_for_parts(
     events: Value,
     [row, col]: [Value; 2],
 ) -> Result<()> {
-    let wait = EventWaitOp::new(ctx, events, vec![row, col], part_event_coord())?;
-    wait.get_operation().insert_at_back(block, ctx);
+    EventWaitOp::new(ctx, events, vec![row, col], part_event_coord())?.append_to(ctx, block);
     Ok(())
 }
 

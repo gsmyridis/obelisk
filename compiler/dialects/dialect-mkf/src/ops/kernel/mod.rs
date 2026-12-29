@@ -2,7 +2,7 @@
 
 use std::{cell::Ref, fmt};
 
-use common::{Device, Dim, TypeExt, impl_no_side_effects};
+use common::{Device, Dim, TypeExt, impl_no_side_effects, ir::AppendTo};
 use dialect_mkg::{interfaces::SingleDeviceInterface, types::TensorType};
 use pliron::{
     basic_block::BasicBlock,
@@ -253,8 +253,7 @@ impl KernelOp {
         if body.deref(ctx).get_terminator(ctx).is_some() {
             return input_err_noloc!(KernelErr::YieldAlreadySet);
         }
-        let yield_op = YieldOp::new(ctx, values);
-        yield_op.get_operation().insert_at_back(body, ctx);
+        let yield_op = YieldOp::new(ctx, values).append_to(ctx, body);
         Ok(yield_op)
     }
 

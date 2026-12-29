@@ -23,7 +23,7 @@ pub use hoist_scale::{HoistScaleOptions, hoist_scales};
 pub mod split_init;
 pub use split_init::{InitSplit, InputSource, split_init};
 
-use common::DType;
+use common::{DType, ir::producer};
 use pliron::{
     context::{Context, Ptr},
     irbuild::IRStatus,
@@ -120,10 +120,7 @@ fn broadcast_factors(ctx: &Context, mul: MulOp) -> Vec<(Value, BroadcastOp)> {
     let (l, r) = (mul.get_operand_lhs(ctx), mul.get_operand_rhs(ctx));
     [(l, r), (r, l)]
         .into_iter()
-        .filter_map(|(other, b)| {
-            let b = Operation::get_op::<BroadcastOp>(b.defining_op()?, ctx)?;
-            Some((other, b))
-        })
+        .filter_map(|(other, b)| Some((other, producer::<BroadcastOp>(ctx, b)?)))
         .collect()
 }
 

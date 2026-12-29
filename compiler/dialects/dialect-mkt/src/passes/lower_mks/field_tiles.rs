@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use common::{TypeExt, elementwise_kind};
+use common::{TypeExt, elementwise_kind, ir::AppendTo};
 use dialect_mkf::{
     access::AccessMap,
     axis::{AxisId, AxisSet},
@@ -159,8 +159,7 @@ impl FieldTiles {
         let shape = self.shape(axes)?;
         if let Some(&value) = self.consts.get(&field) {
             let dtype = FieldType::of_value(ctx, field)?.dtype();
-            let op = TileConstOp::new(ctx, value, shape, dtype)?;
-            op.get_operation().insert_at_back(block, ctx);
+            let op = TileConstOp::new(ctx, value, shape, dtype)?.append_to(ctx, block);
             return Ok(op.get_result_res(ctx));
         }
         let tile = self.tiles[&field];
@@ -175,8 +174,7 @@ impl FieldTiles {
         let Some(dims) = dims else {
             return unsupported("a tile has an axis that its user does not have");
         };
-        let op = TileBroadcastOp::new(ctx, tile, shape, dims)?;
-        op.get_operation().insert_at_back(block, ctx);
+        let op = TileBroadcastOp::new(ctx, tile, shape, dims)?.append_to(ctx, block);
         Ok(op.get_result_res(ctx))
     }
 

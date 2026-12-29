@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use common::{DType, TypeExt};
+use common::{DType, TypeExt, ir::producer};
 use pliron::{
     context::{Context, Ptr},
     irbuild::IRStatus,
@@ -313,10 +313,7 @@ fn result_dims(dims: &[usize], lhs_rank: usize, res_rank: usize, rhs_has_n: bool
 /// If `value` is `cast(x)` that only widened `x` from `dtype`, returns `x`:
 /// casting back is exact, so the pair is a no-op.
 fn undo_widening(ctx: &Context, value: Value, dtype: DType) -> Result<Option<Value>> {
-    let Some(cast) = value
-        .defining_op()
-        .and_then(|op| Operation::get_op::<CastOp>(op, ctx))
-    else {
+    let Some(cast) = producer::<CastOp>(ctx, value) else {
         return Ok(None);
     };
     let original = cast.get_operand_input(ctx);

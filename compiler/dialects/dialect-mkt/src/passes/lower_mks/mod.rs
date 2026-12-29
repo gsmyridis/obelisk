@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 
-use common::TypeExt;
+use common::{TypeExt, ir::AppendTo};
 use dialect_mkf::{axis::AxisId, ops::kernel::KernelOp};
 use dialect_mkg::{
     ops::{GraphOp as MkgGraphOp, OutputOp},
@@ -162,8 +162,7 @@ fn create_graph(
         for tensor in tensors {
             if let Entry::Vacant(slot) = buffers.entry(tensor) {
                 let buffer_ty = buffer_type(ctx, tensor)?;
-                let alloc = AllocBufferOp::new(ctx, buffer_ty);
-                alloc.get_operation().insert_at_back(entry, ctx);
+                let alloc = AllocBufferOp::new(ctx, buffer_ty).append_to(ctx, entry);
                 slot.insert(alloc.get_result_buf(ctx));
             }
         }
@@ -240,8 +239,7 @@ fn create_events(
         });
         let events_ty = EventsType::get(ctx, bounds.collect());
         let triggers = TriggerCountsAttr::new(dims.map(|dim| dim.trigger).collect());
-        let events_op = EventsOp::new(ctx, events_ty, triggers)?;
-        events_op.get_operation().insert_at_back(entry, ctx);
+        let events_op = EventsOp::new(ctx, events_ty, triggers)?.append_to(ctx, entry);
 
         let events = events_op.get_result_events(ctx);
         let edge = edge_events.edge;

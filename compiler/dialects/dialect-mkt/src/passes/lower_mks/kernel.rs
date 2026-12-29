@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use common::{Combiner, Dim};
+use common::{Combiner, Dim, ir::AppendTo};
 use dialect_mkf::{
     access::{AccessEntry, AccessMap},
     axis::{AxisId, AxisSet},
@@ -111,8 +111,7 @@ pub(super) fn lower_kernel(
             &positions,
         )?;
         let buffer = task.output(ctx, output);
-        let store = StoreTileOp::new(ctx, tile, buffer, coords, offset)?;
-        store.get_operation().insert_at_back(body, ctx);
+        StoreTileOp::new(ctx, tile, buffer, coords, offset)?.append_to(ctx, body);
     }
     for (output, access) in out_accesses.iter().enumerate() {
         task.signal_output(ctx, output, &axis_per_dim(access))?;
@@ -184,15 +183,14 @@ impl KernelTask<'_> {
                 // An accumulator starts from the value that its combiner leaves unchanged.
                 let first_acc = match combiner(ctx, op) {
                     Combiner::Add => TileZeroOp::new(ctx, acc_ty),
-                };
-                first_acc.get_operation().insert_at_back(body, ctx);
+                }
+                .append_to(ctx, body);
                 first_accs.push(first_acc.get_result_res(ctx));
                 totals.push(total);
             }
         }
         let steps = BoundExpr::tiles_in(extent, tile_size(&self.task.schedule, stream.axis)?);
-        let for_op = ForOp::new(ctx, steps, first_accs)?;
-        for_op.get_operation().insert_at_back(body, ctx);
+        let for_op = ForOp::new(ctx, steps, first_accs)?.append_to(ctx, body);
         let step = for_op.get_body_block(ctx);
         let mut step_coords = grid_coords;
         step_coords.insert(stream.axis, for_op.step_coord(ctx));
@@ -214,8 +212,7 @@ impl KernelTask<'_> {
                 self.tiles.lower_elementwise(ctx, step, op)?;
             }
         }
-        let end = YieldOp::new(ctx, next_accs);
-        end.get_operation().insert_at_back(step, ctx);
+        YieldOp::new(ctx, next_accs).append_to(ctx, step);
 
         let results: Vec<Value> = for_op.get_operation().deref(ctx).results().collect();
         for (total, tile) in totals.into_iter().zip(results) {
@@ -266,8 +263,8 @@ impl KernelTask<'_> {
                 });
             }
             let buffer = self.task.input(ctx, input);
-            let read = ReadIndexOp::new(ctx, buffer, operands, TileOffsetAttr::new(entries))?;
-            read.get_operation().insert_at_back(self.task.body, ctx);
+            let read = ReadIndexOp::new(ctx, buffer, operands, TileOffsetAttr::new(entries))?
+                .append_to(ctx, self.task.body);
             self.positions.insert(input, read.get_result_index(ctx));
         }
         Ok(())
@@ -307,8 +304,7 @@ impl KernelTask<'_> {
         let field = self.in_fields[input];
         let tile_ty = self.tiles.tile_type(ctx, field)?;
         let buffer = self.task.input(ctx, input);
-        let load = LoadTileOp::new(ctx, buffer, coords, offset, tile_ty)?;
-        load.get_operation().insert_at_back(block, ctx);
+        let load = LoadTileOp::new(ctx, buffer, coords, offset, tile_ty)?.append_to(ctx, block);
         self.tiles.insert(field, load.get_result_tile(ctx));
         Ok(())
     }

@@ -20,14 +20,9 @@
 //! It runs while each norm is still one op. [`expand_rms_norms`](fn@super::expand_rms_norms) writes
 //! out those that it leaves.
 
-use common::{AttentionConfig, DType, Dim, OptionalInputs, TypeExt};
+use common::{AttentionConfig, DType, Dim, OptionalInputs, TypeExt, ir::producer};
 use pliron::{
-    context::{Context, Ptr},
-    input_error,
-    irbuild::IRStatus,
-    op::Op,
-    operation::Operation,
-    result::Result,
+    context::Context, input_error, irbuild::IRStatus, op::Op, operation::Operation, result::Result,
     value::Value,
 };
 use thiserror::Error;
@@ -246,12 +241,6 @@ fn match_append(ctx: &Context, cache: Value) -> Match<CacheAppendOp> {
 // =======================================================================
 // Helpers
 // =======================================================================
-
-/// The op that defines `value`, if it is a `T`.
-fn producer<T: Op>(ctx: &Context, value: Value) -> Option<T> {
-    let op: Ptr<Operation> = value.defining_op()?;
-    Operation::get_op::<T>(op, ctx)
-}
 
 fn shape(ctx: &Context, value: Value) -> Option<Vec<Dim>> {
     Some(TensorType::of_value(ctx, value).ok()?.shape().to_vec())
