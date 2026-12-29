@@ -5,9 +5,11 @@
 //! flips each time it completes, so a role that goes around the ring keeps a *cursor*: the
 //! current page (`<label>_stage`) and the phase it waits for (`<label>_phase`).
 
+use std::collections::HashSet;
+
 use crate::{
     mojo,
-    plan::{Channel, GemmTask, TaskCoord, TileInput, TileTransfer},
+    plan::{BufferId, Channel, GemmTask, TaskCoord, TileInput, TileTransfer},
     source::{SourceWriter, emit},
     target::nvidia::{generation::Generation, limits::TMA_PAGE_ALIGN},
 };
@@ -65,86 +67,68 @@ pub struct PlacedChannel<'a> {
     pub id: usize,
 }
 
-/// Places the channels of `task` that have pages one after another, `out` last.
-pub fn place_channels(task: &GemmTask, id: usize) -> Vec<PlacedChannel<'_>> {
-    let mut channels = vec![(
-        "a".to_string(),
-        ChannelUse::Lhs,
-        &task.a.channel,
-        &task.a.load,
-    )];
+/// Places the channels of `task` that the plan gives pages one after another, `out` last. `written`
+/// are the buffers that a Task writes.
+pub fn place_channels<'a>(
+    task: &'a GemmTask,
+    id: usize,
+    written: &HashSet<BufferId>,
+) -> Vec<PlacedChannel<'a>> {
+    place(
+        task,
+        id,
+        written,
+        [ChannelUse::Lhs, ChannelUse::Rhs],
+        |_, channel| {
+            // The plan counts pages without gaps. With tiles of at least 64 rows there are none.
+            let has_gap = channel.depth > 0 && page_stride(channel) != channel.page_bytes();
+            assert!(!has_gap, "a gap");
+            (channel.depth, channel.total_bytes())
+        },
+    )
+}
+
+/// Places the channels of `task` that have pages one after another, `out` last. `uses` are those of
+/// the left and the right operands, and `written` the buffers that a Task writes. `pages` returns
+/// how many pages of a channel have mbarriers, and the bytes that it takes in the pool.
+pub fn place<'a>(
+    task: &'a GemmTask,
+    id: usize,
+    written: &HashSet<BufferId>,
+    uses: [ChannelUse; 2],
+    pages: impl Fn(ChannelUse, &Channel) -> (u32, usize),
+) -> Vec<PlacedChannel<'a>> {
+    let [lhs, rhs] = uses;
+    let mut channels = vec![("a".to_string(), lhs, &task.a.channel, &task.a.load)];
     for (i, b) in task.b.iter().enumerate() {
-        channels.push((format!("b{i}"), ChannelUse::Rhs, &b.channel, &b.load));
+        channels.push((format!("b{i}"), rhs, &b.channel, &b.load));
     }
     for (i, s) in task.side.iter().enumerate() {
         channels.push((format!("s{i}"), ChannelUse::Side, &s.channel, &s.load));
     }
     channels.push(("out".to_string(), ChannelUse::Out, &task.out, &task.store));
-    channels.retain(|(_, _, channel, _)| channel.depth > 0);
 
     let (mut pool_offset, mut mbarrier) = (0, 0);
     let mut placed = Vec::with_capacity(channels.len());
-    for (descriptor, (label, usage, channel, transfer)) in channels.into_iter().enumerate() {
+    for (label, usage, channel, transfer) in channels {
+        let (depth, bytes) = pages(usage, channel);
+        if depth == 0 {
+            continue;
+        }
         placed.push(PlacedChannel {
             label,
             usage,
             channel,
-            depth: channel.depth,
-            transfer,
-            is_weight: false,
-            descriptor,
-            pool_offset,
-            first_full: mbarrier,
-            first_empty: mbarrier + channel.depth,
-            id,
-        });
-        // The plan counts pages without gaps. With tiles of at least 64 rows there are none.
-        assert_eq!(page_stride(channel), channel.page_bytes(), "a gap");
-        pool_offset += channel.total_bytes();
-        mbarrier += 2 * channel.depth;
-    }
-    placed
-}
-
-/// Places the channels that a Task with few rows uses: the left operand, of which SMEM holds all
-/// `num_steps` tiles, and then the right operands in rings of `depth` pages.
-pub fn place_few_row_channels(
-    task: &GemmTask,
-    id: usize,
-    [lhs, rhs]: [ChannelUse; 2],
-    lhs_bytes: usize,
-    depth: u32,
-) -> Vec<PlacedChannel<'_>> {
-    let mut placed = vec![PlacedChannel {
-        label: "a".to_string(),
-        usage: lhs,
-        channel: &task.a.channel,
-        depth: 1,
-        transfer: &task.a.load,
-        is_weight: false,
-        descriptor: 0,
-        pool_offset: 0,
-        first_full: 0,
-        first_empty: 1,
-        id,
-    }];
-    let mut pool_offset = lhs_bytes;
-    let mut mbarrier = 2;
-    for (i, b) in task.b.iter().enumerate() {
-        placed.push(PlacedChannel {
-            label: format!("b{i}"),
-            usage: rhs,
-            channel: &b.channel,
             depth,
-            transfer: &b.load,
-            is_weight: false,
-            descriptor: 1 + i,
+            transfer,
+            is_weight: usage.is_rhs() && !written.contains(&transfer.buffer),
+            descriptor: placed.len(),
             pool_offset,
             first_full: mbarrier,
             first_empty: mbarrier + depth,
             id,
         });
-        pool_offset += depth as usize * page_stride(&b.channel);
+        pool_offset += bytes;
         mbarrier += 2 * depth;
     }
     placed

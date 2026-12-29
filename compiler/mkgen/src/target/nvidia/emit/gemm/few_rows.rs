@@ -38,9 +38,7 @@ use super::{
         family::{Address, LoweredFamily},
         recording::{self, PAGE_WAITS},
     },
-    channels::{
-        ChannelUse, PlacedChannel, page_stride, place_few_row_channels, side_element, streamed,
-    },
+    channels::{self, ChannelUse, PlacedChannel, page_stride, side_element, streamed},
     stream::emit_prefetches,
 };
 use crate::{
@@ -186,17 +184,30 @@ fn num_steps(t: &GemmTask) -> Option<i64> {
     }
 }
 
+/// Places the left operand, of which SMEM holds all `num_steps` tiles, and then the right operands
+/// in rings. The other channels have no pages.
 pub fn place_channels<'a>(
     products: FewRowProducts,
     t: &'a GemmTask,
     id: usize,
+    written: &HashSet<BufferId>,
 ) -> Vec<PlacedChannel<'a>> {
-    let layout = SmemLayout::of(products, t);
-    let uses = match products {
+    let SmemLayout {
+        lhs_bytes, depth, ..
+    } = SmemLayout::of(products, t);
+    let [lhs, rhs] = match products {
         FewRowProducts::Swapped => [ChannelUse::SwappedLhs, ChannelUse::SwappedRhs],
         FewRowProducts::Plain => [ChannelUse::ResidentLhs, ChannelUse::PlainRhs],
     };
-    place_few_row_channels(t, id, uses, layout.lhs_bytes, layout.depth as u32)
+    channels::place(t, id, written, [lhs, rhs], |usage, channel| {
+        if usage == lhs {
+            (1, lhs_bytes)
+        } else if usage == rhs {
+            (depth as u32, depth * page_stride(channel))
+        } else {
+            (0, 0)
+        }
+    })
 }
 
 /// The mbarriers of all pages, where the left operand counts as one page.

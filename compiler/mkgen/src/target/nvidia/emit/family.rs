@@ -79,14 +79,14 @@ impl<'a> LoweredFamily<'a> {
         options: &FamilyOptions,
     ) -> Self {
         let split = task.split.as_ref();
-        let (mut channels, mut addresses) = match &task.kind {
+        let (channels, mut addresses) = match &task.kind {
             TaskKind::Gemm(g) => match GemmForm::of(generation, task, g) {
                 GemmForm::FewRows(products) => (
-                    few_rows::place_channels(products, g, id),
+                    few_rows::place_channels(products, g, id, &options.written),
                     few_rows::addresses(g),
                 ),
                 GemmForm::Whole | GemmForm::Split => (
-                    gemm::channels::place_channels(g, id),
+                    gemm::channels::place_channels(g, id, &options.written),
                     gemm::split_k::addresses(g, split),
                 ),
             },
@@ -96,10 +96,6 @@ impl<'a> LoweredFamily<'a> {
             TaskKind::Argmax(a) => (Vec::new(), structured::argmax_addresses(a, split)),
             TaskKind::TopKSoftmax(t) => (Vec::new(), structured::top_k_softmax_addresses(t)),
         };
-        for channel in &mut channels {
-            channel.is_weight =
-                channel.usage.is_rhs() && !options.written.contains(&channel.transfer.buffer);
-        }
         let cache_ring = match &task.kind {
             TaskKind::Attention(a) => {
                 CacheRing::of(generation, plan, a, split, options.structured_warps).depth
