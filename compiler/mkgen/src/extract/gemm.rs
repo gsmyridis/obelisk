@@ -414,7 +414,7 @@ impl Loader {
         let unsupported =
             |detail: &str| CodegenErr::unsupported(format!("@loader of `@{task_name}`: {detail}"));
         if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
-            let event = bindings.awaited_event(ctx, wait)?;
+            let event = bindings.event(ctx, &wait)?;
             if per_step {
                 self.step_waits.push(event);
             } else {
@@ -424,12 +424,7 @@ impl Loader {
             let channel = producer::<ChannelAcquireOp>(ctx, load.page(ctx))
                 .and_then(|acquire| bindings.written_channel(acquire.get_operand_tx(ctx)))
                 .ok_or_else(|| unsupported("load_async uses unknown page"))?;
-            let transfer = bindings.transfer(
-                ctx,
-                load.buffer(ctx),
-                &load.coord_operands(ctx),
-                load.offset(ctx),
-            )?;
+            let transfer = bindings.transfer(ctx, &load)?;
             let load = Load { per_step, transfer };
             if self.loads.insert(channel, load).is_some() {
                 return Err(unsupported("more than one load_async per channel"));
@@ -475,11 +470,10 @@ fn read_storer(
                 return Err(unsupported("pops unexpected channel"));
             }
         } else if let Some(op) = Operation::get_op::<StoreAsyncOp>(op, ctx) {
-            let transfer =
-                bindings.transfer(ctx, op.buffer(ctx), &op.coord_operands(ctx), op.offset(ctx))?;
+            let transfer = bindings.transfer(ctx, &op)?;
             set_once(&mut store, transfer, "store_async", task_name)?;
         } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
-            signals.push(bindings.signalled_event(ctx, signal)?);
+            signals.push(bindings.event(ctx, &signal)?);
         } else if !(Operation::is_op::<WaitOp>(op, ctx)
             || Operation::is_op::<ChannelReleaseOp>(op, ctx)
             || Operation::is_op::<RoleEndOp>(op, ctx))

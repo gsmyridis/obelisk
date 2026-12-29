@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use common::{Dim, TypeExt};
 use dialect_mkt::{
-    DimEventCoord, DimTileOffset, EventCoordAttr, EventSignalOp, EventWaitOp, HbmBufferType,
-    ReadIndexOp, RoleOp, TasksOp, TileOffsetAttr,
+    DimEventCoord, DimTileOffset, EventAccessOp, HbmBufferType, ReadIndexOp, RoleOp, TasksOp,
+    TransferOp,
 };
 use pliron::{context::Context, op::Op, value::Value};
 
@@ -108,30 +108,16 @@ impl Bindings {
         }
     }
 
-    pub fn awaited_event(&self, ctx: &Context, op: EventWaitOp) -> Result<EventRef, CodegenErr> {
-        self.event_ref(op.event(ctx), &op.coord_operands(ctx), op.coord(ctx))
-    }
-
-    pub fn signalled_event(
-        &self,
-        ctx: &Context,
-        op: EventSignalOp,
-    ) -> Result<EventRef, CodegenErr> {
-        self.event_ref(op.event(ctx), &op.coord_operands(ctx), op.coord(ctx))
-    }
-
-    fn event_ref(
-        &self,
-        events: Value,
-        coords: &[Value],
-        map: EventCoordAttr,
-    ) -> Result<EventRef, CodegenErr> {
-        let Some(&Binding::Events(family)) = self.0.get(&events) else {
+    /// The Event that `op` waits for or signals.
+    pub fn event(&self, ctx: &Context, op: &impl EventAccessOp) -> Result<EventRef, CodegenErr> {
+        let Some(&Binding::Events(family)) = self.0.get(&op.event(ctx)) else {
             return Err(CodegenErr::unsupported(
                 "event_wait/signal references unknown event",
             ));
         };
-        let coords = map
+        let coords = op.coord_operands(ctx);
+        let coords = op
+            .coord(ctx)
             .entries()
             .iter()
             .map(|entry| match *entry {
@@ -148,14 +134,14 @@ impl Bindings {
         Ok(EventRef { family, coords })
     }
 
-    /// The transfer between a page and the tile of `buffer` at `offset`.
+    /// The tile that `op` moves, and where it is in its buffer.
     pub fn transfer(
         &self,
         ctx: &Context,
-        buffer: Value,
-        coords: &[Value],
-        offset: TileOffsetAttr,
+        op: &impl TransferOp,
     ) -> Result<TileTransfer, CodegenErr> {
+        let (buffer, offset) = (op.buffer(ctx), op.offset(ctx));
+        let coords = &op.coord_operands(ctx);
         let shape = buffer_shape(ctx, buffer)?;
         let (&col, leading) = offset
             .entries()

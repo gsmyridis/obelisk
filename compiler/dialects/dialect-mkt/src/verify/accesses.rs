@@ -21,11 +21,11 @@ use pliron::{
 
 use super::{GraphVerifyErr, op_id_string};
 use crate::{
-    attributes::{BoundExpr, DimEventCoord, DimTileOffset, EventCoordAttr, TileOffsetAttr},
+    attributes::{BoundExpr, DimEventCoord, DimTileOffset},
     ops::{
-        DimFootprint, EventSignalOp, EventWaitOp, ForOp, HbmAccess, HbmAccessKind, LoadAsyncOp,
-        LoadTileOp, PartStepOp, ReadIndexOp, RoleOp, StoreAsyncOp, StoreTileOp,
-        StructuredTaskOpInterface, TasksOp, WaitOp,
+        DimFootprint, EventAccessOp, EventSignalOp, EventWaitOp, ForOp, HbmAccess, HbmAccessKind,
+        LoadAsyncOp, LoadTileOp, PartStepOp, ReadIndexOp, RoleOp, StoreAsyncOp, StoreTileOp,
+        StructuredTaskOpInterface, TasksOp, TransferOp, WaitOp,
     },
 };
 
@@ -177,13 +177,11 @@ impl TaskAccesses {
             } else if let Some(part_step) = Operation::get_op::<PartStepOp>(op, ctx) {
                 scope.enter_part_step(ctx, part_step)?;
             } else if let Some(read) = Operation::get_op::<ReadIndexOp>(op, ctx) {
-                let (buffer, coords) = (read.buffer(ctx), read.coord_operands(ctx));
-                let tile = scope.tile(buffer, &coords, read.offset(ctx), loc)?;
+                let tile = scope.tile(ctx, &read, loc)?;
                 self.record_load(tile, progress);
                 scope.read_indices.insert(read.get_result_index(ctx));
             } else if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
-                let (events, coords) = (wait.event(ctx), wait.coord_operands(ctx));
-                let at = scope.event(events, &coords, wait.coord(ctx), loc)?;
+                let at = scope.event(ctx, &wait, loc)?;
                 progress.waits.push(at.clone());
                 self.waits.push(at);
             } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
@@ -191,29 +189,24 @@ impl TaskAccesses {
                     return verify_err!(loc, GraphVerifyErr::SignalBeforeStoreComplete);
                 }
                 progress.has_signalled = true;
-                let (events, coords) = (signal.event(ctx), signal.coord_operands(ctx));
                 self.signals.push(Signal {
-                    at: scope.event(events, &coords, signal.coord(ctx), loc)?,
+                    at: scope.event(ctx, &signal, loc)?,
                     stored_buffers: progress.stored_buffers.clone(),
                 });
             } else if let Some(load) = Operation::get_op::<LoadTileOp>(op, ctx) {
-                let (buffer, coords) = (load.buffer(ctx), load.coord_operands(ctx));
-                let tile = scope.tile(buffer, &coords, load.offset(ctx), loc)?;
+                let tile = scope.tile(ctx, &load, loc)?;
                 self.record_load(tile, progress);
             } else if let Some(load) = Operation::get_op::<LoadAsyncOp>(op, ctx) {
-                let (buffer, coords) = (load.buffer(ctx), load.coord_operands(ctx));
-                let tile = scope.tile(buffer, &coords, load.offset(ctx), loc)?;
+                let tile = scope.tile(ctx, &load, loc)?;
                 self.record_load(tile, progress);
             } else if let Some(store) = Operation::get_op::<StoreTileOp>(op, ctx) {
-                let (buffer, coords) = (store.buffer(ctx), store.coord_operands(ctx));
-                scope.check_known(&coords, &loc)?;
-                let tile = scope.tile(buffer, &coords, store.offset(ctx), loc)?;
+                scope.check_known(&store.coord_operands(ctx), &loc)?;
+                let tile = scope.tile(ctx, &store, loc)?;
                 progress.stored_buffers.push(tile.buffer);
                 self.record_store(tile, progress)?;
             } else if let Some(store) = Operation::get_op::<StoreAsyncOp>(op, ctx) {
-                let (buffer, coords) = (store.buffer(ctx), store.coord_operands(ctx));
-                scope.check_known(&coords, &loc)?;
-                let tile = scope.tile(buffer, &coords, store.offset(ctx), loc)?;
+                scope.check_known(&store.coord_operands(ctx), &loc)?;
+                let tile = scope.tile(ctx, &store, loc)?;
                 let token = store.get_result_token(ctx);
                 progress.running_stores.insert(token, tile.buffer);
                 self.record_store(tile, progress)?;
@@ -353,13 +346,8 @@ impl Scope {
             .try_for_each(|&coord| self.coord(coord, loc).map(|_| ()))
     }
 
-    fn tile(
-        &self,
-        buffer: Value,
-        coords: &[Value],
-        offset: TileOffsetAttr,
-        loc: Location,
-    ) -> Result<TileAccess> {
+    fn tile(&self, ctx: &Context, op: &impl TransferOp, loc: Location) -> Result<TileAccess> {
+        let (coords, offset) = (op.coord_operands(ctx), op.offset(ctx));
         let dims = offset.entries().iter().map(|entry| {
             Ok(match *entry {
                 DimTileOffset::Zero => DimBox::First,
@@ -378,7 +366,7 @@ impl Scope {
             })
         });
         Ok(TileAccess {
-            buffer: self.graph_values[&buffer],
+            buffer: self.graph_values[&op.buffer(ctx)],
             dims: dims.collect::<Result<_>>()?,
             loc,
         })
@@ -399,13 +387,8 @@ impl Scope {
         })
     }
 
-    fn event(
-        &self,
-        events: Value,
-        coords: &[Value],
-        coord: EventCoordAttr,
-        loc: Location,
-    ) -> Result<EventAccess> {
+    fn event(&self, ctx: &Context, op: &impl EventAccessOp, loc: Location) -> Result<EventAccess> {
+        let (coords, coord) = (op.coord_operands(ctx), op.coord(ctx));
         let dims = coord.entries().iter().map(|entry| {
             Ok(match *entry {
                 DimEventCoord::Zero => None,
@@ -415,7 +398,7 @@ impl Scope {
             })
         });
         Ok(EventAccess {
-            events: self.graph_values[&events],
+            events: self.graph_values[&op.event(ctx)],
             dims: dims.collect::<Result<_>>()?,
             loc,
         })

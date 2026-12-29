@@ -29,7 +29,7 @@ use crate::{
         ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp,
         ChannelReleaseOp, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, LoadTileOp, PartStepOp,
         ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp, TasksOp, TileAddOp, TileZeroOp,
-        WaitOp, WritePageOp, YieldOp, is_tile_math,
+        TransferOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
     },
     passes::{copy, new_role},
     types::{HbmBufferType, PageType, TileType},
@@ -193,7 +193,8 @@ impl WholeTask {
         // The merge has no TMA to fill what lies outside of a buffer, and none of it matters if
         // every tile of the epilogue is the same part of a buffer as the tile of the result, or as
         // its columns.
-        let place = |coord_operands: Vec<Value>, offset: TileOffsetAttr| {
+        let place = |transfer: &dyn TransferOp| {
+            let (coord_operands, offset) = (transfer.coord_operands(ctx), transfer.offset(ctx));
             let at = |arg_idx: usize| outer.get(&coord_operands[arg_idx]).copied();
             let entries = offset.entries().iter().map(|entry| match *entry {
                 DimTileOffset::Scaled { arg_idx, stride } => Some((at(arg_idx)?, stride)),
@@ -203,12 +204,10 @@ impl WholeTask {
         };
         let result_tile = [Some((coords[0], bm)), Some((coords[1], bn))];
         let loads_result_tile = |load: &LoadAsyncOp| {
-            let place = place(load.coord_operands(ctx), load.offset(ctx));
+            let place = place(load);
             place == result_tile || place == result_tile[1..]
         };
-        if place(store.coord_operands(ctx), store.offset(ctx)) != result_tile
-            || !once.values().all(loads_result_tile)
-        {
+        if place(&store) != result_tile || !once.values().all(loads_result_tile) {
             return None;
         }
         let buffer = HbmBufferType::of_value(ctx, store.buffer(ctx)).ok()?;

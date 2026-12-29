@@ -36,8 +36,8 @@ use crate::{
     attributes::{RoleBudget, RoleConfigAttr, RoleKind},
     ops::{
         ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp,
-        ChannelReleaseOp, ForOp, LoadAsyncOp, LoadTileOp, MmaAsyncOp, ReadPageOp, RoleEndOp,
-        StoreAsyncOp, WaitOp, WritePageOp, YieldOp,
+        ChannelReleaseOp, EventAccessOp, ForOp, LoadAsyncOp, LoadTileOp, MmaAsyncOp, ReadPageOp,
+        RoleEndOp, StoreAsyncOp, TransferOp, WaitOp, WritePageOp, YieldOp,
     },
     passes::{copy, new_role},
 };

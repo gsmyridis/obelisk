@@ -120,8 +120,35 @@ impl Verify for EventsOp {
 // EventWaitOp (`mkt.event_wait`) and EventSignalOp (`mkt.event_signal`)
 // =======================================================================
 
-/// Implements what waiting for an Event and signalling one have in common. The operands are the
-/// grid of Events, followed by coordinates.
+/// What waiting for an Event and signalling one have in common. The operands are the grid of
+/// Events, followed by coordinates.
+pub trait EventAccessOp: Op {
+    /// The grid of Events.
+    fn event(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(0)
+    }
+
+    /// The coordinates that [`coord`](Self::coord) refers to.
+    fn coord_operands(&self, ctx: &Context) -> Vec<Value> {
+        self.get_operation().deref(ctx).operands().skip(1).collect()
+    }
+
+    /// How to compute the Event from the coordinates.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the op has no `coord`, which its verifier rejects.
+    fn coord(&self, ctx: &Context) -> EventCoordAttr {
+        let coord = coord_attr(ctx, self.get_operation());
+        coord.expect("a verified Event op has a coord")
+    }
+}
+
+fn coord_attr(ctx: &Context, op: Ptr<Operation>) -> Option<EventCoordAttr> {
+    op.deref(ctx).attributes.get(&ATTR_KEY_COORD).cloned()
+}
+
+/// Implements [`EventAccessOp`] with a constructor and a verifier.
 macro_rules! impl_event_access {
     ($op:ident) => {
         impl $op {
@@ -146,36 +173,13 @@ macro_rules! impl_event_access {
                 this.verify(ctx)?;
                 Ok(this)
             }
-
-            /// How to compute the Event from the coordinates.
-            ///
-            /// # Panics
-            ///
-            /// Panics if the op has no `coord`, which its verifier rejects.
-            pub fn coord(&self, ctx: &Context) -> EventCoordAttr {
-                let coord = self.get_attr_coord(ctx);
-                coord.expect("a verified Event op has a coord")
-            }
-
-            fn get_attr_coord(&self, ctx: &Context) -> Option<EventCoordAttr> {
-                let op = self.get_operation().deref(ctx);
-                op.attributes.get(&ATTR_KEY_COORD).cloned()
-            }
-
-            /// The grid of Events.
-            pub fn event(&self, ctx: &Context) -> Value {
-                self.get_operation().deref(ctx).get_operand(0)
-            }
-
-            /// The coordinates that [`coord`](Self::coord) refers to.
-            pub fn coord_operands(&self, ctx: &Context) -> Vec<Value> {
-                self.get_operation().deref(ctx).operands().skip(1).collect()
-            }
         }
+
+        impl EventAccessOp for $op {}
 
         impl Verify for $op {
             fn verify(&self, ctx: &Context) -> Result<()> {
-                verify_event_access(ctx, self.get_operation(), self.get_attr_coord(ctx))
+                verify_event_access(ctx, self.get_operation())
             }
         }
     };
@@ -208,11 +212,7 @@ pub struct EventSignalOp;
 
 impl_event_access!(EventSignalOp);
 
-fn verify_event_access(
-    ctx: &Context,
-    op: Ptr<Operation>,
-    coord: Option<EventCoordAttr>,
-) -> Result<()> {
+fn verify_event_access(ctx: &Context, op: Ptr<Operation>) -> Result<()> {
     let loc = op.deref(ctx).loc().clone();
     let op_name = Operation::get_opid(op, ctx).to_string();
     let operands: Vec<Value> = op.deref(ctx).operands().collect();
@@ -222,7 +222,7 @@ fn verify_event_access(
     let Ok(events_ty) = EventsType::of_value(ctx, events) else {
         return verify_err!(loc, EventOpErr::NotAnEvent { op_name });
     };
-    let Some(coord) = coord else {
+    let Some(coord) = coord_attr(ctx, op) else {
         return verify_err!(loc, EventOpErr::MissingCoord { op_name });
     };
     coord.verify(ctx)?;

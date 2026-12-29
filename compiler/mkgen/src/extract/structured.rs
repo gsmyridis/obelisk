@@ -16,7 +16,7 @@ use super::{bindings::Bindings, set_once, unexpected_op};
 use crate::{
     CodegenErr,
     plan::{
-        ArgmaxTask, AttentionInputs, AttentionTask, GatherTask, TaskFamily, TaskKind,
+        ArgmaxTask, AttentionInputs, AttentionTask, EventRef, GatherTask, TaskFamily, TaskKind,
         TopKSoftmaxTask,
     },
 };
@@ -29,29 +29,9 @@ pub fn read_task(
     grid: &[BoundExpr],
     bindings: &Bindings,
 ) -> Result<TaskFamily, CodegenErr> {
-    let mut task_waits = Vec::new();
-    let mut signals = Vec::new();
-    let mut kind: Option<TaskKind> = None;
-    for op in task.get_body_block(ctx).iter(ctx) {
-        if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
-            task_waits.push(bindings.awaited_event(ctx, wait)?);
-        } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
-            signals.push(bindings.signalled_event(ctx, signal)?);
-        } else if let Some(read) = read_structured_op(ctx, op, &grid[0], bindings)? {
-            set_once(&mut kind, read, "structured op", &name)?;
-        } else if !Operation::is_op::<YieldOp>(op, ctx) {
-            return Err(unexpected_op(
-                ctx,
-                op,
-                &format!("structured task `@{name}`"),
-            ));
-        }
-    }
-    let kind = kind.ok_or_else(|| {
-        CodegenErr::unsupported(format!(
-            "structured task `@{name}` has no structured body op"
-        ))
-    })?;
+    let place = format!("structured task `@{name}`");
+    let read = |op| read_structured_op(ctx, op, &grid[0], bindings);
+    let (task_waits, kind, signals) = read_only_op(ctx, [&name, &place], task, bindings, read)?;
     Ok(TaskFamily {
         index,
         name,
@@ -60,6 +40,32 @@ pub fn read_task(
         kind,
         split: None,
     })
+}
+
+/// The waits of `tasks`, what `read` makes of their only other op, and their signals. `read`
+/// returns `None` for an op that it does not know. `place` is what errors call the Tasks.
+pub fn read_only_op<T>(
+    ctx: &Context,
+    [name, place]: [&str; 2],
+    tasks: TasksOp,
+    bindings: &Bindings,
+    read: impl Fn(Ptr<Operation>) -> Result<Option<T>, CodegenErr>,
+) -> Result<(Vec<EventRef>, T, Vec<EventRef>), CodegenErr> {
+    let (mut waits, mut signals, mut only) = (Vec::new(), Vec::new(), None);
+    for op in tasks.get_body_block(ctx).iter(ctx) {
+        if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
+            waits.push(bindings.event(ctx, &wait)?);
+        } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
+            signals.push(bindings.event(ctx, &signal)?);
+        } else if let Some(op) = read(op)? {
+            set_once(&mut only, op, "structured op", name)?;
+        } else if !Operation::is_op::<YieldOp>(op, ctx) {
+            return Err(unexpected_op(ctx, op, place));
+        }
+    }
+    let only =
+        only.ok_or_else(|| CodegenErr::unsupported(format!("{place} has no structured op")))?;
+    Ok((waits, only, signals))
 }
 
 /// Reads `op` if it is a structured op.

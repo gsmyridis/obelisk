@@ -7,7 +7,8 @@
 use common::{Combiner, DType, Dim, TypeExt};
 use dialect_mkt::{
     BoundExpr, DimTileOffset, EventSignalOp, EventWaitOp, ForOp, HbmBufferType, LoadTileOp,
-    StoreTileOp, TasksOp, TileBroadcastOp, TileReduceOp, TileZeroOp, YieldOp, is_tile_math,
+    StoreTileOp, TasksOp, TileBroadcastOp, TileReduceOp, TileZeroOp, TransferOp, YieldOp,
+    is_tile_math,
 };
 use pliron::{
     context::{Context, Ptr},
@@ -68,9 +69,9 @@ pub fn read_task(
     let mut scope = TileScope::default();
     for op in ops {
         if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
-            task_waits.push(bindings.awaited_event(ctx, wait)?);
+            task_waits.push(bindings.event(ctx, &wait)?);
         } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
-            signals.push(bindings.signalled_event(ctx, signal)?);
+            signals.push(bindings.event(ctx, &signal)?);
         } else if let Some(zero) = Operation::get_op::<TileZeroOp>(op, ctx) {
             zeros.push(zero.get_result_res(ctx));
         } else if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {

@@ -118,12 +118,13 @@ pub mod ops;
 pub use ops::{
     AllocBufferOp, ArgmaxMergeOp, ArgmaxPartOp, ArgmaxRowsOp, AttentionMergeOp, AttentionPartOp,
     ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelPushOp, ChannelReleaseOp,
-    DecodeAttentionOp, DimFootprint, EventSignalOp, EventWaitOp, EventsOp, ForOp, GatherRowsOp,
-    GraphOp, HbmAccess, HbmAccessKind, LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, PartStepOp,
-    ReadIndexOp, ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp,
+    DecodeAttentionOp, DimFootprint, EventAccessOp, EventSignalOp, EventWaitOp, EventsOp, ForOp,
+    GatherRowsOp, GraphOp, HbmAccess, HbmAccessKind, LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp,
+    PartStepOp, ReadIndexOp, ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp,
     StructuredTaskOpInterface, TasksOp, TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp,
     TileMathOpInterface, TileMaxOp, TileMinOp, TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp,
-    TileSiluOp, TileZeroOp, TopKSoftmaxRowsOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
+    TileSiluOp, TileZeroOp, TopKSoftmaxRowsOp, TransferOp, WaitOp, WritePageOp, YieldOp,
+    is_tile_math,
 };
 
 pub mod passes;

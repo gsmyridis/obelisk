@@ -11,7 +11,7 @@ use common::{DType, Dim, TypeExt, ir::producer};
 use dialect_mkt::{
     ArgmaxMergeOp, ArgmaxPartOp, AttentionMergeOp, AttentionPartOp, BoundExpr, DimTileOffset,
     EventSignalOp, EventWaitOp, ForOp, LoadTileOp, RoleEndOp, StoreTileOp, TasksOp, TileAddOp,
-    TileOffsetAttr, TileType, TileZeroOp, YieldOp, is_task_structured, is_tile_math,
+    TileType, TileZeroOp, TransferOp, YieldOp, is_task_structured, is_tile_math,
 };
 use pliron::{
     context::{Context, Ptr},
@@ -28,7 +28,7 @@ use super::{
     },
     gemm::{Epilogue, Products, matrix_shape, read_loader, read_shell},
     set_once,
-    structured::attention_inputs,
+    structured::{attention_inputs, read_only_op},
     unexpected_op,
 };
 use crate::{
@@ -288,20 +288,9 @@ fn read_structured<O: Op + Clone>(
     tasks: TasksOp,
     bindings: &Bindings,
 ) -> Result<(Vec<EventRef>, O, Vec<EventRef>), CodegenErr> {
-    let (mut waits, mut signals, mut structured) = (Vec::new(), Vec::new(), None);
-    for op in tasks.get_body_block(ctx).iter(ctx) {
-        if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
-            waits.push(bindings.awaited_event(ctx, wait)?);
-        } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
-            signals.push(bindings.signalled_event(ctx, signal)?);
-        } else if let Some(op) = Operation::get_op::<O>(op, ctx) {
-            set_once(&mut structured, op, "structured op", name)?;
-        } else if !Operation::is_op::<YieldOp>(op, ctx) {
-            return Err(unexpected_op(ctx, op, &format!("split task `@{name}`")));
-        }
-    }
-    let structured = structured.ok_or_else(|| unsupported(name, "has no structured op"))?;
-    Ok((waits, structured, signals))
+    let place = format!("split task `@{name}`");
+    let read = |op| Ok(Operation::get_op::<O>(op, ctx));
+    read_only_op(ctx, [name, &place], tasks, bindings, read)
 }
 
 // =======================================================================
@@ -320,12 +309,12 @@ impl PartialTiles<'_> {
     /// c0 * bm, c1 * bn]` for a product and `[part, c0, c1, all]` for a row sum.
     fn buffer(
         &self,
+        ctx: &Context,
         bindings: &Bindings,
         carried: Carried,
-        buffer: Value,
-        coords: &[Value],
-        offset: TileOffsetAttr,
+        op: &impl TransferOp,
     ) -> Result<BufferId, CodegenErr> {
+        let (coords, offset) = (op.coord_operands(ctx), op.offset(ctx));
         let [bm, bn] = self.tile;
         let is_index = |entry: DimTileOffset, wanted: TaskCoord| match entry {
             DimTileOffset::Index { arg_idx } => bindings.coord(coords[arg_idx]) == Ok(wanted),
@@ -359,7 +348,7 @@ impl PartialTiles<'_> {
             let detail = "has a partial result at an unexpected place";
             return Err(unsupported(self.name, detail));
         }
-        bindings.buffer(buffer)
+        bindings.buffer(op.buffer(ctx))
     }
 }
 
@@ -409,17 +398,11 @@ impl SplitTasks<'_> {
                 let carried = accum.map(|at| stream.carried[at]);
                 let carried = carried
                     .ok_or_else(|| unsupported(name, "has a part that stores a changed sum"))?;
-                let buffer = tiles.buffer(
-                    &consumer_bindings,
-                    carried,
-                    store.buffer(ctx),
-                    &store.coord_operands(ctx),
-                    store.offset(ctx),
-                )?;
+                let buffer = tiles.buffer(ctx, &consumer_bindings, carried, &store)?;
                 let slot = &mut partials[stream.input(carried)];
                 set_once(slot, buffer, "store of one partial result", name)?;
             } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
-                part_signals.push(consumer_bindings.signalled_event(ctx, signal)?);
+                part_signals.push(consumer_bindings.event(ctx, &signal)?);
             } else if !Operation::is_op::<RoleEndOp>(op, ctx) {
                 return Err(unexpected_op(ctx, op, &format!("the parts of `@{name}`")));
             }
@@ -511,9 +494,9 @@ fn read_merge(
     let mut stored: Option<(TileTransfer, ElementwiseFn, DType)> = None;
     for op in tasks.get_body_block(ctx).iter(ctx) {
         if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
-            waits.push(bindings.awaited_event(ctx, wait)?);
+            waits.push(bindings.event(ctx, &wait)?);
         } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
-            signals.push(bindings.signalled_event(ctx, signal)?);
+            signals.push(bindings.event(ctx, &signal)?);
         } else if let Some(zero) = Operation::get_op::<TileZeroOp>(op, ctx) {
             zeros.push(zero.get_result_res(ctx));
         } else if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {
@@ -528,12 +511,7 @@ fn read_merge(
         } else if let Some(load) = Operation::get_op::<LoadTileOp>(op, ctx) {
             let tile = load.get_result_tile(ctx);
             let input = stream.num_accums() + side.len();
-            let transfer = bindings.transfer(
-                ctx,
-                load.buffer(ctx),
-                &load.coord_operands(ctx),
-                load.offset(ctx),
-            )?;
+            let transfer = bindings.transfer(ctx, &load)?;
             define_input_tile(ctx, &mut scope, tile, input, axis_of_1d(&transfer))
                 .ok_or_else(|| unsupported(name, "loads something else than a tile"))?;
             side.push(TileInput {
@@ -545,12 +523,7 @@ fn read_merge(
             let function = scope
                 .function(tile)
                 .ok_or_else(|| unsupported(name, "stores an unknown tile"))?;
-            let transfer = bindings.transfer(
-                ctx,
-                store.buffer(ctx),
-                &store.coord_operands(ctx),
-                store.offset(ctx),
-            )?;
+            let transfer = bindings.transfer(ctx, &store)?;
             let dtype = channel_without_pages(ctx, name, tile)?.dtype;
             set_once(&mut stored, (transfer, function, dtype), "result", name)?;
         } else if is_tile_math(ctx, op) {
@@ -608,13 +581,7 @@ fn check_sums(
     for ((sum, &accum), &carried) in last.operands().zip(&accums).zip(&stream.carried) {
         let add = producer::<TileAddOp>(ctx, sum).ok_or_else(unexpected)?;
         let load = producer::<LoadTileOp>(ctx, add.get_operand_rhs(ctx)).ok_or_else(unexpected)?;
-        let buffer = tiles.buffer(
-            bindings,
-            carried,
-            load.buffer(ctx),
-            &load.coord_operands(ctx),
-            load.offset(ctx),
-        )?;
+        let buffer = tiles.buffer(ctx, bindings, carried, &load)?;
         if add.get_operand_lhs(ctx) != accum || buffer != partials[stream.input(carried)] {
             return Err(unexpected());
         }

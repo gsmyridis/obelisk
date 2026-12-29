@@ -20,7 +20,7 @@ mod coords;
 pub use coords::CoordErr;
 
 mod events;
-pub use events::{EventOpErr, EventSignalOp, EventWaitOp, EventsOp};
+pub use events::{EventAccessOp, EventOpErr, EventSignalOp, EventWaitOp, EventsOp};
 
 mod graph;
 pub use graph::{AllocBufferOp, GraphOp, GraphOpErr, TasksOp};
@@ -51,4 +51,6 @@ pub use structured::{
 };
 
 mod transfer;
-pub use transfer::{LoadAsyncOp, LoadTileOp, ReadIndexOp, StoreAsyncOp, StoreTileOp, TransferErr};
+pub use transfer::{
+    LoadAsyncOp, LoadTileOp, ReadIndexOp, StoreAsyncOp, StoreTileOp, TransferErr, TransferOp,
+};

@@ -72,43 +72,49 @@ pub enum TransferErr {
 // What the Ops Share
 // =======================================================================
 
-/// Implements the accessors of a transfer whose operand `$buffer` is the HBM buffer and whose
+/// A transfer between the chip and one tile of an HBM buffer.
+pub trait TransferOp: Op {
+    /// The HBM buffer.
+    fn buffer(&self, ctx: &Context) -> Value;
+
+    /// The coordinates that [`offset`](Self::offset) refers to.
+    fn coord_operands(&self, ctx: &Context) -> Vec<Value>;
+
+    /// Where the tile starts in the buffer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the op has no offset, which its verifier rejects.
+    fn offset(&self, ctx: &Context) -> TileOffsetAttr {
+        let offset = offset_attr(ctx, self.get_operation());
+        offset.expect("a verified transfer has an offset")
+    }
+}
+
+/// Implements [`TransferOp`] for an op whose operand `$buffer` is the HBM buffer and whose
 /// coordinates start at operand `$coords`.
-macro_rules! impl_transfer_accessors {
+macro_rules! impl_transfer_op {
     ($op:ident, buffer = $buffer:literal, coords = $coords:literal) => {
-        impl $op {
-            /// Where the tile starts in the buffer.
-            ///
-            /// # Panics
-            ///
-            /// Panics if the op has no offset, which its verifier rejects.
-            pub fn offset(&self, ctx: &Context) -> TileOffsetAttr {
-                let offset = self.get_attr_offset(ctx);
-                offset.expect("a verified transfer has an offset")
-            }
-
-            fn get_attr_offset(&self, ctx: &Context) -> Option<TileOffsetAttr> {
-                let op = self.get_operation().deref(ctx);
-                op.attributes.get(&ATTR_KEY_OFFSET).cloned()
-            }
-
-            fn set_attr_offset(&self, ctx: &mut Context, offset: TileOffsetAttr) {
-                let mut op = self.get_operation().deref_mut(ctx);
-                op.attributes.set(ATTR_KEY_OFFSET.clone(), offset);
-            }
-
-            /// The HBM buffer.
-            pub fn buffer(&self, ctx: &Context) -> Value {
+        impl TransferOp for $op {
+            fn buffer(&self, ctx: &Context) -> Value {
                 self.get_operation().deref(ctx).get_operand($buffer)
             }
 
-            /// The coordinates that [`offset`](Self::offset) refers to.
-            pub fn coord_operands(&self, ctx: &Context) -> Vec<Value> {
+            fn coord_operands(&self, ctx: &Context) -> Vec<Value> {
                 let op = self.get_operation().deref(ctx);
                 op.operands().skip($coords).collect()
             }
         }
     };
+}
+
+fn offset_attr(ctx: &Context, op: Ptr<Operation>) -> Option<TileOffsetAttr> {
+    op.deref(ctx).attributes.get(&ATTR_KEY_OFFSET).cloned()
+}
+
+fn set_offset_attr(ctx: &Context, op: Ptr<Operation>, offset: TileOffsetAttr) {
+    let mut op = op.deref_mut(ctx);
+    op.attributes.set(ATTR_KEY_OFFSET.clone(), offset);
 }
 
 /// Checks that a tile of this shape and dtype, at `offset`, fits `buffer`. The tile has one
@@ -193,7 +199,7 @@ fn verify_buffer_tile(
 #[derive(Debug)]
 pub struct ReadIndexOp;
 
-impl_transfer_accessors!(ReadIndexOp, buffer = 0, coords = 1);
+impl_transfer_op!(ReadIndexOp, buffer = 0, coords = 1);
 
 impl ReadIndexOp {
     /// Creates the op.
@@ -212,7 +218,7 @@ impl ReadIndexOp {
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, results, operands, vec![], 0);
         let read = Self { op };
-        read.set_attr_offset(ctx, offset);
+        set_offset_attr(ctx, op, offset);
         read.verify(ctx)?;
         Ok(read)
     }
@@ -228,7 +234,7 @@ impl Verify for ReadIndexOp {
                 return verify_err!(self.loc(ctx), TransferErr::ExpectedBuffer { op_name });
             }
         }?;
-        let offset = self.get_attr_offset(ctx);
+        let offset = offset_attr(ctx, op);
         let is_one = |entry: &DimTileOffset| {
             matches!(entry, DimTileOffset::Index { .. } | DimTileOffset::Zero)
         };
@@ -259,7 +265,7 @@ impl Verify for ReadIndexOp {
 #[derive(Debug)]
 pub struct LoadTileOp;
 
-impl_transfer_accessors!(LoadTileOp, buffer = 0, coords = 1);
+impl_transfer_op!(LoadTileOp, buffer = 0, coords = 1);
 
 impl LoadTileOp {
     /// Creates the op.
@@ -278,7 +284,7 @@ impl LoadTileOp {
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![tile_ty.into()], operands, vec![], 0);
         let load = Self { op };
-        load.set_attr_offset(ctx, offset);
+        set_offset_attr(ctx, op, offset);
         load.verify(ctx)?;
         Ok(load)
     }
@@ -298,7 +304,7 @@ impl Verify for LoadTileOp {
             self.buffer(ctx),
             (tile.shape(), tile.dtype()),
             &self.coord_operands(ctx),
-            self.get_attr_offset(ctx),
+            offset_attr(ctx, op),
         )
     }
 }
@@ -316,7 +322,7 @@ impl Verify for LoadTileOp {
 #[derive(Debug)]
 pub struct StoreTileOp;
 
-impl_transfer_accessors!(StoreTileOp, buffer = 1, coords = 2);
+impl_transfer_op!(StoreTileOp, buffer = 1, coords = 2);
 
 impl StoreTileOp {
     /// Creates the op.
@@ -335,7 +341,7 @@ impl StoreTileOp {
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![], operands, vec![], 0);
         let store = Self { op };
-        store.set_attr_offset(ctx, offset);
+        set_offset_attr(ctx, op, offset);
         store.verify(ctx)?;
         Ok(store)
     }
@@ -362,7 +368,7 @@ impl Verify for StoreTileOp {
             self.buffer(ctx),
             (tile.shape(), tile.dtype()),
             &self.coord_operands(ctx),
-            self.get_attr_offset(ctx),
+            offset_attr(ctx, op),
         )
     }
 }
@@ -389,7 +395,7 @@ impl Verify for StoreTileOp {
 #[derive(Debug)]
 pub struct LoadAsyncOp;
 
-impl_transfer_accessors!(LoadAsyncOp, buffer = 0, coords = 2);
+impl_transfer_op!(LoadAsyncOp, buffer = 0, coords = 2);
 
 impl LoadAsyncOp {
     /// Creates the op.
@@ -409,7 +415,7 @@ impl LoadAsyncOp {
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, results, operands, vec![], 0);
         let load = Self { op };
-        load.set_attr_offset(ctx, offset);
+        set_offset_attr(ctx, op, offset);
         load.verify(ctx)?;
         Ok(load)
     }
@@ -431,7 +437,7 @@ impl Verify for LoadAsyncOp {
             self.buffer(ctx),
             (page.shape(), page.dtype()),
             &self.coord_operands(ctx),
-            self.get_attr_offset(ctx),
+            offset_attr(ctx, op),
         )
     }
 }
@@ -448,7 +454,7 @@ impl Verify for LoadAsyncOp {
 #[derive(Debug)]
 pub struct StoreAsyncOp;
 
-impl_transfer_accessors!(StoreAsyncOp, buffer = 1, coords = 2);
+impl_transfer_op!(StoreAsyncOp, buffer = 1, coords = 2);
 
 impl StoreAsyncOp {
     /// Creates the op.
@@ -468,7 +474,7 @@ impl StoreAsyncOp {
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, results, operands, vec![], 0);
         let store = Self { op };
-        store.set_attr_offset(ctx, offset);
+        set_offset_attr(ctx, op, offset);
         store.verify(ctx)?;
         Ok(store)
     }
@@ -490,7 +496,7 @@ impl Verify for StoreAsyncOp {
             self.buffer(ctx),
             (page.shape(), page.dtype()),
             &self.coord_operands(ctx),
-            self.get_attr_offset(ctx),
+            offset_attr(ctx, op),
         )
     }
 }
