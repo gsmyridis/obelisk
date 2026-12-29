@@ -38,3 +38,84 @@ pub fn keyword_parser<'a, T: 'a>(
             })
         })
 }
+
+/// Declares an enum with one word per variant, and the functions that map between the two. The
+/// words are written once, so the two directions cannot disagree.
+///
+/// With `parse as "<what is expected>"`, the words are also how the enum is printed and parsed in
+/// the textual IR.
+///
+/// ```text
+/// keyword_enum! {
+///     /// How a reduction combines elements.
+///     pub enum Combiner {
+///         /// Sum. Starts from 0.
+///         Add = "add",
+///     }
+///     /// The keyword of this combiner in the textual IR.
+///     keyword;
+///     from_keyword;
+///     parse as "a combiner";
+/// }
+/// ```
+#[macro_export]
+macro_rules! keyword_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $($(#[$variant_meta:meta])* $variant:ident = $word:literal),* $(,)?
+        }
+        $(#[$to_meta:meta])*
+        $to_word:ident;
+        $from_word:ident;
+        $(parse as $expected:literal;)?
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($(#[$variant_meta])* $variant),*
+        }
+
+        impl $name {
+            $(#[$to_meta])*
+            pub const fn $to_word(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $word),*
+                }
+            }
+
+            #[doc = concat!("Inverse of [`", stringify!($to_word), "`](Self::", stringify!($to_word), ").")]
+            pub fn $from_word(word: &str) -> Option<Self> {
+                match word {
+                    $($word => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+
+        $(
+            impl ::std::fmt::Display for $name {
+                fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                    f.write_str(self.$to_word())
+                }
+            }
+
+            ::pliron::impl_printable_for_display!($name);
+
+            impl ::pliron::parsable::Parsable for $name {
+                type Arg = ();
+                type Parsed = Self;
+
+                fn parse<'a>(
+                    state_stream: &mut ::pliron::parsable::StateStream<'a>,
+                    _arg: (),
+                ) -> ::pliron::parsable::ParseResult<'a, Self> {
+                    use ::pliron::combine::Parser as _;
+                    $crate::parse::keyword_parser($expected, Self::$from_word)
+                        .parse_stream(state_stream)
+                        .into()
+                }
+            }
+        )?
+    };
+}

@@ -11,7 +11,7 @@ use pliron::{
     combine::{self, Parser, token},
     context::Context,
     identifier::Identifier,
-    impl_printable_for_display, input_err, input_error,
+    input_err, input_error,
     irfmt::parsers::{delimited_list_parser, int_parser, location, spaced},
     location::Location,
     parsable::{IntoParseResult, Parsable, ParseResult, StateStream},
@@ -20,31 +20,6 @@ use pliron::{
 };
 
 use super::{AxisTile, ScheduleAttr, WaitGranularity};
-
-// =======================================================================
-// Keywords
-// =======================================================================
-
-impl fmt::Display for WaitGranularity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.keyword())
-    }
-}
-
-impl_printable_for_display!(WaitGranularity);
-
-impl Parsable for WaitGranularity {
-    type Arg = ();
-    type Parsed = Self;
-
-    fn parse<'a>(state_stream: &mut StateStream<'a>, _arg: ()) -> ParseResult<'a, Self> {
-        keyword_parser("`task` or `stream_step`", |word| {
-            Self::ALL.into_iter().find(|g| g.keyword() == word)
-        })
-        .parse_stream(state_stream)
-        .into()
-    }
-}
 
 // =======================================================================
 // Axis Entries

@@ -16,6 +16,8 @@ use pliron::{
     result::Result,
 };
 
+use crate::keyword_enum;
+
 /// An elementwise function of one or two operands of the result's dtype. Casts are not among them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ElementwiseKind {
@@ -23,61 +25,32 @@ pub enum ElementwiseKind {
     Binary(BinaryKind),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum UnaryKind {
-    /// `max(x, 0)`.
-    Relu,
-    /// `x / (1 + exp(-x))`.
-    Silu,
-    /// `1 / sqrt(x)`.
-    Rsqrt,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BinaryKind {
-    Add,
-    Mul,
-    /// The smaller one.
-    Min,
-    /// The larger one.
-    Max,
-}
-
-impl UnaryKind {
-    const ALL: [Self; 3] = [Self::Relu, Self::Silu, Self::Rsqrt];
-
+keyword_enum! {
+    pub enum UnaryKind {
+        /// `max(x, 0)`.
+        Relu = "relu",
+        /// `x / (1 + exp(-x))`.
+        Silu = "silu",
+        /// `1 / sqrt(x)`.
+        Rsqrt = "rsqrt",
+    }
     /// Its name in the front end, in the names of ops, and in emitted Mojo.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Relu => "relu",
-            Self::Silu => "silu",
-            Self::Rsqrt => "rsqrt",
-        }
-    }
-
-    /// Inverse of [`name`](Self::name).
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.name() == name)
-    }
+    name;
+    from_name;
 }
 
-impl BinaryKind {
-    const ALL: [Self; 4] = [Self::Add, Self::Mul, Self::Min, Self::Max];
-
+keyword_enum! {
+    pub enum BinaryKind {
+        Add = "add",
+        Mul = "mul",
+        /// The smaller one.
+        Min = "min",
+        /// The larger one.
+        Max = "max",
+    }
     /// Its name in the front end and in the names of ops.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Mul => "mul",
-            Self::Min => "min",
-            Self::Max => "max",
-        }
-    }
-
-    /// Inverse of [`name`](Self::name).
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.name() == name)
-    }
+    name;
+    from_name;
 }
 
 /// An op that computes one [`ElementwiseKind`].

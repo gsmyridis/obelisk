@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use common::keyword_enum;
 use dialect_mkf::axis::{AxisId, AxisSet};
 use pliron::{
     common_traits::Verify, context::Context, derive::pliron_attr, result::Result, verify_err_noloc,
@@ -72,26 +73,20 @@ impl AxisPlacement {
     }
 }
 
-/// When a Task waits for a gated operand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum WaitGranularity {
-    /// Once, before the Task reads anything, for all it will read of the operand.
-    #[default]
-    Task,
-    /// Before each stream step, for the tile that this step reads.
-    StreamStep,
-}
-
-impl WaitGranularity {
-    const ALL: [Self; 2] = [Self::Task, Self::StreamStep];
-
-    /// The word for this granularity in the textual IR.
-    pub const fn keyword(self) -> &'static str {
-        match self {
-            Self::Task => "task",
-            Self::StreamStep => "stream_step",
-        }
+keyword_enum! {
+    /// When a Task waits for a gated operand.
+    #[derive(Default)]
+    pub enum WaitGranularity {
+        /// Once, before the Task reads anything, for all it will read of the operand.
+        #[default]
+        Task = "task",
+        /// Before each stream step, for the tile that this step reads.
+        StreamStep = "stream_step",
     }
+    /// The word for this granularity in the textual IR.
+    keyword;
+    from_keyword;
+    parse as "`task` or `stream_step`";
 }
 
 // =======================================================================
