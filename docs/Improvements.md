@@ -68,6 +68,8 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | [Reuse buffers](#reuse-buffers) | memory, perhaps L2 | suspected | planned in `mkt` |
 | **Blackwell hardware** | | | |
 | [Pairs of SMs](#pairs-of-sms) (SG, MAX) | large tiles, shared loads | suspected | idea |
+| **Mixture of experts** | | | |
+| [Group rows by expert](#group-rows-by-expert) (MAX) | experts at batch 4 and more | calculated | idea |
 | **Larger projects** | | | |
 | [A graph for the prompt](#a-graph-for-the-prompt) | time to the first token | known gap | design proposed |
 | [Fewer bytes per token](#fewer-bytes-per-token) (SG, MAX) | the limit itself | estimated | idea |
@@ -366,6 +368,29 @@ Two SMs of a pair can read each other's SMEM and compute one tile together, so t
 Large tiles would load less.
 With few rows, all that SMs share is a slice of `x`, which is small, so the gain is probably at large batches.
 Neither `mks` nor `mkt` can describe such a pair yet.
+
+### Mixture of experts
+
+#### Group rows by expert
+
+A layer with experts picks a few of them for every row, 4 of 32 in GPT-OSS.
+If every pick reads the weights of its own expert, rows that pick the same expert read the same weights again.
+Reading weights is what takes the time of a small batch, so this limits how well a batch pays off:
+
+| Batch | Picks | Distinct experts |
+|---|---|---|
+| 1 | 4 | 4 |
+| 4 | 16 | about 13 |
+| 16 | 64 | about 28 |
+
+The last column is calculated for rows that pick evenly and independently. Real rows may agree more often.
+At batch 16 more than half of the reads would be repeated, and at batch 1 none.
+
+Sorting the picks by expert and multiplying all rows of an expert at once reads each one once.
+MAX does this: it sorts the picks, runs one grouped product per expert, and then restores the order and sums (read in its code, not run).
+The difficulty is that the size of a group changes with every step, while Tasks and trigger counts are fixed at compile time.
+One idea is a Task for every expert that only signals if no row picked it. Nobody has tried it.
+The repeated reads may also hit the L2 cache, which would make them cheaper than the table suggests. That needs a measurement.
 
 ### Larger projects
 
