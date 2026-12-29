@@ -169,13 +169,13 @@ def _checkpoint(model: str) -> Component:
     revision = pinned_revision(model)
     download = (
         f"uvx --from huggingface_hub hf download {shlex.quote(model)}"
-        # Llama repositories hold the weights a second time, in Meta's own format.
-        f" --revision {revision} --exclude 'original/*'"
+        # Llama and GPT-OSS repositories hold the weights again, in formats that no engine reads.
+        f" --revision {revision} --exclude 'original/*' --exclude 'metal/*'"
     )
     # A download by commit does not say what `main` is, and engines ask the cache for that.
     name_it = f"mkdir -p {entry}/refs && printf %s {revision} > {entry}/refs/main"
     # The download also caches the list of all files. huggingface_hub compares a snapshot with it
-    # when it is offline, and would refuse the one without `original/*` as incomplete.
+    # when it is offline, and would refuse the one without the excluded files as incomplete.
     forget_list = f"rm -rf {entry}/trees"
     return _stamped(
         f"checkpoint {slug(model)}",

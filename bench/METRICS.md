@@ -112,6 +112,16 @@ example, claim most of the GPU at start and manage it themselves.
 In-process engines (transformers, Obelisk) note an arrival when the tokens of a step are on the host.
 The latencies of servers include HTTP on the local machine.
 
+**Batches of mixed lengths** (`mixed_lengths` in a workload). Of each four prompts one has 8/15 of the
+tokens, and the others 4/15, 2/15 and 1/15, so there are as many tokens as with equal lengths. Input
+tokens and the roofline count the average.
+
+- *Obelisk* aligns the prompts at their ends: shorter ones begin later, and all sequences generate
+  their first token in the same step. Every timed step has the whole batch.
+- *Servers* may generate for a short prompt while they still process a long one. The differential TPOT
+  assumes that the prefill cancels, which was not checked for them with mixed lengths.
+- MPK, MegaKittens and transformers need equal prompts, and the tool refuses such a workload for them.
+
 ## Warmup and the state of the GPU
 
 The warmup discards at least as many repetitions as the workload says, and goes on until two in a row

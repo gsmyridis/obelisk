@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from itertools import chain, islice
 from pathlib import Path
 
 from obelisk.artifact import EmittedMojo
@@ -35,19 +36,14 @@ class ObeliskDriver(DriverProcess):
     """A running `obelisk_driver.py`."""
 
     def predict(self, sequences: list[list[int]]) -> list[list[int]]:
-        """The next token after every position of sequences of the same length."""
-        words = " ".join(str(t) for sequence in sequences for t in sequence)
-        tokens = [int(t) for t in self.ask(f"predict {words}", "tokens").split()]
-        length = len(sequences[0])
-        return [tokens[i : i + length] for i in range(0, len(tokens), length)]
+        """The next token after every position of each sequence."""
+        answer = self.ask(f"predict {_words(sequences)}", "tokens")
+        tokens = iter(int(t) for t in answer.split())
+        return [list(islice(tokens, len(sequence))) for sequence in sequences]
 
     def decode(self, prompts: list[list[int]], new_tokens: int) -> list[list[int]]:
-        if len({len(p) for p in prompts}) != 1:
-            raise RuntimeError(
-                "the sequences of a batch share one position, so prompts must be equally long"
-            )
-        words = [new_tokens, *(t for p in prompts for t in p)]
-        tokens = [int(t) for t in self.ask(" ".join(map(str, words)), "tokens").split()]
+        answer = self.ask(f"{new_tokens} {_words(prompts)}", "tokens")
+        tokens = [int(t) for t in answer.split()]
         if len(tokens) != new_tokens * len(prompts):
             raise RuntimeError(
                 f"asked for {new_tokens} tokens x {len(prompts)}, got {len(tokens)}"
@@ -64,6 +60,12 @@ class ObeliskDriver(DriverProcess):
         return Timeline.load(path)
 
 
+def _words(sequences: list[list[int]]) -> str:
+    """Sequences as the driver reads them: all lengths, then all tokens."""
+    lengths = [len(sequence) for sequence in sequences]
+    return " ".join(map(str, [*lengths, *chain.from_iterable(sequences)]))
+
+
 class ObeliskEngine(CheckedEngine[ObeliskDriver]):
     """Obelisk's megakernels, with a driver process per batch size."""
 
@@ -74,8 +76,7 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
     ) -> None:
         super().__init__(model)
         self._options = options
-        self._batches = workload.batch_sizes
-        self._longest_sequence = workload.longest_sequence
+        self._workload = workload
         self._artifacts = BENCH_DIR / "artifacts" / slug(model)
         self._weights = BENCH_DIR / "weights" / slug(model)
         self._log_path = log_path
@@ -102,7 +103,10 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
         status("building the megakernels and the small graphs with mojo")
         tests = self._artifacts.parent / "tests"
         artifacts = [
-            *(self._artifacts / self._options.artifact(b) for b in self._batches),
+            *(
+                self._artifacts / self._options.artifact(b)
+                for b in self._workload.batch_sizes
+            ),
             *(path.parent for path in sorted(tests.glob("*/manifest.json"))),
         ]
         started = time.monotonic()
@@ -158,11 +162,25 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
         )
 
     def compare(self, driver: ObeliskDriver, reference: dict, batch: int) -> dict:
-        # Every position that the timed runs reach.
-        length = self._longest_sequence
-        given = [sequence[:length] for sequence in reference["sequences"][:batch]]
+        # Every position that the timed runs reach, and with sequences as uneven as theirs.
+        w = self._workload
+        lengths = [
+            length + w.decode_len
+            for length in w.prompt_lengths(batch, max(w.prompt_lens))
+        ]
+        given = [
+            sequence[:length]
+            for sequence, length in zip(
+                reference["sequences"][:batch], lengths, strict=True
+            )
+        ]
+        predicted = driver.predict(given)
+        # Written before the check, which only names the first wrong token: this shows how many
+        # there are and where, without another run.
+        name = f"{self._log_path.name.removesuffix('.driver.log')}-b{batch}.json"
+        self._log_path.with_name(name).write_text(json.dumps(predicted))
         return reference_tokens.check_predictions(
-            reference, driver.predict(given), self._options.check_margin
+            reference, predicted, self._options.check_margin
         )
 
     def generate(self, prompts: list[list[int]], new_tokens: int) -> BatchTiming:
@@ -171,7 +189,8 @@ class ObeliskEngine(CheckedEngine[ObeliskDriver]):
         driver.decode(prompts, new_tokens)
         elapsed = time.perf_counter() - started
         if self._options.profile and new_tokens > 1:
-            self._write_timeline(driver, len(prompts), len(prompts[0]))
+            average = sum(map(len, prompts)) // len(prompts)
+            self._write_timeline(driver, len(prompts), average)
         return BatchTiming(elapsed, [len(p) for p in prompts])
 
     def _write_timeline(

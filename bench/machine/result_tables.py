@@ -22,6 +22,7 @@ from harness.report import (
     at_prompt,
     comparison,
     metrics_by_case,
+    prompts_of,
     roofline_s,
     show_ratio,
 )
@@ -151,9 +152,8 @@ def result_tables(results: Sequence[dict]) -> list[RenderableType]:
 
 def _heading(result: dict) -> Text:
     gpu, w = result["system"].get("gpu"), result["workload"]
-    prompts = ", ".join(map(str, w["prompt_lens"]))
     return Text(
-        f"{gpu['name'] if gpu else 'simulated, no GPU'} · prompt {prompts} · "
+        f"{gpu['name'] if gpu else 'simulated, no GPU'} · {prompts_of(w)} · "
         f"decode {w['decode_len']} · {w['repeats']} repeats · "
         f"{w.get('rounds', 1)} rounds · greedy · bf16",
         "dim",

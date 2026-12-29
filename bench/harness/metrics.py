@@ -191,10 +191,10 @@ def case_metrics(
         # when a request for one token returns.
         source = "whole batch"
         ttft, end_to_end = [r["t_short_s"] for r in runs], [r["t_full_s"] for r in runs]
-        walls, inputs = (
-            end_to_end,
-            [batch * point["prompt_tokens_observed"]["max"]] * len(runs),
-        )
+        # Files from before 29 December 2026 have no mean. Their prompts had one length.
+        observed = point["prompt_tokens_observed"]
+        inputs = [batch * observed.get("mean", observed["max"])] * len(runs)
+        walls = end_to_end
 
     failed = [why for batch_reasons in reasons for why in batch_reasons if why]
     return CaseMetrics(

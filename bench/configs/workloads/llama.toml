@@ -1,0 +1,13 @@
+# Compares Llama 3.2 with HuggingFace over a long context, and times it. The repositories are gated,
+# see README.md.
+engines = ["obelisk"]
+models = ["meta-llama/Llama-3.2-1B-Instruct", "meta-llama/Llama-3.2-3B-Instruct"]
+batch_sizes = [1, 4, 16]
+prompt_lens = [2048]
+decode_len = 256         # see context.toml
+max_model_len = 4096     # as in decode.toml, so that all workloads can use the same megakernels
+seed = 0
+warmup = 2
+repeats = 3
+latency_repeats = 0
+engine_timeout_s = 3600

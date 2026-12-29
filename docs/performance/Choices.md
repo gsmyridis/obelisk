@@ -541,7 +541,7 @@ So the window stays as it is, 8 tokens on Hopper and 16 on Blackwell, but with 8
 
 An earlier version took a window of 4 on Hopper instead. That halved the loads on their way, and on Blackwell some registers were still spilled.
 
-**Derived** from the assembled code of two attention layers of GPT-OSS's size, at batch 1, 4 and 16. Nothing spills there, and the megakernel for Blackwell takes 190 registers instead of all 255. No GPU has run them, so we don't know what it saves. With 8 tokens at once both still spill.
+**Derived** from the assembled code of two attention layers of GPT-OSS's size, at batch 1, 4 and 16. Nothing spills there, and the megakernel for Blackwell takes 190 registers instead of all 255. With all 24 layers 4 to 32 bytes spill at batch 4 and 16, most of them used once per layer ([Improvements](../Improvements.md)). No GPU has run them, so we don't know what it saves. With 8 tokens at once both still spill.
 
 ### A sliding window needs few parts
 

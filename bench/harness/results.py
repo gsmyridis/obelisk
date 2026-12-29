@@ -8,6 +8,7 @@ timed only the differential pass, schema 2 had one prompt length and one round.
 from __future__ import annotations
 
 import json
+import statistics
 from dataclasses import asdict
 from pathlib import Path
 
@@ -111,6 +112,7 @@ def _merge_points(points: list[dict]) -> dict:
         "prompt_tokens_observed": {
             "min": min(o["min"] for o in observed),
             "max": max(o["max"] for o in observed),
+            "mean": statistics.fmean(o.get("mean", o["max"]) for o in observed),
         },
         "peak_gpu_memory_bytes": max((p for p in peaks if p is not None), default=None),
         # Files from before 28 December 2026 have no conditions.

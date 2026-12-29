@@ -1,0 +1,12 @@
+# What mixed.toml is compared with: as many tokens, in sequences of the same length.
+engines = ["obelisk", "obelisk-profile"]
+models = ["Qwen/Qwen3-1.7B", "openai/gpt-oss-20b"]
+batch_sizes = [16]
+prompt_lens = [960]
+decode_len = 256         # see context.toml
+max_model_len = 4096     # as in decode.toml, so that all workloads can use the same megakernels
+seed = 0
+warmup = 2
+repeats = 3
+latency_repeats = 0
+engine_timeout_s = 3600

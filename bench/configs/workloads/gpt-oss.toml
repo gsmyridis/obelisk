@@ -1,0 +1,14 @@
+# The first runs of GPT-OSS on a GPU. Its attention has 8 query heads per KV head, half of its layers
+# a sliding window, and its experts weights of 4 bits. No other model here has any of these.
+# Every batch size is compared with HuggingFace before it is timed.
+engines = ["obelisk", "obelisk-profile"]
+models = ["openai/gpt-oss-20b"]
+batch_sizes = [1, 4, 16]
+prompt_lens = [128, 2048]
+decode_len = 256         # see context.toml
+max_model_len = 4096     # as in decode.toml, so that all workloads can use the same megakernels
+seed = 0
+warmup = 2
+repeats = 3              # few, because Obelisk also decodes the 2048 tokens of the prompt
+latency_repeats = 0
+engine_timeout_s = 3600

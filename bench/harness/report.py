@@ -68,7 +68,7 @@ def summary_markdown(results: list[dict]) -> str:
     else:
         lines.append("GPU: none (simulated run)")
     lines.append(
-        f"Workload: prompt {', '.join(map(str, w['prompt_lens']))} · decode {w['decode_len']} · "
+        f"Workload: {prompts_of(w)} · decode {w['decode_len']} · "
         f"{w['repeats']} repeats after {w['warmup']} warmup or more · "
         f"{w.get('latency_repeats', 0)} latency repeats · "
         f"{w.get('rounds', 1)} rounds · greedy · bf16"
@@ -170,6 +170,13 @@ def _model_section(model: str, results: list[dict]) -> list[str]:
                 *_table(_LATENCY_HEADER, rows),
             ]
     return lines + footnotes.lines()
+
+
+def prompts_of(workload: dict) -> str:
+    """The prompt lengths of a workload, which in older results are always equal."""
+    shown = f"prompt {', '.join(map(str, workload['prompt_lens']))}"
+    mixed = workload.get("mixed_lengths", False)
+    return f"{shown} on average, of mixed lengths" if mixed else shown
 
 
 def at_prompt(prompt_len: int, workload: dict) -> str:

@@ -20,6 +20,12 @@ REFERENCE_LEN = 3328
 workload, `context`: a check of the first positions says nothing about a full KV cache."""
 
 
+MIXED_SHARES = (8, 4, 2, 1)
+"""How the prompt tokens of a batch are divided among each four of its sequences, if their lengths
+are mixed. An SM that computes attention for the first has 8 times the work of one for the last.
+Chosen as a clearly uneven batch, not measured from real requests."""
+
+
 def slug(model: str) -> str:
     """The name of a HuggingFace model as one path component."""
     return model.replace("/", "--")
@@ -36,6 +42,7 @@ class Case:
 
     batch: int
     prompt_len: int
+    """The average over the batch, see `Workload.prompt_lengths`."""
 
 
 @dataclass(frozen=True)
@@ -57,13 +64,28 @@ class Workload:
     """For one start of one engine on one model."""
     rounds: int = 1
     """How often every engine is started, in reverse order in every other round."""
+    mixed_lengths: bool = False
+    """Whether the prompts of a batch differ in length. Their average is still the prompt length."""
     engines: list[str] | None = None
     """The engines to run if the command line names none, default every enabled one."""
 
     @property
     def longest_sequence(self) -> int:
-        """Prompt and output of the longest case, in tokens."""
-        return max(self.prompt_lens) + self.decode_len
+        """Prompt and output of the longest sequence of all cases, in tokens."""
+        lengths = (
+            self.prompt_lengths(b, p)
+            for b in self.batch_sizes
+            for p in self.prompt_lens
+        )
+        return max(map(max, lengths)) + self.decode_len
+
+    def prompt_lengths(self, batch: int, prompt_len: int) -> list[int]:
+        """The length of each prompt of a batch whose average is `prompt_len`."""
+        if not self.mixed_lengths:
+            return [prompt_len] * batch
+        shares = len(MIXED_SHARES)
+        four = [prompt_len * shares * s // sum(MIXED_SHARES) for s in MIXED_SHARES]
+        return four * (batch // shares)
 
     def __post_init__(self) -> None:
         _check(self.rounds >= 1, "rounds must be >= 1")
@@ -81,6 +103,16 @@ class Workload:
             "warmup and latency_repeats must not be negative",
         )
         _check(all(b >= 1 for b in self.batch_sizes), "batch sizes must be positive")
+        if self.mixed_lengths:
+            shares, total = len(MIXED_SHARES), sum(MIXED_SHARES)
+            _check(
+                all(b % shares == 0 for b in self.batch_sizes),
+                f"mixed_lengths needs batch sizes that are multiples of {shares}",
+            )
+            _check(
+                all(p * shares % total == 0 for p in self.prompt_lens),
+                f"mixed_lengths needs prompt lengths that are multiples of {total}",
+            )
         _check(
             self.longest_sequence <= self.max_model_len,
             "prompt length + decode_len > max_model_len",
@@ -216,6 +248,11 @@ class EngineConfig:
 
     def check_workload(self, workload: Workload) -> None:
         """Fails if the engine cannot run the workload, before anything is installed or billed."""
+        _check(
+            not workload.mixed_lengths
+            or isinstance(self.options, (ObeliskOptions, ServerOptions, FakeOptions)),
+            f"engine {self.name!r} needs prompts of one length; leave it out with --engines",
+        )
         if isinstance(self.options, ObeliskOptions):
             _check(
                 workload.longest_sequence <= REFERENCE_LEN,

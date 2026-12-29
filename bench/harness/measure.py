@@ -19,6 +19,7 @@ real prefill. METRICS.md defines the metrics that `metrics.py` derives from the 
 from __future__ import annotations
 
 import random
+import statistics
 import time
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
@@ -96,7 +97,8 @@ def measure_case(
     the batch size."""
 
     def prompts() -> list[list[int]]:
-        return random_prompts(rng, case.batch, case.prompt_len, engine.vocab_size)
+        lengths = workload.prompt_lengths(case.batch, case.prompt_len)
+        return random_prompts(rng, lengths, engine.vocab_size)
 
     # Sampled while warming up, which runs the same calls as the timed repetitions but is discarded.
     warmup_s: list[float] = []
@@ -139,6 +141,7 @@ def measure_case(
         "prompt_tokens_observed": {
             "min": min(prompt_tokens),
             "max": max(prompt_tokens),
+            "mean": statistics.fmean(prompt_tokens),
         },
         "peak_gpu_memory_bytes": gpu.peak_memory_bytes if workload.warmup else None,
         # One entry, to which the report adds those of other rounds.
@@ -176,9 +179,9 @@ def is_stable(times_s: list[float]) -> bool:
 
 
 def random_prompts(
-    rng: random.Random, batch: int, prompt_len: int, vocab_size: int
+    rng: random.Random, lengths: list[int], vocab_size: int
 ) -> list[list[int]]:
-    """Prompts that no engine has seen, of valid and ordinary tokens."""
+    """Prompts of these lengths that no engine has seen, of valid and ordinary tokens."""
     # Stay clear of the low ids (bytes, control) and the high ids (special tokens).
     low, high = 1000, min(100_000, vocab_size - 1000)
-    return [[rng.randrange(low, high) for _ in range(prompt_len)] for _ in range(batch)]
+    return [[rng.randrange(low, high) for _ in range(length)] for length in lengths]

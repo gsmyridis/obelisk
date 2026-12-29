@@ -27,6 +27,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from obelisk.compiler import Target  # noqa: E402
+from obelisk.pipelines.architectures.gpt_oss import GptOssConfig, GptOssForCausalLM  # noqa: E402
 from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM  # noqa: E402
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM  # noqa: E402
 from obelisk.tests import test_megakernels  # noqa: E402
@@ -36,6 +37,7 @@ MODELS = {
     "Qwen/Qwen3-8B": Qwen3ForCausalLM(Qwen3Config.qwen3_8b()),
     "meta-llama/Llama-3.2-1B-Instruct": Llama3ForCausalLM(Llama3Config.llama3_2_1b()),
     "meta-llama/Llama-3.2-3B-Instruct": Llama3ForCausalLM(Llama3Config.llama3_2_3b()),
+    "openai/gpt-oss-20b": GptOssForCausalLM(GptOssConfig.gpt_oss_20b()),
 }
 
 
