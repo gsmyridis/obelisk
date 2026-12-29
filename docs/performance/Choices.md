@@ -287,6 +287,7 @@ A tensor core pads one row to 64 and wants 64 columns, which leads to too few Ta
 With few rows, a Task is instead as wide as it takes for every SM to have one.
 All of `x` stays in SMEM, and only the weights stream by.
 Nothing is split, so there is no merge.
+Where that would be wider than 256 columns, every SM gets [several Tasks](#few-rows-whole-rounds-of-tasks).
 
 How the product is computed depends on the GPU:
 
@@ -303,6 +304,27 @@ How the product is computed depends on the GPU:
 | Llama 3.2 1B, tiles for few rows | 1174 | 1289 |
 
 **Measured together** with early loads and attention by windows on a B200: they took Qwen3-1.7B from 1.862, 2.101 and 2.717 ms to 1.378, 1.749 and 1.807.
+
+### Few rows: whole rounds of Tasks
+
+A product with experts has a matrix of its own for every row, so a Task computes one row, and the columns are cut for each row separately.
+We used to divide the columns of all rows together by the SMs, which gives tiles that fit only if a Task could go on in the next row.
+At batch 4, GPT-OSS 20B has 16 rows of 2880 columns.
+Tiles of 176 columns gave 17 Tasks per row and 272 together: two rounds on the 132 SMs of an H100, and a third one for 8 Tasks, in which all other SMs waited.
+
+Now we count the rounds that the widest tile needs, and then how many Tasks per row fit into them.
+Here at most 16 fit, which takes tiles of 192 columns and gives 15 Tasks per row, so 240 in two rounds.
+Products whose rows share their weights get the same tiles as before.
+
+**Measured** for GPT-OSS 20B on one H100 on 29 December 2026, in microseconds per step, with the same tokens from both:
+
+| Batch | Columns before | Columns now | Before | Now |
+| --- | --- | --- | --- | --- |
+| 2 | 176 | 192 | 4242 | 3064 |
+| 4 | 176 | 192 | 5831 | 4521 |
+
+At batch 1 and 16 an H100 gets the same tiles as before.
+On a B200 they change from 208 to 224 columns at batch 8, and from 256 to 224 at batch 16. That is **not measured**.
 
 ### Few rows: at most 6 pages of weights
 

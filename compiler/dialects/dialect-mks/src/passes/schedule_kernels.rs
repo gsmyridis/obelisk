@@ -384,10 +384,14 @@ fn few_row_tiles(
     if rows_per_task > few.max_rows || rows_per_task.checked_mul(steps)? > few.max_lhs_elems {
         return None;
     }
-    // Rounds up, so that the last round of Tasks is not only for the columns that are left over.
-    let all_cols = cols.checked_mul(row_tiles)?;
-    let tasks_per_sm = ceil_div(all_cols, few.max_tile_n.checked_mul(few.num_sms)?);
-    let tile_n = ceil_div(all_cols, tasks_per_sm * few.num_sms);
+    // As few rounds of Tasks as the widest tile allows, and then as many Tasks as fit into them. A
+    // tile cannot reach into the next tile of rows, so each of those gets the same whole number of
+    // Tasks. Without that, a few Tasks can be left over for a round of their own, in which most SMs
+    // wait.
+    let min_tasks_per_row = ceil_div(cols, few.max_tile_n);
+    let tasks_per_sm = ceil_div(min_tasks_per_row.checked_mul(row_tiles)?, few.num_sms);
+    let tasks_per_row = tasks_per_sm * few.num_sms / row_tiles;
+    let tile_n = ceil_div(cols, tasks_per_row);
     let tile_n = ceil_div(tile_n, few.tile_n_step) * few.tile_n_step;
     if steps > few.max_steps_per_column.checked_mul(tile_n)?
         || rows_per_task * steps > few.max_lhs_elems_per_column.checked_mul(tile_n)?

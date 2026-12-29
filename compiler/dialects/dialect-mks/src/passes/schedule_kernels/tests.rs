@@ -132,6 +132,49 @@ fn products_with_few_rows_get_narrow_tasks(
     verify_scheduled_graph(ctx, graph).expect_ok(ctx);
 }
 
+/// Catches tiles that fill the rounds of Tasks only if a Task may span two rows. Each of these 16 rows
+/// has a matrix of its own, so tiles of 176 columns would be 17 Tasks for each and 272 together:
+/// two rounds on 132 SMs, and a third for the last 8.
+#[test]
+fn rows_with_their_own_weights_get_whole_rounds_of_tasks() {
+    let ctx = &mut Context::new();
+    let tensor = |dims: &str, dtype: &str| format!("mkg.tensor <[{dims}], {dtype}, gpu:0>");
+    let [x, y] = ["4, 4, 1024", "4, 4, 2880"].map(|dims| tensor(dims, "f16"));
+    let [w, taken] = ["32, 1024, 2880", "4, 4, 1024, 2880"].map(|dims| tensor(dims, "f16"));
+    let ids = tensor("4, 4", "si32");
+    let text = format!(
+        "mkg.graph @g: builtin.function <({x}, {w}, {ids}) -> ({y})>
+        {{
+          ^entry(x: {x}, w: {w}, ids: {ids}):
+            taken = mkg.take (w, ids) : ({w}, {ids}) -> ({taken});
+            y = mkg.vecmat (x, taken) : ({x}, {taken}) -> ({y});
+            mkg.output (y)
+        }}"
+    );
+    let graph = parse_graph(ctx, &text);
+    lower_graph(ctx, graph, &LowerOptions::default()).expect_ok(ctx);
+    let config = ScheduleConfig {
+        few_rows: Some(FewRowTiles {
+            max_rows: 8,
+            max_lhs_elems: 1 << 16,
+            num_sms: 132,
+            tile_n_step: 16,
+            max_tile_n: 256,
+            max_tile_k: 128,
+            max_rhs_bytes: 1 << 15,
+            max_steps_per_column: 256,
+            max_lhs_elems_per_column: 1024,
+        }),
+        ..TASK_WAIT()
+    };
+    schedule_graph(ctx, graph, &config).expect_ok(ctx);
+    let product = graph.get_entry_block(ctx).iter(ctx).next().unwrap();
+    let built = op_schedule(ctx, product).expect("the product is scheduled");
+    let tiles: Vec<_> = built.grid().iter().map(|axis| axis.tile_size).collect();
+    assert_eq!(tiles, [1, 1, 192]);
+    verify_scheduled_graph(ctx, graph).expect_ok(ctx);
+}
+
 /// Splitting `d1` between Tasks would make them all write the second output.
 #[test]
 fn axis_missing_from_one_output_is_streamed() {
