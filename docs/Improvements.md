@@ -58,6 +58,7 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | **Attention** | | | |
 | [Three small savings](#three-small-savings-in-attention) (MK) | attention | others' numbers | idea |
 | [Fewer registers for all attention](#fewer-registers-for-all-attention) | attention | suspected | needs a GPU |
+| [Tensor cores for more shapes of attention](#tensor-cores-for-more-shapes-of-attention) | attention at batch 16 | loss measured | written for Hopper with 8 query heads per KV head, not measured; idea for others |
 | [Short caches for sliding windows](#short-caches-for-sliding-windows) | memory | calculated | idea |
 | **Rewrites and fusion** | | | |
 | [Weigh shared-stream fusion](#weigh-shared-stream-fusion) | small batches | suspected | issue 23 |
@@ -327,6 +328,16 @@ Ours is built differently, so check first which of them apply.
 With 8 query heads per KV head, a warp [multiplies its window in parts](./performance/Choices.md#many-query-heads-per-kv-head-multiply-a-window-in-parts) and replaces each value right after its use. That takes far fewer registers.
 Models with fewer query heads still do both for the whole window, because their kernels were measured that way.
 With parts, they may have room for a larger window, and so for more loads on their way.
+
+#### Tensor cores for more shapes of attention
+
+On Hopper, attention to long caches [runs on the tensor cores](./performance/Choices.md#hopper-long-caches-with-8-query-heads-per-kv-head-go-to-the-tensor-cores) if 8 or 16 query heads of 64 elements share a KV head.
+That has not run on a GPU yet. Measure it at batch 4 and 16 with 128 and 2048 tokens first, and sweep the 512 tokens from which it is used and the 4 pages of its ring.
+What is open besides:
+
+- **Fewer query heads per KV head**, such as 2 in Qwen3-1.7B and 3 or 4 in Llama 3.2. WGMMA computes at least 8 columns, so the others would be padding. That costs tensor cores nothing that we need, but every page has two barriers for all warps. Whether it pays off has to be measured.
+- **Heads of 128 elements**, as in Qwen3. They are two panels of 128 bytes, so each product takes twice as many instructions.
+- **Blackwell.** Its tensor cores leave their result in tensor memory, and threads would have to read the scores from there and add up the sums in it.
 
 #### Short caches for sliding windows
 

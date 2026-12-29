@@ -26,7 +26,8 @@ pub fn emit_audit(w: &mut SourceWriter, e: &Emission) {
     // A GEMM that is split or has few rows writes its result without TMA.
     let stores_by_tma = |family: &LoweredFamily| form(family) == Some(GemmForm::Whole);
     let multiplies_on_tensor_cores = |family: &LoweredFamily| {
-        form(family).is_some_and(|form| form != GemmForm::FewRows(FewRowProducts::Plain))
+        family.cache_ring.on_tensor_cores
+            || form(family).is_some_and(|form| form != GemmForm::FewRows(FewRowProducts::Plain))
     };
     let mut kernels = vec![AuditedKernel {
         name: format!("{graph}_megakernel"),

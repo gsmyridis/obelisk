@@ -4,7 +4,7 @@
 //! Each part writes, for every query head of the group, its peak score, its total weight and
 //! its weighted sum of values; the merge combines them into one softmax.
 
-use common::{AttentionConfig, Dim, OptionalInputs};
+use common::{AttentionConfig, DType, Dim, OptionalInputs};
 
 use super::{
     bool_literal,
@@ -18,7 +18,7 @@ use crate::{
     source::{SourceWriter, emit},
     target::nvidia::{
         generation::Generation,
-        limits::{PAGE_POOL_BYTES, THREADS_PER_WARP},
+        limits::{PAGE_POOL_BYTES, THREADS_PER_WARP, WARPS_PER_WG},
     },
 };
 
@@ -40,15 +40,25 @@ pub fn addresses(a: &AttentionTask, split: Option<&Split>) -> Vec<Address> {
 
 /// The pages of SMEM through which the cached tokens of a Task go by, each with the keys and the
 /// values of as many tokens as all warps process at once.
+#[derive(Debug, Clone, Copy)]
 pub struct CacheRing {
     /// Where the first page starts in the pool. The softmax of every warp comes before it.
     pub offset: usize,
     /// Pages, or 0 if the threads load the caches themselves.
     pub depth: usize,
+    /// Whether tensor cores multiply the pages. Otherwise the threads do.
+    pub on_tensor_cores: bool,
     page_bytes: usize,
 }
 
 impl CacheRing {
+    pub const NONE: Self = Self {
+        offset: 0,
+        depth: 0,
+        on_tensor_cores: false,
+        page_bytes: 0,
+    };
+
     /// Cached tokens that a warp takes from each page. Fewer let pages be free sooner, and more
     /// divide the work of updating the softmax. With 8, a Task of Qwen3-1.7B on a B200 took 1.15 us
     /// for each 64 tokens, twice as long as reading them. With 16 it keeps up with the memory.
@@ -59,6 +69,15 @@ impl CacheRing {
     /// and 18% faster at 3500. The ring starts with a trip to memory that threads hide behind the
     /// Event wait. A cache is half full on average, so the limit is twice where the two are equal.
     const MIN_TOKENS: i64 = 1025;
+
+    /// The same for tensor cores. Threads of an H100 took 60 ns for each token of GPT-OSS 20B, which TMA
+    /// brings in 10, so the ring should make up for its start after some 50 tokens. Below this limit
+    /// that is a small part of a step either way. Not measured.
+    const MIN_TOKENS_ON_TENSOR_CORES: i64 = 512;
+
+    /// The most pages for tensor cores: 96 KB on their way, while one is in use. In the time that a load
+    /// takes, about 40 KB arrive. Not tuned.
+    const MAX_DEPTH_ON_TENSOR_CORES: usize = 4;
 
     /// As many pages as the pool holds, for Tasks that `warps` warps compute. No pages if the
     /// Tasks read few tokens.
@@ -73,8 +92,16 @@ impl CacheRing {
         let head_dim = a.config.head_dim as usize;
         let group = (a.config.num_heads / a.config.num_kv_heads) as usize;
         // For each warp and query head: peak, total, two alignment floats, and weighted sum.
-        let state_bytes = warps * group * (head_dim + 4) * size_of::<f32>();
-        let offset = state_bytes.next_multiple_of(1024);
+        let state_floats = warps * group * (head_dim + 4);
+        let on_tensor_cores = generation.attends_on_tensor_cores()
+            && caches.dtype == DType::BF16
+            && fits_tensor_cores(a.config, warps);
+        let floats = if on_tensor_cores {
+            floats_on_tensor_cores(group, warps)
+        } else {
+            state_floats
+        };
+        let offset = (floats * size_of::<f32>()).next_multiple_of(1024);
         let page_bytes = 2 * warps * Self::WINDOW * head_dim * caches.dtype.size_bytes();
         let depth = PAGE_POOL_BYTES.saturating_sub(offset) / page_bytes;
         // With one page, loads and arithmetic would take turns.
@@ -83,23 +110,54 @@ impl CacheRing {
             Dim::Symbolic(_) => None,
         };
         let read = [cached, a.config.sliding_window];
-        let min_tokens = Self::MIN_TOKENS * split.map_or(1, |split| split.num_parts);
-        let reads_many = read.iter().flatten().all(|&tokens| tokens >= min_tokens);
-        let depth = if generation.streams_caches() && reads_many && depth >= 2 {
-            depth
+        let (min_tokens, max_depth) = if on_tensor_cores {
+            (
+                Self::MIN_TOKENS_ON_TENSOR_CORES,
+                Self::MAX_DEPTH_ON_TENSOR_CORES,
+            )
         } else {
-            0
+            (Self::MIN_TOKENS, usize::MAX)
         };
-        Self {
-            offset,
-            depth,
-            page_bytes,
+        let min_tokens = min_tokens * split.map_or(1, |split| split.num_parts);
+        let reads_many = read.iter().flatten().all(|&tokens| tokens >= min_tokens);
+        let streams = on_tensor_cores || generation.streams_caches();
+        if streams && reads_many && depth >= 2 {
+            Self {
+                offset,
+                depth: depth.min(max_depth),
+                on_tensor_cores,
+                page_bytes,
+            }
+        } else {
+            Self {
+                offset: (state_floats * size_of::<f32>()).next_multiple_of(1024),
+                ..Self::NONE
+            }
         }
     }
 
     pub fn total_bytes(&self) -> usize {
         self.depth * self.page_bytes
     }
+}
+
+/// Whether the heads have the shape that `CacheProducts` of the runtime computes: 64 elements, which TMA
+/// brings as rows of 128 bytes, and enough query heads per KV head for the 8 columns that WGMMA
+/// computes at least. With fewer, threads have less to multiply for each token that they load.
+fn fits_tensor_cores(config: AttentionConfig, warps: usize) -> bool {
+    config.head_dim == 64
+        && matches!(config.group_size(), 8 | 16)
+        && warps.is_multiple_of(WARPS_PER_WG as usize)
+}
+
+/// What tensor cores need in SMEM besides the ring, in floats, for `group` query heads per KV head:
+/// `attention_floats_on_tensor_cores` of the runtime, which the emitted kernel compares.
+fn floats_on_tensor_cores(group: usize, warps: usize) -> usize {
+    let warpgroups = warps / WARPS_PER_WG as usize;
+    let states = (1 + warpgroups) * group * (64 + 4);
+    let queries = 64 * group / 2;
+    let weights = warpgroups * 3 * 64 * group / 2;
+    states.next_multiple_of(256) + queries + weights + warps * group
 }
 
 /// The caches that TMA reads, in the order of their descriptors.
@@ -124,13 +182,14 @@ pub fn emit_describe_fn(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
         @no_inline
         def k{id}_describe(mut errors: DeferredError, ctx: DeviceContext, descs: MutPointer[TMADescriptor, MutAnyOrigin], k_cache: DeviceBuffer[{dtype}], v_cache: DeviceBuffer[{dtype}]{syms}):
             try:
-                descs[unsafe_offset=0] = describe_cache[STRUCTURED_WARPS * {window}, {head_dim}](ctx, TileTensor(k_cache, row_major({rows}, {columns})))
-                descs[unsafe_offset=1] = describe_cache[STRUCTURED_WARPS * {window}, {head_dim}](ctx, TileTensor(v_cache, row_major({rows}, {columns})))
+                descs[unsafe_offset=0] = describe_cache[STRUCTURED_WARPS * {window}, {head_dim}, {on_tensor_cores}](ctx, TileTensor(k_cache, row_major({rows}, {columns})))
+                descs[unsafe_offset=1] = describe_cache[STRUCTURED_WARPS * {window}, {head_dim}, {on_tensor_cores}](ctx, TileTensor(v_cache, row_major({rows}, {columns})))
             except e:
                 errors.record(e^)
         "#,
         syms = mojo::sym_params(&family.plan.sym_dims),
         window = CacheRing::WINDOW,
+        on_tensor_cores = bool_literal(family.cache_ring.on_tensor_cores),
     );
 }
 
@@ -142,10 +201,11 @@ pub fn emit_describe_fn(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
 /// attention kernels spill, on both. Nothing between the two was tried.
 const MAX_HEAD_REGS: usize = 108;
 
-/// The window, how many of its tokens are multiplied at once and the number of pages, as parameters of
-/// the kernels.
+/// The window, how many of its tokens are multiplied at once, the number of pages and whether tensor cores
+/// multiply them, as parameters of the kernels.
 fn window_params(family: &LoweredFamily, a: &AttentionTask) -> String {
-    let window = match family.cache_ring {
+    let ring = family.cache_ring;
+    let window = match ring.depth {
         0 => "LOADS_IN_FLIGHT".to_string(),
         _ => CacheRing::WINDOW.to_string(),
     };
@@ -155,7 +215,11 @@ fn window_params(family: &LoweredFamily, a: &AttentionTask) -> String {
     let most = (MAX_HEAD_REGS / a.config.group_size() as usize).saturating_sub(regs_per_head);
     // The runtime needs a power of two.
     let most = 1 << most.max(1).ilog2();
-    format!("{window}, min({window}, {most}), {}", family.cache_ring)
+    let on_tensor_cores = bool_literal(ring.on_tensor_cores);
+    format!(
+        "{window}, min({window}, {most}), {}, {on_tensor_cores}",
+        ring.depth
+    )
 }
 
 /// The most tokens that the KV caches hold. A cache is `[rows, tokens, ..]`, or `[tokens, ..]`
@@ -190,6 +254,14 @@ fn emit_call(
     // The kernel never reads an input that is not there, so any address will do.
     let (q_gain, k_gain) = i.qk_norm.unwrap_or((i.qkv, i.qkv));
     let sinks = i.sinks.unwrap_or(i.qkv);
+    if family.cache_ring.on_tensor_cores {
+        emit!(
+            w,
+            "comptime assert attention_floats_on_tensor_cores[{group}, STRUCTURED_WARPS]() * 4 <= {offset}",
+            group = config.group_size(),
+            offset = family.cache_ring.offset,
+        );
+    }
     emit!(
         w,
         r#"

@@ -119,7 +119,14 @@ pub trait Generation {
         false
     }
 
-    /// Whether TMA streams the cached tokens of attention through SMEM. Otherwise the threads load
+    /// Whether attention to cached tokens can run on tensor cores, if its heads have the shape for it
+    /// (`CacheRing`). `CacheProducts` in the runtime needs WGMMA.
+    fn attends_on_tensor_cores(&self) -> bool {
+        false
+    }
+
+    /// Whether TMA streams the cached tokens of attention through SMEM, also for threads that then
+    /// multiply them. Otherwise the threads load
     /// them into registers, which hold less, so that less is on its way at the same time.
     fn streams_caches(&self) -> bool {
         false

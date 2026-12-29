@@ -614,6 +614,7 @@ The first pages are requested before the wait for the queries, which hides a par
 A thread holds one product for every pair of a query head and a token of its window.
 Models with 2 to 4 query heads per KV head fit with the full window. With 8, as in GPT-OSS, the megakernel spilled on both GPUs, up to 224 bytes per thread, inside the loop over the cached tokens.
 A spilled register costs a trip to memory each time it is used.
+(On Hopper, [long caches](#hopper-long-caches-with-8-query-heads-per-kv-head-go-to-the-tensor-cores) now take another kernel.)
 
 So the window stays as it is, 8 tokens on Hopper and 16 on Blackwell, but with 8 heads a warp multiplies 4 of its tokens at once:
 
@@ -623,7 +624,23 @@ So the window stays as it is, 8 tokens on Hopper and 16 on Blackwell, but with 8
 
 An earlier version took a window of 4 on Hopper instead. That halved the loads on their way, and on Blackwell some registers were still spilled.
 
-**Derived** from the assembled code of two attention layers of GPT-OSS's size, at batch 1, 4 and 16. Nothing spills there, and the megakernel for Blackwell takes 190 registers instead of all 255. With all 24 layers 4 to 32 bytes spill at batch 4 and 16, most of them used once per layer ([Improvements](../Improvements.md)). These kernels run on both GPUs since then, but were not timed against the ones that spill. With 8 tokens at once both still spill.
+**Derived** from the assembled code of two attention layers of GPT-OSS's size, at batch 1, 4 and 16. Nothing spills there, and the megakernel for Blackwell takes 190 registers instead of all 255. With all 24 layers, 40 and 56 bytes spill on Hopper at batch 4 and 16. They are counters of the loop over the layers, which the assembled code reads once per round of two layers and never in an inner loop. These kernels run on both GPUs since then, but were not timed against the ones that spill. With 8 tokens at once both still spill.
+
+### Hopper: long caches with 8 query heads per KV head go to the tensor cores
+
+Every cached token has to be multiplied by each query head that shares its KV head.
+So the arithmetic per byte grows with that number, and with 8 it is the limit: an SM of an H100 needed about 60 ns per token of GPT-OSS 20B at batch 16, and its share of the memory brings one in 10.
+
+Attention to cached tokens is two matrix products with a softmax in between, and so tensor cores can do most of it:
+
+- **A page has 128 tokens**, and each of the two warpgroups takes 64, which are the rows of a WGMMA. The first product gives the scores, `keys @ queries`. The second gives the weighted sums, `valuesᵀ @ weights`. TMA brings keys and values as both products read them, so threads write only the queries and the weights.
+- **A thread keeps the same heads in both products.** So the peak and the sum of a head never move between threads. All warps exchange only the largest score of each head, once per page.
+- **No weight is rounded.** Tensor cores take 16 bits and a weight of the softmax has 32. It is cut into three numbers of `bf16` that add up to it exactly, and all three are multiplied. That takes 24 columns instead of 8, which is still little work for tensor cores.
+- **Split-KV stays as it is.** Each warpgroup leaves a softmax like a warp did before, and they are merged in the same way.
+
+The rule follows from the shape, not from a model: `bf16` caches, heads of 64 elements (the 128 bytes that a swizzle permutes), 8 or 16 query heads per KV head (WGMMA computes at least 8 columns), and room for at least 512 tokens per Task. All other attention keeps its kernels: with 1 to 4 query heads per KV head, as in Qwen3 and Llama 3.2, the PTX of our test graphs is identical for both GPUs. For GPT-OSS 20B with 4096 positions, the full-attention layers change at batch 4, 8 and 16, and those with a window and batch 1 do not.
+
+**Derived.** The 60 ns come from recorded steps on an H100 (29 December 2026), and the 10 ns from the bandwidth. The kernel compiles for batch 1 to 16 without spilling, and the layouts are tested on the CPU, but it has not run on a GPU. Neither the 512 tokens nor the 4 pages of the ring are tuned.
 
 ### A sliding window needs few parts
 

@@ -43,6 +43,7 @@ GRAPHS = (
     "llama3",
     "gpt_oss",
     "gpt_oss_many_rows",
+    "gpt_oss_long",
     "qwen3_long",
     "qwen3_profile",
 )
@@ -108,6 +109,12 @@ GPT_OSS = GptOssConfig(
     sliding_window=20,
     num_local_experts=8,
 )
+# With 8 KV heads and 16 rows, an H100 has a Task for each SM without splitting any. So a Task has
+# more tokens than its ring holds, and tensor cores attend to them.
+GPT_OSS_LONG = dataclasses.replace(
+    GPT_OSS, num_attention_heads=64, num_key_value_heads=8
+)
+GPT_OSS_LONG_ROWS = 16
 
 
 def emit(name: str, target: str | None = None) -> EmittedMojo:
@@ -128,16 +135,19 @@ def emit(name: str, target: str | None = None) -> EmittedMojo:
         "llama3": lambda: Llama3ForCausalLM(LLAMA3, return_logits=True),
         "gpt_oss": lambda: GptOssForCausalLM(GPT_OSS, return_logits=True),
         "gpt_oss_many_rows": lambda: GptOssForCausalLM(GPT_OSS, return_logits=True),
+        "gpt_oss_long": lambda: GptOssForCausalLM(GPT_OSS_LONG, return_logits=True),
         "qwen3_long": lambda: Qwen3ForCausalLM(QWEN3_LONG, return_logits=True),
         "qwen3_profile": lambda: Qwen3ForCausalLM(QWEN3, return_logits=True),
     }
     if name in decoders:
         model = decoders[name]()
         batch, max_seq_len = BATCH, MAX_SEQ_LEN
-        if name == "qwen3_long":
+        if name in ("qwen3_long", "gpt_oss_long"):
             max_seq_len = LONG_MAX_SEQ_LEN
         if name == "gpt_oss_many_rows":
             batch = MANY_ROWS
+        if name == "gpt_oss_long":
+            batch = GPT_OSS_LONG_ROWS
         graph = model.trace_decode(batch_size=batch, max_seq_len=max_seq_len, name=name)
         return graph.emit_mojo(target=chosen, profile=name == "qwen3_profile")
     block = {
@@ -277,14 +287,32 @@ class MegakernelTests(unittest.TestCase):
     def test_gpt_oss_decode(self) -> None:
         """Adds a window, sinks and biases to attention, and experts, whose weights are loaded from
         an address that another Task computed."""
-        self.check_gpt_oss("gpt_oss", BATCH)
+        self.check_gpt_oss("gpt_oss", GPT_OSS, BATCH)
 
     def test_gpt_oss_decode_of_many_rows(self) -> None:
         """Computes the rows of an expert together, on an H100."""
-        self.check_gpt_oss("gpt_oss_many_rows", MANY_ROWS)
+        self.check_gpt_oss("gpt_oss_many_rows", GPT_OSS, MANY_ROWS)
 
-    def check_gpt_oss(self, name: str, batch: int) -> None:
-        experts_per_token = GPT_OSS.num_experts_per_tok
+    def test_long_gpt_oss_decode(self) -> None:
+        """Attends to the KV cache on tensor cores of an H100, and goes round the ring of pages."""
+        self.check_gpt_oss(
+            "gpt_oss_long",
+            GPT_OSS_LONG,
+            GPT_OSS_LONG_ROWS,
+            length=600,
+            max_seq_len=LONG_MAX_SEQ_LEN,
+        )
+
+    def check_gpt_oss(
+        self,
+        name: str,
+        config: GptOssConfig,
+        batch: int,
+        *,
+        length: int = 40,
+        max_seq_len: int = MAX_SEQ_LEN,
+    ) -> None:
+        experts_per_token = config.num_experts_per_tok
         margins: list[np.ndarray] = []
 
         def experts(x: np.ndarray, w: Arrays) -> np.ndarray:
@@ -292,10 +320,18 @@ class MegakernelTests(unittest.TestCase):
                 reference.expert_margins(x, w, experts_per_token=experts_per_token)
             )
             return reference.mixture_of_experts(
-                x, w, experts_per_token=experts_per_token, clamp=GPT_OSS.swiglu_limit
+                x, w, experts_per_token=experts_per_token, clamp=config.swiglu_limit
             )
 
-        self.check_decode(name, GPT_OSS, mlp=experts, margins=margins, batch=batch)
+        self.check_decode(
+            name,
+            config,
+            mlp=experts,
+            margins=margins,
+            batch=batch,
+            length=length,
+            max_seq_len=max_seq_len,
+        )
 
     def test_profile(self) -> None:
         """Catches recording that changes the result, a role that writes to the record of

@@ -91,6 +91,7 @@ fn emit_imports(w: &mut SourceWriter, e: &Emission) {
             argmax_rows,
             argmax_rows_merge,
             argmax_rows_split,
+            attention_floats_on_tensor_cores,
             decode_attention,
             decode_attention_merge,
             decode_attention_split,
@@ -159,7 +160,7 @@ fn emit_cta_constants(w: &mut SourceWriter, e: &Emission) {
         .iter()
         .filter_map(|task| Some(num_mbarriers(e.generation, task, task.as_gemm()?)))
         // Each page of a cache has one that says that it is full, and one that says it is empty.
-        .chain(e.families.all.iter().map(|f| 2 * f.cache_ring as u32))
+        .chain(e.families.all.iter().map(|f| 2 * f.cache_ring.depth as u32))
         .max()
         .unwrap_or(0)
         .max(1);

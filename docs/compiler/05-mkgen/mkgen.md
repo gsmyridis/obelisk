@@ -222,7 +222,7 @@ Without the declaration, the assembler ignores the instructions that move regist
 This happens once, not once per Task, since the consumers would otherwise have to wait for registers again and again.
 
 For decoding with small batches the numbers are different: one consumer warpgroup with 232 registers, and a service warpgroup that keeps 168.
-Attention and the final search for the best token do not use the tensor cores, and there the service warps should help with the arithmetic.
+In attention and the final search for the best token the service warps should help with the arithmetic.
 With only 40 registers they would spill.
 
 ### Attention over a cache
@@ -251,7 +251,7 @@ The generator checks that (`check.rs`) and refuses a graph where it does not hol
 
 Registers still limit how much is on its way at once.
 So where a Task may have to read more than 1024 tokens, Blackwell streams them with TMA through a ring of pages in SMEM (`_CacheRing`), and loads the next pages during the arithmetic.
-The first page is requested only after the wait, so a short slice does better without the ring.
+The ring starts with a trip to memory, so a short slice does better without it.
 A step of Qwen3-1.7B with 16 sequences on a B200, in microseconds:
 
 | tokens in the cache | registers | ring |
@@ -262,6 +262,22 @@ A step of Qwen3-1.7B with 16 sequences on a B200, in microseconds:
 | 3500 | 2792 | 2298 |
 
 From 1088 tokens on, the ring reads the cache at the bandwidth of the memory.
+
+With 8 query heads per KV head, arithmetic takes several times as long as loading, and a ring alone would not help.
+Hopper then gives the pages to the tensor cores (`CacheProducts` in the runtime):
+
+```text
+write the queries to SMEM
+loop over pages of 128 tokens:            warpgroup w has tokens 64 w .. 64 w + 63
+    scores = keys @ queries               WGMMA, 8 columns
+    peak   = largest score of each head   shuffles in a warp, then SMEM and a barrier for all 8 warps
+    write the softmax weights to SMEM     each as three numbers of bf16 that add up to it
+    sums   = sums · decay + valuesᵀ @ weights      WGMMA, 24 columns
+```
+
+A thread holds the same heads in the scores and in the sums, which is why it can rescale its sums alone.
+Tokens behind the end get the weight zero, and their values are cleared in SMEM, because a cache may hold numbers there that are not finite.
+[Choices](../../performance/Choices.md#hopper-long-caches-with-8-query-heads-per-kv-head-go-to-the-tensor-cores) says when this kernel is used, and why.
 
 ### Keeping values out of registers
 

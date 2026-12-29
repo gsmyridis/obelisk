@@ -5,9 +5,12 @@ Each says which mistake it catches. `test_engine.py` runs this file.
 
 from max.gpu.memory import AddressSpace
 from std.memory import bitcast
+from std.utils.static_tuple import StaticTuple
 from std.testing import assert_equal, assert_raises, assert_true, TestSuite
 from runtime.nvidia import (
+    CACHE_ROWS,
     SUM_COLUMNS,
+    CacheProducts,
     FewRowSums,
     Mxfp4Products,
     PageCursor,
@@ -26,6 +29,7 @@ from runtime.nvidia import (
     product_coord,
     rhs_step_offset,
     shared_row_offset,
+    split_weights,
     threads_per_row,
     grouped_task_coord,
     wgmma_fragment_coord,
@@ -287,6 +291,104 @@ def test_mxfp4_products_of_tensor_cores() raises:
     check_mxfp4_tensor_cores[1, 192]()
     check_mxfp4_tensor_cores[1, 96]()
     check_mxfp4_tensor_cores[3, 48]()
+
+
+def multiply_cache_page[
+    columns: Int
+](lhs: List[Float32], rhs: List[BFloat16], tid: Int) -> List[Float32]:
+    """The registers of thread `tid` of a warpgroup after `lhs @ rhs`, where `lhs` is
+    `[64 rows, 64 steps]` in the order of its rows, and `rhs` lies in core matrices as the PTX ISA lays
+    them out."""
+    var registers = List[Float32]()
+    comptime for frag in range(columns // 2):
+        var at = wgmma_fragment_coord[frag](0, 1, 0, tid)
+        var sum = Float32(0)
+        for k in range(CACHE_ROWS):
+            # A core matrix has 8 columns of 8 steps. Those for the next columns come first.
+            var core = k // 8 * (columns // 8) + at[1] // 8
+            var elem = rhs[core * 64 + at[1] % 8 * 8 + k % 8].cast[.float32]()
+            sum += lhs[at[0] * CACHE_ROWS + k] * elem
+        registers.append(sum)
+    return registers^
+
+
+def check_cache_products[num_heads: Int]() raises:
+    comptime Products = CacheProducts[num_heads]
+    comptime N = CACHE_ROWS
+    comptime LANE_DIMS = 2
+    # Small integers, so that all sums are exact.
+    var keys = [Float32(i * 7 % 19 - 9) for i in range(N * N)]
+    var queries = [Float32(i * 5 % 17 - 8) for i in range(num_heads * N)]
+    var stored = List[BFloat16](length=Products.query_elems, fill=BFloat16(1000))
+    for head in range(num_heads):
+        for dim in range(0, N, LANE_DIMS):
+            var elems = SIMD[.float32, LANE_DIMS](0)
+            for i in range(LANE_DIMS):
+                elems[i] = queries[head * N + dim + i]
+            Products.store_query(stored.unsafe_ptr(), head, dim, elems)
+    var seen = List[Int](length=N * num_heads, fill=0)
+    for tid in range(128):
+        var product = multiply_cache_page[num_heads](keys, stored, tid)
+        var registers = StaticTuple[Float32, num_heads // 2](fill=0.0)
+        for i in range(len(product)):
+            registers[i] = product[i]
+        var scores = Products._rows(registers)
+        comptime for half in range(2):
+            comptime for i in range(Products.own_heads):
+                var token = Products.row[half](tid)
+                var head = Products.head[i](tid)
+                seen[token * num_heads + head] += 1
+                var expected = Float32(0)
+                for k in range(N):
+                    expected += keys[token * N + k] * queries[head * N + k]
+                assert_equal(scores[half][i], expected)
+    for n in seen:
+        assert_equal(n, 1)
+
+    # Weights with 24 significant bits each. The three parts of them must meet the same values.
+    var weights = [Float32(i * 1031 % 8191 + 1) / 8192 for i in range(N * num_heads)]
+    var parts = List[BFloat16](length=Products.weight_elems, fill=BFloat16(1000))
+    for tid in range(128):
+        var own = Products.Rows(fill=0.0)
+        comptime for half in range(2):
+            comptime for i in range(Products.own_heads):
+                own[half][i] = weights[Products.row[half](tid) * num_heads + Products.head[i](tid)]
+        Products.store_weights(parts.unsafe_ptr(), tid, own)
+    # The rows of the second product are the dimensions, and its steps the tokens.
+    var values_by_dim = [keys[i % N * N + i // N] for i in range(N * N)]
+    for tid in range(128):
+        var product = multiply_cache_page[3 * num_heads](values_by_dim, parts, tid)
+        var registers = StaticTuple[Float32, 3 * num_heads // 2](fill=0.0)
+        for i in range(len(product)):
+            registers[i] = product[i]
+        var sums = Products._rows(registers)
+        comptime for half in range(2):
+            comptime for i in range(Products.own_heads):
+                var expected = Float32(0)
+                for token in range(N):
+                    expected += (
+                        weights[token * num_heads + Products.head[i](tid)]
+                        * keys[token * N + Products.row[half](tid)]
+                    )
+                assert_equal(sums[half][i], expected)
+
+
+def test_products_of_attention() raises:
+    """A query, a weight or a part of one at another place than the instruction expects, or a register
+    taken for another head, gives other sums. With 16 heads a thread has more than one chunk."""
+    check_cache_products[8]()
+    check_cache_products[16]()
+
+
+def test_parts_of_a_weight_add_up_to_it() raises:
+    """A rounded weight would change the result of attention by more than the order of its sums."""
+    for bits in [0x3F800000, 0x3F7FFFFF, 0x3EAAAAAB, 0x33800001, 0x3F00FF01, 0]:
+        var weight = bitcast[.float32](UInt32(bits))
+        var parts = split_weights(weight)
+        var sum = Float32(0)
+        comptime for i in range(3):
+            sum += parts[2 - i].cast[.float32]()
+        assert_equal(sum, weight)
 
 
 def test_threads_share_the_left_operand() raises:
