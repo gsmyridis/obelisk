@@ -123,8 +123,8 @@ here yet. HuggingFace's model has run, for the reference tokens.
 
 | engine | GPT-OSS 20B |
 |---|---|
-| vLLM 0.35.0, SGLang 1.0.1 | yes, with the published 4-bit weights. Not tried: whether `--dtype bfloat16`, which we pass, goes with them |
-| MAX 26.7.0 | probably: a later nightly has the architecture, 26.7.0 was not looked at |
+| vLLM 0.35.0, SGLang 1.0.1 | yes, with the published 4-bit weights. `--dtype bfloat16`, which we pass, is the type that both use next to them. SGLang chooses Marlin's kernels for the experts on Hopper and FlashInfer's on Blackwell |
+| MAX 26.7.0 | yes, it reads the published 4-bit weights. It converts all experts to `bf16` on the GPU before it multiplies, so it reads more memory per step |
 | `torch-eager` | yes, with the weights converted to `bf16` (about 42 GB). It writes the reference tokens |
 | `torch-compile` | unknown: the experts are a loop whose work depends on the data |
 | MPK, MegaKittens | no, their demos are for one model each |
