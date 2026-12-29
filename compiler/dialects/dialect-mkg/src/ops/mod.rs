@@ -43,6 +43,9 @@ pub use reshape::ReshapeOp;
 pub mod gather;
 pub use gather::GatherOp;
 
+pub mod rms_norm;
+pub use rms_norm::RmsNormOp;
+
 pub mod rope;
 pub use rope::RopeOp;
 

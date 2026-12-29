@@ -203,17 +203,29 @@ of interfaces are the whole check.
   ([Performance Choices](../../../../docs/performance/Choices.md#prepare-the-new-token-inside-the-attention-task)).
 - **Why an error if it fails:** the kernel has exactly one sequence of steps. A graph with another one
   is refused with the reason and the line of the model, never computed differently.
-- **The price:** the pass recognizes the norm by the ops it is written with, which recovers structure
-  that the model had. This goes against Criterion 1. A norm op would avoid it, but then every other pass
-  would need to know that op. [Improvements](../../../../docs/Improvements.md#structure) says what this
-  leaves open.
+- **How the norm is found:** it is one op, `mkg.rms_norm`, until this pass has run (ADR 8).
+- **What this leaves open** is in [Improvements](../../../../docs/Improvements.md#structure).
 - **Rejected:** one attention op with an option for each step. Each new model would add an option, and
   every level down to the kernel would have to carry it.
 - **Rejected for now:** a fused op that carries the steps as a body of ops, from which `mkgen` emits their
-  code. It would accept other steps on the heads of one Task without a new slot, and match no norm. But
+  code. It would accept other steps on the heads of one Task without a new slot. But
   no model that we compile needs other steps. What GPT-OSS added, a sliding window and sinks, belongs to
   the softmax and not to the steps before it. A norm over all heads, as in OLMo 2, would not fit
   either, because a Task sees one KV head. In return, `mkt`, the split of Tasks, `mkgen` and the CPU
   reference would each have to handle the body, with values spread over the lanes of a warp. A layer
   without RoPE needs only an optional input. Reconsider when two models need different steps on the heads
   of one Task.
+
+### ADR 8: A norm is one op until attention is fused
+
+- **Decision:** the front end writes `mkg.rms_norm`. `fuse_attention` takes the norms of queries and keys,
+  and `expand_rms_norms` then writes the others out in sums, products and functions of an element.
+- **Why one op:** the attention kernel has a place for this norm. A pass that had to recognize it in the
+  written-out form would recover structure that the model had (Criterion 1), and would break when the
+  form changes.
+- **Why written out so early:** the rewrites and all dialects below then need no rule for norms. Moving
+  the scale past a matmul asks only whether a factor is constant along a row.
+- **Rejected:** keeping the op down to `mkf`, where every pass would need to know it, and writing it out in
+  the front end, which is what forced the recognition.
+- **Other norms** are written with the small ops from the start and need no op, as long as they are not
+  steps of attention.

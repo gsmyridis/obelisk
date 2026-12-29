@@ -79,8 +79,8 @@ Multiplying `[B, 2048]` by `[4096, 6144]` fails in the line that says so.
 
 ## What the graph looks like
 
-The traced graph contains no `RMSNorm`.
-The module has dissolved into the operations that define it (value names and types shortened):
+The traced graph contains no modules, only operations.
+One of the first passes also writes the norm, `mkg.rms_norm`, out in the smaller operations that define it. The graph is then (value names and types shortened):
 
 ```mlir
 mkg.graph @project {
@@ -99,9 +99,9 @@ mkg.graph @project {
 
 `r_b` and `g_b` are `r` and `g`, repeated to the shape `[B, 2048]` by explicit broadcasts.
 
-One could keep `rms_norm` as a single operation.
-Then every pass would need to know what it means, and a normalization that differs a little would need a new operation.
+If the norm stayed whole, every pass would need to know what it means, and a normalization that differs a little would need a new operation.
 Written out, the compiler sees that it is a sum along rows, a function of one value per row, and two products, and it already knows how to handle each of them.
+Only one pass runs before the norm is written out. It fuses attention with the steps in front of it. The attention kernel has a place for exactly this norm, and the pass would otherwise have to recognize it in the smaller operations.
 
 A few operations stay whole: looking up rows of an embedding, attention over a cache, and the search for the largest value.
 They address memory in ways that the smaller operations cannot express.

@@ -436,16 +436,8 @@ class GraphTests(unittest.TestCase):
         def other_eps(x: TensorValue, gain: TensorValue) -> TensorValue:
             return ops.rms_norm(x, gain, 1e-5, out_dtype=DType.float32)
 
-        def not_a_mean(x: TensorValue, gain: TensorValue) -> TensorValue:
-            wide = ops.cast(x, DType.float32)
-            inv = ops.rsqrt(ops.sum(wide * wide) * 0.5 + 1e-6)
-            unit = wide * ops.broadcast_to(inv, x.shape, dims=[0, 1])
-            unit = ops.cast(ops.cast(unit, x.dtype), DType.float32)
-            return unit * ops.cast(gain, DType.float32)
-
         cases: list[tuple[str, dict[str, Any], str]] = [
             ("rounded", {"q_norm": rounded_norm, "k_norm": rounded_norm}, "rounded"),
-            ("not a mean", {"q_norm": not_a_mean, "k_norm": not_a_mean}, "RMSNorm"),
             ("epsilons differ", {"k_norm": other_eps}, "normalized alike"),
             ("keys are not normalized", {"k_norm": None}, "normalized alike"),
             ("keys come first", {"order": "kqv"}, "in this order"),

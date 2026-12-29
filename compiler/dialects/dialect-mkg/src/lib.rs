@@ -34,6 +34,7 @@
 //! | `mkg.broadcast`, `mkg.transpose`      | the same elements, repeated or in another order      |
 //! | `mkg.take`                            | slices along the first dimension, chosen by index    |
 //! | `mkg.slice`, `mkg.reshape`            | a range of one dimension; another shape              |
+//! | `mkg.rms_norm`                        | each row over its root mean square, times a gain     |
 //! | `mkg.rope`                            | heads, rotated by the angles of their positions      |
 //! | `mkg.cache_append`                    | a KV cache with one more row, written in place       |
 //! | `mkg.attention`                       | one query per row over the tokens of its cache       |
@@ -51,10 +52,12 @@
 //! 1. [`fuse_attention`](fn@passes::fuse_attention) turns each `mkg.attention`, and the slices,
 //!    norms, rotations and appends in front of it, into one `mkg.decode_attention`. Those ops have
 //!    no kernel of their own, so a graph that it cannot fuse does not compile.
-//! 2. [`rewrite_graph`](passes::rewrite_graph) changes the algebra: it hoists scales past
+//! 2. [`expand_rms_norms`](passes::expand_rms_norms) writes the other norms out in the ops above, so
+//!    that nothing later has to know what a norm is.
+//! 3. [`rewrite_graph`](passes::rewrite_graph) changes the algebra: it hoists scales past
 //!    matmuls (AR1) and folds gains into weights (AR2). Both change rounding, so each has a
 //!    switch. `docs/AlgebraicRewrites.md` derives them.
-//! 3. [`split_init`](fn@passes::split_init) moves what depends only on parameters into a second
+//! 4. [`split_init`](fn@passes::split_init) moves what depends only on parameters into a second
 //!    graph, which runs once after the weights are loaded.
 //!
 //! The `mkf` crate then turns each op into a kernel. `mkg.graph` and `mkg.tensor` stay in use

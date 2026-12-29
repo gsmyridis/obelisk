@@ -10,8 +10,8 @@ use dialect_mkg::{
     attributes::SliceAttr,
     ops::{
         ArgmaxOp, AttentionOp, BroadcastOp, CacheAppendOp, CastOp, ConstOp, GatherOp, GraphOp,
-        MatmulOp, ReduceOp, ReshapeOp, RopeOp, SliceOp, TakeOp, TopKSoftmaxOp, TransposeOp,
-        VecmatOp, build_elementwise,
+        MatmulOp, ReduceOp, ReshapeOp, RmsNormOp, RopeOp, SliceOp, TakeOp, TopKSoftmaxOp,
+        TransposeOp, VecmatOp, build_elementwise,
     },
     passes::InitSplit,
     types::TensorType,
@@ -446,6 +446,25 @@ impl NativeContext {
         let shape = self.shape_of_type(type_handle)?;
         self.append(graph_handle, loc_name, |ctx| {
             Ok(ReshapeOp::new(ctx, x, shape)?.get_operation())
+        })
+    }
+
+    /// Appends `mkg.rms_norm(input, gain) <eps> -> dtype` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, input_handle, gain_handle, eps, dtype, loc_name=None))]
+    fn add_rms_norm(
+        &mut self,
+        graph_handle: u32,
+        input_handle: u32,
+        gain_handle: u32,
+        eps: f64,
+        dtype: &str,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let x = self.values.get(input_handle)?;
+        let gain = self.values.get(gain_handle)?;
+        let dtype = parse_dtype(dtype)?;
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(RmsNormOp::new(ctx, x, gain, eps, dtype)?.get_operation())
         })
     }
 

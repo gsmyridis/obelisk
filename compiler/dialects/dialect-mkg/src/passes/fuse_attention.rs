@@ -17,10 +17,10 @@
 //! steps are not those that its kernel has, compilation fails with the reason. Neither attention
 //! nor its steps have a kernel of their own, so a slower program is never the silent outcome.
 //!
-//! It runs before every other pass. [`split_init`](fn@super::split_init) would otherwise store the
-//! gains of the norms in `f32`, where the kernel wants them as the checkpoint has them.
+//! It runs while each norm is still one op. [`expand_rms_norms`](fn@super::expand_rms_norms) writes
+//! out those that it leaves.
 
-use common::{AttentionConfig, Combiner, DType, Dim, OptionalInputs, TypeExt};
+use common::{AttentionConfig, DType, Dim, OptionalInputs, TypeExt};
 use pliron::{
     context::{Context, Ptr},
     input_error,
@@ -36,8 +36,8 @@ use super::{cleanup, insert_like};
 use crate::{
     attributes::SliceAttr,
     ops::{
-        AddOp, AttentionOp, BroadcastOp, CacheAppendOp, CastOp, ConstOp, DecodeAttentionOp,
-        GraphOp, MulOp, ReduceOp, ReshapeOp, RopeOp, RsqrtOp, SliceOp,
+        AttentionOp, CacheAppendOp, DecodeAttentionOp, GraphOp, ReshapeOp, RmsNormOp, RopeOp,
+        SliceOp,
     },
     types::TensorType,
 };
@@ -160,7 +160,10 @@ fn match_steps(ctx: &Context, attention: AttentionOp) -> Match<Steps> {
     }
     let (qk_norm, eps) = match (q.norm, k.norm) {
         (None, None) => (None, UNUSED_EPS),
-        (Some(q), Some(k)) if q.eps == k.eps => (Some((q.gain, k.gain)), q.eps),
+        (Some(q), Some(k)) if q.eps(ctx) == k.eps(ctx) => {
+            let gains = (q.get_operand_gain(ctx), k.get_operand_gain(ctx));
+            (Some(gains), q.eps(ctx))
+        }
         _ => return Err("queries and keys must be normalized alike"),
     };
     let config = AttentionConfig::new(
@@ -193,15 +196,17 @@ struct Heads {
     projection: Value,
     columns: SliceAttr,
     head_dim: i64,
-    norm: Option<RmsNorm>,
+    norm: Option<RmsNormOp>,
     rotation: Rotation,
 }
 
 fn match_heads(ctx: &Context, value: Value) -> Match<Heads> {
     let rope = producer::<RopeOp>(ctx, value).ok_or("queries and keys must be rotated")?;
     let rotated = rope.get_operand_input(ctx);
-    let norm = match_rms_norm(ctx, rotated);
-    let heads = norm.map_or(rotated, |norm| norm.input);
+    // The kernel does not round the product with the gain before it rotates it.
+    let norm =
+        producer::<RmsNormOp>(ctx, rotated).filter(|_| dtype(ctx, rotated) == Some(DType::F32));
+    let heads = norm.map_or(rotated, |norm| norm.get_operand_input(ctx));
     let split = producer::<ReshapeOp>(ctx, heads).ok_or(
         "only an RMSNorm that is not rounded again (out_dtype f32) can come before the rotation",
     )?;
@@ -236,81 +241,6 @@ fn match_append(ctx: &Context, cache: Value) -> Match<CacheAppendOp> {
         return Err("nothing else may use a cache after the append");
     }
     Ok(append)
-}
-
-// =======================================================================
-// Matching an RMSNorm
-// =======================================================================
-
-/// An RMSNorm along the last dimension.
-#[derive(Clone, Copy)]
-struct RmsNorm {
-    input: Value,
-    gain: Value,
-    eps: f64,
-}
-
-/// Matches the RMSNorm whose result is `value`, in the form in which the front end writes it out:
-///
-/// ```text
-/// wide   = cast (input) to f32
-/// inv    = rsqrt (reduce <add> (wide * wide) * (1 / D) + eps)
-/// value  = cast (cast (wide * inv) to T) to f32 * cast (gain) to f32        T is the input's dtype
-/// ```
-///
-/// A cast between equal dtypes is left out. The order of the roundings is part of the form, because
-/// the kernel has the same. A norm whose product with the gain is rounded to `T` is another one.
-fn match_rms_norm(ctx: &Context, value: Value) -> Option<RmsNorm> {
-    let last = shape(ctx, value)?.len().checked_sub(1)?;
-    let (rounded, gain) = match_scaling(ctx, value, &[last])?;
-    let gain = widened(ctx, gain)?;
-    let narrow = widened(ctx, rounded)?;
-    let scaled = widen_source(ctx, narrow);
-
-    let per_row: Vec<usize> = (0..last).collect();
-    let (wide, inv_rms) = match_scaling(ctx, scaled, &per_row)?;
-    let input = widened(ctx, wide)?;
-    let same_dtype = [narrow, gain].map(|v| dtype(ctx, v)) == [dtype(ctx, input); 2];
-
-    let variance = producer::<RsqrtOp>(ctx, inv_rms)?.get_operand_input(ctx);
-    let add = producer::<AddOp>(ctx, variance)?;
-    let eps = match_constant(ctx, add.get_operand_rhs(ctx))?;
-    let mean = producer::<MulOp>(ctx, add.get_operand_lhs(ctx))?;
-    let weight = match_constant(ctx, mean.get_operand_rhs(ctx))?;
-    let sum = producer::<ReduceOp>(ctx, mean.get_operand_lhs(ctx))?;
-    let square = producer::<MulOp>(ctx, sum.get_operand_input(ctx))?;
-
-    let Dim::Static(size) = shape(ctx, value)?[last] else {
-        return None;
-    };
-    let is_mean_square = weight == 1.0 / size as f64
-        && sum.combiner(ctx) == Combiner::Add
-        && sum.dims(ctx) == [last]
-        && [square.get_operand_lhs(ctx), square.get_operand_rhs(ctx)] == [wide; 2];
-    (same_dtype && is_mean_square).then_some(RmsNorm { input, gain, eps })
-}
-
-/// Matches `x * broadcast (scale) dims` and returns `(x, scale)`.
-fn match_scaling(ctx: &Context, value: Value, dims: &[usize]) -> Option<(Value, Value)> {
-    let mul = producer::<MulOp>(ctx, value)?;
-    let scale = producer::<BroadcastOp>(ctx, mul.get_operand_rhs(ctx))?;
-    (scale.dims(ctx) == dims).then(|| (mul.get_operand_lhs(ctx), scale.get_operand_input(ctx)))
-}
-
-/// Matches a constant that is repeated to some shape.
-fn match_constant(ctx: &Context, value: Value) -> Option<f64> {
-    let repeated = producer::<BroadcastOp>(ctx, value)?.get_operand_input(ctx);
-    Some(producer::<ConstOp>(ctx, repeated)?.value(ctx))
-}
-
-/// What `value`, which must be `f32`, was cast from, or `value` itself if it is no cast.
-fn widened(ctx: &Context, value: Value) -> Option<Value> {
-    (dtype(ctx, value)? == DType::F32).then(|| widen_source(ctx, value))
-}
-
-/// The operand of the cast that made `value`, or `value` itself if it is no cast.
-fn widen_source(ctx: &Context, value: Value) -> Value {
-    producer::<CastOp>(ctx, value).map_or(value, |cast| cast.get_operand_input(ctx))
 }
 
 // =======================================================================

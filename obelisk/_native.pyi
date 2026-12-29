@@ -135,6 +135,15 @@ class NativeContext:
         type_handle: int,
         loc_name: str | None = None,
     ) -> int: ...
+    def add_rms_norm(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        gain_handle: int,
+        eps: float,
+        dtype: str,
+        loc_name: str | None = None,
+    ) -> int: ...
     def add_rope(
         self,
         graph_handle: int,

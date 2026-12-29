@@ -1,14 +1,18 @@
 //! Transforms from `mkg.graph` to `mkg.graph`, one file for each.
 //!
-//! [`fuse_attention`](fn@fuse_attention) runs first and changes no result. [`rewrite_graph`] then runs the algebraic rewrites, AR1 ([`hoist_scales`]) and AR2
-//! ([`fold_weight_scales`]). They change rounding, so a caller can turn each one
-//! off, and nothing below `mkg` may do what they do. [`split_init`](fn@split_init) runs after
-//! them and changes no result.
+//! [`fuse_attention`](fn@fuse_attention) runs first, and [`expand_rms_norms`] writes out the norms
+//! that it leaves. Neither changes a result. [`rewrite_graph`] then runs the algebraic rewrites, AR1
+//! ([`hoist_scales`]) and AR2 ([`fold_weight_scales`]). They change rounding, so a caller can turn
+//! each one off, and nothing below `mkg` may do what they do. [`split_init`](fn@split_init) runs
+//! after them and changes no result.
 //!
 //! `docs/AlgebraicRewrites.md` derives the rules.
 
 pub mod fuse_attention;
 pub use fuse_attention::fuse_attention;
+
+pub mod expand_rms_norm;
+pub use expand_rms_norm::expand_rms_norms;
 
 pub mod fold_weight_scale;
 pub use fold_weight_scale::fold_weight_scales;

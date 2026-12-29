@@ -5,8 +5,8 @@ use common::{AttentionConfig, DType, Dim, OptionalInputs, test::parse_values};
 use dialect_mkg::{
     attributes::SliceAttr,
     ops::{
-        AttentionOp, CacheAppendOp, DecodeAttentionOp, GatherOp, GraphOp, ReshapeOp, RopeOp,
-        SliceOp,
+        AttentionOp, CacheAppendOp, DecodeAttentionOp, GatherOp, GraphOp, ReshapeOp, RmsNormOp,
+        RopeOp, SliceOp,
     },
 };
 use pliron::{
@@ -167,13 +167,16 @@ fn steps_of_attention_roundtrip() {
         ("HEADS", "mkg.tensor <[1, 2, 64], bf16, gpu:0>"),
         ("ROW", "mkg.tensor <[1, 128], bf16, gpu:0>"),
         ("SINKS", "mkg.tensor <[2], bf16, gpu:0>"),
+        ("GAIN", OPERANDS[7]),
+        ("WIDE", "mkg.tensor <[1, 2, 64], f32, gpu:0>"),
     ];
     let text = "
-        mkg.graph @g: builtin.function <(QKV, CACHE, CACHE, ROPE, ROPE, POS, SINKS) -> (ROW)> {
-          ^entry(x: QKV, kc: CACHE, vc: CACHE, c: ROPE, s: ROPE, p: POS, n: SINKS):
+        mkg.graph @g: builtin.function <(QKV, CACHE, CACHE, ROPE, ROPE, POS, SINKS, GAIN) -> (ROW)> {
+          ^entry(x: QKV, kc: CACHE, vc: CACHE, c: ROPE, s: ROPE, p: POS, n: SINKS, g: GAIN):
             f = mkg.slice (x) <dim = 1, start = 256, size = 128> : (QKV) -> (ROW);
             h = mkg.reshape (f) : (ROW) -> (HEADS);
-            r = mkg.rope (h, c, s, p) : (HEADS, ROPE, ROPE, POS) -> (HEADS);
+            w = mkg.rms_norm (h, g) <eps = 0.25> : (HEADS, GAIN) -> (WIDE);
+            r = mkg.rope (w, c, s, p) : (WIDE, ROPE, ROPE, POS) -> (HEADS);
             k = mkg.cache_append (kc, f, p) : (CACHE, ROW, POS) -> (CACHE);
             v = mkg.cache_append (vc, f, p) : (CACHE, ROW, POS) -> (CACHE);
             y = mkg.attention (r, k, v, p) <scale = 0.1> : (HEADS, CACHE, CACHE, POS) -> (ROW);
@@ -190,7 +193,7 @@ fn steps_of_attention_roundtrip() {
         op.disp(ctx).to_string()
     };
     let printed = print(&text);
-    for kept in ["start = 256", "sliding_window : 8"] {
+    for kept in ["start = 256", "eps = 0.25", "sliding_window : 8"] {
         assert!(printed.contains(kept), "{printed}");
     }
     print(&printed);
@@ -226,6 +229,26 @@ fn reshape_keeps_symbols() {
     assert!(with_rows(Dim::sym("B")));
     assert!(!with_rows(Dim::sym("C")));
     assert!(!with_rows(Dim::ONE));
+}
+
+/// The passes that take a norm apart rely on each of these.
+#[rstest]
+#[case::fits("[B, 64], bf16", "[64], bf16", 1e-6, true)]
+#[case::symbolic_size("[4, B], bf16", "[B], bf16", 1e-6, false)]
+#[case::gain_per_row("[B, 64], bf16", "[B], bf16", 1e-6, false)]
+#[case::integers("[B, 64], si32", "[64], bf16", 1e-6, false)]
+#[case::no_epsilon("[B, 64], bf16", "[64], bf16", 0.0, false)]
+fn rms_norm_checks_its_operands(
+    #[case] x: &str,
+    #[case] gain: &str,
+    #[case] eps: f64,
+    #[case] legal: bool,
+) {
+    let ctx = &mut Context::new();
+    let types = [x, gain].map(|t| format!("mkg.tensor <{t}, gpu:0>"));
+    let v = parse_values(ctx, &types.each_ref().map(String::as_str));
+    let norm = RmsNormOp::new(ctx, v[0], v[1], eps, DType::F32);
+    assert_eq!(norm.is_ok(), legal);
 }
 
 /// Each case is one operand that does not fit the others.
