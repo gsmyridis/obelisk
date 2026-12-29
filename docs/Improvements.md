@@ -71,9 +71,9 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | **Blackwell hardware** | | | |
 | [Pairs of SMs](#pairs-of-sms) (SG, MAX) | large tiles, shared loads | suspected | idea |
 | **Mixture of experts** | | | |
-| [Group rows by expert](#group-rows-by-expert) (MAX) | experts at batch 4 and more | loss measured | idea |
+| [Group rows by expert](#group-rows-by-expert) (MAX, vLLM) | experts at batch 4 and more | loss measured | next for GPT-OSS |
 | [Sum the experts inside the last product](#sum-the-experts-inside-the-last-product) | experts | suspected | idea |
-| [Decode 4-bit weights for the tensor cores](#decode-4-bit-weights-for-the-tensor-cores) | experts, both GPUs | loss measured | next for GPT-OSS |
+| [Faster arithmetic for 4-bit weights](#faster-arithmetic-for-4-bit-weights) | experts, both GPUs | loss measured | idea |
 | **Larger projects** | | | |
 | [A graph for the prompt](#a-graph-for-the-prompt) | time to the first token | known gap | design proposed |
 | [Fewer bytes per token](#fewer-bytes-per-token) (SG, MAX) | the limit itself | estimated | idea |
@@ -423,7 +423,11 @@ One idea is a Task for every expert that only signals if no row picked it. Nobod
 At batch 16 the experts take about 70% of the time of all SMs, in recorded steps on both GPUs (29 December 2026).
 Such a step loads 23.2 GB of weights, and one at batch 1 loads 3.7 GB.
 But SMs load only 1.1 to 1.8 TB/s in them, far below what either memory delivers, because threads are busy with the arithmetic.
-So [faster arithmetic](#decode-4-bit-weights-for-the-tensor-cores) comes first. Grouping would help it too: a tile that is decoded once can be multiplied with several rows.
+Grouping helps there, too: a tile is decoded once for all rows of its expert, and tensor cores can multiply several rows at once.
+In a [test of the arithmetic alone](#faster-arithmetic-for-4-bit-weights), four rows were 2.8 times as fast that way.
+
+This is probably the largest gain left for GPT-OSS 20B. On one H100, a step of vLLM and SGLang hardly grows with the batch, and ours does ([table](../bench/README.md#which-engines-run-gpt-oss-20b)).
+vLLM runs the Triton kernels that OpenAI published with the model, which sort the picks by expert and then multiply the rows of an expert together (its log names them, and we read that in the installed code).
 
 #### Sum the experts inside the last product
 
@@ -434,7 +438,7 @@ That saves the last kernel, its wait and four `f32` values of traffic per elemen
 It needs a stream over two axes, and the weight `p` of an expert has to move from after the product to before it.
 There would be a quarter of the Tasks, each four times as long, so at batch 1 it needs a split.
 
-#### Decode 4-bit weights for the tensor cores
+#### Faster arithmetic for 4-bit weights
 
 Threads [decode 4-bit weights and multiply them](./performance/Choices.md#4-bit-weights-stay-4-bits-until-a-thread-multiplies-them) in `f32`, with 4.0 to 4.6 instructions per weight and row.
 That is the limit of GPT-OSS 20B, not memory. Recorded steps of 29 December 2026 at batch 1:
@@ -448,18 +452,27 @@ That is the limit of GPT-OSS 20B, not memory. Recorded steps of 29 December 2026
 
 The H100 was recorded before [L2 dropped weights first](./performance/Choices.md#l2-drops-weights-first).
 
-Threads could instead only decode, to `bf16`, and tensor cores could multiply with the operands swapped, as they do for [few rows](./performance/Choices.md#few-rows-tasks-are-as-wide-as-it-takes) of 16-bit weights.
-Decoding to `bf16` takes about half the instructions, because two weights fit in a register, and does not grow with the number of rows.
-How the decoded weights get to the tensor cores depends on the GPU:
+To see what the arithmetic alone takes, we ran it on an H100 with pages that already lie in SMEM (29 December 2026).
+These are nanoseconds for one page of 128 steps, on all 132 SMs at once:
 
-- **On Hopper**, a WGMMA can take its left operand from registers: 64 columns by 16 steps, of which each thread holds 8 values. So a thread could decode the values that it holds, and nothing goes back to SMEM. That needs another order of the words in a page.
-- **On Blackwell**, the tensor cores read only SMEM, so threads would fill a second ring of `bf16` pages. Writing and reading that ring takes SMEM bandwidth, which may become the next limit.
+| Rows and columns | Warpgroups | Threads decode and multiply | Threads decode, WGMMA multiplies | Only the WGMMAs | Only the decoding |
+| --- | --- | --- | --- | --- | --- |
+| 1 × 96 | 1 | 351 | 377 | 152 | 244 |
+| 1 × 96 | 2 | 277 | 249 | 107 | 172 |
+| 1 × 192 | 1 | 630 | 690 | 292 | 371 |
+| 1 × 192 | 2 | 521 | 476 | 199 | 312 |
+| 4 × 256 | 1 | 2386 | 861 | 351 | 576 |
 
-The scales can be put into the exponent of the `bf16` numbers. Those of GPT-OSS 20B are all large enough for that (115 to 136 as stored), so no weight would be rounded.
+For a page of 96 columns, an SM's share of the memory needs about 260 ns.
 
+- **With one row, the tensor cores do not help** ([measured](./performance/Choices.md#what-we-decided-against) in the whole model, too). Decoding is most of the work.
+- **With several rows they do.** Four rows take 2.8 times as long without them, because the weights are decoded once for all rows. So this belongs together with [grouping rows by expert](#group-rows-by-expert), and the kernel exists on a branch that was not merged.
+- **A second consumer warpgroup** takes 17% to 21% off the time of threads that multiply. It has to fit into the registers of the SM: together with a service warpgroup of 168, each consumer could have 168 instead of 232. Whether that spills is not known.
+
+On Blackwell, the tensor cores read only SMEM, so threads would have to fill a second ring of `bf16` pages, which takes SMEM bandwidth.
 A Blackwell GPU can also multiply 4-bit weights itself, with a left operand in 8 bits (MXFP8). That would save the decoding, but rounding `x` to 8 bits changes results, so it would have to be asked for.
 
-*First step:* write the Hopper kernel for one product and time it alone.
+*First step:* compile the experts with two consumer warpgroups and look for spills. That needs no GPU.
 
 ### Larger projects
 
@@ -492,7 +505,7 @@ The older version chose idle SMs, and at batch 4 attention has four times as man
 
 This is a proposal and not a decision.
 
-1. **[Tensor cores for 4-bit weights](#decode-4-bit-weights-for-the-tensor-cores)**, the largest measured loss of GPT-OSS 20B.
+1. **[Grouping rows by expert](#group-rows-by-expert)**, the largest measured loss of GPT-OSS 20B: at batch 16 a step takes 2.5 times as long as with vLLM.
 2. **[Uneven rows of attention](#share-uneven-tasks-at-run-time)**: first more parts for long rows, which needs no scheduler.
 3. **The epilogue of the gate and up projections on Blackwell**, which needs one more time stamp.
 4. **Llama 3.2 3B at batch 4**, with several starts, and the current kernels of Qwen3-8B.

@@ -373,7 +373,8 @@ A thread computes as few columns as 128 threads need to cover the tile, at most 
 | Mixed bits, 3 or 4 columns per thread | 2642 | 6215 | 13658 |
 
 The assembled loop has 4.0 to 4.6 instructions per weight and row, and had 5.8 before.
-Arithmetic is still the limit, not memory ([idea](../Improvements.md#decode-4-bit-weights-for-the-tensor-cores)).
+Arithmetic is still the limit, not memory ([idea](../Improvements.md#faster-arithmetic-for-4-bit-weights)).
+The tensor cores of Hopper [did not help](#what-we-decided-against).
 
 ### Hopper: 128 columns where every SM still has two Tasks
 
@@ -629,6 +630,7 @@ A slower host would make the wait longer.
 | Tiles of 48 columns for the gate and up projections at batch 16 on an H100 | Tensor cores need at least 64, and plain arithmetic for 16 rows took 5.65 ms per step instead of 2.46. Those kernels also spilled registers. |
 | At most 2 parts for a split product | Measured on an H100: 133 us slower for Qwen3-1.7B at batch 16. |
 | General tiles for queries, keys and values at batch 16 on a B200 | Measured: 22 us slower. |
+| The tensor cores of Hopper for 4-bit weights, with one row per Task | Threads decoded the weights to `bf16` in their registers, and WGMMA multiplied. Measured for GPT-OSS 20B on an H100, against threads that also multiply, with the same tiles: 1% slower at batch 1 (2.39 against 2.38 ms), 3% slower at batch 4 (4.64 against 4.52) and 2% faster at batch 16 (13.19 against 13.45). Decoding is most of the work, and it stays with the threads. With several rows per Task it would [look different](../Improvements.md#faster-arithmetic-for-4-bit-weights). |
 | A pause of 8 ns between looks at an Event | Measured: no gain on a B200. |
 | Choosing the SM of a merge | See [above](#merges-get-no-special-place). |
 | A faster conversion from `bf16` | We use a shift and a mask now. It made no measurable difference. |
