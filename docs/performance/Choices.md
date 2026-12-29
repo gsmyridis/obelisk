@@ -55,6 +55,15 @@ In a megakernel, an SM goes on as soon as the inputs of its next Task are there.
 **Measured** on Qwen3-1.7B on an H100, with the same Tasks as separate kernels: 2.108, 2.313 and 2.920 ms instead of 2.290, 2.450 and 3.085, or 5 to 8% less.
 The kernels have changed since, and the comparison was not repeated.
 
+A megakernel is not faster by itself: our first one took 16 to 23% *longer* than the separate kernels ([all three runs](../benchmarking/Results.md#megakernel-or-separate-kernels)).
+Two costs exist only in a megakernel, and we think that they were the cause:
+
+- **SMs without work asked for it all the time.** Almost no kernel in the 28 layers had more than 48 Tasks. The other 84 SMs went straight on to the last projection and read the counter of its Event in a loop, without a pause, for nearly the whole step.
+- **Loaders waited in every stream step**, each time with a fence.
+
+Now [a waiting SM pauses](#fewer-and-cheaper-signals-and-waits), [small batches wait once per Task](#one-wait-per-task-for-small-batches-one-per-stream-step-for-large-ones), and smaller tiles and splits leave fewer SMs without work.
+The explanation comes from reading the emitted code. No run has changed only one of these things.
+
 ### A fixed rule for which SM runs which Task
 
 Within a family, SM `s` of `S` runs the Tasks `s`, `s + S`, `s + 2S` and so on, and all SMs go through the families in program order.
@@ -204,7 +213,10 @@ A Task that waits per step can start before its whole input exists.
 But each such wait needs a fence that stops all loads that are on their way.
 With a small batch, all of `x` is ready at almost the same time, so the fence costs and the early start gains nothing.
 
-**Judgement** for where to switch. The fence was seen in the code, and its cost was not measured.
+With 64 columns per tile and 64 per step, a loader waited in every single step.
+When we changed this for small batches, the megakernel went from level with separate kernels, which have no such waits, to 5 to 8% ahead.
+
+**Measured together** with longer steps and more registers for the service warps. Where to switch is **judgement**.
 
 ### Fewer and cheaper signals and waits
 
@@ -213,7 +225,7 @@ With a small batch, all of `x` is ready at almost the same time, so the fence co
 - A waiting SM pauses 64 ns between two looks, because all others would otherwise flood L2.
 - The counters of each family start on their own cache line, so that signals to one don't slow the waits for another.
 
-**Measured together**, for the signals. A pause of 8 ns instead of 64 did not help on a B200. The rest is **derived**.
+**Measured together**, for the signals. The pause came [together with other tiles](#one-megakernel-instead-of-one-kernel-per-operation). A pause of 8 ns instead of 64 did not help on a B200. The rest is **derived**.
 
 ## Tiles
 
@@ -233,8 +245,16 @@ The tensor cores compute at least 64 rows, so more would only be padding.
 Here memory is the limit, so what counts is how many SMs load at once.
 The narrowest tile gives the most Tasks.
 On a B200, 64 rows keep the tensor cores only half busy, which does no harm as long as memory is the limit.
+A step of 128 makes a page of weights 16 KB instead of 8, so there are half as many loads to start and to wait for.
 
-**Measured together.**
+**Measured together** with splits: they made the separate kernels of Qwen3-1.7B on an H100 twice as fast at batch 1 and 4, from 4.787 and 5.069 ms to 2.382 and 2.543. The longer step came later.
+
+### Rows of padding are skipped
+
+At batch 1, 63 of the 64 rows that a tensor core computes don't exist.
+The product computes them anyway, but the threads leave them out of the row sums, the epilogue and the store.
+
+**Derived.**
 
 ### Not every SM needs a Task
 
@@ -363,10 +383,12 @@ On Hopper, the sum of a product lives in registers, so the consumers need many a
 For large batches the service warps keep 40 registers per thread and the consumers get 232.
 This happens once, because consumers would otherwise wait for registers before every Task.
 For small batches the service warps keep 168, since they also compute in attention, where they would spill with 40.
+We learned this from a mistake. Smaller tiles need one warpgroup of consumers instead of two, and only consumers computed attention then.
+So attention had half as many warps to load the cache with, and batch 16, which reads the most of it, gained the least.
 
 On Blackwell the sum lives in tensor memory, so every thread gets all 256 and none have to move.
 
-**Derived.** Whether fewer than 168 would do was not recorded.
+**Measured together** with one wait per Task and longer steps: batch 16 went from 3.642 to 2.920 ms on Qwen3-1.7B on an H100. Whether fewer than 168 would do was not recorded.
 
 ### The Tasks of a family overlap
 
@@ -461,6 +483,13 @@ A window also saves arithmetic, because its sums share one shuffle tree and its 
 The first window is loaded before the Task waits for its input.
 
 **Measured together.** Before, nearly all of the 58 us per layer at batch 16 on a B200 were arithmetic. More tokens on their way did not help with 8 per warp.
+
+### The softmax uses powers of two
+
+The GPU has an instruction for `2^x` but none for `e^x`, which costs a multiplication more.
+So the scores are multiplied by `log2(e)` as part of their scale, once, and the softmax then takes powers of two.
+
+**Derived.**
 
 ### Blackwell: stream long caches through SMEM
 

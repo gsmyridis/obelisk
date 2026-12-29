@@ -154,12 +154,22 @@ The first run on a B200, `e42bd14`, was on the machine of the other engines:
 
 ### Megakernel or separate kernels
 
-The same Tasks as one megakernel and as one kernel each, on Qwen3-1.7B and one H100 on 25 December 2026, with older kernels than above:
+The same Tasks as one megakernel and as one kernel each, on Qwen3-1.7B on 25 December 2026, with older kernels than above.
+Each of the three runs was on another H100, with both forms on the same one:
 
 | Batch size | 1 | 4 | 16 |
 | --- | --- | --- | --- |
-| Megakernel | 2.108 | 2.313 | 2.920 |
-| Separate kernels | 2.290 | 2.450 | 3.085 |
+| First run, megakernel | 5.566 | 5.984 | 5.980 |
+| First run, separate kernels | 4.787 | 5.069 | 4.846 |
+| Second run, megakernel | 2.448 | 2.600 | 3.642 |
+| Second run, separate kernels | 2.382 | 2.543 | 3.629 |
+| Third run, megakernel | 2.108 | 2.313 | 2.920 |
+| Third run, separate kernels | 2.290 | 2.450 | 3.085 |
+
+The kernels of the first run were patched by hand to make them run.
+Before the second run, tiles became smaller, reductions were split, and waiting SMs began to pause.
+Before the third, Tasks waited once instead of in every stream step, steps became longer, and all warps computed attention.
+[Performance Choices](../performance/Choices.md#one-megakernel-instead-of-one-kernel-per-operation) says why we think the first megakernel was the slower form.
 
 ## Correctness
 
