@@ -3,11 +3,15 @@
 Each says which mistake it catches. `test_engine.py` runs this file.
 """
 
+from max.gpu.memory import AddressSpace
 from std.memory import bitcast
 from std.testing import assert_equal, assert_raises, assert_true, TestSuite
 from runtime.nvidia import (
     SUM_COLUMNS,
     FewRowSums,
+    Mxfp4Products,
+    PageCursor,
+    RowGroups,
     dim_trigger_count,
     LHS_COLUMNS,
     lhs_column,
@@ -157,16 +161,21 @@ def test_shares_of_row_sums_cover_the_page() raises:
     check_shares_cover_the_page[128, 64]()
 
 
+def mxfp4_words(count: Int, cols: Int) -> List[UInt32]:
+    """Groups of any codes, and scales between 2^-1 and 2^2."""
+    var words = List[UInt32](length=count, fill=0)
+    for i in range(count):
+        var bits = UInt32(i + 1) * 2654435761
+        bits ^= bits >> 15
+        words[i] = bits if i // cols % 17 < 16 else (bits & 0x03030303) + 0x7E7E7E7E
+    return words^
+
+
 def check_mxfp4_products[rows: Int, cols: Int, own_columns: Int]() raises:
     comptime STEPS = 128
     comptime Sums = FewRowSums[rows, cols, STEPS, 1, steps_at_once=8, own_columns=own_columns]
     var lhs = [Float32(i * 7 % 19 - 9) for i in range(rows * STEPS)]
-    var page = List[UInt32](length=17 * cols, fill=0)
-    for i in range(len(page)):
-        # Any codes, and scales between 2^-1 and 2^2.
-        var bits = UInt32(i + 1) * 2654435761
-        bits ^= bits >> 15
-        page[i] = bits if i < 16 * cols else (bits & 0x03030303) + 0x7E7E7E7E
+    var page = mxfp4_words(17 * cols, cols)
     var result = List[Float32](length=rows * cols, fill=0)
     for tid in range(128):
         var sums = Sums(tid)
@@ -191,6 +200,95 @@ def test_mxfp4_products() raises:
     check_mxfp4_products[1, 256, 4]()
 
 
+def multiply_as_tensor_cores[
+    columns: Int
+](
+    weights: List[SIMD[.uint32, 4]],
+    lhs: List[BFloat16],
+    core: Int,
+    mut result: List[List[Float32]],
+    first_cell: Int,
+):
+    """What `wgmma.mma_async.sync.aligned.m64n<columns>k16.f32.bf16.bf16` computes from the fragments
+    of 128 threads and the core matrices from `core` on, as the PTX ISA lays them out."""
+    for tid in range(128):
+        comptime for cell in range(columns // 2):
+            var at = wgmma_fragment_coord[cell](0, 1, 0, tid)
+            var sum = Float32(0)
+            for k in range(16):
+                # Lane `4 g + p` has steps `2 p + {0, 1}` of both halves, for rows `g` and `g + 8`.
+                var in_warp = at[0] % 16
+                var holder = at[0] // 16 * 32 + in_warp % 8 * 4 + k % 8 // 2
+                var register = weights[holder][k // 8 * 2 + in_warp // 8]
+                var weight = bitcast[.bfloat16, 2](register)[k % 2].cast[.float32]()
+                # A core matrix has 8 columns of 8 steps. Those for the next columns come first.
+                var cores = core + k // 8 * (columns // 8) + at[1] // 8
+                sum += weight * lhs[cores * 64 + at[1] % 8 * 8 + k % 8].cast[.float32]()
+            result[tid][first_cell + cell] += sum
+
+
+def check_mxfp4_tensor_cores[rows: Int, cols: Int]() raises:
+    comptime STEPS = 128
+    comptime PAGES = 2
+    comptime Products = Mxfp4Products[rows, cols, 1]
+    comptime CELLS = Products.mma_columns // 2
+    var lhs = [Float32(i * 7 % 19 - 9) for i in range(rows * STEPS * PAGES)]
+    # What no Task writes must not matter.
+    var stored = List[BFloat16](length=PAGES * Products.page_lhs_elems, fill=BFloat16(1000))
+    for row in range(rows):
+        for col in range(0, STEPS * PAGES, LHS_COLUMNS):
+            var elems = SIMD[.float32, LHS_COLUMNS](0)
+            for c in range(LHS_COLUMNS):
+                elems[c] = lhs[row * STEPS * PAGES + col + c]
+            Products.store_lhs(stored.unsafe_ptr(), row, col, elems)
+    var pages = mxfp4_words(PAGES * 17 * cols, cols)
+
+    var cells = [List[Float32](length=Products.num_mmas * CELLS, fill=0) for _ in range(128)]
+    for page in range(PAGES):
+        var rhs = pages.unsafe_ptr().unsafe_offset(page * 17 * cols)
+        comptime for mma in range(Products.num_mmas):
+            comptime for block in range(Products.own_blocks):
+                comptime for half in range(2):
+                    var weights = [
+                        Products.fragment[block, half](
+                            Products(tid).load_codes[block](rhs)[mma],
+                            Products(tid).load_scales(rhs)[mma],
+                        )
+                        for tid in range(128)
+                    ]
+                    var first_step = page * Products.own_steps + block * 32 + half * 16
+                    multiply_as_tensor_cores[Products.mma_columns](
+                        weights,
+                        stored,
+                        first_step // 8 * (Products.mma_columns // 8),
+                        cells,
+                        mma * CELLS,
+                    )
+
+    var shares = List[Float32](length=Products.num_shares * rows * cols, fill=0)
+    for tid in range(128):
+        var products = Products(tid)
+        comptime for mma in range(Products.num_mmas):
+            comptime for cell in range(CELLS):
+                products.sums[0][mma][cell] = cells[tid][mma * CELLS + cell]
+        products.store(shares.unsafe_ptr())
+    var words = [bitcast[.float32](word) for word in pages]
+    for row in range(rows):
+        var expected = reference_mxfp4_row(lhs, words, STEPS * PAGES, cols, row)
+        for vec in range(cols // SUM_COLUMNS):
+            var total = Products.total[0](shares.unsafe_ptr(), row, vec)
+            comptime for c in range(SUM_COLUMNS):
+                assert_equal(total[c], expected[vec * SUM_COLUMNS + c])
+
+
+def test_mxfp4_products_of_tensor_cores() raises:
+    """A step, column or share at another place than the instruction expects gives other sums. A tile
+    fills instructions by itself or with several shares, and its rows one core matrix or two."""
+    check_mxfp4_tensor_cores[1, 192]()
+    check_mxfp4_tensor_cores[1, 96]()
+    check_mxfp4_tensor_cores[3, 48]()
+
+
 def test_threads_share_the_left_operand() raises:
     """A column that two threads have would be multiplied by its factor twice, and one that no
     thread has not at all. The last tile is wider than what is left of a row."""
@@ -208,6 +306,56 @@ def test_threads_share_the_left_operand() raises:
                     seen[first + c] += own[v][c]
     for col in range(STEPS * NUM_STEPS):
         assert_equal(seen[col], Float32(col + 1) if col < COLS else 0)
+
+
+def test_every_row_is_in_one_group_with_its_matrix() raises:
+    """A row that no group has is never computed, and its Event never signals. A row in the wrong group
+    is multiplied by the weights of another expert. Matrix 5 has more rows than fit in a group."""
+    comptime MAX_ROWS = 3
+    var matrices = [5, 2, 5, 5, 7, 5, 2, 5, 5, 5, 0]
+    comptime NUM_ROWS = 11
+    comptime Groups = RowGroups[NUM_ROWS, MAX_ROWS, AddressSpace.generic]
+    var words = List[Int32](length=Groups.num_words, fill=99)
+    var groups = Groups(words.unsafe_ptr())
+    # What `build` does, whose barriers only a GPU has.
+    for row in range(NUM_ROWS):
+        groups.set_matrix(row, matrices[row])
+    for row in range(NUM_ROWS):
+        groups.count_earlier(row)
+    for member in range(NUM_ROWS * MAX_ROWS):
+        groups.clear(member)
+    for row in range(NUM_ROWS):
+        groups.place(row)
+    # Three for matrix 5, and one each for 2, 7 and 0.
+    assert_equal(groups.num_groups(), 6)
+    var seen = List[Int](length=NUM_ROWS, fill=0)
+    for group in range(groups.num_groups()):
+        assert_true(groups.num_members(group) > 0)
+        for member in range(groups.num_members(group)):
+            var row = groups.row(group, member)
+            seen[row] += 1
+            assert_equal(groups.matrix(row), groups.matrix(groups.row(group, 0)))
+    for count in seen:
+        assert_equal(count, 1)
+    _ = words^
+
+
+def test_warpgroups_take_every_page_once() raises:
+    """A page that nobody takes leaves its products out of the sums, and one that both take is counted
+    twice. An odd number of pages makes the warpgroups swap turns."""
+    comptime NUM_STEPS = 5
+    comptime NUM_TILES = 4
+    var seen = List[Int](length=NUM_TILES * NUM_STEPS, fill=0)
+    for warpgroup in range(2):
+        var page = PageCursor[NUM_STEPS, 2](0, warpgroup)
+        var count = 0
+        while page.tile < NUM_TILES:
+            seen[page.tile * NUM_STEPS + page.step] += 1
+            count += 1
+            page.advance()
+        assert_equal(count, NUM_TILES * NUM_STEPS // 2)
+    for count in seen:
+        assert_equal(count, 1)
 
 
 def test_steps_of_a_product_start_at_their_columns() raises:

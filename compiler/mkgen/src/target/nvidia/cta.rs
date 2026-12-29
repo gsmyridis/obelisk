@@ -17,7 +17,7 @@
 use super::{
     emit::{
         attention::CacheRing,
-        gemm::few_rows::{self, FewRowProducts},
+        gemm::{GemmForm, few_rows, shared_rhs},
     },
     generation::Generation,
     limits::{
@@ -152,9 +152,10 @@ impl CtaLayout {
     ) -> usize {
         let warps = self.structured_warps() as usize;
         match &task.kind {
-            TaskKind::Gemm(g) => match FewRowProducts::of(generation, g) {
-                Some(products) => few_rows::SmemLayout::of(products, g).total_bytes,
-                None => g.page_bytes(),
+            TaskKind::Gemm(g) => match GemmForm::of(generation, task, g) {
+                GemmForm::FewRows(products) => few_rows::SmemLayout::of(products, g).total_bytes,
+                GemmForm::SharedRhs => shared_rhs::SmemLayout::of(task, g).total_bytes,
+                GemmForm::Whole | GemmForm::Split => g.page_bytes(),
             },
             TaskKind::Elementwise(_) | TaskKind::Gather(_) | TaskKind::TopKSoftmax(_) => 0,
             TaskKind::Attention(a) => {

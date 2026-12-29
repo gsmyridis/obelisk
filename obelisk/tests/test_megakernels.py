@@ -42,10 +42,14 @@ GRAPHS = (
     "qwen3",
     "llama3",
     "gpt_oss",
+    "gpt_oss_many_rows",
     "qwen3_long",
     "qwen3_profile",
 )
 DIM, HIDDEN, VOCAB, MAX_SEQ_LEN, BATCH = 256, 512, 256, 64, 4
+MANY_ROWS = 64
+"""A batch with which an H100 computes the rows of an expert together. For each row, half of the 8
+experts are chosen, so an expert also has more rows than are computed at once."""
 
 
 TARGETS = {"H100": "hopper", "H200": "hopper", "B200": "blackwell"}
@@ -123,6 +127,7 @@ def emit(name: str, target: str | None = None) -> EmittedMojo:
         "qwen3": lambda: Qwen3ForCausalLM(QWEN3, return_logits=True),
         "llama3": lambda: Llama3ForCausalLM(LLAMA3, return_logits=True),
         "gpt_oss": lambda: GptOssForCausalLM(GPT_OSS, return_logits=True),
+        "gpt_oss_many_rows": lambda: GptOssForCausalLM(GPT_OSS, return_logits=True),
         "qwen3_long": lambda: Qwen3ForCausalLM(QWEN3_LONG, return_logits=True),
         "qwen3_profile": lambda: Qwen3ForCausalLM(QWEN3, return_logits=True),
     }
@@ -131,6 +136,8 @@ def emit(name: str, target: str | None = None) -> EmittedMojo:
         batch, max_seq_len = BATCH, MAX_SEQ_LEN
         if name == "qwen3_long":
             max_seq_len = LONG_MAX_SEQ_LEN
+        if name == "gpt_oss_many_rows":
+            batch = MANY_ROWS
         graph = model.trace_decode(batch_size=batch, max_seq_len=max_seq_len, name=name)
         return graph.emit_mojo(target=chosen, profile=name == "qwen3_profile")
     block = {
@@ -270,6 +277,13 @@ class MegakernelTests(unittest.TestCase):
     def test_gpt_oss_decode(self) -> None:
         """Adds a window, sinks and biases to attention, and experts, whose weights are loaded from
         an address that another Task computed."""
+        self.check_gpt_oss("gpt_oss", BATCH)
+
+    def test_gpt_oss_decode_of_many_rows(self) -> None:
+        """Computes the rows of an expert together, on an H100."""
+        self.check_gpt_oss("gpt_oss_many_rows", MANY_ROWS)
+
+    def check_gpt_oss(self, name: str, batch: int) -> None:
         experts_per_token = GPT_OSS.num_experts_per_tok
         margins: list[np.ndarray] = []
 
@@ -281,7 +295,7 @@ class MegakernelTests(unittest.TestCase):
                 x, w, experts_per_token=experts_per_token, clamp=GPT_OSS.swiglu_limit
             )
 
-        self.check_decode("gpt_oss", GPT_OSS, mlp=experts, margins=margins)
+        self.check_decode(name, GPT_OSS, mlp=experts, margins=margins, batch=batch)
 
     def test_profile(self) -> None:
         """Catches recording that changes the result, a role that writes to the record of

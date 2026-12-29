@@ -2,7 +2,6 @@
 
 use super::{Emission, emit_title};
 use crate::{
-    plan::TaskFamily,
     source::{SourceWriter, emit},
     target::nvidia::{check::num_mbarriers, cta::SERVICE_WGS},
 };
@@ -158,8 +157,7 @@ fn emit_cta_constants(w: &mut SourceWriter, e: &Emission) {
         .plan
         .tasks
         .iter()
-        .filter_map(TaskFamily::as_gemm)
-        .map(|t| num_mbarriers(e.generation, t))
+        .filter_map(|task| Some(num_mbarriers(e.generation, task, task.as_gemm()?)))
         // Each page of a cache has one that says that it is full, and one that says it is empty.
         .chain(e.families.all.iter().map(|f| 2 * f.cache_ring as u32))
         .max()

@@ -113,6 +113,12 @@ pub trait Generation {
         false
     }
 
+    /// Whether tensor cores take the weights of a product from registers. Then threads only have to
+    /// decode those of 4 bits, and not to multiply them.
+    fn multiplies_from_registers(&self) -> bool {
+        false
+    }
+
     /// Whether TMA streams the cached tokens of attention through SMEM. Otherwise the threads load
     /// them into registers, which hold less, so that less is on its way at the same time.
     fn streams_caches(&self) -> bool {

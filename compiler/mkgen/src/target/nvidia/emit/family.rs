@@ -11,7 +11,7 @@ use common::DType;
 use super::{
     attention::{self, CacheRing},
     elementwise,
-    gemm::{self, GemmForm, channels::PlacedChannel, few_rows},
+    gemm::{self, GemmForm, channels::PlacedChannel, few_rows, shared_rhs},
     recording, structured,
 };
 use crate::{
@@ -84,6 +84,10 @@ impl<'a> LoweredFamily<'a> {
                 GemmForm::FewRows(products) => (
                     few_rows::place_channels(products, g, id, &options.written),
                     few_rows::addresses(g),
+                ),
+                GemmForm::SharedRhs => (
+                    shared_rhs::place_channels(g, id, &options.written),
+                    shared_rhs::addresses(g),
                 ),
                 GemmForm::Whole | GemmForm::Split => (
                     gemm::channels::place_channels(g, id, &options.written),

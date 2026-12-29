@@ -117,6 +117,12 @@ pub struct FewRowTiles {
     pub tile_n_step: i64,
     /// The most columns of a Task. A product that needs more gets several Tasks per SM.
     pub max_tile_n: i64,
+    /// The columns of a Task whose row reads a matrix of its own, in a [packed](DType::is_packed)
+    /// type, if the widest tiles do not give every SM at most one Task.
+    ///
+    /// Many rows then read the same matrices. A target that computes such rows together reads each
+    /// matrix once, and needs narrow tiles to divide it among the SMs. `None` if it does not.
+    pub shared_tile_n: Option<i64>,
     /// The most steps of the reduction axis that are streamed at once.
     pub max_tile_k: i64,
     /// The most bytes of a tile of the right operand. Wide Tasks stream half of `max_tile_k` at
@@ -183,6 +189,7 @@ impl ScheduleConfig {
                     "few_rows.max_lhs_elems_per_column",
                     few.max_lhs_elems_per_column,
                 ),
+                ("few_rows.shared_tile_n", few.shared_tile_n.unwrap_or(1)),
             ]
         })) {
             if value <= 0 {
@@ -392,7 +399,12 @@ fn few_row_tiles(
     let tasks_per_sm = ceil_div(min_tasks_per_row.checked_mul(row_tiles)?, few.num_sms);
     let tasks_per_row = tasks_per_sm * few.num_sms / row_tiles;
     let tile_n = ceil_div(cols, tasks_per_row);
-    let tile_n = ceil_div(tile_n, few.tile_n_step) * few.tile_n_step;
+    let is_shared =
+        is_single && tasks_per_sm > 1 && rhs_dtypes.iter().all(|dtype| dtype.is_packed());
+    let tile_n = match few.shared_tile_n {
+        Some(tile_n) if is_shared => tile_n,
+        _ => ceil_div(tile_n, few.tile_n_step) * few.tile_n_step,
+    };
     if steps > few.max_steps_per_column.checked_mul(tile_n)?
         || rows_per_task * steps > few.max_lhs_elems_per_column.checked_mul(tile_n)?
     {

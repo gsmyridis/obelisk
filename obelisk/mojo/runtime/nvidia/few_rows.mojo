@@ -67,29 +67,30 @@ def lhs_offset[rows: Int, steps: Int](row: Int, k: Int) -> Int:
 
 
 @inline(.always)
-def lhs_vecs_per_thread[steps: Int, num_steps: Int]() -> Int:
+def lhs_vecs_per_thread[steps: Int, num_steps: Int, num_threads: Int = _THREADS]() -> Int:
     """Returns how many vectors of a row of the left operand a thread has at most."""
-    return ceildiv(num_steps * steps // LHS_COLUMNS, _THREADS)
+    return ceildiv(num_steps * steps // LHS_COLUMNS, num_threads)
 
 
 @inline(.always)
-def lhs_column(v: Int, tid_in_wg: Int) -> Int:
-    """Returns the first column of vector `v` of a thread. It may be past the last one."""
-    return (v * _THREADS + tid_in_wg) * LHS_COLUMNS
+def lhs_column[num_threads: Int = _THREADS](v: Int, tid: Int) -> Int:
+    """Returns the first column of vector `v` of thread `tid` of `num_threads`. It may be past the last
+    one."""
+    return (v * num_threads + tid) * LHS_COLUMNS
 
 
 @inline(.always)
 def load_lhs_factor[
-    dtype: DType, //, steps: Int, num_steps: Int
-](factor: MutPointer[Scalar[dtype], _, address_space=_], cols: Int, tid_in_wg: Int) -> StaticTuple[
-    SIMD[.float32, LHS_COLUMNS], lhs_vecs_per_thread[steps, num_steps]()
+    dtype: DType, //, steps: Int, num_steps: Int, num_threads: Int = _THREADS
+](factor: MutPointer[Scalar[dtype], _, address_space=_], cols: Int, tid: Int) -> StaticTuple[
+    SIMD[.float32, LHS_COLUMNS], lhs_vecs_per_thread[steps, num_steps, num_threads]()
 ]:
     """Loads one value for each column of the left operand that this thread has, of which there are
     `cols`. The rest are zero."""
-    comptime num_vecs = lhs_vecs_per_thread[steps, num_steps]()
+    comptime num_vecs = lhs_vecs_per_thread[steps, num_steps, num_threads]()
     var loaded = StaticTuple[SIMD[dtype, LHS_COLUMNS], num_vecs](fill=0)
     comptime for v in range(num_vecs):
-        var col = lhs_column(v, tid_in_wg)
+        var col = lhs_column[num_threads](v, tid)
         if col < cols:
             loaded[v] = load_aligned[LHS_COLUMNS](factor, col)
     var values = StaticTuple[SIMD[.float32, LHS_COLUMNS], num_vecs](fill=0)
@@ -263,11 +264,20 @@ struct FewRowSums[
         src: MutPointer[Float32, _, address_space=AddressSpace.shared], row: Int, vec: Int
     ) -> Self.Vec:
         """Returns the sum over all shares of 4 columns of product `i`, once all are stored."""
-        var total = Self.Vec(0.0)
-        comptime for share in range(Self.num_shares):
-            var at = (i * Self.num_shares + share) * Self.rows + row
-            total += load_aligned[SUM_COLUMNS](src, at * Self.cols + vec * SUM_COLUMNS)
-        return total
+        return total_of_shares[Self.rows, Self.cols, Self.num_shares, i](src, row, vec)
+
+
+@inline(.always)
+def total_of_shares[
+    rows: Int, cols: Int, num_shares: Int, i: Int
+](src: MutPointer[Float32, _, address_space=_], row: Int, vec: Int) -> SIMD[.float32, SUM_COLUMNS]:
+    """Returns vector `vec` of row `row` of product `i`, the sum of what the shares have there. Each
+    share of each product is stored as `[rows, cols]`."""
+    var total = SIMD[.float32, SUM_COLUMNS](0.0)
+    comptime for share in range(num_shares):
+        var at = (i * num_shares + share) * rows + row
+        total += load_aligned[SUM_COLUMNS](src, at * cols + vec * SUM_COLUMNS)
+    return total
 
 
 @inline(.always)

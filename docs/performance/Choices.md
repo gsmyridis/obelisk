@@ -181,10 +181,11 @@ A Task first reads which expert it works for, and then loads the tiles of that e
 Nothing else depends on the router: the number of experts per row is fixed, so all Tasks, Events and trigger counts are known at compile time.
 It took a new kind of entry in the access maps of `mkf`, and no operation that knows about experts.
 
-What it costs: two rows that chose the same expert both read its weights ([idea](../Improvements.md#group-rows-by-expert)).
-At batch 1 there are no such rows. At batch 16 more than half of the reads would be repeated.
+What it costs: two Tasks whose rows chose the same expert both read its weights.
+At batch 1 there are no such rows. At batch 16 more than half of the reads are repeated.
+On Hopper an SM therefore [runs such Tasks together](#hopper-rows-with-the-same-expert-are-computed-together), which the graph does not have to know. On Blackwell that is an [idea](../Improvements.md#group-rows-by-expert).
 
-**Derived.** GPT-OSS 20B runs this way. We chose it over grouping the rows by expert, where the amount of work per expert is known only at run time.
+**Derived.** GPT-OSS 20B runs this way. We chose it over a Task per expert, whose amount of work would be known only at run time.
 
 ### Weights of an expert are loaded as soon as the router is done
 
@@ -361,8 +362,9 @@ How they are stored follows from how a kernel reads them:
 - **A word has 8 consecutive steps of one column.** A thread computes 4 columns, so one load of 16 bytes brings it 32 weights.
 - **Decoding takes one rotation and one mask.** The 3 bits of a magnitude, put at the right place of an `f32`, are the number itself, up to a factor that is the same for all codes. The factor and the scale are applied once per 32 weights, to the sum.
 - **The bits of a word are mixed for that.** An `f32` has its sign at bit 31 and these three at 22 to 24, but a code has its four bits side by side. So each word is packed such that a rotation brings all four bits of a code to their places at once. This works for 6 of the 8 codes, and the other two take a second rotation.
+- **Codes that follow each other lie 16 bits apart.** So one rotation and one mask also decode two codes at once, into two numbers of `bf16` in one register, which is what [tensor cores](#hopper-rows-with-the-same-expert-are-computed-together) take. For `f32` it costs nothing: the assembled loops for a B200 have as many instructions as with the order before.
 
-The threads always compute these products, also on a B200 at batch 16, where tensor cores would take over with 16-bit weights.
+Threads compute these products unless rows are computed together, also on a B200 at batch 16, where tensor cores would take over with 16-bit weights.
 A thread computes as few columns as 128 threads need to cover the tile, at most 4. For the 96 and 192 columns of GPT-OSS at batch 1 that is 3, because with 4 a quarter of the threads would have no work.
 
 **Measured together** for GPT-OSS 20B on one H100 on 29 December 2026, in microseconds per step, with real weights and the same tokens from both:
@@ -374,7 +376,29 @@ A thread computes as few columns as 128 threads need to cover the tile, at most 
 
 The assembled loop has 4.0 to 4.6 instructions per weight and row, and had 5.8 before.
 Arithmetic is still the limit, not memory ([idea](../Improvements.md#faster-arithmetic-for-4-bit-weights)).
-The tensor cores of Hopper [did not help](#what-we-decided-against).
+With one row per Task, the tensor cores of Hopper [did not help](#what-we-decided-against).
+
+### Hopper: rows with the same expert are computed together
+
+At batch 16, the rows pick 64 experts in each layer of GPT-OSS 20B, but only about 23 different ones.
+So an SM of an H100 takes all Tasks that need the same tile of the same expert, reads that tile once, and multiplies up to 8 rows by it.
+
+- **Nothing changes in the IR.** There is still one Task per row, with the same Events and trigger counts, and the proof that the program cannot race or hang allows any assignment of Tasks to SMs. Only the assignment now depends on the router. Every SM works it out alone and by the same rule, so the SMs exchange nothing.
+- **Every SM gets the same share.** All tiles of all groups are numbered, and an SM takes consecutive ones, so it mostly keeps the left operand.
+- **Tensor cores multiply, threads decode.** With several rows per tile, decoding is done once for all of them. WGMMA takes the decoded weights from registers, so they never go back to the SM's memory. No weight is rounded: a scale is a power of two, and `obelisk.mxfp4.pack` refuses scales outside `2^-65` to `2^61`. Those of GPT-OSS 20B are `2^-12` to `2^9`.
+- **The left operand is reordered instead of the weights.** WGMMA fixes which thread holds which steps, and in the stored order a thread would use half of each word that it loads. A sum does not depend on the order of its steps, so each thread takes whole words, and the left operand is written once per group in the order that fits.
+- **Both warpgroups multiply.** The service warpgroup has nothing else to do here, and has enough registers. So the megakernel keeps its size, and all other Tasks stay as they are.
+- **Tiles have 96 columns.** That is where the arithmetic is about as fast as an SM's share of the memory, which is 48 weights per ns:
+
+| Columns | 64 | 96 | 128 |
+| --- | --- | --- | --- |
+| ns for a page of 128 steps per warpgroup, both computing | 193 to 209 | 249 | 320 to 345 |
+| Weights per ns and SM | 42 | 49 | 50 |
+
+**Measured** alone, on an H100 on 29 December 2026, with pages that already lie in SMEM. 4, 8 and 16 rows took nearly the same.
+**Not measured** in the model: how fast a step of GPT-OSS becomes is only estimated, and the kernel has not run on a GPU.
+
+It applies to 4-bit weights that each row picks for itself, if an SM would otherwise get more than one Task. So GPT-OSS at batch 1 and 2 keeps its kernels, and so does every model without experts.
 
 ### Hopper: 128 columns where every SM still has two Tasks
 
@@ -630,7 +654,7 @@ A slower host would make the wait longer.
 | Tiles of 48 columns for the gate and up projections at batch 16 on an H100 | Tensor cores need at least 64, and plain arithmetic for 16 rows took 5.65 ms per step instead of 2.46. Those kernels also spilled registers. |
 | At most 2 parts for a split product | Measured on an H100: 133 us slower for Qwen3-1.7B at batch 16. |
 | General tiles for queries, keys and values at batch 16 on a B200 | Measured: 22 us slower. |
-| The tensor cores of Hopper for 4-bit weights, with one row per Task | Threads decoded the weights to `bf16` in their registers, and WGMMA multiplied. Measured for GPT-OSS 20B on an H100, against threads that also multiply, with the same tiles: 1% slower at batch 1 (2.39 against 2.38 ms), 3% slower at batch 4 (4.64 against 4.52) and 2% faster at batch 16 (13.19 against 13.45). Decoding is most of the work, and it stays with the threads. With several rows per Task it would [look different](../Improvements.md#faster-arithmetic-for-4-bit-weights). |
+| The tensor cores of Hopper for 4-bit weights, with one row per Task | Threads decoded the weights to `bf16` in their registers, and WGMMA multiplied. Measured for GPT-OSS 20B on an H100, against threads that also multiply, with the same tiles: 1% slower at batch 1 (2.39 against 2.38 ms), 3% slower at batch 4 (4.64 against 4.52) and 2% faster at batch 16 (13.19 against 13.45). Decoding is most of the work, and it stays with the threads. With several rows it [looks different](#hopper-rows-with-the-same-expert-are-computed-together). |
 | A pause of 8 ns between looks at an Event | Measured: no gain on a B200. |
 | Choosing the SM of a merge | See [above](#merges-get-no-special-place). |
 | A faster conversion from `bf16` | We use a shift and a mask now. It made no measurable difference. |

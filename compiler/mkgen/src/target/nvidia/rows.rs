@@ -42,6 +42,7 @@ pub fn few_row_tiles(max_rows: i64, num_sms: u32) -> FewRowTiles {
         // 32 bytes of f16, the least that a read from HBM transfers.
         tile_n_step: 16,
         max_tile_n: TMA_MAX_BOX,
+        shared_tile_n: None,
         // The group in which 4-bit weights are stored, too.
         max_tile_k: 128,
         // The widest Tasks still stream 64 steps of f16, and a single row of them takes the 128

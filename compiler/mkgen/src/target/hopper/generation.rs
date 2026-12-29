@@ -119,6 +119,10 @@ impl Generation for Hopper {
         Ok(())
     }
 
+    fn multiplies_from_registers(&self) -> bool {
+        true
+    }
+
     // =======================================================================
     // Around the Tasks
     // =======================================================================
@@ -131,9 +135,13 @@ impl Generation for Hopper {
             from layout.tensor_core_async import TensorCoreAsync
             from runtime.nvidia import (
                 MAX_REGISTERS_METADATA,
+                Mxfp4Products,
+                PageCursor,
+                RowGroups,
                 half_row_offset,
                 share_row_sum,
                 summed_row,
+                total_of_shares,
                 wgmma_fragment_coord,
             )
             "#,

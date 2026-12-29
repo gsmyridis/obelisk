@@ -6,7 +6,7 @@
 //! cases, not a search.
 
 use dialect_mkg::ops::GraphOp;
-use dialect_mks::{ManyColumnTiles, ScheduleConfig};
+use dialect_mks::{FewRowTiles, ManyColumnTiles, ScheduleConfig};
 use dialect_mkt::{RoleBudget, WarpSpecializeConfig};
 use pliron::context::Context;
 
@@ -14,6 +14,7 @@ use super::limits::NUM_SMS;
 use crate::{
     pipeline::StageConfigs,
     target::nvidia::{
+        emit::gemm::shared_rhs,
         limits::{MIN_MMA_ROWS, PAGE_POOL_BYTES},
         rows::{few_row_tiles, has_few_rows},
     },
@@ -82,7 +83,10 @@ fn few_row_configs() -> StageConfigs {
                 min_cols: 2 * 128 * i64::from(NUM_SMS),
                 tile_n: 128,
             }),
-            few_rows: Some(few_row_tiles(MAX_PLAIN_ROWS, NUM_SMS)),
+            few_rows: Some(FewRowTiles {
+                shared_tile_n: Some(shared_rhs::TILE_N),
+                ..few_row_tiles(MAX_PLAIN_ROWS, NUM_SMS)
+            }),
             ..ScheduleConfig::default()
         },
         warps: WarpSpecializeConfig {

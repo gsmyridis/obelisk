@@ -268,6 +268,16 @@ class EmittedMojoTests(unittest.TestCase):
         model = GptOssForCausalLM(GPT_OSS)
         self.check_decode_compiles(model.trace_decode(max_seq_len=MAX_SEQ_LEN))
 
+    def test_experts_of_many_rows_compile(self) -> None:
+        """Catches a kernel for the rows of an expert that does not compile, or that needs more
+        registers than the service warpgroup has. The CPU reference does not run it."""
+        graph = GptOssForCausalLM(GPT_OSS).trace_decode(
+            batch_size=64, max_seq_len=MAX_SEQ_LEN
+        )
+        emitted = graph.emit_mojo(target=Target.HOPPER, emit_checks=True)
+        self.assertIn("comptime K6_GROUPS_T", emitted.source, "no rows are grouped")
+        audit_ptx(emitted, self.dir)
+
     def check_decode_compiles(self, graph: Graph) -> None:
         """Catches kernels that do not compile or that spill accumulators, and launchers or
         a Python binding that do not compile. Mojo only instantiates the latter for an NVIDIA

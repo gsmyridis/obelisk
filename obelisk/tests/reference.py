@@ -35,14 +35,14 @@ def from_mxfp4(words: np.ndarray) -> np.ndarray:
     # Where a word has the bits of each of its codes, lowest first.
     places = np.array(
         [
+            [6, 7, 8, 15],
             [22, 23, 24, 31],
-            [26, 27, 28, 3],
-            [0, 1, 2, 9],
-            [4, 5, 6, 13],
             [10, 11, 12, 19],
+            [26, 27, 28, 3],
             [16, 17, 18, 25],
-            [14, 7, 8, 15],
-            [20, 21, 30, 29],
+            [0, 1, 2, 9],
+            [4, 5, 30, 13],
+            [20, 21, 14, 29],
         ],
         np.uint32,
     )

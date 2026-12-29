@@ -467,7 +467,7 @@ That alone would not matter, because arithmetic is not the limit.
 The harm is in the columns: a tile cannot be narrower than 64, so there are too few Tasks, and Split-K has to add partial sums through HBM and an extra round of waiting.
 
 So a product with few rows, at most 7 on Hopper and 16 on Blackwell, gets Tasks that are as wide as it takes for every SM to have one, for example 48 columns for a result with 6144.
-On Hopper, threads compute it in plain arithmetic.
+On Hopper, threads compute it in plain arithmetic, unless [rows read the same matrix](#rows-that-read-the-same-matrix).
 On Blackwell, each Task computes in the cheaper of two ways, neither of which needs wide tiles:
 
 - **Plain arithmetic.** The 128 consumer threads divide the columns and the steps of a page among them, and add up through SMEM. The time grows with every column and every row.
@@ -516,8 +516,29 @@ rows 0..16    one word per column: the codes of 8 consecutive steps
 row  16       one word per column: the scales of steps 0..32, 32..64, 64..96 and 96..128
 ```
 
-Only the code that multiplies knows what is in the words. The four bits of a code are not side by side in a word: they lie such that one rotation and one mask, or two for a quarter of the codes, turn it into an `f32`. The code then applies the scale to the sum of 32 products.
+Only the code that multiplies knows what is in the words. The four bits of a code are not side by side in a word: they lie such that one rotation and one mask, or two for a quarter of the codes, turn it into an `f32`, or two codes at once into two numbers of `bf16`. For `f32`, the scale is applied to the sum of 32 products.
 `extract/mxfp4.rs` describes the format, `obelisk/mxfp4.py` packs a checkpoint into it, and `runtime/nvidia/mxfp4.mojo` decodes it.
+
+### Rows that read the same matrix
+
+When many rows pick a matrix, several pick the same one. On Hopper, the Tasks of a family with 4-bit weights are then not divided among the SMs one by one (`emit/gemm/shared_rhs.rs`).
+Each SM reads all picks, which are there before the first Task can start, and sorts the rows into **row groups** of up to 8 with the same matrix (`runtime/nvidia/row_groups.mojo`).
+A **group tile** is one tile of columns for one row group, so it stands for up to 8 Tasks. The SMs divide the group tiles evenly:
+
+```text
+picks          row 0: 9    row 1: 4    row 2: 9
+row groups     {0, 2} read 9      {1} reads 4
+group tiles    ({0, 2}, columns 0..96)  ({0, 2}, columns 96..192)  ...  ({1}, columns 0..96)  ...
+SMs            └──────── SM 0 ────────┘ └──────── SM 1 ────────┘
+```
+
+It is safe because the proof about the Tasks never said which SM runs which. A group tile waits for everything that its Tasks wait for, and then signals for each of them.
+
+The threads of both warpgroups decode the weights to `bf16`, and WGMMA multiplies `wᵀ · xᵀ` with `wᵀ` from their registers.
+WGMMA says which thread holds which 16 of the steps. So that a thread can use all 8 codes of a word that it loads, `x` lies in SMEM with its steps in the order in which the threads decode them.
+A product has 64 rows, which a tile of 96 columns does not fill. It is computed in two *shares*, each with half of the steps and its own columns of `x`: 192 rows, for three instructions. The epilogue adds the shares up.
+
+Each warpgroup has a ring of pages, and refills a page only after all four of its warps said that they no longer read it. A WGMMA that is complete for one warp may still read for another.
 
 ### A left operand that is changed first
 

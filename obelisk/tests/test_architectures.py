@@ -220,11 +220,15 @@ class CheckpointTests(unittest.TestCase):
                 self.assertEqual(up[e, i, o], value(e, i, 2 * o + 1))
 
     def test_rejects_scales_that_kernels_cannot_decode(self) -> None:
-        """Catches an exponent that wraps around in the kernel, which gives wrong numbers."""
-        blocks = np.zeros([1, 4, 16], np.uint8)
-        mxfp4.pack(blocks, np.full([1, 4], 228, np.uint8))
-        with self.assertRaisesRegex(ValueError, "scale byte is 229"):
-            mxfp4.pack(blocks, np.full([1, 4], 229, np.uint8))
+        """Catches an exponent that wraps around in the kernel, which gives wrong numbers. Blocks of
+        zeros may have any small scale, and a checkpoint with them must load."""
+        zeros = np.zeros([1, 4, 16], np.uint8)
+        blocks = np.ones([1, 4, 16], np.uint8)
+        for accepted, scale in ((zeros, 0), (blocks, 62), (blocks, 188)):
+            mxfp4.pack(accepted, np.full([1, 4], scale, np.uint8))
+        for scale in (61, 189):
+            with self.assertRaisesRegex(ValueError, f"scale byte is {scale}"):
+                mxfp4.pack(blocks, np.full([1, 4], scale, np.uint8))
 
     def test_rejects_a_checkpoint_with_other_hyperparameters(self) -> None:
         """Catches a wrong `rope_theta` that is ignored because transformers 5 nests it: no

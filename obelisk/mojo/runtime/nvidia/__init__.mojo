@@ -6,6 +6,8 @@
   tensor cores, so any GPU with 32-wide warps can run them.
 - `few_rows`: matrix products in plain arithmetic, for so few rows that tensor cores do not pay.
 - `mxfp4`: how weights of 4 bits are decoded.
+- `mxfp4_products`: matrix products with few rows and such weights, on the tensor cores of Hopper.
+- `row_groups`: which rows of a product read the same matrix.
 - `launch`: host code that fills the tables of descriptors and addresses that Tasks read.
 - `registers`: the registers that a kernel is launched with, and how to keep few of them occupied.
 - `tensor_memory`: matrix products on Blackwell, and who reads which element of them.
@@ -44,6 +46,7 @@ from .few_rows import (
     lhs_offset,
     lhs_vecs_per_thread,
     load_lhs_factor,
+    total_of_shares,
 )
 
 from .gather import gather_rows
@@ -56,6 +59,10 @@ from .launch import (
     pointer_at,
     tensor_bytes,
 )
+
+from .mxfp4_products import Mxfp4Products
+
+from .row_groups import PageCursor, RowGroups
 
 from .registers import (
     MAX_REGISTERS_METADATA,

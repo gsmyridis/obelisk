@@ -71,7 +71,7 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | **Blackwell hardware** | | | |
 | [Pairs of SMs](#pairs-of-sms) (SG, MAX) | large tiles, shared loads | suspected | idea |
 | **Mixture of experts** | | | |
-| [Group rows by expert](#group-rows-by-expert) (MAX, vLLM) | experts at batch 4 and more | loss measured | next for GPT-OSS |
+| [Group rows by expert](#group-rows-by-expert) (MAX, vLLM) | experts at batch 4 and more | loss measured | written for Hopper, not measured; idea for Blackwell |
 | [Sum the experts inside the last product](#sum-the-experts-inside-the-last-product) | experts | suspected | idea |
 | [Faster arithmetic for 4-bit weights](#faster-arithmetic-for-4-bit-weights) | experts, both GPUs | loss measured | idea |
 | **Larger projects** | | | |
@@ -409,24 +409,33 @@ Reading weights is what takes the time of a small batch, so this limits how well
 
 | Batch | Picks | Distinct experts |
 |---|---|---|
-| 1 | 4 | 4 |
-| 4 | 16 | about 13 |
-| 16 | 64 | about 28 |
+| 1 | 4 | 4.0 |
+| 2 | 8 | 7.1 |
+| 4 | 16 | 11.5 |
+| 8 | 32 | 17.7 |
+| 16 | 64 | 23.4 |
 
-The last column is calculated for rows that pick evenly and independently. Real rows may agree more often.
+The last column is the mean over the layers of GPT-OSS 20B and the decoded tokens of our benchmark.
 At batch 16 more than half of the reads would be repeated, and at batch 1 none.
 
 Sorting the picks by expert and multiplying all rows of an expert at once reads each one once.
 MAX does this: it sorts the picks, runs one grouped product per expert, and then restores the order and sums (read in its code, not run).
-The difficulty is that the size of a group changes with every step, while Tasks and trigger counts are fixed at compile time.
-One idea is a Task for every expert that only signals if no row picked it. Nobody has tried it.
+The size of a group changes with every step, while Tasks and trigger counts are fixed at compile time.
+On Hopper we keep a Task per row, and an SM [runs those of an expert together](./performance/Choices.md#hopper-rows-with-the-same-expert-are-computed-together). That is not measured in the model yet.
 At batch 16 the experts take about 70% of the time of all SMs, in recorded steps on both GPUs (29 December 2026).
 Such a step loads 23.2 GB of weights, and one at batch 1 loads 3.7 GB.
 But SMs load only 1.1 to 1.8 TB/s in them, far below what either memory delivers, because threads are busy with the arithmetic.
 Grouping helps there, too: a tile is decoded once for all rows of its expert, and tensor cores can multiply several rows at once.
 In a [test of the arithmetic alone](#faster-arithmetic-for-4-bit-weights), four rows were 2.8 times as fast that way.
 
-This is probably the largest gain left for GPT-OSS 20B. On one H100, a step of vLLM and SGLang hardly grows with the batch, and ours does ([table](../bench/README.md#which-engines-run-gpt-oss-20b)).
+What is open:
+
+- **Blackwell.** Its tensor cores read only SMEM, so threads would write the decoded weights to a second ring of pages. The groups and the division among SMs could stay the same.
+- **Weights of 16 bits.** Only 4-bit weights are grouped. We address no model with experts in 16 bits.
+- **The balance.** An SM has a whole number of tiles, 5 or 6 of them at batch 16.
+- **The profile** counts the weights of such a kernel once per row, and so shows more bytes than it reads.
+
+This was the largest loss of GPT-OSS 20B. On one H100, a step of vLLM and SGLang hardly grows with the batch, and ours does ([table](../bench/README.md#which-engines-run-gpt-oss-20b)).
 vLLM runs the Triton kernels that OpenAI published with the model, which sort the picks by expert and then multiply the rows of an expert together (its log names them, and we read that in the installed code).
 
 #### Sum the experts inside the last product
@@ -466,7 +475,7 @@ These are nanoseconds for one page of 128 steps, on all 132 SMs at once:
 For a page of 96 columns, an SM's share of the memory needs about 260 ns.
 
 - **With one row, the tensor cores do not help** ([measured](./performance/Choices.md#what-we-decided-against) in the whole model, too). Decoding is most of the work.
-- **With several rows they do.** Four rows take 2.8 times as long without them, because the weights are decoded once for all rows. So this belongs together with [grouping rows by expert](#group-rows-by-expert), and the kernel exists on a branch that was not merged.
+- **With several rows they do.** Four rows take 2.8 times as long without them, because the weights are decoded once for all rows. So this belongs together with [grouping rows by expert](#group-rows-by-expert), which Hopper does.
 - **A second consumer warpgroup** takes 17% to 21% off the time of threads that multiply. It has to fit into the registers of the SM: together with a service warpgroup of 168, each consumer could have 168 instead of 232. Whether that spills is not known.
 
 On Blackwell, the tensor cores read only SMEM, so threads would have to fill a second ring of `bf16` pages, which takes SMEM bandwidth.
@@ -505,7 +514,7 @@ The older version chose idle SMs, and at batch 4 attention has four times as man
 
 This is a proposal and not a decision.
 
-1. **[Grouping rows by expert](#group-rows-by-expert)**, the largest measured loss of GPT-OSS 20B: at batch 16 a step takes 2.5 times as long as with vLLM.
+1. **[Grouping rows by expert](#group-rows-by-expert)**, the largest measured loss of GPT-OSS 20B: at batch 16 a step took 2.5 times as long as with vLLM. Measure it on Hopper, and then decide about Blackwell.
 2. **[Uneven rows of attention](#share-uneven-tasks-at-run-time)**: first more parts for long rows, which needs no scheduler.
 3. **The epilogue of the gate and up projections on Blackwell**, which needs one more time stamp.
 4. **Llama 3.2 3B at batch 4**, with several starts, and the current kernels of Qwen3-8B.
