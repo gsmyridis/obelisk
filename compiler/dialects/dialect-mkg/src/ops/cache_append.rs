@@ -6,7 +6,6 @@ use pliron::{
     common_traits::Verify,
     context::Context,
     derive::pliron_op,
-    input_error_noloc,
     op::Op,
     operation::Operation,
     result::Result,
@@ -72,14 +71,13 @@ impl CacheAppendOp {
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![ty], vec![cache, row, pos], vec![], 0);
         let this = Self { op };
-        if let Some(err) = this.type_error(ctx)? {
-            return Err(input_error_noloc!(err));
-        }
+        this.check(ctx)?;
         Ok(this)
     }
 
-    /// What is wrong with the types, if anything.
-    fn type_error(&self, ctx: &Context) -> Result<Option<CacheAppendErr>> {
+    /// Checks the types.
+    fn check(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
         let cache = self.get_operand_cache(ctx);
         let row = TensorType::of_value(ctx, self.get_operand_row(ctx))?;
         let pos = TensorType::of_value(ctx, self.get_operand_pos(ctx))?;
@@ -87,18 +85,18 @@ impl CacheAppendOp {
         let same_type = res.get_type(ctx) == cache.get_type(ctx);
         let cache = TensorType::of_value(ctx, cache)?;
         let [rows, cols] = row.shape() else {
-            return Ok(Some(CacheAppendErr::Row));
+            return verify_err!(loc, CacheAppendErr::Row);
         };
         let fits = cache_columns(cache.shape(), rows) == Some(cols) && cache.dtype() == row.dtype();
-        Ok(if !fits {
-            Some(CacheAppendErr::Row)
+        if !fits {
+            verify_err!(loc, CacheAppendErr::Row)
         } else if pos.shape() != std::slice::from_ref(rows) || pos.dtype() != DType::SI32 {
-            Some(CacheAppendErr::Positions)
+            verify_err!(loc, CacheAppendErr::Positions)
         } else if !same_type {
-            Some(CacheAppendErr::ResultMismatch)
+            verify_err!(loc, CacheAppendErr::ResultMismatch)
         } else {
-            None
-        })
+            Ok(())
+        }
     }
 }
 
@@ -114,9 +112,7 @@ pub(super) fn cache_columns<'a>(cache: &'a [Dim], rows: &Dim) -> Option<&'a Dim>
 
 impl Verify for CacheAppendOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
-        if let Some(err) = self.type_error(ctx)? {
-            return verify_err!(self.loc(ctx), err);
-        }
+        self.check(ctx)?;
         verify_updated_in_place(self, 0, ctx)
     }
 }

@@ -6,7 +6,6 @@ use pliron::{
     common_traits::Verify,
     context::Context,
     derive::pliron_op,
-    input_error_noloc,
     op::Op,
     operation::Operation,
     result::Result,
@@ -90,44 +89,40 @@ impl RopeOp {
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![res_ty.into()], operands, vec![], 0);
         let this = Self { op };
-        if let Some(err) = this.type_error(ctx)? {
-            return Err(input_error_noloc!(err));
-        }
+        this.check(ctx)?;
         Ok(this)
     }
 
-    /// What is wrong with the types, if anything.
-    fn type_error(&self, ctx: &Context) -> Result<Option<RopeErr>> {
+    /// Checks the types.
+    fn check(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
         let x = TensorType::of_value(ctx, self.get_operand_input(ctx))?;
         let cos = TensorType::of_value(ctx, self.get_operand_cos(ctx))?;
         let sin = TensorType::of_value(ctx, self.get_operand_sin(ctx))?;
         let pos = TensorType::of_value(ctx, self.get_operand_pos(ctx))?;
         let res = TensorType::of_value(ctx, self.get_result_res(ctx))?;
         let [rows, .., Dim::Static(d)] = x.shape() else {
-            return Ok(Some(RopeErr::Input));
+            return verify_err!(loc, RopeErr::Input);
         };
         let is_table = |t: &TensorType| {
             t.dtype() == DType::F32 && matches!(t.shape(), [_, Dim::Static(half)] if half * 2 == *d)
         };
-        Ok(if !x.dtype().is_float() || d % 2 != 0 {
-            Some(RopeErr::Input)
+        if !x.dtype().is_float() || d % 2 != 0 {
+            verify_err!(loc, RopeErr::Input)
         } else if !is_table(&cos) || cos.shape() != sin.shape() || cos.dtype() != sin.dtype() {
-            Some(RopeErr::Tables)
+            verify_err!(loc, RopeErr::Tables)
         } else if pos.shape() != std::slice::from_ref(rows) || pos.dtype() != DType::SI32 {
-            Some(RopeErr::Positions)
+            verify_err!(loc, RopeErr::Positions)
         } else if res.shape() != x.shape() || !res.dtype().is_float() {
-            Some(RopeErr::Result)
+            verify_err!(loc, RopeErr::Result)
         } else {
-            None
-        })
+            Ok(())
+        }
     }
 }
 
 impl Verify for RopeOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
-        match self.type_error(ctx)? {
-            Some(err) => verify_err!(self.loc(ctx), err),
-            None => Ok(()),
-        }
+        self.check(ctx)
     }
 }

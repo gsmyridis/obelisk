@@ -118,9 +118,7 @@ impl AttentionOp {
         if let Some(tokens) = sliding_window {
             this.set_attr_sliding_window(ctx, SlidingWindowAttr { tokens });
         }
-        if let Some(err) = this.error(ctx)? {
-            return Err(input_error_noloc!(err));
-        }
+        this.check(ctx)?;
         Ok(this)
     }
 
@@ -167,19 +165,20 @@ impl AttentionOp {
         self.get_operation().deref(ctx).operands().nth(4)
     }
 
-    /// What is wrong with the attributes or the types, if anything.
-    fn error(&self, ctx: &Context) -> Result<Option<AttentionErr>> {
+    /// Checks the attributes and the types.
+    fn check(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
         let found = self.get_operation().deref(ctx).get_num_operands();
         if !matches!(found, 4 | 5) {
-            return Ok(Some(AttentionErr::OperandCount { found }));
+            return verify_err!(loc, AttentionErr::OperandCount { found });
         }
         if self.sliding_window(ctx).is_some_and(|tokens| tokens <= 0) {
-            return Ok(Some(AttentionErr::SlidingWindow));
+            return verify_err!(loc, AttentionErr::SlidingWindow);
         }
         let scale = self.get_attr_attention_scale(ctx);
         let scale = scale.map(|scale| f64::from(scale.clone()));
         if !scale.is_some_and(|scale| scale.is_finite() && scale > 0.0) {
-            return Ok(Some(AttentionErr::Scale));
+            return verify_err!(loc, AttentionErr::Scale);
         }
         let q = TensorType::of_value(ctx, self.q(ctx))?;
         let k = TensorType::of_value(ctx, self.k(ctx))?;
@@ -191,7 +190,7 @@ impl AttentionOp {
         let sinks = sinks.transpose()?;
         let res = TensorType::of_value(ctx, self.get_result_res(ctx))?;
         let Some(expected) = result_shape(q.shape()) else {
-            return Ok(Some(AttentionErr::Queries));
+            return verify_err!(loc, AttentionErr::Queries);
         };
         let rows = &expected[0];
         // `heads * head_dim` is a multiple of `kv_heads * head_dim` exactly if the heads divide.
@@ -201,22 +200,22 @@ impl AttentionOp {
             }
             _ => false,
         };
-        Ok(if !q.dtype().is_float() {
-            Some(AttentionErr::Queries)
+        if !q.dtype().is_float() {
+            verify_err!(loc, AttentionErr::Queries)
         } else if !caches_fit
             || (k.shape(), k.dtype()) != (v.shape(), v.dtype())
             || k.dtype() != q.dtype()
         {
-            Some(AttentionErr::Caches)
+            verify_err!(loc, AttentionErr::Caches)
         } else if pos.shape() != std::slice::from_ref(rows) || pos.dtype() != DType::SI32 {
-            Some(AttentionErr::Positions)
+            verify_err!(loc, AttentionErr::Positions)
         } else if sinks.is_some_and(|s| s.shape() != &q.shape()[1..2] || s.dtype() != q.dtype()) {
-            Some(AttentionErr::Sinks)
+            verify_err!(loc, AttentionErr::Sinks)
         } else if res.shape() != expected || res.dtype() != q.dtype() {
-            Some(AttentionErr::ResultMismatch)
+            verify_err!(loc, AttentionErr::ResultMismatch)
         } else {
-            None
-        })
+            Ok(())
+        }
     }
 }
 
@@ -233,9 +232,6 @@ fn result_shape(q: &[Dim]) -> Option<Vec<Dim>> {
 
 impl Verify for AttentionOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
-        match self.error(ctx)? {
-            Some(err) => verify_err!(self.loc(ctx), err),
-            None => Ok(()),
-        }
+        self.check(ctx)
     }
 }

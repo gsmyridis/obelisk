@@ -9,7 +9,6 @@ use pliron::{
     common_traits::Verify,
     context::Context,
     derive::pliron_op,
-    input_error_noloc,
     op::Op,
     operation::Operation,
     result::Result,
@@ -92,9 +91,7 @@ impl RmsNormOp {
         let op = Operation::new(ctx, info, vec![res_ty.into()], vec![input, gain], vec![], 0);
         let this = Self { op };
         this.set_attr_rms_norm_eps(ctx, FPDoubleAttr::from(eps));
-        if let Some(err) = this.error(ctx)? {
-            return Err(input_error_noloc!(err));
-        }
+        this.check(ctx)?;
         Ok(this)
     }
 
@@ -110,35 +107,33 @@ impl RmsNormOp {
             .into()
     }
 
-    /// What is wrong with the op, if anything.
-    fn error(&self, ctx: &Context) -> Result<Option<RmsNormErr>> {
+    /// Checks the epsilon and the types.
+    fn check(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
         let has_eps = self.get_attr_rms_norm_eps(ctx).is_some();
         if !has_eps || !self.eps(ctx).is_finite() || self.eps(ctx) <= 0.0 {
-            return Ok(Some(RmsNormErr::Epsilon));
+            return verify_err!(loc, RmsNormErr::Epsilon);
         }
         let x = TensorType::of_value(ctx, self.get_operand_input(ctx))?;
         let gain = TensorType::of_value(ctx, self.get_operand_gain(ctx))?;
         let res = TensorType::of_value(ctx, self.get_result_res(ctx))?;
         let [.., size @ Dim::Static(_)] = x.shape() else {
-            return Ok(Some(RmsNormErr::Input));
+            return verify_err!(loc, RmsNormErr::Input);
         };
-        Ok(if !x.dtype().is_float() {
-            Some(RmsNormErr::Input)
+        if !x.dtype().is_float() {
+            verify_err!(loc, RmsNormErr::Input)
         } else if gain.shape() != std::slice::from_ref(size) || !gain.dtype().is_float() {
-            Some(RmsNormErr::Gain)
+            verify_err!(loc, RmsNormErr::Gain)
         } else if res.shape() != x.shape() || !res.dtype().is_float() {
-            Some(RmsNormErr::Result)
+            verify_err!(loc, RmsNormErr::Result)
         } else {
-            None
-        })
+            Ok(())
+        }
     }
 }
 
 impl Verify for RmsNormOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
-        match self.error(ctx)? {
-            Some(err) => verify_err!(self.loc(ctx), err),
-            None => Ok(()),
-        }
+        self.check(ctx)
     }
 }
