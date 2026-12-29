@@ -9,7 +9,7 @@ use crate::{
     mojo,
     plan::{Channel, GemmTask, TaskCoord, TileInput, TileTransfer},
     source::{SourceWriter, emit},
-    target::nvidia::generation::Generation,
+    target::nvidia::{generation::Generation, limits::TMA_PAGE_ALIGN},
 };
 
 /// What the pages of a channel hold, which decides their layout and how often they are loaded.
@@ -88,6 +88,8 @@ pub fn place_channels(task: &GemmTask, id: usize) -> Vec<PlacedChannel<'_>> {
             first_empty: mbarrier + channel.depth,
             id,
         });
+        // The plan counts pages without gaps. With tiles of at least 64 rows there are none.
+        assert_eq!(page_stride(channel), channel.page_bytes(), "a gap");
         pool_offset += channel.total_bytes();
         mbarrier += 2 * channel.depth;
     }
@@ -130,10 +132,16 @@ pub fn place_few_row_channels(
             first_empty: mbarrier + depth,
             id,
         });
-        pool_offset += depth as usize * b.channel.page_bytes();
+        pool_offset += depth as usize * page_stride(&b.channel);
         mbarrier += 2 * depth;
     }
     placed
+}
+
+/// Bytes from one page of `channel` to the next, which is more than a page has if TMA could not write
+/// to the byte after it.
+pub fn page_stride(channel: &Channel) -> usize {
+    channel.page_bytes().next_multiple_of(TMA_PAGE_ALIGN)
 }
 
 /// The channels that move one page per stream step.
@@ -187,10 +195,9 @@ impl PlacedChannel<'_> {
     pub fn page_offset_at(&self, stage: &str) -> String {
         if self.is_streamed() || self.usage == ChannelUse::ResidentLhs {
             format!(
-                "{} + {stage} * K{}_PAGE_{}_BYTES",
+                "{} + {stage} * {}",
                 self.pool_offset,
-                self.id,
-                self.upper()
+                page_stride(self.channel)
             )
         } else {
             self.pool_offset.to_string()

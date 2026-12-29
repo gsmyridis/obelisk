@@ -39,7 +39,9 @@ use super::{
         family::{Address, LoweredFamily, address_pointer},
         recording::{self, PAGE_WAITS},
     },
-    channels::{ChannelUse, PlacedChannel, place_few_row_channels, side_element, streamed},
+    channels::{
+        ChannelUse, PlacedChannel, page_stride, place_few_row_channels, side_element, streamed,
+    },
     stream::emit_prefetches,
 };
 use crate::{
@@ -115,7 +117,7 @@ impl SmemLayout {
         let num_steps = num_steps(t).unwrap_or(1) as usize;
         let element = t.a.channel.dtype.size_bytes();
         let lhs_bytes = num_steps * (lhs_atom(products, t) * t.bk) as usize * element;
-        let step_bytes: usize = t.b.iter().map(|b| b.channel.page_bytes()).sum();
+        let step_bytes: usize = t.b.iter().map(|b| page_stride(&b.channel)).sum();
         let products_bytes =
             t.b.len() * (num_shares(products, t) * t.bm * t.bn) as usize * size_of::<f32>();
         let row_sums_bytes =

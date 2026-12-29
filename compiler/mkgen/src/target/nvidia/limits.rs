@@ -19,6 +19,8 @@ pub const WARPS_PER_WG: u32 = 4;
 pub const THREADS_PER_WG: u32 = WARPS_PER_WG * THREADS_PER_WARP;
 /// The fewest rows that tensor cores compute at once. A `wgmma.mma_async` always computes this many.
 pub const MIN_MMA_ROWS: i64 = 64;
+/// Alignment in SMEM of what TMA copies there, in bytes.
+pub const TMA_PAGE_ALIGN: usize = 128;
 /// Row pitch granularity of a TMA tensor descriptor, in bytes.
 pub const TMA_PITCH_ALIGN: usize = 16;
 /// Largest TMA box extent along one dimension, in elements.

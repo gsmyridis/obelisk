@@ -76,9 +76,11 @@ LLAMA3 = Llama3Config(
 )
 # Groups of 8, as in GPT-OSS 20B, and one layer of each kind. The window is shorter than the
 # sequence that the test decodes, and fewer experts than there are rows times 4 make rows share.
+# The hidden projections get tiles of 48 columns, whose pages of 17 rows of 4-bit weights are no
+# multiple of the 128 bytes that TMA aligns to.
 GPT_OSS = GptOssConfig(
     hidden_size=DIM,
-    intermediate_size=DIM,
+    intermediate_size=3 * DIM // 2,
     num_hidden_layers=2,
     num_attention_heads=16,
     num_key_value_heads=2,
