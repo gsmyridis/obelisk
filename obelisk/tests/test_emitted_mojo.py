@@ -16,14 +16,13 @@ from __future__ import annotations
 import shutil
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 
-from obelisk import functional as F
 from obelisk.artifact import EmittedMojo
 from obelisk.compiler import Target
-from obelisk.dtype import DType
 from obelisk.engine import InferenceSession
 from obelisk.graph import TensorType
 from obelisk.nn import (
@@ -36,7 +35,11 @@ from obelisk.nn import (
     rope_tables,
 )
 from obelisk.pipelines.architectures.decoder_common import DecoderForCausalLM
-from obelisk.pipelines.architectures.gpt_oss import MixtureOfExperts
+from obelisk.pipelines.architectures.gpt_oss import (
+    GptOssConfig,
+    GptOssForCausalLM,
+    MixtureOfExperts,
+)
 from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
 from obelisk.tensor import Tensor
@@ -73,6 +76,19 @@ LLAMA3 = Llama3Config(
     tie_word_embeddings=True,
     rope_scaling=Llama3Config.llama3_2_3b().rope_scaling,
 )
+# Groups of 8, as in GPT-OSS 20B, and one layer of each kind. The window is shorter than the
+# sequence that the tests decode.
+GPT_OSS = GptOssConfig(
+    hidden_size=DIM,
+    intermediate_size=DIM,
+    num_hidden_layers=2,
+    num_attention_heads=16,
+    num_key_value_heads=2,
+    vocab_size=256,
+    layer_types=("sliding_attention", "full_attention"),
+    sliding_window=3,
+    num_local_experts=8,
+)
 
 
 ACCELERATORS = {Target.HOPPER: "sm_90", Target.BLACKWELL: "sm_100"}
@@ -80,14 +96,14 @@ ACCELERATORS = {Target.HOPPER: "sm_90", Target.BLACKWELL: "sm_100"}
 
 
 class _ResidualBlock(Module[[Tensor], Tensor]):
-    """``x + mlp(norm(x))``, for a layer that returns float32."""
+    """``x + mlp(norm(x))``."""
 
     def __init__(self, mlp: MixtureOfExperts, norm: RMSNorm) -> None:
         self.mlp = mlp
         self.norm = norm
 
     def forward(self, x: Tensor) -> Tensor:
-        return F.cast(F.cast(x, DType.float32) + self.mlp(self.norm(x)), x.dtype)
+        return x + self.mlp(self.norm(x))
 
 
 @unittest.skipIf(MOJO is None, "mojo is not on PATH; use `pixi run`")
@@ -195,7 +211,20 @@ class EmittedMojoTests(unittest.TestCase):
         power of two."""
         self.check_logits(Llama3ForCausalLM(LLAMA3, return_logits=True))
 
-    def check_logits(self, model: DecoderForCausalLM) -> None:
+    def test_gpt_oss_logits(self) -> None:
+        """Catches a window on the wrong layers or of the wrong length, a missing bias or sink, and
+        a mixture of experts that a whole model fuses differently than a block."""
+        config = GPT_OSS
+        experts = partial(
+            reference.mixture_of_experts,
+            experts_per_token=config.num_experts_per_tok,
+            clamp=config.swiglu_limit,
+        )
+        self.check_logits(GptOssForCausalLM(config, return_logits=True), mlp=experts)
+
+    def check_logits(
+        self, model: DecoderForCausalLM, *, mlp: reference.Mlp | None = None
+    ) -> None:
         config = model.config
         graph = model.trace_decode(max_seq_len=MAX_SEQ_LEN)
         emitted = graph.emit_mojo(emit_checks=True)
@@ -217,20 +246,28 @@ class EmittedMojoTests(unittest.TestCase):
         got = np.stack(run_reference(emitted, self.dir, bits, steps, {}), axis=1)
         # Over five seeds, bf16 rounding was at most 4.4e-2 off, and leaving out the rotation
         # or swapping its tables at least 0.37 off at some position.
-        expected = reference.decoder_logits(config, bits, tokens)
+        expected = reference.decoder_logits(config, bits, tokens, mlp)
         reference.assert_rows_close(got, expected, 8e-2)
 
-    def test_decode_compiles(self) -> None:
+    def test_qwen3_decode_compiles(self) -> None:
+        self.check_decode_compiles(Qwen3ForCausalLM(QWEN3))
+
+    def test_llama3_decode_compiles(self) -> None:
+        self.check_decode_compiles(Llama3ForCausalLM(LLAMA3))
+
+    def test_gpt_oss_decode_compiles(self) -> None:
+        self.check_decode_compiles(GptOssForCausalLM(GPT_OSS))
+
+    def check_decode_compiles(self, model: DecoderForCausalLM) -> None:
         """Catches kernels that do not compile or that spill accumulators, and launchers or
         a Python binding that do not compile. Mojo only instantiates the latter for an NVIDIA
         GPU, so they would first fail on the GPU."""
-        for model in (Qwen3ForCausalLM(QWEN3), Llama3ForCausalLM(LLAMA3)):
-            graph = model.trace_decode(max_seq_len=MAX_SEQ_LEN)
-            for target in Target:
-                with self.subTest(model.config.architecture, target=target):
-                    self.check_compiles(
-                        graph.emit_mojo(target=target, emit_checks=True), target
-                    )
+        graph = model.trace_decode(max_seq_len=MAX_SEQ_LEN)
+        for target in Target:
+            with self.subTest(target):
+                self.check_compiles(
+                    graph.emit_mojo(target=target, emit_checks=True), target
+                )
 
     def check_compiles(self, emitted: EmittedMojo, target: Target) -> None:
         audit_ptx(emitted, self.dir)

@@ -8,8 +8,8 @@ from obelisk.nn import ExpertLinear, Linear, Module
 from obelisk.tensor import Tensor
 
 SILU_SCALE = 1.702
-"""The gate of an expert is ``g * sigmoid(SILU_SCALE * g)``. No ``config.json`` has this value: it
-is in the code of the model."""
+"""The gate of an expert is ``g * sigmoid(SILU_SCALE * g)``. The ``config.json`` of the published
+models does not have this value: it is in the code of the model."""
 
 
 class MixtureOfExperts(Module[[Tensor], Tensor]):
@@ -72,7 +72,7 @@ class MixtureOfExperts(Module[[Tensor], Tensor]):
         self.clamp = clamp
 
     def forward(self, x: Tensor) -> Tensor:
-        """Returns the result for each token, in float32.
+        """Returns the result for each token, of the same type as ``x``.
 
         Args:
             x: The tokens, of shape ``[batch, dim]``.
@@ -93,4 +93,5 @@ class MixtureOfExperts(Module[[Tensor], Tensor]):
         gate = F.silu(gate * constant(SILU_SCALE)) * constant(1 / SILU_SCALE)
         hidden = F.cast(gate * (up + constant(1.0)), x.dtype)
         y = self.down_proj(hidden, experts)
-        return F.sum(y * F.broadcast_to(weights, y.shape, dims=[0, 1]), 1)
+        weighted = y * F.broadcast_to(weights, y.shape, dims=[0, 1])
+        return F.cast(F.sum(weighted, 1), x.dtype)

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import unittest
 from collections.abc import Callable, Iterator, Mapping
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,7 @@ from obelisk.engine import InferenceSession, Model
 from obelisk.graph import TensorType
 from obelisk.nn import Linear, ReLU, Sequential, SwiGLUBlock, rope_tables
 from obelisk.pipelines.architectures.decoder_common import DecoderConfig
+from obelisk.pipelines.architectures.gpt_oss import GptOssConfig, GptOssForCausalLM
 from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
 from obelisk.tests import reference
@@ -33,7 +35,7 @@ from obelisk.tests.reference import from_bf16, to_bf16
 
 type Arrays = Mapping[str, np.ndarray]
 
-GRAPHS = ("mlp", "biased_mlp", "swiglu", "qwen3", "llama3", "qwen3_profile")
+GRAPHS = ("mlp", "biased_mlp", "swiglu", "qwen3", "llama3", "gpt_oss", "qwen3_profile")
 DIM, HIDDEN, VOCAB, MAX_SEQ_LEN, BATCH = 256, 512, 256, 64, 4
 
 
@@ -72,6 +74,19 @@ LLAMA3 = Llama3Config(
     tie_word_embeddings=True,
     rope_scaling=Llama3Config.llama3_2_3b().rope_scaling,
 )
+# Groups of 8, as in GPT-OSS 20B, and one layer of each kind. The window is shorter than the
+# sequence that the test decodes, and fewer experts than there are rows times 4 make rows share.
+GPT_OSS = GptOssConfig(
+    hidden_size=DIM,
+    intermediate_size=DIM,
+    num_hidden_layers=2,
+    num_attention_heads=16,
+    num_key_value_heads=2,
+    vocab_size=VOCAB,
+    layer_types=("sliding_attention", "full_attention"),
+    sliding_window=20,
+    num_local_experts=8,
+)
 
 
 def emit(name: str, target: str | None = None) -> EmittedMojo:
@@ -90,6 +105,7 @@ def emit(name: str, target: str | None = None) -> EmittedMojo:
     decoders = {
         "qwen3": lambda: Qwen3ForCausalLM(QWEN3, return_logits=True),
         "llama3": lambda: Llama3ForCausalLM(LLAMA3, return_logits=True),
+        "gpt_oss": lambda: GptOssForCausalLM(GPT_OSS, return_logits=True),
         "qwen3_profile": lambda: Qwen3ForCausalLM(QWEN3, return_logits=True),
     }
     if name in decoders:
@@ -167,13 +183,15 @@ class MegakernelTests(unittest.TestCase):
 
         self.check_block("swiglu", define)
 
-    def check_decode(self, name: str, config: DecoderConfig) -> None:
+    def check_decode(
+        self, name: str, config: DecoderConfig, *, mlp: reference.Mlp | None = None
+    ) -> None:
         """Decodes token by token, against the whole sequence computed at once. That catches
         a wrong KV cache write one step later."""
         emitted = emit(name)
         bits = reference.random_weights(emitted, self.rng)
         tokens = self.rng.integers(0, VOCAB, (BATCH, 40)).astype(np.int32)
-        expected = reference.decoder_logits(config, bits, tokens)
+        expected = reference.decoder_logits(config, bits, tokens, mlp)
         cos, sin = rope_tables(
             MAX_SEQ_LEN, config.head_dim, config.rope_theta, scaling=config.rope_scaling
         )
@@ -196,6 +214,16 @@ class MegakernelTests(unittest.TestCase):
     def test_llama3_decode(self) -> None:
         """Attention without normalized heads, which is another kernel, in groups of 3."""
         self.check_decode("llama3", LLAMA3)
+
+    def test_gpt_oss_decode(self) -> None:
+        """Adds a window, sinks and biases to attention, and experts, whose weights are loaded from
+        an address that another Task computed."""
+        experts = partial(
+            reference.mixture_of_experts,
+            experts_per_token=GPT_OSS.num_experts_per_tok,
+            clamp=GPT_OSS.swiglu_limit,
+        )
+        self.check_decode("gpt_oss", GPT_OSS, mlp=experts)
 
     def test_profile(self) -> None:
         """Catches recording that changes the result, a role that writes to the record of

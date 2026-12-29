@@ -10,7 +10,7 @@ A megakernel is launched once and contains all the work, divided into Tasks.
 A Task starts as soon as the data that it needs is ready, no matter what the rest of the GPU is doing.
 Obelisk plans the tiles, the memory and the dependencies at compile time, and checks in the task graph that no Task reads data too early or waits forever.
 
-It targets NVIDIA Hopper (H100, H200) and Blackwell for data centers (B200), and can compile a whole decode step of Qwen3 (1.7B and 8B) and Llama 3.2 (1B and 3B).
+It targets NVIDIA Hopper (H100, H200) and Blackwell for data centers (B200), and can compile a whole decode step of Qwen3 (1.7B and 8B), Llama 3.2 (1B and 3B) and GPT-OSS 20B, a mixture of experts that has not run on a GPU yet.
 It is a research project: there is no prefill and no server, and tuning for Blackwell has only begun.
 
 ## Example

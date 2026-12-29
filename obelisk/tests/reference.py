@@ -1,4 +1,4 @@
-"""SwiGLU, Qwen3 and Llama 3 written out from their definitions, in float64 numpy.
+"""SwiGLU, Qwen3, Llama 3 and GPT-OSS written out from their definitions, in float64 numpy.
 
 They share nothing with the compiler: no rewrite, no fusion, no KV cache. The tests of emitted
 code compare with them, both on the host and on an H100.
@@ -6,12 +6,13 @@ code compare with them, both on the host and on an H100.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 import numpy as np
 
 from obelisk.artifact import BufferRole, EmittedMojo
 from obelisk.dtype import DType
+from obelisk.nn import YarnRopeScaling
 from obelisk.pipelines.architectures.decoder_common import DecoderConfig
 
 
@@ -44,14 +45,23 @@ def assert_rows_close(got: np.ndarray, expected: np.ndarray, tol: float) -> None
 def random_weights(
     emitted: EmittedMojo, rng: np.random.Generator
 ) -> dict[str, np.ndarray]:
-    """Random bf16 weights: matrices around 0, the gains of norms around 1."""
+    """Random bf16 weights: the gains of norms around 1, and everything else around 0.
+
+    Biases and the sinks of attention are of the size of what they are added to or compared with, so
+    that a result without them is far off.
+    """
     weights = {}
     for spec in (*emitted.buffers, *emitted.init_buffers):
         if spec.role is not BufferRole.WEIGHT:
             continue
         assert spec.dtype is DType.bfloat16
         shape = tuple(int(d) for d in spec.shape)
-        low, high = (0.5, 1.5) if len(shape) == 1 else (-0.1, 0.1)
+        if spec.name.endswith("norm_weight"):
+            low, high = 0.5, 1.5
+        elif spec.name.endswith("weight"):
+            low, high = -0.1, 0.1
+        else:
+            low, high = -1.0, 1.0
         weights[spec.name] = to_bf16(rng.uniform(low, high, shape))
     return weights
 
@@ -106,13 +116,29 @@ def mixture_of_experts(
     return out
 
 
+type Mlp = Callable[[np.ndarray, Mapping[str, np.ndarray]], np.ndarray]
+"""A feed-forward layer: its result from its input and its weights by name."""
+
+
 def rope_frequencies(config: DecoderConfig) -> np.ndarray:
-    """The angle per position of each pair of a head, by the case distinction that defines
-    the RoPE type ``llama3``."""
+    """The angle per position of each pair of a head, by the definition of the RoPE types
+    ``llama3``, a case distinction, and ``yarn``, a ramp over the positions of the pairs."""
     half = config.head_dim // 2
     frequencies = config.rope_theta ** (-np.arange(half) / half)
     if (scaling := config.rope_scaling) is None:
         return frequencies
+    if isinstance(scaling, YarnRopeScaling):
+
+        def pair_with_turns(turns: float) -> float:
+            context = scaling.original_max_position_embeddings
+            return (
+                half * np.log(context / (turns * 2 * np.pi)) / np.log(config.rope_theta)
+            )
+
+        low = pair_with_turns(scaling.beta_fast)
+        high = pair_with_turns(scaling.beta_slow)
+        ramp = np.clip((np.arange(half) - low) / (high - low), 0, 1)
+        return frequencies / scaling.factor * ramp + frequencies * (1 - ramp)
 
     def scaled(frequency: float) -> float:
         wavelength = 2 * np.pi / frequency
@@ -129,9 +155,16 @@ def rope_frequencies(config: DecoderConfig) -> np.ndarray:
 
 
 def decoder_logits(
-    config: DecoderConfig, bits: Mapping[str, np.ndarray], tokens: np.ndarray
+    config: DecoderConfig,
+    bits: Mapping[str, np.ndarray],
+    tokens: np.ndarray,
+    mlp: Mlp | None = None,
 ) -> np.ndarray:
-    """The logits after every token of ``tokens [batch, length]``, computed all at once."""
+    """The logits after every token of ``tokens [batch, length]``, computed all at once.
+
+    ``mlp`` computes a feed-forward layer from its input ``[tokens, hidden_size]`` and its
+    weights by name. The default is a SwiGLU.
+    """
     w = {name: from_bf16(value) for name, value in bits.items()}
     batch, length = tokens.shape
     heads, kv_heads, dim = (
@@ -143,6 +176,10 @@ def decoder_logits(
     half = dim // 2
     angles = np.outer(np.arange(length), rope_frequencies(config))
     cos, sin = np.cos(angles)[:, None], np.sin(angles)[:, None]
+    if isinstance(config.rope_scaling, YarnRopeScaling):
+        # The rotated queries and keys, and nothing else, are also made longer.
+        length_factor = 0.1 * np.log(config.rope_scaling.factor) + 1
+        cos, sin = cos * length_factor, sin * length_factor
 
     def rotate(v: np.ndarray) -> np.ndarray:
         a, b = v[..., :half], v[..., half:]
@@ -154,6 +191,8 @@ def decoder_logits(
         layer = f"layers_{i}"
         h = rms_norm(x, w[f"{layer}_input_layernorm_weight"], eps)
         qkv = h @ w[f"{layer}_self_attn_qkv_proj_weight"]
+        if config.attention_bias:
+            qkv = qkv + w[f"{layer}_self_attn_qkv_proj_bias"]
         qkv = qkv.reshape(batch, length, heads + 2 * kv_heads, dim)
         q, k, v = np.split(qkv, [heads, heads + kv_heads], axis=2)
         if config.qk_norm:
@@ -162,16 +201,37 @@ def decoder_logits(
         q, k = rotate(q), rotate(k)
         k, v = (np.repeat(t, heads // kv_heads, axis=2) for t in (k, v))
         scores = np.einsum("bqhd,bkhd->bhqk", q, k) / np.sqrt(dim)
-        scores = np.where(causal, scores, -np.inf)
+        seen = causal
+        if (window := config.attention_window(i)) is not None:
+            seen = causal & ~np.tril(causal, -window)
+        scores = np.where(seen, scores, -np.inf)
+        # One more column for the sink, which has no value to add.
+        sinks = np.full((heads, 1), -np.inf)
+        if config.attention_sinks:
+            sinks = w[f"{layer}_self_attn_sinks"][:, None]
+        sinks = np.broadcast_to(sinks, (batch, heads, length))[..., None]
+        scores = np.concatenate([scores, sinks], -1)
         scores = np.exp(scores - scores.max(-1, keepdims=True))
-        scores /= scores.sum(-1, keepdims=True)
+        scores = (scores / scores.sum(-1, keepdims=True))[..., :-1]
         out = np.einsum("bhqk,bkhd->bqhd", scores, v).reshape(
             batch, length, heads * dim
         )
         x = x + out @ w[f"{layer}_self_attn_o_proj_weight"]
+        if config.attention_bias:
+            x = x + w[f"{layer}_self_attn_o_proj_bias"]
         h = rms_norm(x, w[f"{layer}_post_attention_layernorm_weight"], eps)
-        names = (f"{layer}_mlp_{part}_proj_weight" for part in ("gate", "up", "down"))
-        x = x + swiglu(h, *(w[name] for name in names))
+        prefix = f"{layer}_mlp_"
+        parts = {
+            name.removeprefix(prefix): value
+            for name, value in w.items()
+            if name.startswith(prefix)
+        }
+        if mlp is None:
+            x = x + swiglu(
+                h, *(parts[f"{part}_proj_weight"] for part in ("gate", "up", "down"))
+            )
+        else:
+            x = x + mlp(h.reshape(-1, h.shape[-1]), parts).reshape(h.shape)
     head = (
         w["embed_tokens_weight"].T
         if config.tie_word_embeddings
