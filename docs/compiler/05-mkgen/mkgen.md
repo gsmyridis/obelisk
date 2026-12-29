@@ -228,7 +228,7 @@ With only 40 registers they would spill.
 ### Attention over a cache
 
 At batch 16, an attention Task of Qwen3 reads far more cached tokens than registers can hold, and it has two enemies: the latency of HBM and the arithmetic per token.
-So a warp works on a *window* of tokens, 8 on Hopper and 16 on Blackwell (`loads_in_flight`).
+So a warp works on a *window* of tokens, 8 on Hopper and 16 on Blackwell (`loads_in_flight`), or fewer if many query heads share the keys and their products would not fit in registers.
 
 ```text
 load the keys and values of the first window

@@ -15,10 +15,13 @@ def attention(
     pos: StrongTensorValueLike,
     *,
     scale: float | None = None,
+    sliding_window: int | None = None,
+    sinks: StrongTensorValueLike | None = None,
 ) -> TensorValue:
     """Computes the attention of the new token of each sequence to the tokens in its cache.
 
-    Each query attends to rows 0 to ``pos`` of the caches. If the caches hold fewer heads
+    Each query attends to rows 0 to ``pos`` of the caches, or to the last
+    ``sliding_window`` of them. If the caches hold fewer heads
     than there are query heads, consecutive query heads share one
     (`GQA <https://arxiv.org/abs/2305.13245>`_).
 
@@ -64,6 +67,11 @@ def attention(
             ``[batch]``.
         scale: What to multiply the attention scores by before the softmax. Defaults to
             ``1 / sqrt(head_dim)``.
+        sliding_window: How many tokens a query attends to at most, the new one included.
+            Defaults to all of them. The caches still have a row for every position.
+        sinks: One more score for each query head, of shape ``[num_heads]`` and with the
+            dtype of ``q``. It takes part in the softmax as if there were a token whose
+            value is zero, and ``scale`` does not apply to it.
 
     Returns:
         A tensor of shape ``[batch, num_heads * head_dim]`` with the dtype of ``q``.
@@ -78,5 +86,7 @@ def attention(
         graph._native.add_attention,
         q,
         *map(TensorValue, (k_cache, v_cache, pos)),
+        None if sinks is None else TensorValue(sinks),
         1.0 / math.sqrt(int(q.shape[-1])) if scale is None else scale,
+        sliding_window,
     )

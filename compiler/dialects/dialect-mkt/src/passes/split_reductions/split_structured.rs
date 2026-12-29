@@ -94,8 +94,19 @@ impl SplitOp {
 
     fn max_parts(self, ctx: &Context, config: &SplitConfig) -> Result<i64> {
         Ok(match self {
-            // How many tokens there are to share is only known at run time.
-            Self::Attention(_) => config.max_split_kv.into(),
+            Self::Attention(op) => {
+                let most = i64::from(config.max_split_kv);
+                match op.config(ctx).sliding_window {
+                    // The new token is not in the cache yet.
+                    Some(tokens) => {
+                        let loads = (tokens - 1) / i64::from(config.kv_tokens_at_once);
+                        let rest = (tokens - 1) % i64::from(config.kv_tokens_at_once);
+                        most.min(loads + i64::from(rest > 0))
+                    }
+                    // How many tokens there are to share is only known at run time.
+                    None => most,
+                }
+            }
             Self::Argmax(op) => {
                 let logits = HbmBufferType::of_value(ctx, op.get_operand_logits(ctx))?;
                 match logits.shape()[1] {

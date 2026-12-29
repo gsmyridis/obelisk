@@ -80,6 +80,10 @@ pub struct SplitConfig {
     pub min_split_k_rows: u32,
     /// The most parts of one attention Task. `1` turns Split-KV off.
     pub max_split_kv: u32,
+    /// How many cached tokens a part of an attention Task loads at once. If a sliding window limits
+    /// the tokens, there are no more parts than it takes to load all of them at once: further ones
+    /// would start no load earlier.
+    pub kv_tokens_at_once: u32,
     /// The most parts of one argmax Task. `1` turns Split-Argmax off.
     pub max_split_argmax: u32,
     /// The fewest columns that a part of an argmax Task scans.
@@ -99,6 +103,7 @@ impl SplitConfig {
             ("num_sms", self.num_sms),
             ("max_split_k", self.max_split_k),
             ("max_split_kv", self.max_split_kv),
+            ("kv_tokens_at_once", self.kv_tokens_at_once),
             ("max_split_argmax", self.max_split_argmax),
             ("min_argmax_cols", self.min_argmax_cols),
         ];

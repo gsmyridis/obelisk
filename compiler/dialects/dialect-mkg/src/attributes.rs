@@ -65,6 +65,17 @@ pub struct SliceAttr {
 }
 
 // =======================================================================
+// SlidingWindowAttr
+// =======================================================================
+
+/// How many tokens a query of `mkg.attention` attends to at most, the new one included.
+#[pliron_attr(name = "mkg.sliding_window", format = "$tokens", verifier = "succ")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SlidingWindowAttr {
+    pub tokens: i64,
+}
+
+// =======================================================================
 // CombinerAttr
 // =======================================================================
 

@@ -1,6 +1,7 @@
 //! Reads a structured Task: one row-wise op that the target's runtime implements as a whole,
 //! between the Event waits and signals around it.
 
+use common::OptionalInputs;
 use dialect_mkt::{
     ArgmaxRowsOp, BoundExpr, DecodeAttentionOp, EventSignalOp, EventWaitOp, GatherRowsOp, TasksOp,
     YieldOp,
@@ -104,8 +105,11 @@ pub fn attention_inputs(
 ) -> Result<AttentionInputs, CodegenErr> {
     let buffers = inputs.iter().map(|&input| bindings.buffer(input));
     let buffers = buffers.collect::<Result<Vec<_>, _>>()?;
-    let &[qkv, k_cache, v_cache, cos, sin, pos, ref gains @ ..] = &buffers[..] else {
+    let &[qkv, k_cache, v_cache, cos, sin, pos, ref optional @ ..] = &buffers[..] else {
         return Err(CodegenErr::unsupported("attention misses an input"));
+    };
+    let Some(OptionalInputs { qk_norm, sinks }) = OptionalInputs::of(optional) else {
+        return Err(CodegenErr::unsupported("attention has too many inputs"));
     };
     Ok(AttentionInputs {
         qkv,
@@ -114,9 +118,7 @@ pub fn attention_inputs(
         cos,
         sin,
         pos,
-        qk_norm: match *gains {
-            [q, k] => Some((q, k)),
-            _ => None,
-        },
+        qk_norm,
+        sinks,
     })
 }

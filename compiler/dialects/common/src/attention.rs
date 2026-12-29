@@ -8,7 +8,7 @@ use std::{
 
 use pliron::{
     builtin::attributes::FPDoubleAttr,
-    combine::{Parser, token},
+    combine::{Parser, optional, token},
     impl_printable_for_display,
     irfmt::parsers::spaced,
     parsable::{Parsable, ParseResult, StateStream},
@@ -24,6 +24,7 @@ use crate::{DType, Dim, fmt_shape};
 ///
 /// ```text
 /// <heads = 16, kv_heads = 8, head_dim = 128, scale = 0.08838834764831845, eps = 1e-6>
+/// <heads = 64, kv_heads = 8, head_dim = 64, scale = 0.125, eps = 1e-6, window = 128>
 /// ```
 ///
 /// Two configurations are equal when their floats have the same bits. IR attributes must
@@ -40,10 +41,14 @@ pub struct AttentionConfig {
     pub scale: f64,
     /// Epsilon of the RMSNorm over each query and key head. Unused by an op without those norms.
     pub rms_norm_eps: f64,
+    /// How many tokens a query attends to at most: the new one and those right before it. `None`
+    /// means all of them.
+    pub sliding_window: Option<i64>,
 }
 
 impl AttentionConfig {
-    /// Collects the hyperparameters. Nothing is checked until [`validate`](Self::validate).
+    /// Collects the hyperparameters of attention to all tokens. Nothing is checked until
+    /// [`validate`](Self::validate).
     pub const fn new(
         num_heads: i64,
         num_kv_heads: i64,
@@ -57,6 +62,15 @@ impl AttentionConfig {
             head_dim,
             scale,
             rms_norm_eps,
+            sliding_window: None,
+        }
+    }
+
+    /// The same attention, but only to the last `sliding_window` tokens if that is given.
+    pub const fn with_sliding_window(self, sliding_window: Option<i64>) -> Self {
+        Self {
+            sliding_window,
+            ..self
         }
     }
 
@@ -104,6 +118,9 @@ impl AttentionConfig {
         if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
             return Err("rms_norm_eps must be finite and > 0");
         }
+        if self.sliding_window.is_some_and(|tokens| tokens <= 0) {
+            return Err("sliding_window must be > 0");
+        }
         Ok(())
     }
 
@@ -120,6 +137,7 @@ impl AttentionConfig {
     /// | `pos`     | `[B]`                                                   | `si32`          |
     /// | `q_norm`  | `[head_dim]`, optional                                  | that of `qkv`   |
     /// | `k_norm`  | `[head_dim]`, optional                                  | that of `qkv`   |
+    /// | `sinks`   | `[num_heads]`, optional                                 | that of `qkv`   |
     ///
     /// Returns `B` and the dtype of `qkv`, which are also those of the result.
     ///
@@ -129,15 +147,17 @@ impl AttentionConfig {
     ///
     /// # Panics
     ///
-    /// Panics if there are neither 6 nor 8 inputs.
+    /// Panics if there are fewer than 6 inputs, or more than [`OptionalInputs`] knows.
     pub fn check_inputs(
         self,
         inputs: &[(Vec<Dim>, DType)],
     ) -> Result<(Dim, DType), AttentionInputErr> {
-        let (qkv, k_cache, others) = match inputs {
-            [qkv, k_cache, others @ ..] if matches!(others.len(), 4 | 6) => (qkv, k_cache, others),
-            _ => panic!("attention has 6 or 8 inputs, not {}", inputs.len()),
+        let [qkv, k_cache, v_cache, cos, sin, pos, optional @ ..] = inputs else {
+            panic!("attention has at least 6 inputs, not {}", inputs.len());
         };
+        let optional: Vec<_> = optional.iter().collect();
+        let OptionalInputs { qk_norm, sinks } =
+            OptionalInputs::of(&optional).expect("the caller checks the number of inputs");
         let mismatch = |name, expected| Err(AttentionInputErr { name, expected });
 
         let dtype = qkv.1;
@@ -156,22 +176,54 @@ impl AttentionConfig {
         // the caches have.
         let angles = [s_max.clone(), Dim::Static(self.head_dim / 2)];
         let gain = [Dim::Static(self.head_dim)];
-        let expected: [(&'static str, &[Dim], DType); 7] = [
-            ("k_cache", &k_cache.0, dtype),
-            ("v_cache", &k_cache.0, dtype),
-            ("cos", &angles, DType::F32),
-            ("sin", &angles, DType::F32),
-            ("pos", std::slice::from_ref(batch), DType::SI32),
-            ("q_norm", &gain, dtype),
-            ("k_norm", &gain, dtype),
+        let per_head = [Dim::Static(self.num_heads)];
+        let expected = [
+            ("k_cache", Some(k_cache), &k_cache.0[..], dtype),
+            ("v_cache", Some(v_cache), &k_cache.0, dtype),
+            ("cos", Some(cos), &angles, DType::F32),
+            ("sin", Some(sin), &angles, DType::F32),
+            ("pos", Some(pos), std::slice::from_ref(batch), DType::SI32),
+            ("q_norm", qk_norm.map(|(q, _)| q), &gain, dtype),
+            ("k_norm", qk_norm.map(|(_, k)| k), &gain, dtype),
+            ("sinks", sinks, &per_head, dtype),
         ];
-        let found = std::iter::once(k_cache).chain(others);
-        for ((name, shape, dtype), found) in expected.into_iter().zip(found) {
-            if found.0 != shape || found.1 != dtype {
+        for (name, found, shape, dtype) in expected {
+            if found.is_some_and(|found| found.0 != shape || found.1 != dtype) {
                 return mismatch(name, format!("{} {dtype}", fmt_shape(shape)));
             }
         }
         Ok((batch.clone(), dtype))
+    }
+}
+
+/// The inputs of attention that not every model has. They come after the others, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptionalInputs<T> {
+    /// The gains of the RMSNorm over each query head and over each key head.
+    pub qk_norm: Option<(T, T)>,
+    /// For every query head, the score of a token that does not exist. Its value is zero, so it
+    /// only takes weight from the others and lets a head attend to nothing much. The scale does
+    /// not apply to it.
+    pub sinks: Option<T>,
+}
+
+impl<T: Copy> OptionalInputs<T> {
+    /// Tells the inputs apart by their number, or returns `None` if there cannot be as many.
+    pub fn of(inputs: &[T]) -> Option<Self> {
+        let (qk_norm, sinks) = match *inputs {
+            [] => (None, None),
+            [sinks] => (None, Some(sinks)),
+            [q, k] => (Some((q, k)), None),
+            [q, k, sinks] => (Some((q, k)), Some(sinks)),
+            _ => return None,
+        };
+        Some(Self { qk_norm, sinks })
+    }
+
+    /// Those that are there, in the order in which [`of`](Self::of) takes them.
+    pub fn iter(self) -> impl Iterator<Item = T> {
+        let gains = self.qk_norm.into_iter().flat_map(|(q, k)| [q, k]);
+        gains.chain(self.sinks)
     }
 }
 
@@ -190,6 +242,7 @@ impl PartialEq for AttentionConfig {
             && self.head_dim == other.head_dim
             && self.scale.to_bits() == other.scale.to_bits()
             && self.rms_norm_eps.to_bits() == other.rms_norm_eps.to_bits()
+            && self.sliding_window == other.sliding_window
     }
 }
 
@@ -202,6 +255,7 @@ impl Hash for AttentionConfig {
         self.head_dim.hash(state);
         self.scale.to_bits().hash(state);
         self.rms_norm_eps.to_bits().hash(state);
+        self.sliding_window.hash(state);
     }
 }
 
@@ -211,9 +265,13 @@ impl fmt::Display for AttentionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "<heads = {}, kv_heads = {}, head_dim = {}, scale = {:?}, eps = {:?}>",
+            "<heads = {}, kv_heads = {}, head_dim = {}, scale = {:?}, eps = {:?}",
             self.num_heads, self.num_kv_heads, self.head_dim, self.scale, self.rms_norm_eps,
-        )
+        )?;
+        if let Some(tokens) = self.sliding_window {
+            write!(f, ", window = {tokens}")?;
+        }
+        write!(f, ">")
     }
 }
 
@@ -244,14 +302,16 @@ impl Parsable for AttentionConfig {
             .and(fp_field("scale"))
             .skip(spaced(token(',')))
             .and(fp_field("eps"))
+            .and(optional(token(',').with(int_field("window"))))
             .skip(spaced(token('>')))
             .map(
-                |((((num_heads, num_kv_heads), head_dim), scale), eps)| Self {
+                |(((((num_heads, num_kv_heads), head_dim), scale), eps), sliding_window)| Self {
                     num_heads,
                     num_kv_heads,
                     head_dim,
                     scale: scale.into(),
                     rms_norm_eps: eps.into(),
+                    sliding_window,
                 },
             )
             .parse_stream(state_stream)

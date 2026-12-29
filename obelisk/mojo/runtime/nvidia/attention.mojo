@@ -2,7 +2,8 @@
 
 A Task computes the query heads that share one KV head, for one row (sequence) of the batch.
 It normalises (QK-norm, optional) and rotates (RoPE) the queries and the new key, appends the new
-K and V to the KV cache at position `pos[r]`, and attends to tokens `0` to `pos[r]`.
+K and V to the KV cache at position `pos[r]`, and attends to tokens `0` to `pos[r]`, or with a sliding
+window to the last ones of them.
 
 **Work split.** A warp holds each vector of `head_dim` elements spread over its lanes, `E =
 head_dim / 32` consecutive elements per lane, so loading one row of K or V is one coalesced
@@ -79,6 +80,8 @@ def decode_attention[
     num_kv_heads: Int,
     head_dim: Int,
     has_qk_norm: Bool,
+    has_sinks: Bool,
+    sliding_window: Int,
     num_warps: Int,
     first_warp: Int,
     window: Int,
@@ -93,6 +96,7 @@ def decode_attention[
     pos: MutPointer[Int32, _],
     q_norm: MutPointer[Scalar[dtype], _],
     k_norm: MutPointer[Scalar[dtype], _],
+    sinks: MutPointer[Scalar[dtype], _],
     dst: MutPointer[Scalar[dtype], _],
     cache_descs: MutPointer[TMADescriptor, _],
     mbars: MutPointer[SharedMemBarrier, _, address_space=AddressSpace.shared],
@@ -117,6 +121,9 @@ def decode_attention[
         head_dim: Elements per head: 32 times a power of two.
         has_qk_norm: Whether queries and keys go through RMSNorm. If not, `q_norm`, `k_norm`
             and `eps` are not used.
+        has_sinks: Whether each softmax has one more score, from `sinks`.
+        sliding_window: How many tokens a query attends to at most, the new one included, or 0 if
+            to all of them.
         num_warps: How many warps compute.
         first_warp: The first of them.
         window: Cached tokens that a warp loads and processes at once: a power of two up to 32.
@@ -135,6 +142,8 @@ def decode_attention[
         pos: The position of each row's new token, less than `s_max`.
         q_norm: The RMSNorm weight of the queries, `[head_dim]`.
         k_norm: The RMSNorm weight of the keys, `[head_dim]`.
+        sinks: `[num_heads]`: for each query head, the score of a token whose value is zero. `scale`
+            does not apply to it. Not used without `has_sinks`.
         dst: The result, `[rows, num_heads, head_dim]`.
         cache_descs: What `describe_cache` returned for `k_cache`, and then for `v_cache`. Not used
             without a ring.
@@ -161,7 +170,16 @@ def decode_attention[
 
     for r in range(row_start, row_end):
         _attend_to_slice[
-            num_heads, num_kv_heads, head_dim, has_qk_norm, num_warps, window, ring_depth, 1
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            has_qk_norm,
+            has_sinks,
+            sliding_window,
+            num_warps,
+            window,
+            ring_depth,
+            1,
         ](
             qkv,
             k_cache,
@@ -171,6 +189,7 @@ def decode_attention[
             pos,
             q_norm,
             k_norm,
+            sinks,
             cache_descs,
             mbars,
             smem,
@@ -199,6 +218,8 @@ def decode_attention_split[
     num_kv_heads: Int,
     head_dim: Int,
     has_qk_norm: Bool,
+    has_sinks: Bool,
+    sliding_window: Int,
     num_warps: Int,
     first_warp: Int,
     window: Int,
@@ -214,6 +235,7 @@ def decode_attention_split[
     pos: MutPointer[Int32, _],
     q_norm: MutPointer[Scalar[dtype], _],
     k_norm: MutPointer[Scalar[dtype], _],
+    sinks: MutPointer[Scalar[dtype], _],
     partial: MutPointer[Float32, _],
     cache_descs: MutPointer[TMADescriptor, _],
     mbars: MutPointer[SharedMemBarrier, _, address_space=AddressSpace.shared],
@@ -229,7 +251,7 @@ def decode_attention_split[
     wait_for_input: Wait,
 ):
     """The first phase of Split-KV: attends to slice `split_idx` of the cached tokens and writes
-    the softmax of each query head to `partial`. Slice 0 also handles the new token.
+    the softmax of each query head to `partial`. Slice 0 also handles the new token and the sinks.
 
     Every thread of the CTA calls this, and it ends with a `barrier()`. What is not listed here
     is as in `decode_attention`.
@@ -251,7 +273,16 @@ def decode_attention_split[
     var w = tid // WARP_SIZE - first_warp
     var active = w >= 0 and w < num_warps
     _attend_to_slice[
-        num_heads, num_kv_heads, head_dim, has_qk_norm, num_warps, window, ring_depth, num_splits
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        has_qk_norm,
+        has_sinks,
+        sliding_window,
+        num_warps,
+        window,
+        ring_depth,
+        num_splits,
     ](
         qkv,
         k_cache,
@@ -261,6 +292,7 @@ def decode_attention_split[
         pos,
         q_norm,
         k_norm,
+        sinks,
         cache_descs,
         mbars,
         smem,
@@ -369,6 +401,17 @@ struct _RunningSoftmax[E: Int, num_heads: Int](TrivialRegisterPassable):
         self.weighted_sum = {fill = SIMD[.float32, Self.E](0.0)}
 
     @inline(.always)
+    def add_sink(mut self, g: Int, score: Float32):
+        """Adds a token whose value is zero to head `g`, which has no tokens yet.
+
+        Args:
+            g: The head.
+            score: The score of the token, in powers of two.
+        """
+        self.peak[g] = score
+        self.total[g] = 1.0
+
+    @inline(.always)
     def add_tokens[
         dtype: DType, window: Int, //
     ](
@@ -445,6 +488,8 @@ def _attend_to_slice[
     num_kv_heads: Int,
     head_dim: Int,
     has_qk_norm: Bool,
+    has_sinks: Bool,
+    sliding_window: Int,
     num_warps: Int,
     window: Int,
     ring_depth: Int,
@@ -458,6 +503,7 @@ def _attend_to_slice[
     pos: MutPointer[Int32, _],
     q_norm: MutPointer[Scalar[dtype], _],
     k_norm: MutPointer[Scalar[dtype], _],
+    sinks: MutPointer[Scalar[dtype], _],
     cache_descs: MutPointer[TMADescriptor, _],
     mbars: MutPointer[SharedMemBarrier, _, address_space=AddressSpace.shared],
     smem: MutPointer[Float32, _, address_space=AddressSpace.shared],
@@ -472,7 +518,7 @@ def _attend_to_slice[
     wait_for_input: Wait,
 ):
     """Leaves in `smem` the softmax of each of the `num_warps` warps over its tokens of slice
-    `split_idx`. The new token belongs to warp 0 of slice 0.
+    `split_idx`. The new token and the sinks belong to warp 0 of slice 0.
 
     Every thread of the CTA calls this, and it ends with a `barrier()`. Those whose `w` is not in
     `0..num_warps` only wait.
@@ -485,8 +531,10 @@ def _attend_to_slice[
 
     var active = w >= 0 and w < num_warps
     var p = Int(pos[unsafe_offset=r])
-    var slice_len = (p + num_splits - 1) // num_splits
-    var start = split_idx * slice_len
+    # The new token is one of the window's, so one less comes from the cache.
+    var first = max(p - (sliding_window - 1), 0) if sliding_window > 0 else 0
+    var slice_len = (p - first + num_splits - 1) // num_splits
+    var start = first + split_idx * slice_len
     var end = min(start + slice_len, p)
     var cache_at = (r * s_max) * kv_stride + h_kv * head_dim + lane * E
     comptime Ring = _CacheRing[dtype, head_dim, num_warps, window, ring_depth]
@@ -523,6 +571,10 @@ def _attend_to_slice[
         var q = _load_queries[E, group, has_qk_norm](row, h_kv, q_norm, cos, sin, p, lane, eps)
         var state = State()
         if split_idx == 0 and w == 0:
+            comptime if has_sinks:
+                comptime for g in range(group):
+                    var sink = widen(sinks[unsafe_offset=h_kv * group + g])
+                    state.add_sink(g, sink * _LOG2_E)
             _add_new_token[num_heads, num_kv_heads, has_qk_norm](
                 state,
                 q,

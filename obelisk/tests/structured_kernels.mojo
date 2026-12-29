@@ -83,7 +83,13 @@ def no_wait():
 
 
 def attention[
-    num_heads: Int, num_kv_heads: Int, head_dim: Int, has_qk_norm: Bool, window: Int
+    num_heads: Int,
+    num_kv_heads: Int,
+    head_dim: Int,
+    has_qk_norm: Bool,
+    has_sinks: Bool,
+    sliding_window: Int,
+    window: Int,
 ](
     qkv: BF16Ptr,
     k_cache: BF16Ptr,
@@ -93,13 +99,24 @@ def attention[
     pos: I32Ptr,
     q_norm: BF16Ptr,
     k_norm: BF16Ptr,
+    sinks: BF16Ptr,
     dst: BF16Ptr,
     s_max: Int64,
     zero: Int64,
 ):
     var row = block_idx.x // num_kv_heads
     decode_attention[
-        BF16, num_heads, num_kv_heads, head_dim, has_qk_norm, NUM_WARPS, FIRST_WARP, window, 0
+        BF16,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        has_qk_norm,
+        has_sinks,
+        sliding_window,
+        NUM_WARPS,
+        FIRST_WARP,
+        window,
+        0,
     ](
         qkv,
         k_cache,
@@ -109,6 +126,7 @@ def attention[
         pos,
         q_norm,
         k_norm,
+        sinks,
         dst,
         k_cache.unsafe_bitcast[TMADescriptor](),
         shared_memory(zero).unsafe_bitcast[SharedMemBarrier](),
@@ -129,6 +147,8 @@ def attention_split[
     num_kv_heads: Int,
     head_dim: Int,
     has_qk_norm: Bool,
+    has_sinks: Bool,
+    sliding_window: Int,
     window: Int,
     num_splits: Int,
 ](
@@ -140,6 +160,7 @@ def attention_split[
     pos: I32Ptr,
     q_norm: BF16Ptr,
     k_norm: BF16Ptr,
+    sinks: BF16Ptr,
     partial: F32Ptr,
     s_max: Int64,
     zero: Int64,
@@ -151,6 +172,8 @@ def attention_split[
         num_kv_heads,
         head_dim,
         has_qk_norm,
+        has_sinks,
+        sliding_window,
         NUM_WARPS,
         FIRST_WARP,
         window,
@@ -165,6 +188,7 @@ def attention_split[
         pos,
         q_norm,
         k_norm,
+        sinks,
         partial,
         k_cache.unsafe_bitcast[TMADescriptor](),
         shared_memory(zero).unsafe_bitcast[SharedMemBarrier](),
@@ -255,6 +279,8 @@ def check_attention[
     has_qk_norm: Bool,
     window: Int = WIDE_HEAD_WINDOW,
     num_splits: Int = 1,
+    has_sinks: Bool = False,
+    sliding_window: Int = 0,
 ](ctx: DeviceContext, s_max: Int, positions: List[Int32]) raises:
     """One decoding step with a new token at `positions[r]` in each row, whole or as Split-KV."""
     comptime kv_stride = num_kv_heads * head_dim
@@ -264,6 +290,8 @@ def check_attention[
     var v_cache = random_buffer(ctx, num_rows * s_max * kv_stride, 1.0)
     var q_norm = random_buffer(ctx, head_dim, 1.5)
     var k_norm = random_buffer(ctx, head_dim, 1.5)
+    # As large as the scores, so that a sink changes the result.
+    var sinks = random_buffer(ctx, num_heads, 4.0)
     var cos = ctx.enqueue_create_buffer[.float32](s_max * head_dim // 2)
     var sin = ctx.enqueue_create_buffer[.float32](s_max * head_dim // 2)
     fill_rope_tables(cos, sin, s_max, head_dim // 2)
@@ -284,6 +312,7 @@ def check_attention[
         read_as_f32(q_norm),
         read_as_f32(k_norm),
         has_qk_norm,
+        read_as_f32(sinks) if has_sinks else List[Float32](),
         num_rows,
         s_max,
         num_heads,
@@ -291,11 +320,14 @@ def check_attention[
         head_dim,
         SCALE,
         EPS,
+        sliding_window,
     )
 
     var num_tiles = num_rows * num_kv_heads
     comptime if num_splits == 1:
-        comptime kernel = attention[num_heads, num_kv_heads, head_dim, has_qk_norm, window]
+        comptime kernel = attention[
+            num_heads, num_kv_heads, head_dim, has_qk_norm, has_sinks, sliding_window, window
+        ]
         ctx.enqueue_function[kernel](
             qkv,
             k_cache,
@@ -305,6 +337,7 @@ def check_attention[
             pos,
             q_norm,
             k_norm,
+            sinks,
             dst,
             Int64(s_max),
             Int64(0),
@@ -318,7 +351,14 @@ def check_attention[
             num_tiles * num_splits * group * (head_dim + 4)
         )
         comptime split = attention_split[
-            num_heads, num_kv_heads, head_dim, has_qk_norm, window, num_splits
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            has_qk_norm,
+            has_sinks,
+            sliding_window,
+            window,
+            num_splits,
         ]
         ctx.enqueue_function[split](
             qkv,
@@ -329,6 +369,7 @@ def check_attention[
             pos,
             q_norm,
             k_norm,
+            sinks,
             partial,
             Int64(s_max),
             Int64(0),
@@ -547,6 +588,18 @@ def main() raises:
     # Split-KV: slices that are empty, shorter than the others, all full, and > NUM_WARPS splits.
     check_attention[16, 8, 128, True, num_splits=4](ctx, 700, [0, 5, 256, 699])
     check_attention[16, 8, 128, True, num_splits=16](ctx, 700, [0, 128, 699])
+    # On both sides of the first token that leaves the window, and with less than one per part.
+    check_attention[8, 2, 64, False, window=4, has_sinks=True, sliding_window=128](
+        ctx, 300, [0, 127, 128, 299]
+    )
+    check_attention[8, 2, 64, False, window=4, num_splits=2, has_sinks=True, sliding_window=128](
+        ctx, 300, [0, 1, 128, 299]
+    )
+    # Groups of 8, as in GPT-OSS. Not a wider window, for the reason that `WIDE_HEAD_WINDOW` gives:
+    # results on an M4 Max are then wrong with and without sinks.
+    check_attention[16, 2, 64, False, window=1, has_sinks=True](ctx, 300, [0, 127, 299])
+    # Sinks between the gains of the norms and the result, without a window.
+    check_attention[4, 2, 64, True, window=8, has_sinks=True](ctx, 300, [0, 299])
     # One vector, which a single lane reads. Less than a step of all warps. Qwen3's vocabulary.
     for cols in [8, 8000, 151936]:
         check_argmax(ctx, cols)

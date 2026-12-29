@@ -346,6 +346,8 @@ pub struct AttentionInputs {
     pub pos: BufferId,
     /// Gains of the query norm and of the key norm.
     pub qk_norm: Option<(BufferId, BufferId)>,
+    /// An additional score for each query head. See [`common::OptionalInputs`].
+    pub sinks: Option<BufferId>,
 }
 
 /// Row lookup, as in an embedding (`mkt.gather_rows`).

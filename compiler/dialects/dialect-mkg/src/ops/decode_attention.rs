@@ -6,7 +6,7 @@
 //! No `mkf.kernel` can express it: it updates the KV cache in place, and it reads only the first
 //! `pos + 1` rows of the cache, which are known at run time. Access maps can say neither.
 
-use common::{AttentionConfig, AttentionInputErr, DType, Dim, TypeExt, fmt_shape};
+use common::{AttentionConfig, AttentionInputErr, DType, Dim, OptionalInputs, TypeExt, fmt_shape};
 use pliron::{
     builtin::op_interfaces::OneResultInterface,
     common_traits::Verify,
@@ -39,7 +39,7 @@ pub enum DecodeAttentionErr {
     #[error("invalid mkg.decode_attention config: {reason}")]
     InvalidConfig { reason: &'static str },
     #[error(
-        "mkg.decode_attention expects 6 operands (no QK-norm) or 8 operands (with QK-norm), got {found}"
+        "mkg.decode_attention expects 6 operands, 2 more with QK-norm and 1 more with sinks, got {found}"
     )]
     OperandCount { found: usize },
     #[error("mkg.decode_attention {0}")]
@@ -55,7 +55,9 @@ pub enum DecodeAttentionErr {
 /// One decode step of grouped-query attention: each of the `B` rows is the new token of one
 /// sequence. The op applies the rotary position embedding (RoPE), appends the new key and value
 /// to the KV cache, and attends to all of it. With `q_norm` and `k_norm` it first applies an
-/// RMSNorm to each head of the queries and keys, as Qwen3 does and Llama 3 does not.
+/// RMSNorm to each head of the queries and keys, as Qwen3 does and Llama 3 does not. `sinks` add
+/// a score to every softmax as [`OptionalInputs`] says, as in GPT-OSS, and the config may limit
+/// attention to a sliding window.
 ///
 /// Operands:
 /// - `0`: `qkv`, `[B, (H_q + 2*H_kv) * D_h]` (`f16` / `bf16` / `f32`)
@@ -66,6 +68,7 @@ pub enum DecodeAttentionErr {
 /// - `5`: `pos`, `[B]` (`si32`), 0-based cache index to write and attend up to (`0..pos+1`)
 /// - `6`: `q_norm`, optional `[D_h]` (same dtype as `qkv`)
 /// - `7`: `k_norm`, optional `[D_h]` (same dtype as `qkv`)
+/// - `6` or `8`, the last one: `sinks`, optional `[H_q]` (same dtype as `qkv`)
 ///
 /// `k_cache` and `v_cache` are updated in place: row `pos` is overwritten. They must be inputs of
 /// the graph that nothing else uses, which [`StructuredOpInterface`] verifies.
@@ -127,14 +130,11 @@ impl DecodeAttentionOp {
         cos: Value,
         sin: Value,
         pos: Value,
-        qk_norm: Option<(Value, Value)>,
+        optional: OptionalInputs<Value>,
         config: AttentionConfig,
     ) -> Result<Self> {
         let mut operands = vec![qkv, k_cache, v_cache, cos, sin, pos];
-        if let Some((qn, kn)) = qk_norm {
-            operands.push(qn);
-            operands.push(kn);
-        }
+        operands.extend(optional.iter());
         let res_ty = {
             let types = shapes_and_dtypes(ctx, &operands)?;
             let (shape, dtype) = result_type(&types, config).map_err(|e| input_error_noloc!(e))?;
@@ -159,9 +159,11 @@ impl DecodeAttentionOp {
             .config()
     }
 
-    /// Whether queries and keys are normalised.
-    pub fn has_qk_norm(&self, ctx: &Context) -> bool {
-        self.get_operation().deref(ctx).get_num_operands() == 8
+    /// The operands that not every model has.
+    pub fn optional_inputs(&self, ctx: &Context) -> OptionalInputs<Value> {
+        let op = self.get_operation().deref(ctx);
+        let operands: Vec<Value> = op.operands().skip(NUM_INPUTS).collect();
+        OptionalInputs::of(&operands).expect("mkg.decode_attention has a legal operand count")
     }
 
     /// The queries, keys and values of every row, side by side.
@@ -194,20 +196,13 @@ impl DecodeAttentionOp {
         self.operand(ctx, 5)
     }
 
-    /// The gain of the query norm, if there is one.
-    pub fn q_norm(&self, ctx: &Context) -> Option<Value> {
-        self.has_qk_norm(ctx).then(|| self.operand(ctx, 6))
-    }
-
-    /// The gain of the key norm, if there is one.
-    pub fn k_norm(&self, ctx: &Context) -> Option<Value> {
-        self.has_qk_norm(ctx).then(|| self.operand(ctx, 7))
-    }
-
     fn operand(&self, ctx: &Context, index: usize) -> Value {
         self.get_operation().deref(ctx).get_operand(index)
     }
 }
+
+/// How many operands are always there: `qkv`, `k_cache`, `v_cache`, `cos`, `sin` and `pos`.
+const NUM_INPUTS: usize = 6;
 
 /// The shapes and dtypes of `operands`.
 ///
@@ -231,7 +226,7 @@ fn result_type(
         .validate()
         .map_err(|reason| DecodeAttentionErr::InvalidConfig { reason })?;
     let found = operands.len();
-    if !matches!(found, 6 | 8) {
+    if !(NUM_INPUTS..=NUM_INPUTS + 3).contains(&found) {
         return Err(DecodeAttentionErr::OperandCount { found });
     }
     let (batch, dtype) = config

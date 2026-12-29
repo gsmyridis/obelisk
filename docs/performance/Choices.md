@@ -439,6 +439,22 @@ This starts with a trip to memory that is not hidden, so it does not pay off for
 | Registers | 1498 | 1805 | 2225 | 2792 |
 | Pages in SMEM | 1511 | 1696 | 1942 | 2298 |
 
+### Many query heads per KV head: fewer tokens at once
+
+A thread holds one product for every pair of a query head and a token of its window.
+Models with 2 to 4 query heads per KV head fit with the full window. With 8, as in GPT-OSS, the megakernel spilled up to 17 registers on Hopper, so there a warp takes 4 tokens at once and not 8.
+Blackwell has more registers and keeps 16.
+
+**Derived** from the assembled code of two attention layers of GPT-OSS's size, at batch 1, 4 and 16. No GPU has run them. An SM on Hopper then has 8 KB on their way, a third of its [share](#work-on-a-window-of-tokens).
+
+### A sliding window needs few parts
+
+A query that attends to 128 tokens at most is not divided among 16 SMs.
+There are only as many parts as it takes to load all tokens at once, 64 on Hopper and 128 on Blackwell. That makes 2 parts on Hopper and a whole Task on Blackwell.
+Further parts would start no load earlier, and the merge would have more to read.
+
+**Derived.** Not run on a GPU. With the smaller window for 8 query heads, a part on Hopper loads its share in two rounds.
+
 ## Between steps
 
 ### Start the next step before the host has the last token

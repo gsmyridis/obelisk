@@ -114,6 +114,7 @@ y = F.attention(q, F.cache_append(k_cache, k, pos), F.cache_append(v_cache, v, p
 
 The reshapes are left out here. The compiler fuses all of this into one operation again, because the steps before attention touch a single token.
 It knows only this sequence of steps, with or without the norms, and refuses any other with an error.
+Two options change what a query attends to: `sliding_window` limits it to the last tokens, and `sinks` give every head one more score whose value is zero, so that it can attend to nothing in particular.
 
 ## Symbolic dimensions
 

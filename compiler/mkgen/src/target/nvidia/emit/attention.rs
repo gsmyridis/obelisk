@@ -4,7 +4,7 @@
 //! Each part writes, for every query head of the group, its peak score, its total weight and
 //! its weighted sum of values; the merge combines them into one softmax.
 
-use common::{DType, Dim};
+use common::{AttentionConfig, DType, Dim, OptionalInputs};
 
 use super::{
     bool_literal,
@@ -23,11 +23,14 @@ use crate::{
 pub fn addresses(a: &AttentionTask, split: Option<&Split>) -> Vec<Address> {
     // `OUT_ENTRY` and `CallArgs` rely on this order.
     let i = &a.inputs;
-    let gains = i.qk_norm.into_iter().flat_map(|(q, k)| [q, k]);
+    let optional = OptionalInputs {
+        qk_norm: i.qk_norm,
+        sinks: i.sinks,
+    };
     let partials = split.into_iter().flat_map(|split| &split.partials);
     [i.qkv, i.k_cache, i.v_cache, i.cos, i.sin, i.pos, a.out]
         .into_iter()
-        .chain(gains)
+        .chain(optional.iter())
         .chain(partials.copied())
         .map(Address::Buffer)
         .collect()
@@ -75,12 +78,13 @@ impl CacheRing {
         let page_bytes = 2 * warps * Self::WINDOW * head_dim * caches.dtype.size_bytes();
         let depth = PAGE_POOL_BYTES.saturating_sub(offset) / page_bytes;
         // With one page, loads and arithmetic would take turns.
-        let reads_many = match caches.shape[caches.shape.len() - 2] {
-            Dim::Static(tokens) => {
-                tokens >= Self::MIN_TOKENS * split.map_or(1, |split| split.num_parts)
-            }
-            Dim::Symbolic(_) => true,
+        let cached = match caches.shape[caches.shape.len() - 2] {
+            Dim::Static(tokens) => Some(tokens),
+            Dim::Symbolic(_) => None,
         };
+        let read = [cached, a.config.sliding_window];
+        let min_tokens = Self::MIN_TOKENS * split.map_or(1, |split| split.num_parts);
+        let reads_many = read.iter().flatten().all(|&tokens| tokens >= min_tokens);
         let depth = if generation.streams_caches() && reads_many && depth >= 2 {
             depth
         } else {
@@ -131,9 +135,14 @@ pub fn emit_describe_fn(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
 }
 
 /// The number of pages and the window, as parameters of the kernels.
-fn ring_params(family: &LoweredFamily) -> String {
+fn ring_params(family: &LoweredFamily, a: &AttentionTask) -> String {
     match family.cache_ring {
-        0 => "LOADS_IN_FLIGHT, 0".to_string(),
+        0 => {
+            let products = family.generation.attention_products();
+            let most = (products / a.config.group_size() as usize).max(1);
+            // The runtime needs a power of two.
+            format!("min(LOADS_IN_FLIGHT, {}), 0", 1 << most.ilog2())
+        }
         depth => format!("{}, {depth}", CacheRing::WINDOW),
     }
 }
@@ -145,17 +154,24 @@ pub fn max_tokens(plan: &MegakernelPlan, a: &AttentionTask) -> String {
     mojo::dim(&shape[shape.len() - 2])
 }
 
+/// The sliding window as an argument of the runtime, where 0 means that there is none.
+pub fn sliding_window(config: AttentionConfig) -> i64 {
+    config.sliding_window.unwrap_or(0)
+}
+
 /// Mojo source of the arguments that whole and split Tasks have in common.
 struct CallArgs {
     /// The dtype and the number and size of the heads, which are the first parameters.
     shape: String,
     has_qk_norm: &'static str,
+    has_sinks: &'static str,
+    sliding_window: i64,
     /// Pointers to the projections and to both caches.
     qkv_and_caches: String,
     /// Pointers to the rotary factors and to the positions.
     rope: String,
-    /// Pointers to the gains of the query and key norms.
-    gains: String,
+    /// Pointers to the gains of the query and key norms, and to the sinks.
+    optional: String,
     out: String,
     /// The scale of the scores and the epsilon of the norms.
     scalars: String,
@@ -171,11 +187,14 @@ impl CallArgs {
                 .map(|&(dtype, i)| address_pointer(dtype, i));
             each.collect::<Vec<_>>().join(", ")
         };
-        // Without QK-norm the kernel never reads the gains, so any address will do.
-        let (q_gain, k_gain) = if a.inputs.qk_norm.is_some() {
-            (7, 8)
-        } else {
-            (0, 0)
+        // The kernel never reads an input that is not there, so any address will do.
+        let has_qk_norm = a.inputs.qk_norm.is_some();
+        let (q_gain, k_gain) = if has_qk_norm { (7, 8) } else { (0, 0) };
+        let has_sinks = a.inputs.sinks.is_some();
+        let sinks = match (has_sinks, has_qk_norm) {
+            (false, _) => 0,
+            (true, false) => 7,
+            (true, true) => 9,
         };
         Self {
             shape: format!(
@@ -185,10 +204,12 @@ impl CallArgs {
                 config.num_kv_heads,
                 config.head_dim
             ),
-            has_qk_norm: bool_literal(a.inputs.qk_norm.is_some()),
+            has_qk_norm: bool_literal(has_qk_norm),
+            has_sinks: bool_literal(has_sinks),
+            sliding_window: sliding_window(config),
             qkv_and_caches: pointers(&[(dtype, 0), (dtype, 1), (dtype, 2)]),
             rope: pointers(&[(DType::F32, 3), (DType::F32, 4), (DType::SI32, 5)]),
-            gains: pointers(&[(dtype, q_gain), (dtype, k_gain)]),
+            optional: pointers(&[(dtype, q_gain), (dtype, k_gain), (dtype, sinks)]),
             out: address_pointer(dtype, OUT_ENTRY),
             scalars: format!(
                 "Float32({:e}), Float32({:e})",
@@ -212,24 +233,26 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, a: &AttentionTask
     let CallArgs {
         shape,
         has_qk_norm,
+        has_sinks,
+        sliding_window,
         qkv_and_caches,
         rope,
-        gains,
+        optional,
         out,
         scalars,
     } = CallArgs::new(family, a);
     let max_tokens = max_tokens(family.plan, a);
-    let ring = ring_params(family);
+    let ring = ring_params(family, a);
     let grid_n = a.config.num_kv_heads;
     emit_task_loop(w, family, &a.grid_m, grid_n, a.tile_m, false, |w| {
         emit_wait_fn(w, family);
         emit!(
             w,
             r#"
-            decode_attention[{shape}, {has_qk_norm}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {ring}](
+            decode_attention[{shape}, {has_qk_norm}, {has_sinks}, {sliding_window}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {ring}](
                 {qkv_and_caches},
                 {rope},
-                {gains}, {out},
+                {optional}, {out},
                 descs.unsafe_offset(desc_at), mbars,
                 pages.unsafe_bitcast[Float32](), row0, row1, {max_tokens}, tj,
                 {scalars}, tid, wait_for_input,
@@ -244,14 +267,16 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
     let CallArgs {
         shape,
         has_qk_norm,
+        has_sinks,
+        sliding_window,
         qkv_and_caches,
         rope,
-        gains,
+        optional,
         out,
         scalars,
     } = CallArgs::new(family, a);
     let max_tokens = max_tokens(family.plan, a);
-    let ring = ring_params(family);
+    let ring = ring_params(family, a);
     let split = family.split;
     let grid = (&a.grid_m, a.config.num_kv_heads);
     let partials = address_pointer(DType::F32, family.part_counter_entry() - 1);
@@ -270,10 +295,10 @@ pub fn emit_split_loops(w: &mut SourceWriter, family: &LoweredFamily, a: &Attent
             emit!(
                 w,
                 r#"
-                decode_attention_split[{shape}, {has_qk_norm}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {ring}, {split}](
+                decode_attention_split[{shape}, {has_qk_norm}, {has_sinks}, {sliding_window}, STRUCTURED_WARPS, STRUCTURED_FIRST_WARP, {ring}, {split}](
                     {qkv_and_caches},
                     {rope},
-                    {gains}, {partials},
+                    {optional}, {partials},
                     descs.unsafe_offset(desc_at), mbars,
                     pages.unsafe_bitcast[Float32](), ti, {max_tokens}, tj, tile_idx, split_idx,
                     {scalars}, tid, wait_for_input,

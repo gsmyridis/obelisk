@@ -1,7 +1,7 @@
 //! The structured ops, and the ops that attention is written with: their text form and their operand
 //! checks.
 
-use common::{AttentionConfig, DType, Dim, test::parse_values};
+use common::{AttentionConfig, DType, Dim, OptionalInputs, test::parse_values};
 use dialect_mkg::{
     attributes::SliceAttr,
     ops::{
@@ -15,7 +15,8 @@ use pliron::{
 };
 use rstest::rstest;
 
-const CONFIG: AttentionConfig = AttentionConfig::new(4, 2, 64, 0.125, 1e-6);
+const CONFIG: AttentionConfig =
+    AttentionConfig::new(4, 2, 64, 0.125, 1e-6).with_sliding_window(Some(8));
 
 /// Types of the operands of a valid attention with [`CONFIG`].
 const OPERANDS: [&str; 8] = [
@@ -35,8 +36,8 @@ fn attention(
     config: AttentionConfig,
 ) -> pliron::result::Result<DecodeAttentionOp> {
     let v = parse_values(ctx, types);
-    let norm = (v.len() == 8).then(|| (v[6], v[7]));
-    DecodeAttentionOp::new(ctx, v[0], v[1], v[2], v[3], v[4], v[5], norm, config)
+    let optional = OptionalInputs::of(&v[6..]).expect("at most 3 optional inputs");
+    DecodeAttentionOp::new(ctx, v[0], v[1], v[2], v[3], v[4], v[5], optional, config)
 }
 
 /// Catches an op whose printed text does not parse, and an attention config that loses digits.
@@ -54,8 +55,7 @@ fn decode_step_roundtrips() {
         ("NORM", norm),
         ("ROW", "mkg.tensor <[1, 256], bf16, gpu:0>"),
     ];
-    let config =
-        "mkg.attn_config <heads = 4, kv_heads = 2, head_dim = 64, scale = 0.125, eps = 1e-6>";
+    let config = "mkg.attn_config <heads = 4, kv_heads = 2, head_dim = 64, scale = 0.125, eps = 1e-6, window = 8>";
     let text = "
         mkg.graph @decode: builtin.function
             <(TABLE, IDS, QKV_W, CACHE, CACHE, ROPE, ROPE, NORM, NORM) -> (IDS)> {
@@ -105,9 +105,10 @@ fn gather_needs_integer_indices() {
 }
 
 /// The head counts must divide, and the row count of a cache must fit the batch: a cache without
-/// a batch dimension is for one sequence only.
+/// a batch dimension is for one sequence only. Seven operands end with one sink per query head, and
+/// not with half of the gains.
 #[test]
-fn attention_rejects_bad_heads_and_shared_cache() {
+fn attention_rejects_bad_heads_shared_cache_and_missing_sinks() {
     let ctx = &mut Context::new();
     attention(ctx, &OPERANDS, CONFIG).expect_ok(ctx);
     let five_heads = AttentionConfig::new(5, 2, 64, 0.125, 1e-6);
@@ -119,6 +120,11 @@ fn attention_rejects_bad_heads_and_shared_cache() {
     batch[0] = "mkg.tensor <[2, 512], bf16, gpu:0>";
     batch[5] = "mkg.tensor <[2], si32, gpu:0>";
     assert!(attention(ctx, &batch, CONFIG).is_err());
+
+    let mut sinks = OPERANDS;
+    assert!(attention(ctx, &sinks[..7], CONFIG).is_err());
+    sinks[6] = "mkg.tensor <[4], bf16, gpu:0>";
+    attention(ctx, &sinks[..7], CONFIG).expect_ok(ctx);
 }
 
 /// Catches an error that blames another operand than the one that is no tensor.
@@ -160,17 +166,20 @@ fn steps_of_attention_roundtrip() {
         ("POS", OPERANDS[5]),
         ("HEADS", "mkg.tensor <[1, 2, 64], bf16, gpu:0>"),
         ("ROW", "mkg.tensor <[1, 128], bf16, gpu:0>"),
+        ("SINKS", "mkg.tensor <[2], bf16, gpu:0>"),
     ];
     let text = "
-        mkg.graph @g: builtin.function <(QKV, CACHE, CACHE, ROPE, ROPE, POS) -> (ROW)> {
-          ^entry(x: QKV, kc: CACHE, vc: CACHE, c: ROPE, s: ROPE, p: POS):
+        mkg.graph @g: builtin.function <(QKV, CACHE, CACHE, ROPE, ROPE, POS, SINKS) -> (ROW)> {
+          ^entry(x: QKV, kc: CACHE, vc: CACHE, c: ROPE, s: ROPE, p: POS, n: SINKS):
             f = mkg.slice (x) <dim = 1, start = 256, size = 128> : (QKV) -> (ROW);
             h = mkg.reshape (f) : (ROW) -> (HEADS);
             r = mkg.rope (h, c, s, p) : (HEADS, ROPE, ROPE, POS) -> (HEADS);
             k = mkg.cache_append (kc, f, p) : (CACHE, ROW, POS) -> (CACHE);
             v = mkg.cache_append (vc, f, p) : (CACHE, ROW, POS) -> (CACHE);
             y = mkg.attention (r, k, v, p) <scale = 0.1> : (HEADS, CACHE, CACHE, POS) -> (ROW);
-            mkg.output (y)
+            z = mkg.attention (r, k, v, p, n) <scale = 0.1> sliding_window : 8
+                : (HEADS, CACHE, CACHE, POS, SINKS) -> (ROW);
+            mkg.output (z)
         }";
     let text = types
         .iter()
@@ -181,7 +190,9 @@ fn steps_of_attention_roundtrip() {
         op.disp(ctx).to_string()
     };
     let printed = print(&text);
-    assert!(printed.contains("start = 256"), "{printed}");
+    for kept in ["start = 256", "sliding_window : 8"] {
+        assert!(printed.contains(kept), "{printed}");
+    }
     print(&printed);
 }
 
@@ -267,6 +278,6 @@ fn attention_checks_its_operands(#[case] cache: &str, #[case] scale: f64, #[case
     let types = ["[1, 4, 64], bf16", cache, cache, "[1], si32"];
     let types = types.map(|t| format!("mkg.tensor <{t}, gpu:0>"));
     let v = parse_values(ctx, &types.each_ref().map(String::as_str));
-    let attention = AttentionOp::new(ctx, v[0], v[1], v[2], v[3], scale);
+    let attention = AttentionOp::new(ctx, v[0], v[1], v[2], v[3], None, scale, None);
     assert_eq!(attention.is_ok(), legal);
 }

@@ -16,6 +16,7 @@ const CONFIG: SplitConfig = SplitConfig {
     max_split_k: 8,
     min_split_k_rows: 1,
     max_split_kv: 16,
+    kv_tokens_at_once: 64,
     max_split_argmax: 64,
     min_argmax_cols: 2048,
 };
@@ -97,14 +98,21 @@ fn splits_a_product_with_row_sums_and_a_side_input() {
     assert_eq!(suffixes, [true, false, true, false]);
 }
 
-/// The caches are updated by all parts, at positions that only the run knows.
-#[test]
-fn splits_attention() {
+/// The caches are updated by all parts, at positions that only the run knows. Catches a sliding
+/// window that gets parts without tokens, or that the parts lose.
+#[rstest]
+#[case::all_tokens("", 16)]
+#[case::sliding_window(", window = 128", 2)]
+fn splits_attention(#[case] window: &str, #[case] parts: i64) {
     let ctx = &mut Context::new();
-    let (graph, _) = split_text(ctx, &attention(""), &CONFIG);
+    let text = attention("").replace("eps = 1e-6", &format!("eps = 1e-6{window}"));
+    let (graph, _) = split_text(ctx, &text, &CONFIG);
     let graph = reparse(ctx, graph);
+    let printed = graph.get_operation().disp(ctx).to_string();
+    // The config of the part and the one of the merge.
+    assert_eq!(printed.matches(&format!("eps = 1e-6{window}>")).count(), 2);
     let expected = [
-        family("attention_parts", &[1, 2, 16]),
+        family("attention_parts", &[1, 2, parts]),
         family("attention_merge", &[1, 2]),
     ];
     assert_eq!(families(ctx, graph), expected);

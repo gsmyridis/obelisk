@@ -450,8 +450,8 @@ impl NativeContext {
         })
     }
 
-    /// Appends `mkg.attention(q, k, v, pos) <scale>` to `graph_handle`.
-    #[pyo3(signature = (graph_handle, q_handle, k_handle, v_handle, pos_handle, scale, loc_name=None))]
+    /// Appends `mkg.attention(q, k, v, pos[, sinks]) <scale> [sliding_window]` to `graph_handle`.
+    #[pyo3(signature = (graph_handle, q_handle, k_handle, v_handle, pos_handle, sinks_handle, scale, sliding_window, loc_name=None))]
     #[allow(clippy::too_many_arguments)]
     fn add_attention(
         &mut self,
@@ -460,15 +460,20 @@ impl NativeContext {
         k_handle: u32,
         v_handle: u32,
         pos_handle: u32,
+        sinks_handle: Option<u32>,
         scale: f64,
+        sliding_window: Option<i64>,
         loc_name: Option<&str>,
     ) -> PyResult<u32> {
         let q = self.values.get(q_handle)?;
         let k = self.values.get(k_handle)?;
         let v = self.values.get(v_handle)?;
         let pos = self.values.get(pos_handle)?;
+        let sinks = sinks_handle.map(|sinks| self.values.get(sinks));
+        let sinks = sinks.transpose()?;
         self.append(graph_handle, loc_name, |ctx| {
-            Ok(AttentionOp::new(ctx, q, k, v, pos, scale)?.get_operation())
+            let op = AttentionOp::new(ctx, q, k, v, pos, sinks, scale, sliding_window)?;
+            Ok(op.get_operation())
         })
     }
 

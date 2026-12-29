@@ -6,7 +6,11 @@
 
 use std::collections::HashMap;
 
-use super::{Emission, access, attention::max_tokens, bool_literal};
+use super::{
+    Emission, access,
+    attention::{max_tokens, sliding_window},
+    bool_literal,
+};
 use crate::{
     BufferAccess, mojo,
     plan::{BufferId, GemmTask, MegakernelPlan, TaskFamily, TaskKind},
@@ -155,9 +159,10 @@ fn reference_call(
                 .inputs
                 .qk_norm
                 .map_or((no_gain, no_gain), |(q, k)| (name(q), name(k)));
+            let sinks = a.inputs.sinks.map_or(no_gain, name);
             let config = a.config;
             format!(
-                "reference_decode_attn[{dtype}]({inputs}, {q_gain}, {k_gain}, {has_qk_norm}, {num_rows}, {max_tokens}, {}, {}, {}, Float32({:e}), Float32({:e}))",
+                "reference_decode_attn[{dtype}]({inputs}, {q_gain}, {k_gain}, {has_qk_norm}, {sinks}, {num_rows}, {max_tokens}, {}, {}, {}, Float32({:e}), Float32({:e}), {sliding_window})",
                 config.num_heads,
                 config.num_kv_heads,
                 config.head_dim,
@@ -167,6 +172,7 @@ fn reference_call(
                 inputs = inputs.join(", "),
                 has_qk_norm = bool_literal(a.inputs.qk_norm.is_some()),
                 num_rows = size(result, 0),
+                sliding_window = sliding_window(config),
                 max_tokens = max_tokens(plan, a),
             )
         }

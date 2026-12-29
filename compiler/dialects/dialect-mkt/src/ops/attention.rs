@@ -5,7 +5,7 @@
 //! `mkt.decode_attn_merge` combines what the parts of a Task found. See
 //! [`split_reductions`](mod@crate::passes::split_reductions).
 
-use common::{AttentionConfig, DType, Dim, TypeExt};
+use common::{AttentionConfig, DType, Dim, OptionalInputs, TypeExt};
 use pliron::{
     builtin::op_interfaces::{NOpdsInterface, NResultsInterface},
     common_traits::Verify,
@@ -35,10 +35,10 @@ use crate::{
 pub enum AttentionOpErr {
     #[error("{op_name} is missing `tile_m` or `config`")]
     MissingAttribute { op_name: String },
-    #[error("{op_name} has {found} operands, expected {without_norms} or 2 more")]
+    #[error("{op_name} has {found} operands, expected {always} to {} in all", always + 3)]
     OperandCount {
         op_name: String,
-        without_norms: usize,
+        always: usize,
         found: usize,
     },
     #[error("{op_name}: `{buffer}` must be {expected}")]
@@ -91,19 +91,14 @@ macro_rules! impl_input_accessors {
     };
 }
 
-/// The gains of the query norm and of the key norm: what follows the last coordinate operand.
-fn qk_norm(ctx: &Context, op: Ptr<Operation>) -> Option<[Value; 2]> {
+/// The first [`NUM_INPUTS`] operands of `op`, then the [`OptionalInputs`], which follow the last
+/// coordinate operand.
+fn attention_inputs(ctx: &Context, op: Ptr<Operation>) -> Vec<Value> {
     let operands: Vec<Value> = op.deref(ctx).operands().collect();
     let is_coord = |&value: &Value| CoordType::of_value(ctx, value).is_ok();
-    let last_coord = operands.iter().rposition(is_coord)?;
-    operands[last_coord + 1..].try_into().ok()
-}
-
-/// The first [`NUM_INPUTS`] operands of `op`, then the gains if there are norms.
-fn attention_inputs(ctx: &Context, op: Ptr<Operation>) -> Vec<Value> {
-    let always: Vec<Value> = op.deref(ctx).operands().take(NUM_INPUTS).collect();
-    let norms = qk_norm(ctx, op).into_iter().flatten();
-    always.into_iter().chain(norms).collect()
+    let last_coord = operands.iter().rposition(is_coord);
+    let optional = last_coord.map_or(operands.len(), |last| last + 1);
+    [&operands[..NUM_INPUTS], &operands[optional..]].concat()
 }
 
 /// What a Task or a part of one does to `inputs`, as [`attention_inputs`] returns them. `rows` are
@@ -116,7 +111,7 @@ fn input_accesses(
     hkv_coord: Value,
     tokens: DimFootprint,
 ) -> Vec<HbmAccess> {
-    let &[qkv, k_cache, v_cache, cos, sin, pos, ref norms @ ..] = inputs else {
+    let &[qkv, k_cache, v_cache, cos, sin, pos, ref optional @ ..] = inputs else {
         unreachable!("the verifier checks the number of operands");
     };
     let load = |buffer, dims| HbmAccess {
@@ -142,7 +137,7 @@ fn input_accesses(
             dims: batch.into_iter().chain([tokens, head]).collect(),
         });
     }
-    for &table in [cos, sin].iter().chain(norms) {
+    for &table in [cos, sin].iter().chain(optional) {
         all.push(whole(ctx, HbmAccessKind::Load, table));
     }
     all
@@ -203,17 +198,19 @@ impl<'a> BufferChecks<'a> {
         Ok((tile_m.size(), config.config()))
     }
 
-    /// Checks that `op` has `without_norms` operands or, with norms, two more.
-    fn operand_count(&self, op: Ptr<Operation>, without_norms: usize) -> Result<()> {
-        let found = op.deref(self.ctx).get_num_operands();
-        if found == without_norms || found == without_norms + 2 {
+    /// Checks that `op` has the operands that are `always` there, and then as many as
+    /// [`OptionalInputs`] knows.
+    fn operand_count(&self, op: Ptr<Operation>, always: usize) -> Result<()> {
+        let operands: Vec<Value> = op.deref(self.ctx).operands().collect();
+        let found = operands.len();
+        if found >= always && OptionalInputs::of(&operands[always..]).is_some() {
             return Ok(());
         }
         verify_err!(
             self.loc.clone(),
             AttentionOpErr::OperandCount {
                 op_name: self.op_name.clone(),
-                without_norms,
+                always,
                 found,
             }
         )
@@ -246,11 +243,12 @@ impl<'a> BufferChecks<'a> {
 ///    there are `q_norm` and `k_norm`,
 /// 2. rotates query and key by the angles in `cos` and `sin` for position `pos`,
 /// 3. writes the key and value to position `pos` of `k_cache` and `v_cache`,
-/// 4. attends to the positions `0..=pos` of the caches, and
+/// 4. attends to the positions `0..=pos` of the caches, or to the last ones of them if the config has
+///    a sliding window, and to the `sinks` if there are any (see [`OptionalInputs`]), and
 /// 5. writes the result to its heads' columns of `out`.
 ///
 /// The operands are, in order: `qkv`, `k_cache`, `v_cache`, `cos`, `sin`, `pos`, `out`, `b_coord`,
-/// `hkv_coord`, and optionally `q_norm` and `k_norm`.
+/// `hkv_coord`, and then the [`OptionalInputs`]: `q_norm` and `k_norm`, and `sinks`.
 #[pliron_op(
     name = "mkt.decode_attn",
     format = "`(` operands(CharSpace(`,`)) `) <tile_m = ` attr($attn_tile_m, $TileSizeAttr) `, config = ` attr($mkt_attn_config, $AttentionConfigAttr) `>`",
@@ -293,8 +291,8 @@ impl StructuredTaskOpInterface for DecodeAttentionOp {
 impl DecodeAttentionOp {
     /// Creates the op.
     ///
-    /// `inputs` are `qkv`, `k_cache`, `v_cache`, `cos`, `sin` and `pos`, followed by `q_norm` and
-    /// `k_norm` if queries and keys are normalized. `coords` are `b_coord` and `hkv_coord`.
+    /// `inputs` are `qkv`, `k_cache`, `v_cache`, `cos`, `sin` and `pos`, followed by the
+    /// [`OptionalInputs`]. `coords` are `b_coord` and `hkv_coord`.
     ///
     /// # Errors
     ///
@@ -307,8 +305,8 @@ impl DecodeAttentionOp {
         tile_m: i64,
         config: AttentionConfig,
     ) -> Result<Self> {
-        let (always, norms) = inputs.split_at(inputs.len().min(NUM_INPUTS));
-        let operands = [always, &[out], &coords, norms].concat();
+        let (always, optional) = inputs.split_at(inputs.len().min(NUM_INPUTS));
+        let operands = [always, &[out], &coords, optional].concat();
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![], operands, vec![], 0);
         let this = Self { op };
@@ -372,9 +370,9 @@ impl Verify for DecodeAttentionOp {
 /// One part of an `mkt.decode_attn` with `tile_m = 1`: it attends to a slice of the cached tokens.
 ///
 /// If `partials` is `[rows, kv_heads, parts, group, head_dim + 4]`, part `part_coord` takes the
-/// slice with that number out of `parts` slices of the positions `0..pos`. Part 0 also does what
-/// concerns the new token: it writes its key and value to position `pos` of the caches and attends
-/// to it. So the parts touch different positions, although each position is only known at run
+/// slice with that number out of `parts` slices of the positions before `pos`, or of those that the
+/// sliding window leaves. Part 0 also does what concerns the new token: it writes its key and value to
+/// position `pos` of the caches and attends to it, and to the sinks. So the parts touch different positions, although each position is only known at run
 /// time.
 ///
 /// For each query head of the group the part writes `head_dim + 4` numbers: its largest score, the
@@ -438,8 +436,8 @@ impl AttentionPartOp {
         coords: [Value; 3],
         config: AttentionConfig,
     ) -> Result<Self> {
-        let (always, norms) = inputs.split_at(inputs.len().min(NUM_INPUTS));
-        let operands = [always, &[partials], &coords, norms].concat();
+        let (always, optional) = inputs.split_at(inputs.len().min(NUM_INPUTS));
+        let operands = [always, &[partials], &coords, optional].concat();
         let info = Self::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![], operands, vec![], 0);
         let this = Self { op };

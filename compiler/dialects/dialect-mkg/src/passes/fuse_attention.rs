@@ -20,7 +20,7 @@
 //! It runs before every other pass. [`split_init`](fn@super::split_init) would otherwise store the
 //! gains of the norms in `f32`, where the kernel wants them as the checkpoint has them.
 
-use common::{AttentionConfig, Combiner, DType, Dim, TypeExt};
+use common::{AttentionConfig, Combiner, DType, Dim, OptionalInputs, TypeExt};
 use pliron::{
     context::{Context, Ptr},
     input_error,
@@ -89,7 +89,7 @@ fn replace(ctx: &mut Context, attention: AttentionOp, steps: Steps) -> Result<()
         cos,
         sin,
         pos,
-        steps.gains,
+        steps.optional,
         steps.config,
     )?;
     insert_like(ctx, new.get_operation(), old, old);
@@ -117,8 +117,7 @@ struct Steps {
     /// Of the keys and of the values.
     appends: [CacheAppendOp; 2],
     rotation: Rotation,
-    /// Of the norms of queries and keys.
-    gains: Option<(Value, Value)>,
+    optional: OptionalInputs<Value>,
     config: AttentionConfig,
 }
 
@@ -132,9 +131,9 @@ struct Rotation {
 /// Matches what the types do not already imply. For example, the verifiers of the ops compare every
 /// dtype and batch size with those of the caches.
 fn match_steps(ctx: &Context, attention: AttentionOp) -> Match<Steps> {
-    let q = match_heads(ctx, attention.get_operand_q(ctx))?;
-    let k_append = match_append(ctx, attention.get_operand_k(ctx))?;
-    let v_append = match_append(ctx, attention.get_operand_v(ctx))?;
+    let q = match_heads(ctx, attention.q(ctx))?;
+    let k_append = match_append(ctx, attention.k(ctx))?;
+    let v_append = match_append(ctx, attention.v(ctx))?;
     let k_flat = producer::<ReshapeOp>(ctx, k_append.get_operand_row(ctx))
         .ok_or("the new key must be rotated heads, side by side")?;
     let k = match_heads(ctx, k_flat.get_operand_input(ctx))?;
@@ -145,7 +144,7 @@ fn match_steps(ctx: &Context, attention: AttentionOp) -> Match<Steps> {
     }
     let pos = q.rotation.pos;
     let positions = [
-        attention.get_operand_pos(ctx),
+        attention.pos(ctx),
         k_append.get_operand_pos(ctx),
         v_append.get_operand_pos(ctx),
     ];
@@ -159,7 +158,7 @@ fn match_steps(ctx: &Context, attention: AttentionOp) -> Match<Steps> {
     if [q.projection, k.projection] != [qkv; 2] || !side_by_side {
         return Err("queries, keys and values must be the columns of one tensor, in this order");
     }
-    let (gains, eps) = match (q.norm, k.norm) {
+    let (qk_norm, eps) = match (q.norm, k.norm) {
         (None, None) => (None, UNUSED_EPS),
         (Some(q), Some(k)) if q.eps == k.eps => (Some((q.gain, k.gain)), q.eps),
         _ => return Err("queries and keys must be normalized alike"),
@@ -170,12 +169,16 @@ fn match_steps(ctx: &Context, attention: AttentionOp) -> Match<Steps> {
         q.head_dim,
         attention.scale(ctx),
         eps,
-    );
+    )
+    .with_sliding_window(attention.sliding_window(ctx));
     Ok(Steps {
         qkv,
         appends: [k_append, v_append],
         rotation: q.rotation,
-        gains,
+        optional: OptionalInputs {
+            qk_norm,
+            sinks: attention.sinks(ctx),
+        },
         config,
     })
 }

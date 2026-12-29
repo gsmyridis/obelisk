@@ -15,7 +15,8 @@ Each entry says how sure we are.
 4. **On a B200, only the decode graphs of two models and the small test graphs have run** (27 and 28 December 2026). Qwen3-1.7B and Llama 3.2 1B matched HuggingFace at batch 1, 4 and 16, Llama only on the 27th. Other tile sizes and page counts than theirs were only assembled. Kernels in which several Tasks of one SM overlap have not run on one, because the test graphs have fewer Tasks than SMs.
    Only the two models at batch 16 stream the attention cache through SMEM. No small test graph does, because its cache is too short.
 5. **Kernels with a bias have not run on a GPU.** Their CPU reference matches numpy, and their PTX was assembled for both targets on 29 December 2026. `test_megakernels` has a graph for them. With 4 rows of 256 and 512 columns, Blackwell spills one register (4 bytes); wider products do not.
-6. **The timeline aligns the clocks of SMs with one straight line per SM, which is too coarse for a whole model.** On Qwen3-1.7B (H100, 27 December 2026) the clock rate differed between groups of SMs and changed during a step, and merges seemed to start up to 11 us before their parts were done. Times within one SM are off by a few percent at most, but the spans of kernels and the bandwidth over time are not reliable to better than that. The shared timer advanced by 32 to 128 ns, so reading it in every Task would be enough. Recording made a step 2.5 to 6.6% slower since the Tasks of an SM overlap, and less than 1% before. Why it costs more now is not known.
+6. **Attention with sinks, a sliding window or 8 query heads per KV head has not run on an NVIDIA GPU.** On the Mac's GPU it matches the CPU reference, but groups of 8 only with one token at a time: with 4 or more, results there are wrong, with the older kernels too. We take that for the fault of the Metal compiler that `structured_kernels.mojo` describes for wide heads, because one and two tokens at a time are right and nothing else differs. It is not proven, so check these kernels first on the next NVIDIA GPU.
+7. **The timeline aligns the clocks of SMs with one straight line per SM, which is too coarse for a whole model.** On Qwen3-1.7B (H100, 27 December 2026) the clock rate differed between groups of SMs and changed during a step, and merges seemed to start up to 11 us before their parts were done. Times within one SM are off by a few percent at most, but the spans of kernels and the bandwidth over time are not reliable to better than that. The shared timer advanced by 32 to 128 ns, so reading it in every Task would be enough. Recording made a step 2.5 to 6.6% slower since the Tasks of an SM overlap, and less than 1% before. Why it costs more now is not known.
    The stamp right after the barrier that ends a Task came up to 4 us too early, and it is not known why. The analysis ends a Task at its last other stamp instead, so a `store` time leaves out the barrier itself. Parts of a split Task stamp `STORED` after a barrier too, so the check of the clocks may miss an error.
    In a Task with two consumer warpgroups only the first is recorded, and the loads of attention are not told apart from its arithmetic.
 
@@ -57,6 +58,8 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | **Attention** | | | |
 | [Hide the start of streamed attention](#hide-the-start-of-streamed-attention) | batch 16, B200 | measured | blocked by a hang |
 | [Three small savings](#three-small-savings-in-attention) (MK) | attention | others' numbers | idea |
+| [More tokens on their way for many query heads](#more-tokens-on-their-way-for-many-query-heads) | long caches with 8 query heads per KV head, H100 | derived | idea |
+| [Short caches for sliding windows](#short-caches-for-sliding-windows) | memory | calculated | idea |
 | **Rewrites and fusion** | | | |
 | [Weigh shared-stream fusion](#weigh-shared-stream-fusion) | small batches | suspected | issue 23 |
 | [More normalizations past a product](#more-normalizations-past-a-product) | other models | suspected | idea |
@@ -300,6 +303,17 @@ The authors of MegaKittens report what single changes to their attention gained 
 - one store for all heads instead of one per head: 40 tokens per second,
 - one multiplication less per score: 16,
 - loads of 16 bytes from SMEM: 15.
+
+#### More tokens on their way for many query heads
+
+With 8 query heads per KV head, a warp on Hopper loads and processes [4 tokens at once](./performance/Choices.md#many-query-heads-per-kv-head-fewer-tokens-at-once), because the products of 8 do not fit in its registers.
+The keys and values of 8 tokens would fit. If a warp loaded 8 and multiplied them in two halves, twice as much would be on its way.
+
+#### Short caches for sliding windows
+
+A layer whose queries attend to 128 tokens still has a cache with a row for every position.
+A ring of 128 rows would do. For GPT-OSS 20B with 4096 positions that saves 12 of the 24 layers' 8 MB per sequence, about 97 MB.
+It saves memory and no time, since the kernel reads only the window either way.
 
 These are their numbers for their kernel.
 Ours is built differently, so check first which of them apply.

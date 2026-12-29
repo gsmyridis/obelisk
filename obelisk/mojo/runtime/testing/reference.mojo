@@ -62,6 +62,7 @@ def reference_decode_attn[
     q_norm: List[Float32],
     k_norm: List[Float32],
     has_qk_norm: Bool,
+    sinks: List[Float32],
     num_rows: Int,
     s_max: Int,
     num_heads: Int,
@@ -69,11 +70,13 @@ def reference_decode_attn[
     head_dim: Int,
     scale: Float32,
     eps: Float32,
+    sliding_window: Int,
 ) -> List[Float32]:
     """One decoding step of attention: `[num_rows, num_heads, head_dim]`.
 
     Like the kernels, it appends the new token at position `pos[r]` to the caches and attends
-    to tokens `0` to `pos[r]`. The arguments have the shapes that `decode_attention` documents.
+    to tokens `0` to `pos[r]`, or to the last `sliding_window` of them if that is not 0. The
+    arguments have the shapes that `decode_attention` documents. Without sinks that list is empty.
     """
     var group = num_heads // num_kv_heads
     var qkv_stride = (num_heads + 2 * num_kv_heads) * head_dim
@@ -103,8 +106,13 @@ def reference_decode_attn[
 
                 var peak = Float32(-1e30)
                 var total = Float32(0.0)
+                if len(sinks) > 0:
+                    peak = sinks[h]
+                    total = 1.0
                 var weighted_sum = List[Float32](length=head_dim, fill=0.0)
                 for t in range(p + 1):
+                    if sliding_window > 0 and p - t >= sliding_window:
+                        continue
                     var at = cache + t * kv_stride
                     var dot = Float32(0.0)
                     for d in range(head_dim):

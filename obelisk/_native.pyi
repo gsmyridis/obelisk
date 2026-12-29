@@ -145,7 +145,9 @@ class NativeContext:
         k_handle: int,
         v_handle: int,
         pos_handle: int,
+        sinks_handle: int | None,
         scale: float,
+        sliding_window: int | None,
         loc_name: str | None = None,
     ) -> int: ...
     def add_argmax(
