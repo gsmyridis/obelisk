@@ -244,6 +244,26 @@ class CompilerTests(unittest.TestCase):
         kernels, _ = compile_fused(Rewrites(hoist_scales=False))
         self.assertGreater(kernels, 2)
 
+    def test_index_reads_have_the_dtype_of_the_indices(self) -> None:
+        """Catches 64-bit indices that a kernel reads as 32-bit ones. Every second one would
+        then be the upper half of the one before it, and select the first matrix."""
+        types = [
+            TensorType(DType.bfloat16, [4, 2, 256], GPU),
+            TensorType(DType.bfloat16, [8, 256, 256], GPU),
+            TensorType(DType.int64, [4, 2], GPU),
+        ]
+        with Graph("experts", types) as graph:
+            x, weights, experts = graph.inputs
+            graph.output(ops.vecmat(x, ops.take(weights, experts)))
+        reads = [
+            line
+            for line in graph.emit_mojo().source.splitlines()
+            if "var index0" in line
+        ]
+        self.assertTrue(reads)
+        for read in reads:
+            self.assertIn("DType.int64", read)
+
     def test_scalar_result_is_an_error_and_no_panic(self) -> None:
         """Catches code that takes the number of rows from a shape without dimensions. A panic
         of the compiler is not an ``Exception`` in Python."""

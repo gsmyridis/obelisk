@@ -30,7 +30,6 @@
 
 use std::collections::HashSet;
 
-use common::DType;
 use dialect_mkt::BoundExpr;
 
 use super::{
@@ -221,12 +220,13 @@ fn factors(t: &GemmTask) -> &[TileInput] {
 }
 
 /// Emits `index<i>` for every index read `i`, whose Events the thread must have seen.
-fn emit_index_reads(w: &mut SourceWriter, t: &GemmTask) {
+fn emit_index_reads(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     for (i, read) in t.index_reads.iter().enumerate() {
+        let dtype = family.plan.buffer(read.buffer).dtype;
         emit!(
             w,
             "var index{i} = Int({}[unsafe_offset={}])",
-            address_pointer(DType::SI32, t.side.len() + 1 + i),
+            address_pointer(dtype, t.side.len() + 1 + i),
             mojo::index_element(read)
         );
     }
@@ -425,7 +425,7 @@ fn emit_loader(
             "# Which weights to load is all that the first loads wait for."
         );
         emit_if_events(w, |w| emit_task_waits_if(w, family, is_index_wait));
-        emit_index_reads(w, t);
+        emit_index_reads(w, family, t);
     }
     emit_steps(w, &format!("K{id}_DEPTH_B0"));
     if t.index_reads.is_empty() {
@@ -561,7 +561,7 @@ fn emit_consumer(
         // The loader waited for the Events of the side tiles, and of what the index reads read,
         // before it loaded the left operand.
         if t.side.iter().any(|side| side.load.matrix.is_some()) {
-            emit_index_reads(w, t);
+            emit_index_reads(w, family, t);
         }
         emit_for_vectors(w, family, t, |w| {
             for (i, side) in t.side.iter().enumerate() {
