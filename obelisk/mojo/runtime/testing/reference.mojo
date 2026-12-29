@@ -46,6 +46,13 @@ def reference_mxfp4_row(
     """As `reference_matmul_row`, for a right operand of 4-bit elements. `b` has the 32-bit words
     in which they are stored, as the bits of its elements."""
     var magnitudes: List[Float32] = [0, 0.5, 1, 1.5, 2, 3, 4, 6]
+    # Where a word has the bits of each of its 8 codes, lowest first.
+    # fmt: off
+    var places: List = [
+        22, 23, 24, 31, 26, 27, 28, 3, 0, 1, 2, 9, 4, 5, 6, 13,
+        10, 11, 12, 19, 16, 17, 18, 25, 14, 7, 8, 15, 20, 21, 30, 29,
+    ]
+    # fmt: on
     var out = List[Float32](length=n, fill=0.0)
     for kk in range(k):
         # 128 steps take 16 words of codes and one of scales.
@@ -53,7 +60,9 @@ def reference_mxfp4_row(
         var step = kk % 128
         for j in range(n):
             var codes = bitcast[.uint32](b[(group + step // 8) * n + j])
-            var code = Int(codes >> UInt32(step % 8 * 4)) & 15
+            var code = 0
+            for bit in range(4):
+                code |= (Int(codes >> UInt32(places[step % 8 * 4 + bit])) & 1) << bit
             var scales = bitcast[.uint32](b[(group + 16) * n + j])
             var scale = Int(scales >> UInt32(step // 32 * 8)) & 255
             var value = magnitudes[code % 8] * Float32(2.0) ** (scale - 127)

@@ -516,7 +516,7 @@ rows 0..16    one word per column: the codes of 8 consecutive steps
 row  16       one word per column: the scales of steps 0..32, 32..64, 64..96 and 96..128
 ```
 
-Only the code that multiplies knows what is in the words. It turns a code into an `f32` with shifts and masks, and applies the scale to the sum of 32 products.
+Only the code that multiplies knows what is in the words. The four bits of a code are not side by side in a word: they lie such that one rotation and one mask, or two for a quarter of the codes, turn it into an `f32`. The code then applies the scale to the sum of 32 products.
 `extract/mxfp4.rs` describes the format, `obelisk/mxfp4.py` packs a checkpoint into it, and `runtime/nvidia/mxfp4.mojo` decodes it.
 
 ### A left operand that is changed first

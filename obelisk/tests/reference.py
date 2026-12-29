@@ -32,7 +32,24 @@ def from_mxfp4(words: np.ndarray) -> np.ndarray:
     ``[..., 128 * groups, columns]``."""
     *stack, _, cols = words.shape
     groups = words.reshape(*stack, -1, 17, 1, cols)
-    codes = groups[..., :16, :, :] >> np.arange(0, 32, 4, dtype=np.uint32)[:, None] & 15
+    # Where a word has the bits of each of its codes, lowest first.
+    places = np.array(
+        [
+            [22, 23, 24, 31],
+            [26, 27, 28, 3],
+            [0, 1, 2, 9],
+            [4, 5, 6, 13],
+            [10, 11, 12, 19],
+            [16, 17, 18, 25],
+            [14, 7, 8, 15],
+            [20, 21, 30, 29],
+        ],
+        np.uint32,
+    )
+    codes = sum(
+        (groups[..., :16, :, :] >> place[:, None] & 1) << bit
+        for bit, place in enumerate(places.T)
+    )
     scales = (
         groups[..., 16:, :, :] >> np.arange(0, 32, 8, dtype=np.uint32)[:, None] & 255
     )

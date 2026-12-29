@@ -165,6 +165,12 @@ fn num_shares(products: FewRowProducts, t: &GemmTask) -> i64 {
     shares.min(t.bk / steps_at_once(t.rhs))
 }
 
+/// The columns that a thread computes of a right operand with a 32-bit word per column. With vectors
+/// of 3, all threads have work for a tile of 96 or 192 columns, and with 4 a quarter has none.
+fn own_columns(num_shares: i64, t: &GemmTask) -> i64 {
+    ((t.bn * num_shares) as u64).div_ceil(THREADS_PER_WG.into()) as i64
+}
+
 /// The steps that a thread multiplies at once, which it cannot share with another.
 fn steps_at_once(rhs: RhsFormat) -> i64 {
     match rhs {
@@ -307,7 +313,11 @@ pub fn emit_constants(
         products = t.b.len(),
         steps_at_once = match t.rhs {
             RhsFormat::Plain => String::new(),
-            rhs => format!(", steps_at_once={}", steps_at_once(rhs)),
+            rhs => format!(
+                ", steps_at_once={}, own_columns={}",
+                steps_at_once(rhs),
+                own_columns(num_shares(products, t), t)
+            ),
         },
     );
 }

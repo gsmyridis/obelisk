@@ -99,14 +99,22 @@ def load_lhs_factor[
 
 
 struct FewRowSums[
-    rows: Int, cols: Int, steps: Int, num_products: Int, steps_at_once: Int = _LHS_VEC
+    rows: Int,
+    cols: Int,
+    steps: Int,
+    num_products: Int,
+    steps_at_once: Int = _LHS_VEC,
+    own_columns: Int = SUM_COLUMNS,
 ](TrivialRegisterPassable):
     """One thread's share of the sums of a Task, `num_products` products with `[rows, cols]`
-    elements, whose pages have `steps` steps. A share has at least `steps_at_once` of them."""
+    elements, whose pages have `steps` steps.
+
+    A share has at least `steps_at_once` of them. A thread computes `own_columns` columns, at most
+    `SUM_COLUMNS`. The other lanes of its vectors are never read, so they cost nothing."""
 
     comptime Vec = SIMD[.float32, SUM_COLUMNS]
     comptime num_shares = min(few_row_shares[Self.cols](), Self.steps // Self.steps_at_once)
-    comptime vecs_per_row = Self.cols // SUM_COLUMNS
+    comptime vecs_per_row = ceildiv(Self.cols, Self.own_columns)
     comptime stored_floats = Self.num_products * Self.num_shares * Self.rows * Self.cols
     """The size of the shares of all threads."""
 
@@ -187,7 +195,7 @@ struct FewRowSums[
         if self.share >= Self.num_shares:
             return
         var first_word = self.share * own_words
-        var scales = load_aligned[SUM_COLUMNS](rhs, SCALE_WORD * Self.cols + self.vec * SUM_COLUMNS)
+        var scales = self._own_words(rhs, SCALE_WORD)
         comptime for block in range(0, own_words, block_words):
             var block_sums = StaticTuple[Self.Vec, Self.rows](fill=Self.Vec(0.0))
             comptime for first in range(block, block + block_words, batch):
@@ -197,9 +205,7 @@ struct FewRowSums[
                 )
                 comptime for b in range(batch):
                     var word = first_word + first + b
-                    codes[b] = load_aligned[SUM_COLUMNS](
-                        rhs, word * Self.cols + self.vec * SUM_COLUMNS
-                    )
+                    codes[b] = self._own_words(rhs, word)
                     comptime for row in range(Self.rows):
                         elems[b][row] = load_aligned[WORD_STEPS](
                             lhs, row * Self.steps + word * WORD_STEPS
@@ -219,6 +225,19 @@ struct FewRowSums[
                 self.sums[i][row] = block_sums[row].fma(factors, self.sums[i][row])
 
     @inline(.always)
+    def _own_words(
+        self, page: MutPointer[UInt32, _, address_space=_], row: Int
+    ) -> SIMD[.uint32, SUM_COLUMNS]:
+        """Loads the words of row `row` for the columns of this thread."""
+        var at = row * Self.cols + self.vec * Self.own_columns
+        comptime if Self.own_columns == SUM_COLUMNS:
+            return load_aligned[SUM_COLUMNS](page, at)
+        var words = SIMD[.uint32, SUM_COLUMNS](0)
+        comptime for column in range(Self.own_columns):
+            words[column] = load_aligned[1](page, at + column)
+        return words
+
+    @inline(.always)
     def store(self, dst: MutPointer[Float32, _, address_space=AddressSpace.shared]):
         """Writes this thread's share to SMEM, where `total` finds it."""
         if self.share >= Self.num_shares:
@@ -226,9 +245,15 @@ struct FewRowSums[
         comptime for i in range(Self.num_products):
             comptime for row in range(Self.rows):
                 var at = (i * Self.num_shares + self.share) * Self.rows + row
-                store_aligned[SUM_COLUMNS](
-                    dst, at * Self.cols + self.vec * SUM_COLUMNS, self.sums[i][row]
-                )
+                comptime if Self.own_columns == SUM_COLUMNS:
+                    store_aligned[SUM_COLUMNS](
+                        dst, at * Self.cols + self.vec * SUM_COLUMNS, self.sums[i][row]
+                    )
+                else:
+                    comptime for c in range(Self.own_columns):
+                        var col = self.vec * Self.own_columns + c
+                        if col < Self.cols:
+                            dst[unsafe_offset=at * Self.cols + col] = self.sums[i][row][c]
 
     @staticmethod
     @inline(.always)

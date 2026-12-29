@@ -335,12 +335,21 @@ How they are stored follows from how a kernel reads them:
 
 - **Codes and scales of 128 steps lie together**, as 17 rows of 32-bit words. A stream step is one copy, and needs no second ring for the scales.
 - **A word has 8 consecutive steps of one column.** A thread computes 4 columns, so one load of 16 bytes brings it 32 weights.
-- **Decoding takes a few shifts and masks.** The 3 bits of a magnitude, put at the right place of an `f32`, are the number itself, up to a factor that is the same for all codes. The factor and the scale are applied once per 32 weights, to the sum.
+- **Decoding takes one rotation and one mask.** The 3 bits of a magnitude, put at the right place of an `f32`, are the number itself, up to a factor that is the same for all codes. The factor and the scale are applied once per 32 weights, to the sum.
+- **The bits of a word are mixed for that.** An `f32` has its sign at bit 31 and these three at 22 to 24, but a code has its four bits side by side. So each word is packed such that a rotation brings all four bits of a code to their places at once. This works for 6 of the 8 codes, and the other two take a second rotation.
 
 The threads always compute these products, also on a B200 at batch 16, where tensor cores would take over with 16-bit weights.
-They need about 4 to 5 operations per weight and row. By our estimate that keeps up with the memory of an H100 at batch 1, but not with that of a B200 ([idea](../Improvements.md#decode-4-bit-weights-for-the-tensor-cores)).
+A thread computes as few columns as 128 threads need to cover the tile, at most 4. For the 96 and 192 columns of GPT-OSS at batch 1 that is 3, because with 4 a quarter of the threads would have no work.
 
-**Derived.** Not run on a GPU. At the size of GPT-OSS 20B, two layers were assembled for both GPUs at batch 1 and 16. As kernels of their own, these products do not spill.
+**Measured together** for GPT-OSS 20B on one H100 on 29 December 2026, in microseconds per step, with real weights and the same tokens from both:
+
+| Batch | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| Codes side by side, 4 columns per thread | 3215 | 10678 | 21115 |
+| Mixed bits, 3 or 4 columns per thread | 2642 | 6215 | 13658 |
+
+The assembled loop has 4.0 to 4.6 instructions per weight and row, and had 5.8 before.
+Arithmetic is still the limit, not memory ([idea](../Improvements.md#decode-4-bit-weights-for-the-tensor-cores)).
 
 ### Hopper: 128 columns where every SM still has two Tasks
 

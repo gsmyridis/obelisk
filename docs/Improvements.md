@@ -73,9 +73,9 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | **Blackwell hardware** | | | |
 | [Pairs of SMs](#pairs-of-sms) (SG, MAX) | large tiles, shared loads | suspected | idea |
 | **Mixture of experts** | | | |
-| [Group rows by expert](#group-rows-by-expert) (MAX) | experts at batch 4 and more | calculated | idea |
+| [Group rows by expert](#group-rows-by-expert) (MAX) | experts at batch 4 and more | loss measured | idea |
 | [Sum the experts inside the last product](#sum-the-experts-inside-the-last-product) | experts | suspected | idea |
-| [Decode 4-bit weights for the tensor cores](#decode-4-bit-weights-for-the-tensor-cores) | experts, B200 | estimated | idea |
+| [Decode 4-bit weights for the tensor cores](#decode-4-bit-weights-for-the-tensor-cores) | experts, both GPUs | loss measured | next for GPT-OSS |
 | **Larger projects** | | | |
 | [A graph for the prompt](#a-graph-for-the-prompt) | time to the first token | known gap | design proposed |
 | [Fewer bytes per token](#fewer-bytes-per-token) (SG, MAX) | the limit itself | estimated | idea |
@@ -429,14 +429,30 @@ There would be a quarter of the Tasks, each four times as long, so at batch 1 it
 
 #### Decode 4-bit weights for the tensor cores
 
-Threads decode 4-bit weights and multiply them in `f32`, at about 4 to 5 operations per weight and row.
-That is about 28 weights per clock and SM. The memory of an H100 delivers about as many, but that of a B200 twice as many, so there the arithmetic is probably the limit.
-Threads could instead only decode, from the ring of 4-bit pages into a second ring of `bf16` pages, and tensor cores could multiply those with the operands swapped, as they do for [few rows](./performance/Choices.md#few-rows-tasks-are-as-wide-as-it-takes) of 16-bit weights.
-Decoding to `bf16` takes 1.5 to 2 operations per weight, because two weights fit in a register, and does not grow with the number of rows.
-We estimate 45 to 55 weights per clock and SM.
-The scales can be put into the exponent of the `bf16` numbers, as long as they are not too small.
+Threads [decode 4-bit weights and multiply them](./performance/Choices.md#4-bit-weights-stay-4-bits-until-a-thread-multiplies-them) in `f32`, with 4.0 to 4.6 instructions per weight and row.
+That is the limit of GPT-OSS 20B, not memory. Recorded steps of 29 December 2026 at batch 1:
 
-*First step:* time the experts of GPT-OSS on a B200, to see whether the threads or the memory limit them.
+| | H100 | B200 |
+| --- | --- | --- |
+| Gate and up projections of the experts, per layer | 26.5 us | 26.2 us |
+| Down projections of the experts, per layer | 13.7 us | 15.8 us |
+| They load | 1.3 TB/s | 1.1 to 1.4 TB/s |
+| The last projection loads, in 16 bits | 3.0 TB/s | 5.7 TB/s |
+
+The H100 was recorded before [L2 dropped weights first](./performance/Choices.md#l2-drops-weights-first).
+
+Threads could instead only decode, to `bf16`, and tensor cores could multiply with the operands swapped, as they do for [few rows](./performance/Choices.md#few-rows-tasks-are-as-wide-as-it-takes) of 16-bit weights.
+Decoding to `bf16` takes about half the instructions, because two weights fit in a register, and does not grow with the number of rows.
+How the decoded weights get to the tensor cores depends on the GPU:
+
+- **On Hopper**, a WGMMA can take its left operand from registers: 64 columns by 16 steps, of which each thread holds 8 values. So a thread could decode the values that it holds, and nothing goes back to SMEM. That needs another order of the words in a page.
+- **On Blackwell**, the tensor cores read only SMEM, so threads would fill a second ring of `bf16` pages. Writing and reading that ring takes SMEM bandwidth, which may become the next limit.
+
+The scales can be put into the exponent of the `bf16` numbers. Those of GPT-OSS 20B are all large enough for that (115 to 136 as stored), so no weight would be rounded.
+
+A Blackwell GPU can also multiply 4-bit weights itself, with a left operand in 8 bits (MXFP8). That would save the decoding, but rounding `x` to 8 bits changes results, so it would have to be asked for.
+
+*First step:* write the Hopper kernel for one product and time it alone.
 
 ### Larger projects
 

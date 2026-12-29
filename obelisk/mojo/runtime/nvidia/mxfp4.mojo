@@ -11,10 +11,15 @@ magnitude    0   0.5   1   1.5   2    3    4    6
 These are also the first numbers that an f32 can hold, but for a factor: an f32 whose exponent and
 highest bit of mantissa are `code & 7`, and whose other bits are zero, is the magnitude times
 `2^-126`. The first two are subnormal, which NVIDIA GPUs multiply as fast as other numbers. So
-decoding takes shifts and masks only, and `block_factors` puts the factor right, once for all 32
-elements that share a scale.
+decoding only has to move bits, and `block_factors` puts the factor right, once for all 32 elements
+that share a scale.
+
+The codes of a word are arranged so that few instructions move them. For six of the eight, one
+rotation brings all four bits to their places in the f32. No arrangement does that for more, so the
+other two take two rotations each.
 """
 
+from std.bit import rotate_bits_left
 from std.memory import bitcast
 
 comptime GROUP_STEPS = 128
@@ -28,6 +33,10 @@ comptime BLOCK_WORDS = 4
 
 comptime SCALE_WORD = GROUP_STEPS // WORD_STEPS
 """Which word of a group holds the scales."""
+
+comptime _ROTATIONS: Array[Int, WORD_STEPS] = [0, 28, 22, 18, 12, 6, 16, 2]
+"""By how much a word is rotated to the left for each of its steps. `_CODE_BITS` in
+`obelisk/mxfp4.py` is the other side of this."""
 
 comptime _LHS_EXPONENT = 100
 """The left operand is multiplied by 2 to this power. Without it the products would be subnormal
@@ -43,17 +52,23 @@ def scaled_lhs(elems: SIMD[.float32, _]) -> SIMD[.float32, elems.length]:
 @inline(.always)
 def decode_codes[step: Int](words: SIMD[.uint32, _]) -> SIMD[.float32, words.length]:
     """Returns the weights of step `step` of each word, up to the factor of `block_factors`."""
-    comptime SIGN = 0x80000000
-    comptime MAGNITUDE = 7 << 22
-    var signs = (words << UInt32(28 - 4 * step)) & SIGN
-    comptime if 4 * step < 22:
+    comptime CODE = 0x81C00000
+    """The sign, two bits of exponent and one of mantissa of an f32."""
+    comptime rotation = materialize[_ROTATIONS]()[step]
+    comptime if step == 6:
+        comptime MANTISSA = 0x00400000
         return bitcast[.float32, words.length](
-            signs | ((words << UInt32(22 - 4 * step)) & MAGNITUDE)
+            (rotate_bits_left[rotation](words) & (CODE - MANTISSA))
+            | (rotate_bits_left[8](words) & MANTISSA)
+        )
+    elif step == 7:
+        comptime HIGH_EXPONENT = 0x01000000
+        return bitcast[.float32, words.length](
+            (rotate_bits_left[rotation](words) & (CODE - HIGH_EXPONENT))
+            | (rotate_bits_left[26](words) & HIGH_EXPONENT)
         )
     else:
-        return bitcast[.float32, words.length](
-            signs | ((words >> UInt32(4 * step - 22)) & MAGNITUDE)
-        )
+        return bitcast[.float32, words.length](rotate_bits_left[rotation](words) & CODE)
 
 
 @inline(.always)

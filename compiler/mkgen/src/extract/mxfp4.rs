@@ -9,7 +9,7 @@
 //!
 //! ```text
 //!              column 0            column 1
-//! word 0       codes of k = 0..8   codes of k = 0..8   ...   step k + i in bits 4 i .. 4 i + 4
+//! word 0       codes of k = 0..8   codes of k = 0..8   ...
 //! word 1       codes of k = 8..16
 //! ...
 //! word 15      codes of k = 120..128
@@ -17,7 +17,8 @@
 //! ```
 //!
 //! So a stream step loads the codes and their scales with a single copy, and a thread that computes a
-//! few columns finds the words for them side by side. The codes and scales are those of the Open
+//! few columns finds the words for them side by side. The 32 bits of a word of codes are arranged for
+//! the instructions that decode them, as `_CODE_BITS` in `obelisk/mxfp4.py` says. The codes and scales are those of the Open
 //! Compute Project's *Microscaling Formats (MX) Specification*: a code has the sign in its highest
 //! bit, then two bits of exponent and one of mantissa, and a scale `s` stands for `2^(s - 127)`. A
 //! last group that is not full is padded with zeros.

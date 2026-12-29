@@ -157,9 +157,9 @@ def test_shares_of_row_sums_cover_the_page() raises:
     check_shares_cover_the_page[128, 64]()
 
 
-def check_mxfp4_products[rows: Int, cols: Int]() raises:
+def check_mxfp4_products[rows: Int, cols: Int, own_columns: Int]() raises:
     comptime STEPS = 128
-    comptime Sums = FewRowSums[rows, cols, STEPS, 1, steps_at_once=8]
+    comptime Sums = FewRowSums[rows, cols, STEPS, 1, steps_at_once=8, own_columns=own_columns]
     var lhs = [Float32(i * 7 % 19 - 9) for i in range(rows * STEPS)]
     var page = List[UInt32](length=17 * cols, fill=0)
     for i in range(len(page)):
@@ -173,8 +173,8 @@ def check_mxfp4_products[rows: Int, cols: Int]() raises:
         sums.add_mxfp4_page[i=0](lhs.unsafe_ptr(), page.unsafe_ptr())
         if sums.share < Sums.num_shares:
             for row in range(rows):
-                for c in range(SUM_COLUMNS):
-                    result[row * cols + sums.vec * SUM_COLUMNS + c] += sums.sums[0][row][c]
+                for c in range(min(own_columns, cols - sums.vec * own_columns)):
+                    result[row * cols + sums.vec * own_columns + c] += sums.sums[0][row][c]
     var words = [bitcast[.float32](word) for word in page]
     for row in range(rows):
         var expected = reference_mxfp4_row(lhs, words, STEPS, cols, row)
@@ -186,9 +186,9 @@ def check_mxfp4_products[rows: Int, cols: Int]() raises:
 def test_mxfp4_products() raises:
     """A wrong bit, scale or share changes a sum. A thread has a word of codes, less than all that
     share a scale, or several such blocks."""
-    check_mxfp4_products[1, 16]()
-    check_mxfp4_products[3, 96]()
-    check_mxfp4_products[1, 256]()
+    check_mxfp4_products[1, 16, 2]()
+    check_mxfp4_products[3, 176, 3]()
+    check_mxfp4_products[1, 256, 4]()
 
 
 def test_threads_share_the_left_operand() raises:

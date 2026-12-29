@@ -22,6 +22,30 @@ _MAX_SCALE = 228
 """The largest scale byte that kernels can decode, for a scale of ``2**101``."""
 
 
+_CODE_BITS = (
+    (22, 23, 24, 31),
+    (26, 27, 28, 3),
+    (0, 1, 2, 9),
+    (4, 5, 6, 13),
+    (10, 11, 12, 19),
+    (16, 17, 18, 25),
+    (14, 7, 8, 15),
+    (20, 21, 30, 29),
+)
+"""Where a stored word has the four bits of each of its 8 codes, the lowest bit first."""
+
+
+def _arranged_half(first: int) -> np.ndarray:
+    """What the 4 codes from ``first`` on add to a stored word, for each value of the 16 bits that
+    they take one after another."""
+    codes = np.arange(1 << 16, dtype=np.uint32)
+    bits = [bit for code in _CODE_BITS[first : first + 4] for bit in code]
+    arranged = np.zeros_like(codes)
+    for i, bit in enumerate(bits):
+        arranged |= (codes >> i & 1) << bit
+    return arranged
+
+
 def pack(blocks: np.ndarray, scales: np.ndarray) -> np.ndarray:
     """Orders the codes and scales of matrices as kernels read them. Nothing is rounded.
 
@@ -65,13 +89,16 @@ def pack(blocks: np.ndarray, scales: np.ndarray) -> np.ndarray:
     padding = [(0, 0)] * len(outputs) + [(0, missing)]
     blocks = np.pad(blocks, [*padding, (0, 0)])
     scales = np.pad(scales, padding)
-    grouped = np.concatenate(
+    # The first byte of a word is the lowest, which "<" says whatever the machine.
+    halves = np.ascontiguousarray(blocks).view("<u2")
+    codes = _arranged_half(0)[halves[..., 0::2]] | _arranged_half(4)[halves[..., 1::2]]
+    words = np.concatenate(
         [
-            blocks.reshape(*outputs, -1, _GROUP_BLOCKS * _BLOCK // 2),
-            scales.reshape(*outputs, -1, _GROUP_BLOCKS),
+            codes.reshape(*outputs, -1, _GROUP_BLOCKS * _BLOCK // 8),
+            np.ascontiguousarray(scales.reshape(*outputs, -1, _GROUP_BLOCKS))
+            .view("<u4")
+            .astype(np.uint32, copy=False),
         ],
         axis=-1,
     )
-    # The first of the 4 bytes of a word is the lowest, which "<u4" says whatever the machine.
-    words = np.ascontiguousarray(grouped).view("<u4").astype(np.uint32, copy=False)
     return words.reshape(*outputs, -1).swapaxes(-1, -2)
