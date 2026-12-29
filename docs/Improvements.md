@@ -47,6 +47,7 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | [Events for parts of a split](#events-for-parts-of-a-split) (MK) | split products | suspected | idea |
 | [Let the data say that it is ready](#let-the-data-say-that-it-is-ready) (SG) | every Task that waits | suspected | idea |
 | [Merge parts without HBM](#merge-parts-without-hbm) (SG) | split products and attention | suspected | idea |
+| [Share uneven Tasks at run time](#share-uneven-tasks-at-run-time) | sequences of different lengths, experts | suspected | issue 30 |
 | **Tiles** | | | |
 | [The last projection on Blackwell](#the-last-projection-on-blackwell) | small batches, B200 | loss measured | idea |
 | [Few rows at batch 16 on Hopper](#few-rows-at-batch-16-on-hopper) (MK) | batch 8 to 16, H100 | suspected | idea |
@@ -192,6 +193,21 @@ Two shorter ways exist:
 
 The parts can still be added in a fixed order, so results don't change from run to run.
 The state of attention can be merged in the same way.
+
+#### Share uneven Tasks at run time
+
+A [fixed rule](./performance/Choices.md#a-fixed-rule-for-which-sm-runs-which-task) says which SM runs which Task.
+It fits as long as the Tasks of a family take about the same time.
+They don't if the sequences of a batch have different lengths, because each row of attention is cut into the same number of parts.
+They also would not if [rows were grouped by expert](#group-rows-by-expert), and Tasks for empty rows of a batch are not needed at all.
+
+Three ways to share the work better, from the smallest change to the largest (issue 30):
+
+1. Keep the rule, but skip empty rows and cut long rows into more parts. Attention already divides the real length of a row, only the number of parts is fixed.
+2. Let free SMs take the next Task of an uneven family from a shared counter. Tasks and Events stay the same, but the argument that nothing deadlocks has to be checked again.
+3. Put a scheduler on the GPU, if the first two are not enough.
+
+*First step:* record a step with sequences of different lengths, and see how long SMs wait. The benchmark only has batches of equal lengths.
 
 ### Tiles
 
