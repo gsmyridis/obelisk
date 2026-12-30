@@ -28,7 +28,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -36,8 +36,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .arrays import NUMPY_DTYPES, as_array, check_names, shape_of
 from .artifact import RUNTIME_DIR, BufferRole, BufferSpec, EmittedMojo, runtime_digest
-from .dtype import DType
 from .timeline import Timeline
 
 if TYPE_CHECKING:
@@ -182,7 +182,7 @@ class Model:
         separate_kernels: bool,
     ) -> None:
         emitted = compiled.emitted
-        _check_names(
+        check_names(
             "dim_sizes", dim_sizes, emitted.symbolic_dims, emitted.symbolic_dims
         )
         self._dim_sizes = dict(dim_sizes)
@@ -199,7 +199,7 @@ class Model:
         weights = [*by_role[BufferRole.WEIGHT], *emitted.init_buffers]
         required = {spec.name for spec in weights}
         allowed = required | {spec.name for spec in inputs}
-        _check_names("weights_registry", weights_registry, required, allowed)
+        check_names("weights_registry", weights_registry, required, allowed)
         fixed = [spec for spec in inputs if spec.name in weights_registry]
         self.inputs = tuple(spec for spec in inputs if spec not in fixed)
         self.outputs = tuple(by_role[BufferRole.OUTPUT])
@@ -325,7 +325,7 @@ class Model:
 
     def _read(self, specs: Sequence[BufferSpec]) -> list[np.ndarray]:
         arrays = [
-            np.empty(self._shape(spec), _NUMPY_DTYPES[spec.dtype]) for spec in specs
+            np.empty(self._shape(spec), NUMPY_DTYPES[spec.dtype]) for spec in specs
         ]
         for spec, array in zip(specs, arrays, strict=True):
             self._program.read(self._index[spec.name], array.ctypes.data)
@@ -339,7 +339,7 @@ class Model:
             num_bytes = self._num_bytes(spec)
             address = int(self._program.add_host_buffer(num_bytes))
             memory = (ctypes.c_uint8 * num_bytes).from_address(address)
-            array = np.frombuffer(memory, _NUMPY_DTYPES[spec.dtype])
+            array = np.frombuffer(memory, NUMPY_DTYPES[spec.dtype])
             return array.reshape(self._shape(spec))
 
         return _Staging(
@@ -362,23 +362,14 @@ class Model:
         return output
 
     def _shape(self, spec: BufferSpec) -> tuple[int, ...]:
-        return tuple(
-            d if isinstance(d, int) else self._dim_sizes[d] for d in spec.shape
-        )
+        return shape_of(spec, self._dim_sizes)
 
     def _num_bytes(self, spec: BufferSpec) -> int:
-        return math.prod(self._shape(spec)) * _NUMPY_DTYPES[spec.dtype].itemsize
+        return math.prod(self._shape(spec)) * NUMPY_DTYPES[spec.dtype].itemsize
 
     def _as_host_array(self, spec: BufferSpec, value: Any) -> np.ndarray:
         """Returns ``value`` as a contiguous array, if it has the type of ``spec``."""
-        array = np.asarray(value)
-        dtype, shape = _NUMPY_DTYPES[spec.dtype], self._shape(spec)
-        if array.dtype != dtype or array.shape != shape:
-            raise ValueError(
-                f"`{spec.name}` takes a {dtype} array of shape {shape}, "
-                f"got {array.dtype} of shape {array.shape}"
-            )
-        return np.ascontiguousarray(array)
+        return np.ascontiguousarray(as_array(spec, value, self._dim_sizes))
 
 
 class Run:
@@ -426,38 +417,6 @@ class _Staging:
     inputs: list[np.ndarray]
     outputs: list[np.ndarray]
     marker: int
-
-
-_NUMPY_DTYPES = {
-    DType.bool: np.dtype(np.bool_),
-    DType.int8: np.dtype(np.int8),
-    DType.int16: np.dtype(np.int16),
-    DType.int32: np.dtype(np.int32),
-    DType.int64: np.dtype(np.int64),
-    DType.uint8: np.dtype(np.uint8),
-    DType.uint16: np.dtype(np.uint16),
-    DType.uint32: np.dtype(np.uint32),
-    DType.uint64: np.dtype(np.uint64),
-    DType.float16: np.dtype(np.float16),
-    DType.bfloat16: np.dtype(np.uint16),
-    DType.float32: np.dtype(np.float32),
-    DType.float64: np.dtype(np.float64),
-    DType.float8_e4m3fn: np.dtype(np.uint8),
-    DType.float8_e5m2: np.dtype(np.uint8),
-}
-"""How each element type is held in numpy. Types that it lacks are held as their bits."""
-
-
-def _check_names(
-    what: str,
-    given: Collection[str],
-    required: Collection[str],
-    allowed: Collection[str],
-) -> None:
-    if missing := set(required) - set(given):
-        raise KeyError(f"{what} is missing {sorted(missing)}")
-    if unknown := set(given) - set(allowed):
-        raise KeyError(f"{what} names nothing in the graph: {sorted(unknown)}")
 
 
 def _mojo_version() -> str:
