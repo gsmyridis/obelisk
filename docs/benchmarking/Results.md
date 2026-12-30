@@ -18,7 +18,9 @@ The *memory limit* is the time to read the weights and the caches once at the pe
 | GPT-OSS 20B | fastest at batch 1 and 4; vLLM takes 1 to 3% less time at 16 | timed, but not against other engines |
 | Qwen3-8B | not run | not run |
 
-Three things limit what these numbers say:
+[On a Mac](#on-a-mac), Obelisk is the fastest engine on five models, except on Qwen3 8B at batch 4 and 8, where it is level with MLX.
+
+Three things limit what the numbers of this table say:
 
 - **Most comparisons on an H100 are of older kernels**: all but those of GPT-OSS 20B, and of Llama 3.2 1B with MegaKittens. The kernels of 28 December 2026 take 13 to 19% less time on Qwen3-1.7B, but ran on another H100, without other engines beside them.
 - **On the B200, only Obelisk and SGLang on Qwen3-1.7B ran on one machine.** The other numbers come from several.
@@ -151,6 +153,67 @@ The arithmetic of the experts limits both GPUs, not memory: at batch 1, reading 
 
 It compiles, but no GPU has run its current kernels, so there is no time to report.
 
+## On a Mac
+
+30 December 2026, on an M4 Max with 32 GPU cores and 36 GB, on mains power.
+The [benchmark for Macs](../../bench/mac/README.md) measures the time between tokens over 128 new tokens instead of 1024, with prompts of 64 tokens.
+Every engine was started three times, in another order in each round, and a number is the median of all its runs.
+Llama and GPT-OSS have their original weights, and the other models the 4-bit weights of `mlx-community`.
+
+### Time per output token
+
+| Model | Batch | Obelisk | MLX | vLLM | llama.cpp | lithos-metal | Memory limit |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Llama 3.2 1B | 1 | **6.56** | 7.24 | 8.35 | 7.65 | 6.91 | 6.40 |
+| | 4 | **6.73** | 7.29 | 8.67 | 8.88 | | 6.43 |
+| | 8 | **7.39** | 7.58 | 8.97 | 9.54 | | 6.47 |
+| Qwen3 8B | 1 | **12.31** | 12.95 | 15.18 | | 15.02 | 11.05 |
+| | 4 | 16.59 | 16.67 | 19.16 | | | 11.20 |
+| | 8 | 17.37 | 17.30 | 19.83 | | | 11.39 |
+| Qwen3 30B-A3B | 1 | **6.86** | 8.24 | 11.42 | | failed | 4.47 |
+| | 4 | **15.71** | 18.09 | 21.03 | | | 12.47 |
+| | 8 | **23.81** | 25.01 | 29.42 | | | 23.13 |
+| GPT-OSS 20B | 1 | **10.55** | 12.34 | 14.61 | 12.23 | | 9.60 |
+| | 4 | **19.87** | 22.84 | 25.07 | 22.87 | | 19.50 |
+| | 8 | **32.51** | 36.80 | 38.99 | 36.48 | | 32.70 |
+| Qwen3.8 27B | 1 | **42.28** | 43.81 | 49.42 | | 47.79 | 37.28 |
+
+Bold is the fastest engine. On Qwen3 8B at batch 4 and 8, Obelisk and MLX are level.
+
+The other engines on Llama 3.2 1B:
+
+| Batch | SGLang | Ollama | PyTorch, compiled | PyTorch, eager | MAX |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 7.29 | 7.65 | 7.82 | 8.33 | 8.51 |
+| 4 | 8.21 | | 8.85 | 8.79 | 19.85 |
+| 8 | 8.42 | | 9.75 | 9.21 | 16.32 |
+
+Ollama runs GPT-OSS only at batch 1 here, because it ends a text that others go on with. In a separate comparison with 48 new tokens it took 12.35 ms per step, llama.cpp 12.36 and Obelisk 10.54.
+
+The memory limit counts the experts of each row, but rows often choose the same ones. So a step with several rows can take less than that limit.
+
+### Time to the first token
+
+In milliseconds, at batch 1 after a pause. The best other engine is in brackets.
+
+| Model | 64 tokens | 512 tokens |
+| --- | --- | --- |
+| Llama 3.2 1B | 30 (38, llama.cpp and Ollama) | 113 (130, vLLM) |
+| Qwen3 8B | 110 (178, MLX) | 673 (813, MLX) |
+| Qwen3 30B-A3B | 91 (306, MLX) | 398 (641, MLX) |
+| GPT-OSS 20B | 91 (134, llama.cpp) | 432 (585, MLX) |
+| Qwen3.8 27B | 341 (566, MLX) | 2381 (2775, vLLM) |
+
+With 512 tokens, only MLX, vLLM and lithos-metal took part.
+Part of the lead is that Obelisk [keeps the memory of a model](../performance/Choices.md#the-memory-of-a-model-stays-with-the-gpu-between-runs) with the GPU during the pause.
+An engine that has just run another prompt starts faster than these numbers say.
+
+### What limits the comparison
+
+- **One Mac.** On other chips the order may be another one.
+- **Servers.** vLLM, SGLang, MAX, llama.cpp and Ollama are measured through HTTP, the others inside their process.
+- **Missing engines.** lithos-metal decodes only one sequence, and does not load the experts of the 4-bit Qwen3 30B-A3B. The [list of engines](../../bench/mac/README.md#the-engines) says what the others cannot do.
+
 ## How Obelisk changed
 
 ### On one H100
@@ -221,6 +284,10 @@ In every run above of 27 and 28 December, Obelisk was fed HuggingFace's text and
 No prediction was beyond the allowed margin.
 MPK and MegaKittens passed a weaker check, up to the first difference between the texts.
 The output of the other engines is not checked.
+
+On the Mac all engines had to continue 8 prompts with the text of the reference, up to a near-tie.
+The reference is HuggingFace, or MLX for the 4-bit weights.
+Obelisk did so for all 8, except for GPT-OSS at batch 1. There it continued 7, like MLX, vLLM and llama.cpp, and one of 400 predictions was beyond the allowed margin, by a gap of 0.88 instead of 0.5.
 
 ## Where the numbers come from
 

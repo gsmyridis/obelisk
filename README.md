@@ -11,7 +11,8 @@ A Task starts as soon as the data that it needs is ready, no matter what the res
 Obelisk plans the tiles, the memory and the dependencies at compile time, and checks in the task graph that no Task reads data too early or waits forever.
 
 It targets NVIDIA Hopper (H100, H200) and Blackwell for data centers (B200), and can compile a whole decode step of Qwen3 (1.7B and 8B), Llama 3.2 (1B and 3B) and GPT-OSS 20B, a mixture of experts.
-It is a research project: there is no prefill and no server, and only a few models and tile sizes [have run on GPUs](docs/Improvements.md#correctness).
+On a Mac with an M3 or later it runs the same models as a [megakernel in Metal](docs/apple/Design.md), and also Qwen3 8B, Qwen3 30B-A3B and Qwen3.8 27B with 4-bit weights.
+It is a research project: there is no server, prompts are read in chunks only on a Mac, and only a few models and tile sizes [have run on GPUs](docs/Improvements.md#correctness).
 
 ## Example
 
@@ -35,7 +36,7 @@ All of this runs without a GPU.
 
 `graph.emit_mojo(target=Target.BLACKWELL)`, with `Target` from `obelisk.compiler`, emits it for a B200 instead of an H100.
 
-On a machine with an H100 or H200, a session builds the program and runs it. On a B200, compile what `emit_mojo` emitted for Blackwell instead of `graph`:
+On a Mac, or on a machine with an H100 or H200, a session builds the program and runs it. On a B200, compile what `emit_mojo` emitted for Blackwell instead of `graph`:
 
 ```python
 from obelisk.engine import InferenceSession
@@ -67,6 +68,8 @@ Python model
     ▼
 Mojo source  ──►  mojo build  ──►  GPU
 ```
+
+For a Mac, the kernels of `mkf` become Metal source directly.
 
 [The Compiler Pipeline](docs/compiler/Pipeline.md) follows a small program through all of these levels.
 
@@ -106,6 +109,14 @@ The kernels themselves are tested on an H100, H200 or B200, and the tests are sk
 python -m unittest obelisk.tests.test_megakernels
 ```
 
+The kernels for Macs are tested on a Mac with an M3 or later. The two variables let Metal check every access to memory:
+
+```sh
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 pixi run python -m unittest obelisk.tests.test_metal
+```
+
+They need `clang`, which comes with Apple's command line tools.
+
 Before a commit: `cargo fmt`, `cargo clippy --workspace --all-targets` and `ruff check obelisk`.
 
 ## Performance
@@ -128,9 +139,19 @@ Obelisk's kernels have become faster since then: on another H100, Qwen3-1.7B too
 
 On the B200, Obelisk and SGLang ran on one machine for Qwen3-1.7B, and the other results come from several machines, so differences of a few percent say little.
 
+On an M4 Max, with prompts of 64 tokens and one sequence, in milliseconds per token:
+
+| Model | Obelisk | Best other engine |
+| --- | --- | --- |
+| Llama 3.2 1B | 6.56 | 6.91, lithos-metal |
+| Qwen3 8B, 4 bits | 12.31 | 12.95, MLX |
+| Qwen3 30B-A3B, 4 bits | 6.86 | 8.24, MLX |
+| GPT-OSS 20B | 10.55 | 12.23, llama.cpp |
+| Qwen3.8 27B, 4 bits | 42.28 | 43.81, MLX |
+
 [Results](docs/benchmarking/Results.md) has all numbers, for every supported model, and what limits each comparison.
 [Performance Choices](docs/performance/Choices.md) explains why the kernels are built as they are, and [Improvements](docs/Improvements.md#performance) where time is still lost.
-The time to the first token is not compared, because Obelisk feeds the prompt token by token.
+The time to the first token is compared only on a Mac, because on NVIDIA GPUs Obelisk feeds the prompt token by token.
 [Benchmarking](docs/benchmarking/Benchmarking.md) explains the method, and [bench/](bench/README.md) runs it.
 
 ## Where things are
@@ -139,8 +160,9 @@ The time to the first token is not compared, because Obelisk feeds the prompt to
 | --- | --- |
 | `obelisk/` | the Python package: modules, tracing, the compiler's interface, the engine |
 | `obelisk/mojo/` | the Mojo library that emitted programs import |
+| `obelisk/metal/` | the Metal library and the engine for Macs |
 | `compiler/dialects/` | the IRs `mkg`, `mkf`, `mks` and `mkt`, with their passes and specifications |
-| `compiler/mkgen/` | the generator of Mojo source |
+| `compiler/mkgen/` | the generator of Mojo and Metal source |
 | `compiler/py/` | the Python bindings of the compiler |
 | `bench/` | the decode benchmark, and the script that sets up a GPU machine for it |
 | `docs/` | explanations, starting at [docs/README.md](docs/README.md) |
