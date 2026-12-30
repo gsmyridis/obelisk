@@ -225,6 +225,9 @@ For decoding with small batches the numbers are different: one consumer warpgrou
 In attention and the final search for the best token the service warps should help with the arithmetic.
 With only 40 registers they would spill.
 
+On Hopper, a megakernel whose Tasks [share picked matrices](#rows-that-pick-the-same-matrix) has a third warpgroup, the **loader warpgroup**, which only loads tiles in those Tasks and is idle in all others.
+Then all three warpgroups keep the 168 registers of the launch.
+
 ### Attention over a cache
 
 At batch 16, an attention Task of Qwen3 reads far more cached tokens than registers can hold, and it has two enemies: the latency of HBM and the arithmetic per token.
@@ -550,11 +553,11 @@ SMs            └──────── SM 0 ────────┘ └�
 
 It is safe because the proof about the Tasks never said which SM runs which. A group tile waits for everything that its Tasks wait for, and then signals for each of them.
 
-The threads of both warpgroups decode the weights to `bf16`, and WGMMA multiplies `wᵀ · xᵀ` with `wᵀ` from their registers.
+The threads of the service warpgroup and of the consumer warpgroup decode the weights to `bf16`, and WGMMA multiplies `wᵀ · xᵀ` with `wᵀ` from their registers.
 WGMMA says which thread holds which 16 of the steps. So that a thread can use all 8 codes of a word that it loads, `x` lies in SMEM with its steps in the order in which the threads decode them.
 A product has 64 rows, which a tile of 96 columns does not fill. It is computed in two *shares*, each with half of the steps and its own columns of `x`: 192 rows, for three instructions. The epilogue adds the shares up.
 
-Each warpgroup has a ring of pages, and refills a page only after all four of its warps said that they no longer read it. A WGMMA that is complete for one warp may still read for another.
+Each of the two has a ring of pages, which a warp of the loader warpgroup fills. It refills a page only after all four warps that multiply said that they no longer read it. A WGMMA that is complete for one warp may still read for another.
 
 ### A left operand that is changed first
 

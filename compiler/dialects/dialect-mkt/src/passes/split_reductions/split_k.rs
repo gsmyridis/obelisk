@@ -47,13 +47,7 @@ pub(super) fn split(ctx: &mut Context, tasks: TasksOp, config: &SplitConfig) -> 
     }
     let sms_per_task = config.sms_per_task(&whole.grid).unwrap_or(1);
     let most = sms_per_task.min(config.max_split_k.into());
-    // Every part gets as many steps as the others. One step alone would not be worth it: a part
-    // could not load the next page while it multiplies the current one.
-    let num_steps = whole.num_steps;
-    let parts = (2..=most)
-        .rev()
-        .find(|parts| num_steps % parts == 0 && num_steps / parts >= 2);
-    let Some(parts) = parts else {
+    let Some(parts) = num_parts(ctx, &whole, most) else {
         return Ok(false);
     };
 
@@ -62,6 +56,29 @@ pub(super) fn split(ctx: &mut Context, tasks: TasksOp, config: &SplitConfig) -> 
     emit_parts(ctx, tasks, &whole, &partials, events, parts)?;
     emit_merge(ctx, tasks, &whole, &partials, events, parts)?;
     Ok(true)
+}
+
+/// Into how many parts to divide the steps of `whole`, with at most `most`, or `None` if it stays whole.
+///
+/// The slowest part decides when the merge starts, so its steps are as few as `most` allows, and there
+/// are no more parts than that takes. All parts have equally many. If the steps cannot be divided like
+/// that, the last parts go beyond the end of the operands, where a load gives zeros. A Task that waits
+/// in its steps may not do that, because no Event stands for what lies there.
+///
+/// One step alone would not be worth it: a part could not load the next page while it multiplies the
+/// current one.
+fn num_parts(ctx: &Context, whole: &WholeTask, most: i64) -> Option<i64> {
+    let num_steps = whole.num_steps;
+    if whole.waits_in_steps(ctx) {
+        let divides = |parts: &i64| num_steps % parts == 0 && num_steps / parts >= 2;
+        return (2..=most).rev().find(divides);
+    }
+    if most < 2 {
+        return None;
+    }
+    let steps_per_part = ((num_steps as u64).div_ceil(most as u64) as i64).max(2);
+    let parts = (num_steps as u64).div_ceil(steps_per_part as u64) as i64;
+    (parts > 1).then_some(parts)
 }
 
 // =======================================================================
@@ -267,6 +284,13 @@ impl WholeTask {
         num_writes == 1
     }
 
+    /// Whether the loader waits for Events in its stream loop, so that a step may have one of its own.
+    fn waits_in_steps(&self, ctx: &Context) -> bool {
+        let body = self.loader_loop.get_body_block(ctx).deref(ctx);
+        body.iter(ctx)
+            .any(|op| Operation::is_op::<EventWaitOp>(op, ctx))
+    }
+
     /// The `mkt.channel` that `endpoint`, a block argument of a role, belongs to.
     fn channel(&self, ctx: &Context, endpoint: Value) -> Ptr<Operation> {
         let channel = self.outer[&endpoint].defining_op();
@@ -405,7 +429,7 @@ fn emit_parts(
     for channel in channels {
         copy(ctx, new.body, channel, &mut new.map);
     }
-    let steps_per_part = whole.num_steps / parts;
+    let steps_per_part = (whole.num_steps as u64).div_ceil(parts as u64) as i64;
 
     let part = new.coords[2];
     let (entry, mut map) = add_role(ctx, whole, whole.loader, &loader_ops, &[part], &new)?;

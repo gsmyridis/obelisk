@@ -61,6 +61,7 @@ impl Generation for Hopper {
         // The origin of the budgets is not recorded.
         CtaLayout {
             consumer_wgs: 1,
+            loader_wgs: 0,
             service_regs: 40,
             consumer_regs: 128,
             smem_bytes: 0,

@@ -30,13 +30,17 @@
 //! Both warpgroups multiply. The threads decode 4-bit weights into registers, from which the tensor
 //! cores take them (`Mxfp4Products` in the runtime), and one warpgroup alone would not keep up with the
 //! memory. If there are two products, each warpgroup computes one. Otherwise they take the pages of the
-//! only one in turns, and the sums of both are added. Each warpgroup loads its own pages:
+//! only one in turns, and the sums of both are added. Each has a ring of pages of its own, which a warp
+//! of a third warpgroup fills:
 //!
 //! ```text
-//! all threads    which matrix? ─▶ groups ─▶ left operand ─┐             ┌▶ epilogue ─▶ signals
-//! warpgroup 0       └▶ page 0, 2, 4 ... ──────────────────┴▶ multiply ──┤
-//! warpgroup 1       └▶ page 1, 3, 5 ... ──────────────────┴▶ multiply ──┘
+//! warpgroup 0, 1    which matrix? ─▶ groups ─▶ left operand ─┐             ┌▶ epilogue ─▶ signals
+//! warp 8                             └▶ page 0, 2, 4 ... ────┴▶ multiply ──┤  on warpgroup 0
+//! warp 9                             └▶ page 1, 3, 5 ... ────┴▶ multiply ──┘  on warpgroup 1
 //! ```
+//!
+//! A thread that multiplies must not load: all warps of its warpgroup would wait for it at the next
+//! instruction of the tensor cores. In GPT-OSS 20B at batch 16 that made a decode step 0.57 ms longer.
 //!
 //! The rings of pages run on from one group tile to the next, so the loads never pause.
 
@@ -93,7 +97,7 @@ const MIN_REGS: u32 = 168;
 const MAX_GRID_ROWS: i64 = 256;
 
 /// Pages in the ring of each warpgroup. Both together keep 78 KB on their way, more than arrives in
-/// the time that a load takes. Not tuned. A page is refilled one page late, so there must be two.
+/// the time that a load takes. For GPT-OSS 20B at batch 16 on an H100, 4, 8 and 12 were 1 to 3% slower.
 const DEPTH: usize = 6;
 
 // =======================================================================
@@ -173,7 +177,8 @@ impl SmemLayout {
         let row_sums = products + (WARPGROUPS * share_elems(t)) as usize * size_of::<f32>();
         let warps = WARPGROUPS as usize * WARPS_PER_WG as usize;
         let groups = row_sums + t.row_sums.len() * MAX_ROWS as usize * warps * size_of::<f32>();
-        let words = grid_rows(task) * (2 + MAX_ROWS);
+        let rows = grid_rows(task);
+        let words = rows * (1 + MAX_ROWS) + (rows as u64).div_ceil(32) as i64;
         Self {
             ring,
             products,
@@ -246,7 +251,7 @@ pub fn emit_constants(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
         comptime K{id}_A_DTYPE = {lhs_dtype}
         comptime K{id}_NUM_STEPS = {num_steps}
         comptime K{id}_MAX_ROWS = {MAX_ROWS}
-        # Both warpgroups multiply, each with a ring of pages of its own.
+        # The warpgroups that multiply, each with a ring of pages of its own.
         comptime K{id}_WARPGROUPS = {WARPGROUPS}
         comptime K{id}_THREADS = K{id}_WARPGROUPS * {THREADS_PER_WG}
         comptime K{id}_DEPTH = {DEPTH}
@@ -282,25 +287,30 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
         w,
         r#"
         # Rows that share a right operand: grid=[{grid_m}, {grid_n}], products={num_products}
-        comptime assert SERVICE_WGS == {SERVICE_WGS} and THREADS_PER_CTA >= K{id}_THREADS
+        comptime assert SERVICE_WGS == {SERVICE_WGS}
+        comptime assert THREADS_PER_CTA >= K{id}_THREADS + K{id}_WARPGROUPS * WARP_SIZE
         comptime assert K{id}_SUMS_T.page_lhs_elems == {lhs_page_elems}
         comptime assert K{id}_SUMS_T.num_shares == {NUM_SHARES}
         var warpgroup = tid >> 7
         var tid_in_wg = tid & 127
+        # The first warps after the warpgroups that multiply load, each for one of them.
+        var ring_of = warpgroup if tid < K{id}_THREADS else (tid - K{id}_THREADS) // WARP_SIZE
+        var is_loader = tid >= K{id}_THREADS and ring_of < K{id}_WARPGROUPS and tid % WARP_SIZE == 0
         var grid_n = {grid_n}
         var smem_lhs = pages.unsafe_bitcast[BFloat16]()
-        var ring = pages.unsafe_offset({ring} + warpgroup * K{id}_DEPTH * {page_bytes})
+        var ring = pages.unsafe_offset({ring} + ring_of * K{id}_DEPTH * {page_bytes})
         var products = pages.unsafe_offset({products}).unsafe_bitcast[Float32]()
         var warp_sums = pages.unsafe_offset({row_sums}).unsafe_bitcast[Float32]()
         var groups = K{id}_GROUPS_T(pages.unsafe_offset({groups}).unsafe_bitcast[Int32]())
-        var full = mbars.unsafe_offset(warpgroup * K{id}_DEPTH)
-        var empty = mbars.unsafe_offset({num_pages} + warpgroup * K{id}_DEPTH)
+        var full = mbars.unsafe_offset(ring_of * K{id}_DEPTH)
+        var empty = mbars.unsafe_offset({num_pages} + ring_of * K{id}_DEPTH)
         if tid == 0:
             comptime for page in range({num_pages}):
                 mbars[unsafe_offset=page].init(1)
                 mbars[unsafe_offset={num_pages} + page].init({WARPS_PER_WG})
             fence_new_mbarriers()
-        for ti in range(tid, {grid_m}, THREADS_PER_CTA):
+        if tid < {grid_m}:
+            var ti = tid
         "#,
         num_products = t.b.len(),
         lhs_page_elems = lhs_page_elems(t),
@@ -325,14 +335,14 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     emit!(
         w,
         r#"
-        groups.build(tid, THREADS_PER_CTA)
+        groups.build[THREADS_PER_CTA](tid)
         # Every SM has consecutive group tiles, and at most one more than any other.
         var num_tiles = groups.num_groups() * grid_n
-        var tile = Int(UInt(sm_id * num_tiles) // UInt(num_sms))
-        var end_tile = Int(UInt((sm_id + 1) * num_tiles) // UInt(num_sms))
-        # The page to load next, which only the first thread of a warpgroup moves.
-        var load = K{id}_CURSOR_T(tile, warpgroup)
-        if warpgroup < K{id}_WARPGROUPS and tid_in_wg == 0:
+        var tile = Int(UInt32(sm_id * num_tiles) // UInt32(num_sms))
+        var end_tile = Int(UInt32((sm_id + 1) * num_tiles) // UInt32(num_sms))
+        # The page to load next, which only a loader moves.
+        var load = K{id}_CURSOR_T(tile, ring_of)
+        if is_loader:
         "#
     );
     w.indented(|w| {
@@ -346,8 +356,6 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
         r#"
         var stage = 0
         var phase: UInt32 = 0
-        var last_stage = -1
-        var last_phase: UInt32 = 0
         var group = -1
         var num_rows = 0
         while tile < end_tile:
@@ -364,9 +372,10 @@ pub fn emit_loop(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
             emit_new_group(w, family, t)
         });
         emit_sides(w, family, t);
-        w.block(&format!("if warpgroup < K{id}_WARPGROUPS:"), |w| {
+        w.block(&format!("if tid < K{id}_THREADS:"), |w| {
             emit_products(w, family, t)
         });
+        w.block("elif is_loader:", |w| emit_refills(w, family, t));
         emit!(w, "barrier()");
         emit_epilogue(w, family, t);
         emit!(w, "barrier()");
@@ -416,7 +425,7 @@ fn emit_load(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
         if t.b.len() == 1 {
             emit_copy(w, rhs[0]);
         } else {
-            w.block("if warpgroup == 0:", |w| emit_copy(w, rhs[0]));
+            w.block("if ring_of == 0:", |w| emit_copy(w, rhs[0]));
             w.block("else:", |w| emit_copy(w, rhs[1]));
         }
         emit!(w, "load.advance()");
@@ -475,14 +484,14 @@ fn emit_new_group(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
         r#"
         var loaded = StaticTuple[StaticTuple[SIMD[K{id}_A_DTYPE, LHS_COLUMNS], K{id}_LHS_VECS], K{id}_MAX_ROWS](fill={{fill = 0}})
         comptime for row in range(K{id}_MAX_ROWS):
-            if row < num_rows:
+            if row < num_rows and tid < K{id}_THREADS:
                 var ti = groups.row(group, row)
                 comptime for v in range(K{id}_LHS_VECS):
                     var col = lhs_column[K{id}_THREADS](v, tid)
                     if col < {lhs_cols}:
                         loaded[row][v] = load_aligned[LHS_COLUMNS]({lhs}, ({lhs_row}) * {lhs_cols} + col)
         comptime for row in range(K{id}_MAX_ROWS):
-            if row < num_rows:
+            if row < num_rows and tid < K{id}_THREADS:
         "#,
         lhs = family.pointer(t.a.load.buffer),
     );
@@ -544,7 +553,7 @@ fn emit_for_vectors(
             var member = Int(UInt(idx) // UInt(K{id}_VECS_PER_ROW))
             var lc = Int(UInt(idx) % UInt(K{id}_VECS_PER_ROW)) * SUM_COLUMNS
             var gc = tj * K{id}_BN + lc
-            if member < num_rows and gc < {cols}:
+            if member < num_rows and gc < {cols} and tid < K{id}_THREADS:
                 # A Task has a single row.
                 comptime lr = 0
                 var ti = groups.row(group, member)
@@ -582,14 +591,12 @@ fn emit_products(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let id = family.id;
     let page_bytes = page_stride(&t.b[0].channel);
     emit!(w, "var sums = K{id}_SUMS_T(tid_in_wg)");
-    emit!(w, "var page = K{id}_CURSOR_T(tile, warpgroup)");
+    emit!(w, "var page = K{id}_CURSOR_T(tile, ring_of)");
     recording::emit_page_timer(w, family);
     w.block("while page.tile == tile:", |w| {
         recording::emit_timed(w, family, PAGE_WAITS, |w| {
             emit!(w, "full[unsafe_offset=stage].wait(phase)");
         });
-        // Not the page that was just read, but the one before: its last warp is done by now, so the
-        // thread that loads does not hold back its warp.
         emit!(
             w,
             r#"
@@ -600,25 +607,9 @@ fn emit_products(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
             syncwarp()
             if tid_in_wg % WARP_SIZE == 0:
                 _ = empty[unsafe_offset=stage].arrive()
-            # Refill the page before this one. All warps are done with it, or about to be.
-            if tid_in_wg == 0 and last_stage >= 0:
-                var slot = last_stage
-                empty[unsafe_offset=slot].wait(last_phase)
             "#
         );
-        w.indented(|w| emit_load(w, family, t));
-        emit!(
-            w,
-            r#"
-            last_stage = stage
-            last_phase = phase
-            stage += 1
-            if stage == K{id}_DEPTH:
-                stage = 0
-                phase ^= 1
-            page.advance()
-            "#
-        );
+        emit_next_page(w, id);
     });
     if family.profile {
         w.block("if tid == 0:", |w| recording::emit_page_waits(w, family));
@@ -633,6 +624,37 @@ fn emit_products(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
             recording::emit_stamp(w, family, "COMPUTED")
         });
     }
+}
+
+/// Emits the loader's part of one group tile: it refills every page that the tile frees.
+fn emit_refills(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
+    let id = family.id;
+    emit!(w, "var page = K{id}_CURSOR_T(tile, ring_of)");
+    w.block("while page.tile == tile:", |w| {
+        emit!(
+            w,
+            r#"
+            var slot = stage
+            empty[unsafe_offset=slot].wait(phase)
+            "#
+        );
+        emit_load(w, family, t);
+        emit_next_page(w, id);
+    });
+}
+
+/// Emits the step to the next page of the tile and of the ring.
+fn emit_next_page(w: &mut SourceWriter, id: usize) {
+    emit!(
+        w,
+        r#"
+        stage += 1
+        if stage == K{id}_DEPTH:
+            stage = 0
+            phase ^= 1
+        page.advance()
+        "#
+    );
 }
 
 fn emit_epilogue(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {

@@ -5,6 +5,7 @@ Each says which mistake it catches. `test_engine.py` runs this file.
 
 from max.gpu.memory import AddressSpace
 from std.memory import bitcast
+from std.math import ceildiv
 from std.utils.static_tuple import StaticTuple
 from std.testing import assert_equal, assert_raises, assert_true, TestSuite
 from runtime.nvidia import (
@@ -412,24 +413,36 @@ def test_threads_share_the_left_operand() raises:
 
 def test_every_row_is_in_one_group_with_its_matrix() raises:
     """A row that no group has is never computed, and its Event never signals. A row in the wrong group
-    is multiplied by the weights of another expert. Matrix 5 has more rows than fit in a group."""
+    is multiplied by the weights of another expert. Every matrix has more rows than fit in a group, and
+    groups have rows in both of the masks that say where groups start."""
     comptime MAX_ROWS = 3
-    var matrices = [5, 2, 5, 5, 7, 5, 2, 5, 5, 5, 0]
-    comptime NUM_ROWS = 11
+    comptime NUM_MATRICES = 5
+    comptime NUM_ROWS = 45
     comptime Groups = RowGroups[NUM_ROWS, MAX_ROWS, AddressSpace.generic]
     var words = List[Int32](length=Groups.num_words, fill=99)
     var groups = Groups(words.unsafe_ptr())
     # What `build` does, whose barriers only a GPU has.
     for row in range(NUM_ROWS):
-        groups.set_matrix(row, matrices[row])
+        # The squares leave uneven numbers of rows for the matrices.
+        groups.set_matrix(row, row * row % NUM_MATRICES if row % 7 else 2)
+    var counts = List[Int](length=NUM_MATRICES, fill=0)
     for row in range(NUM_ROWS):
-        groups.count_earlier(row)
+        counts[groups.matrix(row)] += 1
+    for mask in range(Groups.num_masks):
+        var first_rows: UInt32 = 0
+        for row in range(mask * 32, min(mask * 32 + 32, NUM_ROWS)):
+            if groups.find_group(row)[1] == 0:
+                first_rows |= UInt32(1) << UInt32(row % 32)
+        groups.set_first_rows(mask, first_rows)
     for member in range(NUM_ROWS * MAX_ROWS):
         groups.clear(member)
     for row in range(NUM_ROWS):
-        groups.place(row)
-    # Three for matrix 5, and one each for 2, 7 and 0.
-    assert_equal(groups.num_groups(), 6)
+        var first, position = groups.find_group(row)
+        groups.place(row, first, position)
+    var num_groups = 0
+    for count in counts:
+        num_groups += ceildiv(count, MAX_ROWS)
+    assert_equal(groups.num_groups(), num_groups)
     var seen = List[Int](length=NUM_ROWS, fill=0)
     for group in range(groups.num_groups()):
         assert_true(groups.num_members(group) > 0)

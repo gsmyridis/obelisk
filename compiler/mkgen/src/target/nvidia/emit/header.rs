@@ -23,7 +23,7 @@ fn emit_summary(w: &mut SourceWriter, e: &Emission) {
         Task families   : {tasks}
         Event families  : {events}
         Persistent grid : up to {sms} SMs, clamped to the device at launch (GROUP_M = {group_m})
-        CTA layout      : {threads} threads ({SERVICE_WGS} service WG @ {service_regs} regs + {consumer_wgs} consumer WGs @ {consumer_regs} regs = {regs} regs/CTA)
+        CTA layout      : {threads} threads ({SERVICE_WGS} service WG @ {service_regs} regs + {consumer_wgs} consumer WGs{loader_wgs} @ {consumer_regs} regs = {regs} regs/CTA)
         Dynamic SMEM    : {smem} bytes ({smem_kb} KB)
         """
 
@@ -38,6 +38,10 @@ fn emit_summary(w: &mut SourceWriter, e: &Emission) {
         threads = e.cta.threads(),
         service_regs = e.cta.service_regs,
         consumer_wgs = e.cta.consumer_wgs,
+        loader_wgs = match e.cta.loader_wgs {
+            0 => String::new(),
+            n => format!(" + {n} loader WG"),
+        },
         consumer_regs = e.cta.consumer_regs,
         regs = e.cta.regs(),
         smem = e.cta.smem_bytes,

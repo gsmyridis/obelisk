@@ -129,17 +129,17 @@ an H100. HuggingFace's model has run, for the reference tokens.
 | `torch-compile` | unknown: the experts are a loop whose work depends on the data |
 | MPK, MegaKittens | no, their demos are for one model each |
 
-Milliseconds per token on one H100 on 29 December 2026, for prompts of 128 and 2048 tokens (one start of
+Milliseconds per token on one H100 on 30 December 2026, for prompts of 128 and 2048 tokens (one start of
 each engine, workload `gpt-oss`):
 
 | engine | batch 1 | batch 4 | batch 16 |
 |---|---|---|---|
-| Obelisk | 2.38 / 2.45 | 4.51 / 5.01 | 13.55 / 14.96 |
-| vLLM | 3.27 / 3.18 | 4.07 / 4.09 | 5.43 / 5.48 |
-| SGLang | 2.98 / 3.00 | 4.13 / 4.14 | 5.64 / 5.83 |
+| Obelisk | 2.37 / 2.43 | 3.61 / 3.71 | 5.32 / 5.63 |
+| vLLM | 3.09 / 3.13 | 4.12 / 4.04 | 5.27 / 5.46 |
+| SGLang | 2.95 / 2.99 | 4.12 / 4.15 | 5.54 / 5.89 |
 
-Why Obelisk falls behind with larger batches is in
-[Improvements](../docs/Improvements.md#group-rows-by-expert).
+vLLM is 1 to 3% faster at batch 16. What Obelisk could still do is in
+[Improvements](../docs/Improvements.md#mixture-of-experts).
 
 transformers would download kernels for the 4-bit weights when it loads the model, which fails offline.
 `harness/engines/finish_torch.sh` removes the package that does so, and transformers converts the

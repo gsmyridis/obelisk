@@ -288,7 +288,8 @@ With a small batch there are fewer Tasks than SMs. `split_reductions` then turns
 
 Both halves say `split_from @k`, which is how `mkgen` knows that they belong together.
 
-- **Split-K** shares the stream loop of a matrix product. Part `s` runs steps `s * n .. (s + 1) * n`, and
+- **Split-K** shares the stream loop of a matrix product. Part `s` runs steps `s * n .. (s + 1) * n`. The last part
+  may reach past the end, where a page is all zeros, unless the loop waits for Events. And
   `mkt.part_step` computes the step of the whole Task from `s` and the step of the part. Partial results are
   `f32`, and the epilogue runs in the merge.
 - **Split-KV** shares the cached tokens of `mkt.decode_attn`, as `mkt.decode_attn_part` and

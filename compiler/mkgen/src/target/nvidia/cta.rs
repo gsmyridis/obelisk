@@ -11,6 +11,10 @@
 //!        service warpgroup        consumer warpgroups (one or more)
 //! ```
 //!
+//! Products whose rows share a right operand ([`shared_rhs`]) multiply on the service warpgroup too, so
+//! a megakernel that has some gets another warpgroup, whose first warps load for them. No other family
+//! uses it.
+//!
 //! Structured Tasks have no roles. They run on the consumer warps, and on the service warps too
 //! if those have enough registers.
 
@@ -41,10 +45,20 @@ const MIN_STRUCTURED_REGS: u32 = 128;
 /// not recorded.
 const MIN_POOL_BYTES: usize = 1024;
 
+/// Registers per thread if there are three warpgroups. The 12 warps are divided among four schedulers,
+/// and each has 512 registers per lane for its three. `setmaxnreg` counts in steps of 8.
+///
+/// So the consumers get less than their budget. That made no kernel of GPT-OSS 20B spill more: at batch
+/// 4 and 16 the megakernel for an H100 spills 8 and 16 bytes per thread.
+const THREE_WARPGROUPS_REGS: u32 = 168;
+
 /// Warpgroups, register budgets and SMEM of the CTA.
 #[derive(Debug, Clone, Copy)]
 pub struct CtaLayout {
     pub consumer_wgs: u32,
+    /// Warpgroups that only load, for products that occupy the service warpgroup: 0 or 1. They come
+    /// after the consumers, and have as many registers.
+    pub loader_wgs: u32,
     /// Registers per thread of the service warpgroup.
     pub service_regs: u32,
     /// Registers per thread of the consumer warpgroups.
@@ -58,6 +72,7 @@ impl CtaLayout {
     pub fn for_gemm(task: &GemmTask) -> Self {
         Self {
             consumer_wgs: task.consumer.warps / WARPS_PER_WG,
+            loader_wgs: 0,
             service_regs: task.loader.regs.max(task.storer.map_or(0, |s| s.regs)),
             consumer_regs: task.consumer.regs,
             smem_bytes: task.page_bytes(),
@@ -75,6 +90,7 @@ impl CtaLayout {
             let own = Self::for_gemm(gemm);
             let cta = merged.map_or(own, |a| Self {
                 consumer_wgs: a.consumer_wgs.max(own.consumer_wgs),
+                loader_wgs: 0,
                 service_regs: a.service_regs.max(own.service_regs),
                 consumer_regs: a.consumer_regs.max(own.consumer_regs),
                 smem_bytes: 0,
@@ -85,6 +101,16 @@ impl CtaLayout {
             merged = Some(cta);
         }
         let mut cta = merged.unwrap_or_else(|| generation.cta_without_gemms());
+        let shares_rhs = |task: &&TaskFamily| {
+            let form = task.as_gemm().map(|g| GemmForm::of(generation, task, g));
+            matches!(form, Some(GemmForm::SharedRhs))
+        };
+        if let Some(task) = plan.tasks.iter().find(shares_rhs) {
+            cta.loader_wgs = 1;
+            cta.service_regs = THREE_WARPGROUPS_REGS;
+            cta.consumer_regs = THREE_WARPGROUPS_REGS;
+            cta.check(generation, &task.name)?;
+        }
         cta.smem_bytes = MIN_POOL_BYTES;
         for task in &plan.tasks {
             let needed_bytes = cta.pool_bytes(generation, plan, task);
@@ -101,11 +127,12 @@ impl CtaLayout {
     }
 
     pub fn threads(&self) -> u32 {
-        (SERVICE_WGS + self.consumer_wgs) * THREADS_PER_WG
+        (SERVICE_WGS + self.consumer_wgs + self.loader_wgs) * THREADS_PER_WG
     }
 
     pub fn regs(&self) -> u32 {
-        (SERVICE_WGS * self.service_regs + self.consumer_wgs * self.consumer_regs) * THREADS_PER_WG
+        let growing_wgs = self.consumer_wgs + self.loader_wgs;
+        (SERVICE_WGS * self.service_regs + growing_wgs * self.consumer_regs) * THREADS_PER_WG
     }
 
     /// Whether structured Tasks also run on the service warps.
