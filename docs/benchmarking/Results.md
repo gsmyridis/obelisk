@@ -304,6 +304,7 @@ MPK and MegaKittens passed a weaker check, up to the first difference between th
 The output of the other engines is not checked.
 
 On the Mac all engines had to continue 8 prompts with the text of the reference, up to a near-tie.
+Obelisk does on every model except GPT-OSS 20B at batch 1. There it continues 7 of 8, and in the other one chooses a token whose logit is 0.81 below the best. That is the largest such difference on NVIDIA GPUs too, and [rounding between two experts](../Improvements.md#correctness) is a likely cause.
 The reference is HuggingFace, or MLX for the 4-bit weights.
 Obelisk did so for all 8, except for GPT-OSS at batch 1. There it continued 7, like MLX, vLLM and llama.cpp, and one of 400 predictions was beyond the allowed margin, by a gap of 0.88 instead of 0.5.
 
