@@ -68,8 +68,12 @@ def weight_values(bits: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
     }
 
 
-def assert_rows_close(got: np.ndarray, expected: np.ndarray, tol: float) -> None:
+def assert_rows_close(
+    got: np.ndarray, expected: np.ndarray, tol: float | np.ndarray
+) -> None:
     """Fails unless ``got`` is within ``tol`` of ``expected``, relative to the RMS of each row.
+
+    ``tol`` is one number, or one for each row in an array of shape ``[rows, 1]``.
 
     Dot products cancel, so a bound relative to each element would reject correct results
     near zero.

@@ -251,6 +251,10 @@ class MegakernelTests(unittest.TestCase):
             # On an H100, rounding changed the choice for 15 of 960 tokens, whose margins were at
             # most 0.0136. With the other choice, the reference was as close as for other tokens.
             is_decided = np.min(margins, axis=0).reshape(tokens.shape) > 0.03
+        # Another choice stays in the KV cache, so the later tokens of its row are further off. With
+        # 64 rows on an H100, a tie in a first token put two later ones 0.135 and 0.121 off, whether
+        # rows were computed together or each by itself.
+        was_decided = np.logical_and.accumulate(is_decided, axis=1)
         cos, sin = rope_tables(
             max_seq_len, config.head_dim, config.rope_theta, scaling=config.rope_scaling
         )
@@ -262,9 +266,10 @@ class MegakernelTests(unittest.TestCase):
                         tokens[:, pos], np.full(batch, pos, np.int32)
                     )
                     # On the CPU, correct bf16 rounding is up to 6.4e-2 off for this model.
+                    tol = np.where(was_decided[:, pos], 0.12, 0.2)[:, None]
                     rows = is_decided[:, pos]
                     reference.assert_rows_close(
-                        from_bf16(logits)[rows], expected[rows, pos], 0.12
+                        from_bf16(logits)[rows], expected[rows, pos], tol[rows]
                     )
 
     def test_qwen3_decode(self) -> None:
