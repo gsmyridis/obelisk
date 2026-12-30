@@ -32,7 +32,7 @@ static inline ushort packed_part(uint4 codes, uint part) {
 static constexpr uint mxfp4_row_words(uint blocks) { return blocks * 4 + (blocks + 15) / 16 * 4; }
 
 /// What the sum of products over a block is multiplied with: 2^(s - 127) for the scale byte `s`, and
-/// 2^14 for `decode_mxfp4`. `obelisk.mxfp4.pack` checks that `s` is at most 228, so this is finite.
+/// 2^14 for `decode_mxfp4`. `obelisk.mxfp4.pack` checks that `s` is at most 188, so this is finite.
 static inline float mxfp4_scale(device const uint* row, uint blocks, uint block) {
     const uint scale = ((device const uchar*)(row + blocks * 4))[block];
     return as_type<float>((scale + 14u) << 23);
