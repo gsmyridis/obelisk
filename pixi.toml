@@ -1,6 +1,8 @@
 [workspace]
 authors = ["gsmyridis <georgesmyr@icloud.com>"]
 channels = ["https://conda.modular.com/max-nightly", "conda-forge"]
+license = "Apache-2.0"
+license-file = "LICENSE"
 name = "obelisk"
 platforms = ["osx-arm64"]
 version = "0.1.0"

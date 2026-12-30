@@ -170,3 +170,7 @@ The time to the first token is compared only on a Mac, because on NVIDIA GPUs Ob
 | `bench/` | the decode benchmark, and the script that sets up a GPU machine for it |
 | `docs/` | explanations, starting at [docs/README.md](docs/README.md) |
 | `CONTEXT.md` | the vocabulary |
+
+## License
+
+Obelisk is licensed under the [Apache License 2.0](LICENSE).

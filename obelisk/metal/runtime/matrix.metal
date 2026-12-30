@@ -4,8 +4,7 @@
 // weight that is decoded by one lane is multiplied with eight rows.
 
 /// Which elements of an 8 x 8 matrix a lane has: `column` and the one after it, of `row`. The Metal
-/// specification does not say this. It is what all Apple GPUs so far do, and MLX relies on it too:
-/// https://github.com/ml-explore/mlx/blob/main/mlx/backend/metal/kernels/steel/gemm/mma.h
+/// specification does not say this. It is what all Apple GPUs so far do.
 struct Tile {
     ushort row;
     ushort column;

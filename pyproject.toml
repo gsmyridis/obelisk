@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.7,<2.0"]
+requires = ["maturin>=1.9.2,<2.0"]
 build-backend = "maturin"
 
 [project]
@@ -7,6 +7,8 @@ name = "obelisk"
 version = "0.1.0"
 description = "Obelisk GPU megakernel compiler Python frontend"
 requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = ["numpy", "rich>=13"]
 
 [tool.maturin]

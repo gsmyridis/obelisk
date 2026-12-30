@@ -2,10 +2,9 @@
 
     envs/torch/bin/python -m mac.dory2_reference MODEL LENGTH
 
-It writes what `harness.reference_tokens` does. The model is written out from the one that NVIDIA
-published for vLLM (https://github.com/vllm-project/vllm/pull/69214), without any of its kernels,
-which need CUDA. It computes in `f32`, so it is more exact than the engines that are compared with
-it. The number of loops is part of the model's name, see `harness.roofline.split_loops`.
+It writes what `harness.reference_tokens` does. The model is plain PyTorch without custom kernels.
+It computes in `f32`, so it is more exact than the engines that are compared with it. The number
+of loops is part of the model's name, see `harness.roofline.split_loops`.
 """
 
 from __future__ import annotations
