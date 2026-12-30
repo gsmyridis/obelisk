@@ -14,7 +14,8 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import numpy as np
-from obelisk import mxfp4
+from obelisk import affine4, mxfp4
+from obelisk.arrays import to_bf16
 from obelisk.nn import rope
 from obelisk.pipelines.architectures.decoder_common import weight_adapters
 from obelisk.pipelines.architectures.dory2 import Dory2Config
@@ -43,11 +44,13 @@ ARCHITECTURES = {
 
 DTYPES = {
     "BF16": np.dtype(np.uint16),
+    "F16": np.dtype(np.float16),
     "U8": np.dtype(np.uint8),
     "U32": np.dtype(np.uint32),
 }
 """What the tensors of a checkpoint are read as. Numpy has no bf16, so such a tensor is the uint16
-array of its bits. Weights of 4 bits are stored as bytes."""
+array of its bits. Weights of 4 bits are stored as bytes. Numbers in f16 are rounded to bf16,
+because models run in it."""
 
 
 class SafetensorsCheckpoint(Mapping[str, np.ndarray]):
@@ -76,13 +79,40 @@ class SafetensorsCheckpoint(Mapping[str, np.ndarray]):
 
     def __getitem__(self, name: str) -> np.ndarray:
         path, dtype, offset, shape = self._tensors[name]
-        return np.memmap(path, dtype=dtype, mode="r", offset=offset, shape=shape)
+        array = np.memmap(path, dtype=dtype, mode="r", offset=offset, shape=shape)
+        return to_bf16(array) if dtype == np.float16 else array
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._tensors)
 
     def __len__(self) -> int:
         return len(self._tensors)
+
+
+class RegroupedCheckpoint(Mapping[str, np.ndarray]):
+    """A checkpoint of MLX whose scales and offsets are for groups of `group_size` weights.
+
+    Kernels take one for every 64, so each is repeated. That changes no number, but it is more to
+    read: 4.5 bits for a weight instead of 4.25 with groups of 128.
+    """
+
+    def __init__(self, arrays: Mapping[str, np.ndarray], *, group_size: int) -> None:
+        self._arrays = arrays
+        self._times, rest = divmod(group_size, affine4.GROUP)
+        if rest:
+            raise ValueError(f"cannot split groups of {group_size}")
+
+    def __getitem__(self, name: str) -> np.ndarray:
+        array = self._arrays[name]
+        if name.endswith((".scales", ".biases")):
+            return np.repeat(array, self._times, axis=-1)
+        return array
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._arrays)
+
+    def __len__(self) -> int:
+        return len(self._arrays)
 
 
 class ConvertedWeights(Mapping[str, np.ndarray]):

@@ -18,7 +18,7 @@ The *memory limit* is the time to read the weights and the caches once at the pe
 | GPT-OSS 20B | fastest at batch 1 and 4; vLLM takes 1 to 3% less time at 16 | timed, but not against other engines |
 | Qwen3-8B | not run | not run |
 
-[On a Mac](#on-a-mac), Obelisk is the fastest engine on six models, except on Qwen3 8B at batch 4 and 8, where it is level with MLX.
+[On a Mac](#on-a-mac), Obelisk is the fastest engine on eight of nine models. On Qwen3 4B, MLX takes 1% less time, and on Qwen3 8B at batch 4 and 8 the two are level.
 
 Three things limit what the numbers of this table say:
 
@@ -214,6 +214,30 @@ The other engines on Llama 3.2 1B:
 Ollama runs GPT-OSS only at batch 1 here, because it ends a text that others go on with. In a separate comparison with 48 new tokens it took 12.35 ms per step, llama.cpp 12.36 and Obelisk 10.54.
 
 The memory limit counts the experts of each row, but rows often choose the same ones. So a step with several rows can take less than that limit.
+
+### Against MetalRT
+
+[MetalRT](https://huggingface.co/blog/runanywhere/metalrt-fastest-inference-apple-silicon) is a closed engine whose makers call it the fastest on Macs.
+On the same day we timed its release 0.2.1 on three models of 4 bits at batch 1, with 256 new tokens and three starts of each engine.
+Its weight files hold the same numbers as those of MLX, which we compared tensor by tensor, and each engine continued all 8 prompts like the reference.
+
+| Model | | Obelisk | MLX | MetalRT |
+| --- | --- | --- | --- | --- |
+| Qwen3 0.6B | ms per token | **1.84** | 2.03 | 2.14 |
+| | tokens per second, median and best | **543**, 549 | 493, 498 | 468, 489 |
+| | ms to the first token | 23 | 24 | 31 |
+| Qwen3 4B | ms per token | 7.55 | **7.46** | 7.75 |
+| | tokens per second, median and best | 132, 134 | **134**, 136 | 129, 133 |
+| | ms to the first token | 69 | 107 | 118 |
+| Llama 3.2 3B | ms per token | **5.76** | 6.03 | 6.36 |
+| | tokens per second, median and best | **174**, 174 | 166, 167 | 157, 159 |
+| | ms to the first token | 56 | 97 | 96 |
+
+- **MetalRT's makers report more**: 658, 186 and 184 tokens per second, the best of 5 runs. They used an M4 Max with 64 GB, which Apple sells with 40 GPU cores and a third more bandwidth. MLX also ran faster there, with 552, 170 and 210. Only times from one machine can be compared, and on theirs too MLX was ahead of MetalRT on Llama.
+- **A short prompt suits MetalRT best.** With 8 tokens and its own timer it reached 518, 134 and 163 tokens per second here, and read that prompt in 4 ms on Qwen3 0.6B. Its makers do not say how long their prompts were.
+- **On Qwen3 4B, MLX reads less.** Qwen's files share a scale among 128 weights, and Obelisk [reads one for every 64](../Improvements.md#scales-for-128-weights).
+
+Other 4-bit engines were left out, such as uzu, which needs a build of its own.
 
 ### Time to the first token
 

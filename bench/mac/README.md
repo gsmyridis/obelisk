@@ -40,7 +40,7 @@ In a mixture of experts the bytes of a step count the experts of each row, so fo
 
 ## The engines
 
-[engines.toml](engines.toml) says how each is started. All use the `bf16` weights of the same revision, the original MXFP4 weights of GPT-OSS, or the 4-bit weights that `mlx-community` published. Only engines that read these files take part with 4 bits, because other formats of 4 bits are other models. None uses speculative decoding.
+[engines.toml](engines.toml) says how each is started. All use the `bf16` weights of the same revision, the original MXFP4 weights of GPT-OSS, or the 4-bit weights that `mlx-community` or Qwen published for MLX. Only engines that read these files take part with 4 bits, because other formats of 4 bits are other models. None uses speculative decoding.
 
 | Engine | How it runs | What it cannot do here |
 | --- | --- | --- |
@@ -51,6 +51,7 @@ In a mixture of experts the bytes of a step count the experts of each row, so fo
 | MAX | `max serve` | GPT-OSS: the kernel for grouped experts fails with an error in the size of its grid |
 | vLLM | `vllm serve` with the plugin `vllm-metal`, which uses MLX | |
 | SGLang | its server with `SGLANG_USE_MLX=1` | GPT-OSS: it does not accept the quantization `mxfp4` with MLX |
+| MetalRT | its released library, which is closed source, through its C API. It takes text, so our tokens are turned into text first. Its driver counts that the engine reads as many tokens as we gave it | only batch 1, and only the models that its makers converted. It does not take a text to predict from |
 | llama.cpp | `llama-server` with a GGUF file that its own script converted | |
 | Ollama | the same GGUF file | does not go on after the end of a text. Batches in which a text ends early are not counted |
 
@@ -75,6 +76,9 @@ uv venv envs/max && uv pip install -p envs/max/bin/python modular
 - **lithos-metal** is cloned to `envs/dl/lithos` and installed into `envs/lithos` with its extra `serve`. The driver packs the weights at the first start.
 - **vLLM** and `vllm-metal` go into `envs/vllm`, by the [instructions of the plugin](https://docs.vllm.ai/projects/vllm-metal/en/stable/installation/).
 - **SGLang** goes into `envs/sglang` from source with the extra `srt_mps`, by [its instructions](https://docs.sglang.io/docs/hardware-platforms/apple_metal).
+- **MetalRT** is [release v0.2.1](https://github.com/RunanywhereAI/metalrt-binaries/releases/tag/v0.2.1), unpacked in `envs/metalrt`.
+  Its models are `runanywhere/qwen3_0.6B_MLX_4bit`, `runanywhere/qwen3_4B_mlx_4bit` and `runanywhere/Llama_32_3B_4bit` on HuggingFace. Each goes into `envs/metalrt/models/<owner>--<model>`, named after the model of MLX with the same numbers.
+  Its license forbids passing the files on and any reverse engineering, so we only time it. Keep the files out of the repository.
 - **llama.cpp** and **Ollama** are the released programs, in `envs/llama.cpp` and `envs/ollama`.
 - **llama.cpp for Dory 2.0** is the [branch that adds it](https://github.com/ggml-org/llama.cpp/pull/32766), cloned to `envs/llama.cpp-dory2`, at `c7a2009584dce855eb7dece379010e89f1ceb521`:
   `uvx cmake -B build -DCMAKE_BUILD_TYPE=Release && uvx cmake --build build --target llama-server`
@@ -82,6 +86,8 @@ uv venv envs/max && uv pip install -p envs/max/bin/python modular
 Llama.cpp and Ollama read `envs/gguf/<owner>--<model>.gguf`.
 `convert_hf_to_gguf.py --outtype bf16` of llama.cpp makes it. For Dory 2.0 it is NVIDIA's own file, from `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`, and its name has no number of loops.
 Ollama would put our prompts into the chat template of the file and add a token in front, so remove `tokenizer.chat_template` and set `tokenizer.ggml.add_bos_token` to false, with the scripts of `gguf-py`.
+
+Qwen's own 4-bit files share a scale among 128 weights. Obelisk takes one for every 64, so its driver repeats them. The numbers stay the same, but Obelisk reads about 6% more bytes than the others, and the column "GB/s" counts Obelisk's bytes for all engines.
 
 The 4-bit models have no original to compare with, so `python -m mac.mlx_reference MODEL 592`, run in the environment of MLX, makes their reference tokens with MLX.
 

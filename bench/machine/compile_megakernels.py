@@ -44,6 +44,8 @@ from obelisk.tests import test_megakernels  # noqa: E402
 MODELS = {
     "Qwen/Qwen3-1.7B": Qwen3ForCausalLM(Qwen3Config.qwen3_1_7b()),
     "Qwen/Qwen3-8B": Qwen3ForCausalLM(Qwen3Config.qwen3_8b()),
+    "Qwen/Qwen3-0.6B-MLX-4bit": Qwen3ForCausalLM(Qwen3Config.qwen3_0_6b_4bit()),
+    "Qwen/Qwen3-4B-MLX-4bit": Qwen3ForCausalLM(Qwen3Config.qwen3_4b_4bit()),
     "mlx-community/Qwen3-8B-4bit": Qwen3ForCausalLM(Qwen3Config.qwen3_8b_4bit()),
     "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit": Qwen3MoeForCausalLM(
         Qwen3MoeConfig.qwen3_30b_a3b_4bit()
@@ -53,6 +55,9 @@ MODELS = {
     ),
     "meta-llama/Llama-3.2-1B-Instruct": Llama3ForCausalLM(Llama3Config.llama3_2_1b()),
     "meta-llama/Llama-3.2-3B-Instruct": Llama3ForCausalLM(Llama3Config.llama3_2_3b()),
+    "mlx-community/Llama-3.2-3B-Instruct-4bit": Llama3ForCausalLM(
+        Llama3Config.llama3_2_3b_4bit()
+    ),
     "openai/gpt-oss-20b": GptOssForCausalLM(GptOssConfig.gpt_oss_20b()),
     # The number behind @ is that of the loops.
     **{
