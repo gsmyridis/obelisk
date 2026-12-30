@@ -87,6 +87,7 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | [Weights for each loop](#weights-for-each-loop) | models with loops | estimated | idea |
 | **Larger projects** | | | |
 | [A graph for the prompt](#a-graph-for-the-prompt) | time to the first token | known gap | design proposed |
+| [Speculative decoding](#speculative-decoding) (SG, MAX) | small batches, all models | estimated | issue 32 |
 | [Fewer bytes per token](#fewer-bytes-per-token) (SG, MAX) | the limit itself | estimated | idea |
 
 One [open question](#llama-32-3b-at-batch-4) and the [order that we suggest](#a-suggested-order) are at the end.
@@ -571,13 +572,29 @@ It would not change the time per output token.
 It would make the time to the first token, the total latency and the batch throughput comparable with other engines.
 A design exists, but we put it aside to work on the steps after the prompt.
 
+#### Speculative decoding
+
+A cheap drafter guesses a few tokens, and one step checks them all. The weights are read once for all of them, and tiles for few rows compute the extra rows cheaply.
+How often a guess is right depends on the text and the drafter.
+A lookup in the text so far works for every model, some models have trained drafters, and Dory 2.0 can draft with one loop and check with more.
+
+Which position comes next depends on how many guesses were right. If the host decides that, it is back in every step.
+So draft, check and acceptance should be one graph and one megakernel, with the number of accepted tokens as an integer on the GPU.
+The number of guesses is fixed when compiling, so there is still nothing to branch on.
+
+**Estimated** for a Mac: 8 sequences of Dory 2.0 with 2 loops take 32.4 ms per step and one takes 28.1, so checking 7 guesses should cost about 15% more than one token.
+On a Mac the attention for chunks already takes several tokens of a sequence, but it runs as separate dispatches. On NVIDIA GPUs it is missing.
+A recurrence changes its state in place, so its state after each guess has to be kept until it is known which ones were right.
+
+*First step:* measure a step with 2 to 16 rows of one sequence, and count on real prompts how many guesses would be right. [Issue 32](https://github.com/gsmyridis/obelisk/issues/32) has the plan and the prior art.
+
 #### Fewer bytes per token
 
 All of the above brings us closer to the limit that the memory sets.
 Only two things move the limit:
 
 - **Smaller weights.** With 8 bits per weight instead of 16, a step has half the bytes to read. It changes results, so it is a property of the model and not of a schedule. The compiler takes weights of [4 bits](./performance/Choices.md#4-bit-weights-stay-4-bits-until-a-thread-multiplies-them) for models that are published with them, and no format of 8 bits yet.
-- **Several tokens per step.** A small model or a lookup guesses a few tokens, and one step checks them all. The weights are read once for all of them, and tiles for few rows compute the extra rows cheaply. How often a guess is right depends on the text.
+- **Several tokens per step,** by [speculative decoding](#speculative-decoding).
 
 ### Llama 3.2 3B at batch 4
 
