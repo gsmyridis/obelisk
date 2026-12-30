@@ -141,13 +141,15 @@ class Server(ServerEngine):
     """An engine behind a server. The prompts are sent as token ids, if it takes them."""
 
     def __init__(self, spec: EngineSpec, case: Case, log: Path) -> None:
-        gguf = (GGUF / f"{case.model.replace('/', '--')}.gguf").relative_to(BENCH)
+        name, loops = roofline.split_loops(case.model)
+        gguf = (GGUF / f"{name.replace('/', '--')}.gguf").relative_to(BENCH)
         # The base class fills in the placeholders that all servers have.
         command = spec.command.replace("{gguf}", str(gguf))
         command = command.replace("{batch}", "{max_batch}")
         command = command.replace("{max_len}", "{max_model_len}")
         command = command.replace("{snapshot}", str(roofline.find_snapshot(case.model)))
         command = command.replace("{total_len}", str(case.max_len * case.batch))
+        command = command.replace("{loops}", str(loops))
         workload = Workload(
             [case.model], [case.batch], [case.prompt_len], case.new_tokens,
             case.max_len, 0, 0, 1, 0, 600,
@@ -170,8 +172,8 @@ class Server(ServerEngine):
         while time.monotonic() < deadline:
             with urllib.request.urlopen(f"{self._base_url}/v1/models") as response:
                 models = json.load(response)["data"]
-            # Ollama lists all models that it ever imported, with a tag behind the name, and this one only
-            # after importing it.
+            # Ollama lists all models that it ever imported, with a tag behind the name, and
+            # this one only after importing it.
             names = [model["id"] for model in models]
             if not self._takes_text and names:
                 return names[0]

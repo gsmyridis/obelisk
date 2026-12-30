@@ -46,7 +46,7 @@ In a mixture of experts the bytes of a step count the experts of each row, so fo
 | --- | --- | --- |
 | Obelisk | the engine in this repository. It reads prompts in chunks of 512 tokens, or 64 of all sequences at once | |
 | lithos-metal | its own engine, without a draft model | only batch 1, not GPT-OSS, and not the 4-bit weights of Qwen3 30B-A3B, whose experts it looks for under other names. Its table of tuned chips has no M4 Max with 32 cores, so it tunes itself at startup |
-| MLX | the models of `mlx-lm`, with overlapping steps | |
+| MLX | the models of `mlx-lm`, and of `mlx-vlm` for Dory 2.0, with overlapping steps | |
 | PyTorch | the models of `transformers` on MPS, eager and with `torch.compile` and a static cache | GPT-OSS: MXFP4 becomes `bf16` on MPS, which needs 40 GB |
 | MAX | `max serve` | GPT-OSS: the kernel for grouped experts fails with an error in the size of its grid |
 | vLLM | `vllm serve` with the plugin `vllm-metal`, which uses MLX | |
@@ -64,6 +64,9 @@ Each engine has an environment in `envs/`, which git ignores:
 ```sh
 uv venv envs/runner && uv pip install -p envs/runner/bin/python transformers jinja2 numpy
 uv venv envs/mlx && uv pip install -p envs/mlx/bin/python mlx-lm
+uv venv envs/mlx-vlm && uv pip install -p envs/mlx-vlm/bin/python \
+    "mlx-vlm @ https://github.com/Neywa-Labs/mlx-vlm/archive/ec306b6dc43b2671f1ebe6a5c3aa9ee7de2e1dd6.zip" \
+    mlx==0.33.0 transformers==5.27.1
 uv venv envs/torch && uv pip install -p envs/torch/bin/python torch transformers accelerate
 uv venv envs/max && uv pip install -p envs/max/bin/python modular
 ```
@@ -73,11 +76,17 @@ uv venv envs/max && uv pip install -p envs/max/bin/python modular
 - **vLLM** and `vllm-metal` go into `envs/vllm`, by the [instructions of the plugin](https://docs.vllm.ai/projects/vllm-metal/en/stable/installation/).
 - **SGLang** goes into `envs/sglang` from source with the extra `srt_mps`, by [its instructions](https://docs.sglang.io/docs/hardware-platforms/apple_metal).
 - **llama.cpp** and **Ollama** are the released programs, in `envs/llama.cpp` and `envs/ollama`.
+- **llama.cpp for Dory 2.0** is the [branch that adds it](https://github.com/ggml-org/llama.cpp/pull/32766), cloned to `envs/llama.cpp-dory2`, at `c7a2009584dce855eb7dece379010e89f1ceb521`:
+  `uvx cmake -B build -DCMAKE_BUILD_TYPE=Release && uvx cmake --build build --target llama-server`
 
 Llama.cpp and Ollama read `envs/gguf/<owner>--<model>.gguf`.
-`convert_hf_to_gguf.py --outtype bf16` of llama.cpp makes it.
+`convert_hf_to_gguf.py --outtype bf16` of llama.cpp makes it. For Dory 2.0 it is NVIDIA's own file, from `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`, and its name has no number of loops.
 Ollama would put our prompts into the chat template of the file and add a token in front, so remove `tokenizer.chat_template` and set `tokenizer.ggml.add_bos_token` to false, with the scripts of `gguf-py`.
 
 The 4-bit models have no original to compare with, so `python -m mac.mlx_reference MODEL 592`, run in the environment of MLX, makes their reference tokens with MLX.
+
+Dory 2.0 has no implementation in transformers either, so `python -m mac.dory2_reference MODEL 592`, run in the environment of PyTorch, makes its reference tokens with a plain one of ours in `f32`.
+Its layers in the middle run several times, and `MODEL@2` is the model with 2 of these loops.
+To the benchmark, each number of loops is another model.
 
 The models have to be in the cache of HuggingFace already, because the engines run offline. `reference/` needs the reference tokens of [the other benchmark](../README.md).

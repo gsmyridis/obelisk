@@ -27,6 +27,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from obelisk.compiler import MOJO_TARGETS  # noqa: E402
+from obelisk.pipelines.architectures.dory2 import Dory2Config, Dory2ForCausalLM  # noqa: E402
 from obelisk.pipelines.architectures.gpt_oss import GptOssConfig, GptOssForCausalLM  # noqa: E402
 from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM  # noqa: E402
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM  # noqa: E402
@@ -53,6 +54,13 @@ MODELS = {
     "meta-llama/Llama-3.2-1B-Instruct": Llama3ForCausalLM(Llama3Config.llama3_2_1b()),
     "meta-llama/Llama-3.2-3B-Instruct": Llama3ForCausalLM(Llama3Config.llama3_2_3b()),
     "openai/gpt-oss-20b": GptOssForCausalLM(GptOssConfig.gpt_oss_20b()),
+    # The number behind @ is that of the loops.
+    **{
+        f"nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@{loops}": Dory2ForCausalLM(
+            Dory2Config.dory2_4b(num_loops=loops)
+        )
+        for loops in (1, 2, 4)
+    },
 }
 
 

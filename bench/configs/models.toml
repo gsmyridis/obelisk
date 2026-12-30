@@ -6,6 +6,7 @@
 # Quantized by MLX, whose engines cannot read the 4-bit weights of others.
 "mlx-community/Qwen3-8B-4bit" = "545dc4251c05440727734bcd94334791f6ab0192"
 "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit" = "e9675aa3ca5f900ccef55267914466d55ab325fa"
+"nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16" = "9707c00c3ead134b9aa301a8ee568b03607e25a3"
 "openai/gpt-oss-20b" = "6cee5e81ee83917806bbde320786a8fb61efebee"
 # Gated: accept the license on HuggingFace and set HF_TOKEN.
 "meta-llama/Llama-3.2-1B-Instruct" = "9213176726f574b556790deb65791e0c5aa438b6"

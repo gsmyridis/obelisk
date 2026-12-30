@@ -25,6 +25,7 @@ from pathlib import Path
 
 from ..config import ServerOptions, Workload
 from ..measure import BatchTiming, Engine, RequestTrace
+from ..roofline import split_loops
 
 REQUEST_TIMEOUT_S = 900
 
@@ -129,9 +130,11 @@ class ServerEngine(Engine):
         # Prompts arrive as token ids and servers take text, so detokenize with the model's own
         # tokenizer. Tokenizing again can shift the length by a token; the length that the engine
         # reports is recorded, so the results show what was really run.
-        from transformers import AutoTokenizer
+        # `AutoTokenizer` would refuse a model whose architecture transformers does not know.
+        from transformers import PreTrainedTokenizerFast
 
-        self._tokenizer = AutoTokenizer.from_pretrained(model)
+        name, _ = split_loops(model)
+        self._tokenizer = PreTrainedTokenizerFast.from_pretrained(name)
         self.vocab_size = len(self._tokenizer)
 
     def describe(self) -> dict:
