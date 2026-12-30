@@ -42,7 +42,9 @@ pub enum ReshapeErr {
 /// heads = mkg.reshape (q) : (mkg.tensor <[B, 2048], bf16, gpu:0>) -> (mkg.tensor <[B, 16, 128], bf16, gpu:0>)
 /// ```
 ///
-/// So far only [`fuse_attention`](fn@crate::passes::fuse_attention) can compile a reshape.
+/// [`fuse_attention`](fn@crate::passes::fuse_attention) takes in those around attention. Of the others, no
+/// kernel is fused across them, and only the Apple target can compile them, as another view of the same
+/// memory.
 #[pliron_op(
     name = "mkg.reshape",
     format = "`(` $0 `) : ` typesig",

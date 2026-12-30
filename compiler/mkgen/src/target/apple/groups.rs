@@ -179,6 +179,7 @@ impl Grouping {
         let added = [pairs.rows, pairs.slots, pairs.matrices].map(|buffer| Operand {
             buffer,
             dtype: DType::SI32,
+            shape: vec![Dim::Static(self.max_groups() * self.size())],
             map: AccessMap::new(vec![AccessEntry::Axis(place)]).expect("one axis"),
             axes: AxisSet::singleton(place),
         });

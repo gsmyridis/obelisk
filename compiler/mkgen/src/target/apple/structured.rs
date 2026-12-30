@@ -31,6 +31,9 @@ const ARGMAX_BLOCK: i64 = 1024;
 /// Elements of a row that one SIMD group copies at once: a vector of 4 in each lane.
 const GATHER_BLOCK: i64 = 128;
 
+/// Columns of queries, keys and values that one SIMD group mixes: a vector of 4 in each lane.
+const DELTA_BLOCK: i64 = 128;
+
 /// A kernel launch before it has a name, and a place among the others.
 pub struct Launch {
     pub kind: &'static str,
@@ -211,7 +214,8 @@ fn emit_attention(
     out: &Tensor,
     mut scratch: impl FnMut(DType, Vec<Dim>) -> Tensor,
 ) -> Result<Vec<Launch>, CodegenErr> {
-    let [qkv, k_cache, v_cache, cos, sin, pos, optional @ ..] = inputs else {
+    let (required, optional) = inputs.split_at(config.num_inputs());
+    let [qkv, k_cache, v_cache, tables @ .., pos] = required else {
         return Err(CodegenErr::unsupported("attention misses an input"));
     };
     let optional: Vec<&Tensor> = optional.iter().collect();
@@ -225,7 +229,7 @@ fn emit_attention(
         )));
     }
     let batch = &qkv.shape[0];
-    let max_tokens = &cos.shape[0];
+    let max_tokens = &k_cache.shape[k_cache.shape.len() - 2];
     let tokens = tokens_per_sequence(batch, k_cache, 2);
     let AttentionSchedule {
         queries,
@@ -254,7 +258,11 @@ fn emit_attention(
     let q_gain = gain("q_gain", |(q, _)| q.clone())?;
     let k_gain = gain("k_gain", |(_, k)| k.clone())?;
     let sinks = sinks.map(|sinks| sinks.read("sinks")).transpose()?;
-    let rotation = || Ok::<_, CodegenErr>([cos.read("cos")?, sin.read("sin")?, pos.read("pos")?]);
+    let table = |table: Option<&Tensor>, name| table.map(|t| t.read(name)).transpose();
+    let positions = || {
+        let (cos, sin) = (table(tables.first(), "cos")?, table(tables.last(), "sin")?);
+        Ok::<_, CodegenErr>([cos, sin, Some(pos.read("pos")?)])
+    };
 
     // Rows that are tokens of the same sequence share a cache. All their keys and values are written first, so
     // that attention then finds them there.
@@ -270,14 +278,14 @@ fn emit_attention(
             Some(k_cache.write("k_cache")?),
             Some(v_cache.write("v_cache")?),
         ];
-        append.extend(rotation()?.map(Some));
+        append.extend(positions()?);
         append.push(k_gain);
         let mut attend = vec![
             Some(qkv.read("qkv")?),
             Some(k_cache.read("k_cache")?),
             Some(v_cache.read("v_cache")?),
         ];
-        attend.extend(rotation()?.map(Some));
+        attend.extend(positions()?);
         attend.extend([q_gain, sinks, Some(out.write("out")?)]);
         let tokens = vec![(batch.clone(), 1), count(config.num_kv_heads)];
         let tiles = vec![(batch.clone(), 8), count(config.num_heads)];
@@ -307,7 +315,7 @@ fn emit_attention(
         Some(k_cache.update("k_cache")?),
         Some(v_cache.update("v_cache")?),
     ];
-    params.extend(rotation()?.map(Some));
+    params.extend(positions()?);
     params.extend([q_gain, k_gain, sinks]);
     let mut merge = None;
     if parts == 1 {
@@ -343,8 +351,7 @@ fn tokens_per_sequence(rows: &Dim, state: &Tensor, rank: usize) -> Dim {
     rows_per_sequence(rows, sequences).expect("the graph is verified")
 }
 
-/// The recurrence of a Gated DeltaNet, in three kernels: what the state is updated with, the state, and the
-/// norm of what is read from it.
+/// The recurrence of a Gated DeltaNet, in two kernels: what the state is updated with, and the state.
 fn emit_gated_delta(
     sizes: GatedDeltaSizes,
     eps: f64,
@@ -359,7 +366,6 @@ fn emit_gated_delta(
         state,
         decay_log,
         decay_bias,
-        gain,
         pos,
     ] = inputs
     else {
@@ -371,11 +377,17 @@ fn emit_gated_delta(
         key_dim,
         value_dim,
         kernel_size,
+        num_updates,
     } = sizes;
-    // One kernel goes through the heads of queries, keys and values alike.
-    if key_dim != value_dim || key_dim % 128 != 0 {
+    // A SIMD group mixes a block of columns, which are whole heads if they are normalized. Another one
+    // updates 8 rows of the state, each in 4 lanes that have vectors of 4 elements.
+    if !matches!(key_dim, 32 | 64 | 128)
+        || value_dim % 8 != 0
+        || sizes.keys_dim() % DELTA_BLOCK != 0
+        || sizes.mixed_dim() % DELTA_BLOCK != 0
+    {
         return Err(CodegenErr::unsupported(format!(
-            "a recurrence from {key_dim} to {value_dim} elements on an Apple GPU"
+            "a recurrence with {num_key_heads} heads of {key_dim} elements and {num_heads} of {value_dim} on an Apple GPU"
         )));
     }
     let rows = &projections.shape[0];
@@ -391,14 +403,17 @@ fn emit_gated_delta(
             ("TOKENS", msl::dim(&tokens)),
             ("HEADS", uint(num_heads)),
             ("KEY_HEADS", uint(num_key_heads)),
-            ("HEAD_DIM", uint(key_dim)),
+            ("KEY_DIM", uint(key_dim)),
+            ("VALUE_DIM", uint(value_dim)),
+            ("UPDATES", uint(num_updates)),
             ("KERNEL", uint(kernel_size)),
             ("EPS", float(eps)),
         ],
     };
-    let mut add_scratch = |columns| scratch(DType::F32, vec![rows.clone(), Dim::Static(columns)]);
-    let mixed = add_scratch(sizes.mixed_dim());
-    let read = add_scratch(num_heads * value_dim);
+    let mixed = scratch(
+        DType::F32,
+        vec![rows.clone(), Dim::Static(sizes.mixed_dim())],
+    );
     let launch = |function, params: Vec<Param>, tasks| {
         let work = Work::per_core(tasks, schedule::DELTA_SIMDGROUPS);
         let params = params.into_iter().map(Some).collect();
@@ -414,7 +429,10 @@ fn emit_gated_delta(
                 history.write("history")?,
                 mixed.write("mixed")?,
             ],
-            vec![(sequences.clone(), 1), count(2 * num_key_heads + num_heads)],
+            vec![
+                (sequences.clone(), 1),
+                (Dim::Static(sizes.mixed_dim()), DELTA_BLOCK),
+            ],
         )?,
         launch(
             "update_state",
@@ -425,18 +443,13 @@ fn emit_gated_delta(
                 decay_bias.read("decay_bias")?,
                 pos.read("pos")?,
                 state.write("state")?,
-                read.write("read")?,
+                out.write("out")?,
             ],
             vec![
                 (sequences, 1),
                 count(num_heads),
                 (Dim::Static(value_dim), 8),
             ],
-        )?,
-        launch(
-            "normalize_heads",
-            vec![read.read("read")?, gain.read("gain")?, out.write("out")?],
-            vec![(rows.clone(), 1), count(num_heads)],
         )?,
     ])
 }

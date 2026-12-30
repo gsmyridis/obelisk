@@ -14,7 +14,6 @@ import numpy as np
 
 from obelisk import affine4
 from obelisk.arrays import to_bf16
-from obelisk.nn.rope import rope_tables
 
 from .model_config import DecoderConfig
 
@@ -155,9 +154,7 @@ def convert_state_dict(
     def tensor(name: str) -> Callable[[], np.ndarray]:
         return lambda: checkpoint[name]
 
-    cos, sin = tables or rope_tables(
-        max_seq_len, config.head_dim, config.rope_theta, scaling=config.rope_scaling
-    )
+    cos, sin = tables or config.rope_tables(max_seq_len)
     arrays: LazyArrays = {
         "cos": lambda: cos,
         "sin": lambda: sin,
@@ -197,10 +194,10 @@ def convert_state_dict(
         convert = convert_mixer or convert_attention
         arrays |= convert(checkpoint, theirs, f"{ours}_self_attn", i)
         arrays |= convert_mlp(checkpoint, f"{theirs}.mlp", f"{ours}_mlp")
-    return _LazyArrays(arrays)
+    return ProducedArrays(arrays)
 
 
-class _LazyArrays(Mapping[str, np.ndarray]):
+class ProducedArrays(Mapping[str, np.ndarray]):
     """Arrays by name, each made by a function when it is asked for."""
 
     def __init__(self, arrays: Mapping[str, Callable[[], np.ndarray]]) -> None:

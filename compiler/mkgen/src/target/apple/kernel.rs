@@ -29,6 +29,7 @@ use dialect_mkf::{
     },
     types::FieldType,
 };
+use dialect_mkg::types::TensorType;
 use pliron::{
     context::{Context, Ptr},
     op::Op,
@@ -62,6 +63,8 @@ pub struct KernelMath {
 pub struct Operand {
     pub buffer: BufferId,
     pub dtype: DType,
+    /// The shape that the kernel sees, which a reshape makes another one than that of the buffer.
+    pub shape: Vec<Dim>,
     pub map: AccessMap,
     /// What an element of it depends on: the axes of `map`, and of the operands that positions are
     /// read from.
@@ -127,6 +130,7 @@ impl KernelMath {
                     Ok(Operand {
                         buffer: buffer(tensor),
                         dtype: field.dtype(),
+                        shape: shape_of(ctx, tensor)?,
                         map: maps[i].clone(),
                         axes: field_axes(&maps, i),
                     })
@@ -171,6 +175,7 @@ impl KernelMath {
                     to: Operand {
                         buffer: buffer(tensor),
                         dtype: function.result_dtype(),
+                        shape: shape_of(ctx, tensor)?,
                         map: map.clone(),
                         axes: map.axis_set(),
                     },
@@ -223,11 +228,12 @@ impl KernelMath {
             let is_summed = |axis: &AxisId| Some(*axis) == self.sum_axis;
             let mut order: Vec<AxisId> = axes.iter().collect();
             order.sort_by_key(is_summed);
-            let shape = order.iter().map(|&axis| self.size(axis).clone()).collect();
+            let shape: Vec<Dim> = order.iter().map(|&axis| self.size(axis).clone()).collect();
             let entries = order.into_iter().map(AccessEntry::Axis).collect();
             Ok(Operand {
-                buffer: scratch(dtype, shape),
+                buffer: scratch(dtype, shape.clone()),
                 dtype,
+                shape,
                 map: AccessMap::new(entries)
                     .map_err(|_| CodegenErr::unsupported("a repeated axis"))?,
                 axes,
@@ -379,6 +385,12 @@ impl KernelMath {
         }
         self
     }
+}
+
+fn shape_of(ctx: &Context, tensor: Value) -> Result<Vec<Dim>, CodegenErr> {
+    let ty = TensorType::of_value(ctx, tensor)
+        .map_err(|_| CodegenErr::unsupported("a kernel operand that is not a tensor"))?;
+    Ok(ty.shape().to_vec())
 }
 
 /// The function that returns input `i`.

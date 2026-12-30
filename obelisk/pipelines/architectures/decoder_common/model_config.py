@@ -7,9 +7,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
+import numpy as np
+
 from obelisk import affine4
 from obelisk.dtype import DType
-from obelisk.nn import Llama3RopeScaling, RopeScaling, YarnRopeScaling
+from obelisk.nn.rope import (
+    Llama3RopeScaling,
+    RopeScaling,
+    YarnRopeScaling,
+    rope_tables,
+)
 
 ROPE_SCALINGS = (Llama3RopeScaling, YarnRopeScaling)
 """The scalings of RoPE that a checkpoint may ask for."""
@@ -65,8 +72,9 @@ class DecoderConfig:
     rms_norm_eps: float
     """The epsilon of every RMS normalization."""
 
-    rope_theta: float
-    """The base of the rotation angles. See :func:`obelisk.nn.rope_tables`."""
+    rope_theta: float | None
+    """The base of the rotation angles, or ``None`` if queries and keys are not rotated. See
+    :func:`obelisk.nn.rope_tables`."""
 
     tie_word_embeddings: bool
     """Whether the LM head is the transpose of the embedding rather than its own weight."""
@@ -95,6 +103,18 @@ class DecoderConfig:
     def attention_window(self, layer: int) -> int | None:
         """How many tokens a query of layer ``layer`` attends to at most, or ``None`` for all."""
         return None
+
+    def rope_tables(self, max_seq_len: int) -> tuple[np.ndarray, np.ndarray]:
+        """Returns the tables of :func:`obelisk.nn.rope_tables` for ``max_seq_len`` positions.
+
+        Raises:
+            ValueError: If the model rotates nothing.
+        """
+        if self.rope_theta is None:
+            raise ValueError(f"{self.architecture} does not rotate queries and keys")
+        return rope_tables(
+            max_seq_len, self.head_dim, self.rope_theta, scaling=self.rope_scaling
+        )
 
     @classmethod
     def from_dict(cls, values: Mapping[str, Any]) -> Self:

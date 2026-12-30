@@ -22,7 +22,9 @@ from obelisk.metal.artifact import EmittedMetal
 from obelisk.metal.device import MetalError, is_available
 from obelisk.metal.megakernel import _PROGRESS_BYTES
 from obelisk.metal.model import MetalModel, MetalOutput
-from obelisk.nn import rope_tables
+from obelisk.pipelines.architectures.decoder_common import CausalLM
+from obelisk.pipelines.architectures.dory2 import Dory2ForCausalLM
+from obelisk.pipelines.architectures.dory2.weight_adapters import convert_state_dict
 from obelisk.pipelines.architectures.gpt_oss import GptOssForCausalLM
 from obelisk.pipelines.architectures.llama3 import Llama3ForCausalLM
 from obelisk.pipelines.architectures.qwen3 import Qwen3ForCausalLM
@@ -31,6 +33,7 @@ from obelisk.pipelines.architectures.qwen3_5.weight_adapters import _pairs_first
 from obelisk.tests import graphs, reference
 from obelisk.tests.graphs import (
     BATCH,
+    DORY2,
     GPT_OSS,
     LLAMA3,
     MAX_SEQ_LEN,
@@ -75,30 +78,52 @@ class MetalTests(graphs.GraphChecks[EmittedMetal]):
         for name, batch in (("qwen3_4bit", BATCH), ("qwen3_4bit_alone", 1)):
             self.check_decode(name, QWEN3_4BIT, batch=batch)
 
+    def random_weights(self, lm: CausalLM, emitted: EmittedMetal) -> Arrays:
+        """Values for everything that a decode step reads and that no other step writes."""
+        config = lm.config
+        if isinstance(lm, Dory2ForCausalLM):
+            checkpoint = reference.random_dory2(lm.config, self.rng)
+            return convert_state_dict(checkpoint, lm.config, max_seq_len=MAX_SEQ_LEN)
+        cos, sin = config.rope_tables(MAX_SEQ_LEN)
+        return {**reference.random_weights(emitted, self.rng), "cos": cos, "sin": sin}
+
+    def test_dory2_decode(self) -> None:
+        """Adds loops, whose layers share weights but not states, attention without rotation, and
+        reshapes around norms. It starts from a checkpoint, to catch a conversion that mixes up
+        parts of the same shape."""
+        lm = Dory2ForCausalLM(DORY2, return_logits=True)
+        checkpoint = reference.random_dory2(DORY2, self.rng)
+        weights = convert_state_dict(checkpoint, DORY2, max_seq_len=MAX_SEQ_LEN)
+        tokens = self.rng.integers(0, graphs.VOCAB, (BATCH, 40), np.int32)
+        expected = [reference.dory2_logits(DORY2, checkpoint, row) for row in tokens]
+        graph = lm.trace_decode(batch_size=BATCH, max_seq_len=MAX_SEQ_LEN)
+        compiled = self.session.compile(graph.emit_metal())
+        model = self.session.init(compiled, weights_registry=weights)
+        for pos, column in enumerate(tokens.T):
+            (logits,) = model.execute(column, np.full(BATCH, pos, np.int32))
+            with self.subTest(pos=pos):
+                reference.assert_rows_close(
+                    from_bf16(logits), np.stack([rows[pos] for rows in expected]), 0.12
+                )
+
     def test_prefill(self) -> None:
         """Catches chunks that leave other caches or predict another token than their tokens one
         by one: with experts in groups of 8 and of 16, a window that is shorter than a chunk, a last
         chunk that is not full, and chunks of all sequences at once."""
-        models = [
+        models: list[tuple[CausalLM, int]] = [
             (GptOssForCausalLM(GPT_OSS, return_logits=True), 32),
             (GptOssForCausalLM(GPT_OSS, return_logits=True), 64),
             (Qwen3ForCausalLM(QWEN3_4BIT, return_logits=True), 32),
             (Llama3ForCausalLM(LLAMA3, return_logits=True), 32),
             (Qwen3_5ForCausalLM(QWEN3_5, return_logits=True), 32),
+            (Dory2ForCausalLM(DORY2, return_logits=True), 32),
         ]
         length = 45
         for lm, size in models:
             config = lm.config
             decode = lm.trace_decode(batch_size=BATCH, max_seq_len=MAX_SEQ_LEN)
             emitted = decode.emit_metal()
-            cos, sin = rope_tables(
-                MAX_SEQ_LEN,
-                config.head_dim,
-                config.rope_theta,
-                scaling=config.rope_scaling,
-            )
-            bits = reference.random_weights(emitted, self.rng)
-            weights = {**bits, "cos": cos, "sin": sin}
+            weights = self.random_weights(lm, emitted)
             compiled = self.session.compile(emitted)
             one_by_one, *read_in_chunks = (
                 self.session.init(compiled, weights_registry=weights) for _ in range(3)
@@ -154,20 +179,27 @@ class MetalTests(graphs.GraphChecks[EmittedMetal]):
 
     def test_gated_delta(self) -> None:
         """Catches a recurrence that is not its definition, or continues an earlier sequence."""
-        heads, key_heads, dim, length, eps = 4, 2, 128, 6, 1e-6
-        mixed = (2 * key_heads + heads) * dim
+        # The first are the sizes of a Gated DeltaNet, and the others those of a DeltaProduct, whose
+        # heads are smaller than the blocks in which keys are normalized.
+        for key_dim, value_dim, updates in ((128, 128, 1), (64, 32, 3)):
+            with self.subTest(updates=updates):
+                self.check_gated_delta(key_dim, value_dim, updates)
+
+    def check_gated_delta(self, key_dim: int, value_dim: int, updates: int) -> None:
+        heads, key_heads, length, eps = 4, 2, 6, 1e-6
+        mixed = (updates + 1) * key_heads * key_dim + updates * heads * value_dim
+        columns = mixed + (updates + 1) * heads
 
         def gpu(*shape: int, dtype: DType = DType.bfloat16) -> TensorType:
             return TensorType(dtype, shape, DeviceRef.GPU())
 
         types = {
-            "projections": gpu(BATCH, mixed + 2 * heads),
+            "projections": gpu(BATCH, columns),
             "conv": gpu(mixed, 4),
             "history": gpu(BATCH, 3, mixed),
-            "state": gpu(BATCH, heads, dim, dim, dtype=DType.float32),
+            "state": gpu(BATCH, heads, value_dim, key_dim, dtype=DType.float32),
             "decay_log": gpu(heads),
             "decay_bias": gpu(heads),
-            "gain": gpu(dim),
             "pos": gpu(BATCH, dtype=DType.int32),
         }
         with Graph("remember", list(types.values())) as graph:
@@ -176,13 +208,13 @@ class MetalTests(graphs.GraphChecks[EmittedMetal]):
         names = dict(zip(types, (b.name for b in emitted.buffers), strict=False))
         fixed = {
             name: to_bf16(self.rng.uniform(-1, 1, [int(d) for d in types[name].shape]))
-            for name in ("conv", "decay_log", "decay_bias", "gain")
+            for name in ("conv", "decay_log", "decay_bias")
         }
         model = self.session.init(
             self.session.compile(emitted),
             weights_registry={names[name]: bits for name, bits in fixed.items()},
         )
-        shape = (2, length, BATCH, mixed + 2 * heads)
+        shape = (2, length, BATCH, columns)
         rows = to_bf16(self.rng.uniform(-2, 2, shape))
         # The second sequence finds what the first one left behind.
         for sequences in rows:
@@ -196,6 +228,9 @@ class MetalTests(graphs.GraphChecks[EmittedMetal]):
                     from_bf16(sequences[:, row]),
                     *(from_bf16(bits) for bits in fixed.values()),
                     key_heads=key_heads,
+                    key_dim=key_dim,
+                    value_dim=value_dim,
+                    updates=updates,
                     eps=eps,
                 )
                 got = np.stack([result[row] for result in results])
@@ -215,7 +250,7 @@ class MetalTests(graphs.GraphChecks[EmittedMetal]):
         lm = GptOssForCausalLM(GPT_OSS)
         graph = lm.trace_decode(batch_size=BATCH, max_seq_len=MAX_SEQ_LEN)
         emitted = graph.emit_metal()
-        cos, sin = rope_tables(MAX_SEQ_LEN, GPT_OSS.head_dim, GPT_OSS.rope_theta)
+        cos, sin = GPT_OSS.rope_tables(MAX_SEQ_LEN)
         bits = reference.random_weights(emitted, self.rng)
         weights = {**bits, "cos": cos, "sin": sin}
         caches = [b.name for b in emitted.buffers if b.role is BufferRole.STATE]

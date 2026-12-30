@@ -20,7 +20,7 @@ Each entry says how sure we are.
    The stamp right after the barrier that ends a Task came up to 4 us too early, and it is not known why. The analysis ends a Task at its last other stamp instead, so a `store` time leaves out the barrier itself. Parts of a split Task stamp `STORED` after a barrier too, so the check of the clocks may miss an error.
    In a Task with two consumer warpgroups only the first is recorded, and the loads of attention are not told apart from its arithmetic.
 9. **A sum along a row also adds the zeros after the end of the row** (read). A page has 128 steps, and the last one of a row, or of a part of a split product, may reach past the end. If the summed function is not zero at zero, the sum is wrong. All our models sum squares, and nothing refuses other functions yet.
-10. **The Mac target has run on one machine.** An M4 Max with 32 cores matched HuggingFace on Llama 3.2 1B and 3B, Qwen3-1.7B and GPT-OSS 20B, and MLX on Qwen3 8B, Qwen3 30B-A3B and Qwen3.8 27B in 4 bits. Other chips are refused if they are older than an M3, and untested otherwise. Its attention does not run on any other GPU, so an error there would not show elsewhere.
+10. **The Mac target has run on one machine.** An M4 Max with 32 cores matched HuggingFace on Llama 3.2 1B and 3B, Qwen3-1.7B and GPT-OSS 20B, and MLX on Qwen3 8B, Qwen3 30B-A3B and Qwen3.8 27B in 4 bits. Dory 2.0 has no released implementation to compare with, so its reference is our own PyTorch version of NVIDIA's definition. Other chips are refused if they are older than an M3, and untested otherwise. Its attention does not run on any other GPU, so an error there would not show elsewhere.
 
 ## Performance
 
@@ -84,6 +84,7 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | [Task sizes for other Macs](#task-sizes-for-other-macs) | other chips | suspected | needs the machines |
 | [Split attention by its current length](#split-attention-by-its-current-length) | short contexts | measured | idea |
 | [Load 4-bit weights faster](#load-4-bit-weights-faster) | startup | loss measured | idea |
+| [Weights for each loop](#weights-for-each-loop) | models with loops | estimated | idea |
 | **Larger projects** | | | |
 | [A graph for the prompt](#a-graph-for-the-prompt) | time to the first token | known gap | design proposed |
 | [Fewer bytes per token](#fewer-bytes-per-token) (SG, MAX) | the limit itself | estimated | idea |
@@ -553,6 +554,13 @@ Loading GPT-OSS 20B on a Mac takes 17 s if its files are in the memory already, 
 More than half goes into bringing the codes into the order of a megakernel, which the Mac then undoes.
 A direct way from the checkpoint would save both steps, but the engine would need a second format for these weights.
 
+#### Weights for each loop
+
+In each loop, a layer of Dory 2.0 scales and shifts its input and adds a low-rank projection of it.
+All of that is linear, so it could be multiplied into the weights of the next product when they are loaded, once for each loop.
+Kernel by kernel, the two products of that projection take about 1.1 ms of 28.1 with 2 loops, so this is the most that it could save.
+Every loop after the first would need 1.8 GB more memory, and the rounding would change, so it has to be a rewrite that can be turned off.
+
 ### Larger projects
 
 #### A graph for the prompt
@@ -597,8 +605,8 @@ This is a proposal and not a decision.
 - The choice of schedule for small batches lives in `mkgen`. It belongs with the scheduler.
 - In `mkt` only `mkt.tasks` has a location. An error about an op inside of it does not say which line of the model it comes from, and neither does any error of `mkgen`. Copying the location to every op would make lowering 32 layers to `mkt` 60% slower and the text of the IR much longer, so the errors should look at the op around instead.
 - The scan of a row for its largest element is written twice in `runtime/nvidia/argmax.mojo`, for whole rows and for a part of one.
-- Attention compiles only with one sequence of steps in front of it: slices of one product, an optional RMSNorm on queries and keys, RoPE and the appends. A model without RoPE, with another norm or with separate products for queries, keys and values is refused. A body of steps in the Task was [considered and rejected](../compiler/dialects/dialect-mkg/docs/Design.md#adr-7-attention-is-several-ops-in-the-graph-and-one-task-on-the-gpu) for now.
-- `mkg.slice`, `mkg.reshape`, `mkg.rope` and `mkg.cache_append` compile only in front of attention, because no lowering to `mkf` exists for them.
+- Attention compiles only with one sequence of steps in front of it: slices of one product, an optional RMSNorm on queries and keys, RoPE, which only the Mac target can do without, and the appends. A model with another norm or with separate products for queries, keys and values is refused. A body of steps in the Task was [considered and rejected](../compiler/dialects/dialect-mkg/docs/Design.md#adr-7-attention-is-several-ops-in-the-graph-and-one-task-on-the-gpu) for now.
+- `mkg.slice`, `mkg.rope` and `mkg.cache_append` compile only in front of attention, because no lowering to `mkf` exists for them. So does `mkg.reshape` for NVIDIA GPUs. On a Mac it is another view of the same memory, but no kernel is fused across it.
 - Weights of 4 bits (`mxfp4`) and functions of a left operand, such as the gains of a norm that no weight can take, compile only in products with few rows. The templates for tensor cores refuse them.
 - Recurrences (`mkg.gated_delta`), sigmoids, chunks of a prompt and weights in the 4-bit format of MLX compile only for a Mac. The compiler for NVIDIA GPUs refuses them.
 - A purely elementwise kernel lowers to Stage A but cannot be specialized for warps.

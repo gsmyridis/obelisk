@@ -46,6 +46,8 @@ pub enum AttentionOpErr {
         always: usize,
         found: usize,
     },
+    #[error("{op_name} has no kernel without RoPE")]
+    Unrotated { op_name: String },
     #[error("{op_name}: `{buffer}` must be {expected}")]
     BufferMismatch {
         op_name: String,
@@ -201,7 +203,12 @@ impl<'a> BufferChecks<'a> {
         };
         tile_m.verify(self.ctx)?;
         config.verify(self.ctx)?;
-        Ok((tile_m.size(), config.config()))
+        let config = config.config();
+        if !config.is_rotated {
+            let op_name = self.op_name.clone();
+            return verify_err!(self.loc.clone(), AttentionOpErr::Unrotated { op_name });
+        }
+        Ok((tile_m.size(), config))
     }
 
     /// Checks that `op` has the operands that are `always` there, and then as many as

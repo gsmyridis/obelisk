@@ -62,7 +62,7 @@ use common::{DType, Dim, TypeExt};
 use dialect_mkf::ops::kernel::KernelOp;
 use dialect_mkg::{
     interfaces::StructuredOpInterface,
-    ops::{GatherOp, GraphOp, OutputOp},
+    ops::{GatherOp, GraphOp, OutputOp, ReshapeOp},
     passes::{InitSplit, InputSource},
     types::TensorType,
 };
@@ -261,9 +261,22 @@ impl Emitter<'_> {
         self.add_scratch(split.init)
     }
 
-    /// Adds a buffer for every value of `graph` that has none yet.
+    /// Adds a buffer for every value of `graph` that has none yet. A reshaped tensor is in the buffer of
+    /// the original one, whose elements are in the same order.
     fn add_scratch(&mut self, graph: GraphOp) -> Result<(), CodegenErr> {
         for op in graph.get_entry_block(self.ctx).iter(self.ctx) {
+            if let Some(reshape) = Operation::get_op::<ReshapeOp>(op, self.ctx) {
+                let from = self.buffer_of[&reshape.get_operand_input(self.ctx)];
+                let to = reshape.get_result_res(self.ctx);
+                // Weights may be stored in another order than that of the graph.
+                if self.is_weight[from] || self.buffer_of.contains_key(&to) {
+                    return Err(CodegenErr::unsupported(
+                        "a reshape of a weight, or one that is a result of the graph",
+                    ));
+                }
+                self.buffer_of.insert(to, from);
+                continue;
+            }
             for value in op.deref(self.ctx).results() {
                 if !self.buffer_of.contains_key(&value) {
                     self.add_tensor(value, Content::Scratch, false)?;
@@ -329,7 +342,7 @@ impl Emitter<'_> {
         let ctx = self.ctx;
         let mut dispatches = Vec::new();
         for op in graph.get_entry_block(ctx).iter(ctx) {
-            if Operation::is_op::<OutputOp>(op, ctx) {
+            if Operation::is_op::<OutputOp>(op, ctx) || Operation::is_op::<ReshapeOp>(op, ctx) {
                 continue;
             }
             let launches = if let Some(math) = kernels.get(&op) {

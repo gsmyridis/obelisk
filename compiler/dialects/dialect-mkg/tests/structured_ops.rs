@@ -10,8 +10,12 @@ use dialect_mkg::{
     },
 };
 use pliron::{
-    common_traits::Verify, context::Context, operation::Operation, parsable::parse_from_str,
-    printable::Printable, result::ExpectOk,
+    common_traits::Verify,
+    context::Context,
+    operation::Operation,
+    parsable::{Parsable, parse_from_str},
+    printable::Printable,
+    result::ExpectOk,
 };
 use rstest::rstest;
 
@@ -36,8 +40,13 @@ fn attention(
     config: AttentionConfig,
 ) -> pliron::result::Result<DecodeAttentionOp> {
     let v = parse_values(ctx, types);
-    let optional = OptionalInputs::of(&v[6..]).expect("at most 3 optional inputs");
-    DecodeAttentionOp::new(ctx, v[0], v[1], v[2], v[3], v[4], v[5], optional, config)
+    let (inputs, optional) = v.split_at(config.num_inputs());
+    let optional = OptionalInputs::of(optional).expect("at most 3 optional inputs");
+    let &[qkv, k_cache, v_cache, ref tables @ .., pos] = inputs else {
+        panic!("at least 4 operands");
+    };
+    let tables = tables.first_chunk().copied();
+    DecodeAttentionOp::new(ctx, qkv, k_cache, v_cache, tables, pos, optional, config)
 }
 
 /// Catches an op whose printed text does not parse, and an attention config that loses digits.
@@ -102,6 +111,22 @@ fn gather_needs_integer_indices() {
         ],
     );
     assert!(GatherOp::new(ctx, v[0], v[1]).is_err());
+}
+
+/// Without RoPE, the positions follow the caches. An op that kept the places of the others would read a gain
+/// as positions.
+#[test]
+fn attention_without_rope_has_no_tables() {
+    let ctx = &mut Context::new();
+    let config = CONFIG.with_rotation(false);
+    let [qkv, k_cache, v_cache, _, _, pos, q_norm, k_norm] = OPERANDS;
+    let types = [qkv, k_cache, v_cache, pos, q_norm, k_norm];
+    let op = attention(ctx, &types, config).expect_ok(ctx);
+    let text = op.config(ctx).disp(ctx).to_string();
+    let parsed: AttentionConfig =
+        parse_from_str(AttentionConfig::parser(()), ctx, &text).expect_ok(ctx);
+    assert_eq!(parsed, config);
+    assert!(attention(ctx, &types, CONFIG).is_err());
 }
 
 /// The head counts must divide, and a cache per sequence must fit the batch. Without a batch
@@ -312,10 +337,13 @@ fn attention_checks_its_operands(#[case] cache: &str, #[case] scale: f64, #[case
 }
 
 /// The kernels index with sizes that they take from these types: here 2 heads of 64 elements that share a
-/// query and a key of 32, so 192 mixed columns, and 4 numbers for the heads.
+/// query and a key of 32, so 192 mixed columns, and 4 numbers for the heads. A second update adds a key, 2
+/// values and 2 numbers.
 #[rstest]
 #[case::batch("[4, 196]", "[192, 4]", "[4, 3, 192]", "[4, 2, 64, 32], f32", true)]
 #[case::chunk("[4, 196]", "[192, 4]", "[3, 192]", "[2, 64, 32], f32", true)]
+#[case::two_updates("[4, 358]", "[352, 4]", "[4, 3, 352]", "[4, 2, 64, 32], f32", true)]
+#[case::half_an_update("[4, 278]", "[272, 4]", "[4, 3, 272]", "[4, 2, 64, 32], f32", false)]
 #[case::other_batch("[4, 196]", "[192, 4]", "[4, 3, 192]", "[2, 2, 64, 32], f32", false)]
 #[case::chunks("[4, 196]", "[192, 4]", "[2, 3, 192]", "[2, 2, 64, 32], f32", true)]
 #[case::history_of_a_batch("[4, 196]", "[192, 4]", "[4, 3, 192]", "[2, 64, 32], f32", false)]
@@ -338,11 +366,10 @@ fn gated_delta_checks_its_operands(
         state,
         "[2], bf16",
         "[2], bf16",
-        "[64], bf16",
         "[4], si32",
     ];
     let types = types.map(|t| format!("mkg.tensor <{t}, gpu:0>"));
     let v = parse_values(ctx, &types.each_ref().map(String::as_str));
-    let operands = v.try_into().expect("eight types");
+    let operands = v.try_into().expect("seven types");
     assert_eq!(GatedDeltaOp::new(ctx, operands, 1e-6).is_ok(), legal);
 }

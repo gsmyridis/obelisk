@@ -200,7 +200,6 @@ class NativeContext:
         state_handle: int,
         decay_log_handle: int,
         decay_bias_handle: int,
-        gain_handle: int,
         pos_handle: int,
         eps: float,
         loc_name: str | None = None,

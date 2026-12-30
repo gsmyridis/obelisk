@@ -32,7 +32,6 @@ from obelisk.nn import (
     RMSNorm,
     Sequential,
     SwiGLUBlock,
-    rope_tables,
 )
 from obelisk.pipelines.architectures.decoder_common import DecoderForCausalLM
 from obelisk.pipelines.architectures.gpt_oss import (
@@ -234,9 +233,7 @@ class EmittedMojoTests(unittest.TestCase):
         emitted = graph.emit_mojo(emit_checks=True)
 
         bits = reference.random_weights(emitted, self.rng)
-        cos, sin = rope_tables(
-            MAX_SEQ_LEN, config.head_dim, config.rope_theta, scaling=config.rope_scaling
-        )
+        cos, sin = config.rope_tables(MAX_SEQ_LEN)
         tokens = self.rng.integers(0, config.vocab_size, (1, 4)).astype(np.int32)
         steps = [
             {

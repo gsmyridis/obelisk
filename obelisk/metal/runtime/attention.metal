@@ -94,16 +94,17 @@ static inline Partial<C> merge_partials(P from, uint count, uint stride, uint la
     return merged;
 }
 
-/// Rotates pairs `(i, i + HEAD_DIM / 2)` of a head by the angles of a position. The other element of
-/// a pair is in the lane 16 further.
+/// Rotates pairs `(i, i + HEAD_DIM / 2)` of a head by the angles of `position`. The other element of
+/// a pair is in the lane 16 further. A model without tables does not rotate.
 template <typename C>
 static inline HeadPart<C> rotate(
-    HeadPart<C> x, device const float* cos, device const float* sin, uint lane
+    HeadPart<C> x, device const float* cos_table, device const float* sin_table, uint position, uint lane
 ) {
+    if (cos_table == nullptr) return x;
     const HeadPart<C> other = simd_shuffle(x, ushort(lane ^ 16));
-    const uint pair = lane & 15;
-    const HeadPart<C> c = ((device const HeadPart<C>*)cos)[pair];
-    const HeadPart<C> s = ((device const HeadPart<C>*)sin)[pair];
+    const uint pair = position * 16 + (lane & 15);
+    const HeadPart<C> c = ((device const HeadPart<C>*)cos_table)[pair];
+    const HeadPart<C> s = ((device const HeadPart<C>*)sin_table)[pair];
     return lane < 16 ? x * c - other * s : x * c + other * s;
 }
 
@@ -142,8 +143,6 @@ static void attend_to_part(
     const uint kv_head = first_head / GROUP;
 
     const uint position = uint(positions[row]);
-    device const float* cos = cos_table + position * (C::HEAD_DIM / 2);
-    device const float* sin = sin_table + position * (C::HEAD_DIM / 2);
     // Head `h` of the row is at `heads[h * LANES + lane]`: first the queries, then keys and values.
     device const E* heads = (device const E*)qkv + row * (C::HEADS + 2 * C::KV_HEADS) * LANES + at.lane;
 
@@ -151,7 +150,7 @@ static void attend_to_part(
     Partial<C> sums[C::QUERIES];
     for (uint q = 0; q < C::QUERIES; ++q) {
         const V head = normalize_head<C>(V(heads[(first_head + q) * LANES]), q_gain, at.lane);
-        queries[q] = rotate<C>(head, cos, sin, at.lane) * C::SCALE;
+        queries[q] = rotate<C>(head, cos_table, sin_table, position, at.lane) * C::SCALE;
         sums[q] = {V(0.0f), -INFINITY, 0.0f};
     }
 
@@ -161,7 +160,7 @@ static void attend_to_part(
 
     if (part == C::PARTS - 1 && at.simdgroup == 0) {
         const V head = normalize_head<C>(V(heads[(C::HEADS + kv_head) * LANES]), k_gain, at.lane);
-        const E key = E(rotate<C>(head, cos, sin, at.lane));
+        const E key = E(rotate<C>(head, cos_table, sin_table, position, at.lane));
         const E value = heads[(C::HEADS + C::KV_HEADS + kv_head) * LANES];
         if (first_head % GROUP == 0) {
             keys[position * NEXT_TOKEN] = key;

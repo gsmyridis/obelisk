@@ -276,6 +276,10 @@ The outputs that one SIMD group, or the SIMD groups of one threadgroup, compute 
 Consecutive tokens of a sequence, 512 or 64, that a graph reads at once to get a prompt into the KV cache. A graph may read a chunk of several sequences.
 _Avoid_: prefill batch
 
+**Loop**:
+One pass of a token through layers that a model runs several times with the same weights. Each loop has caches and states of its own. The number of loops is fixed when the graph is traced.
+_Avoid_: iteration, recurrence (a layer that carries a state from token to token)
+
 **Expert group**:
 Pairs of a row and one of its choices that all chose the same expert, so that they multiply the same weights: 8 or 16 in a chunk, and one in a step.
 

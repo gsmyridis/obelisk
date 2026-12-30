@@ -10,7 +10,14 @@ import numpy as np
 from .artifact import BufferSpec
 from .dtype import DType
 
-__all__ = ["NUMPY_DTYPES", "as_array", "check_names", "shape_of", "to_bf16"]
+__all__ = [
+    "NUMPY_DTYPES",
+    "as_array",
+    "check_names",
+    "from_bf16",
+    "shape_of",
+    "to_bf16",
+]
 
 NUMPY_DTYPES = {
     DType.bool: np.dtype(np.bool_),
@@ -36,6 +43,11 @@ def to_bf16(x: np.ndarray) -> np.ndarray:
     """Returns the bits of ``x`` rounded to ``bf16``, to nearest and to even on a tie."""
     bits = np.asarray(x, np.float32).view(np.uint32).astype(np.uint64)
     return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def from_bf16(bits: np.ndarray) -> np.ndarray:
+    """Returns the ``float32`` values of the bits of ``bf16`` numbers."""
+    return (np.asarray(bits).astype(np.uint32) << 16).view(np.float32)
 
 
 def check_names(

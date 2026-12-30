@@ -1,4 +1,4 @@
-"""SwiGLU, Qwen3, Llama 3 and GPT-OSS written out from their definitions, in float64 numpy.
+"""SwiGLU, Qwen3, Llama 3, GPT-OSS and Dory 2.0 written out from their definitions, in float64.
 
 They share nothing with the compiler: no rewrite, no fusion, no KV cache. The tests of emitted
 code compare with them, both on the host and on an H100.
@@ -18,6 +18,7 @@ from obelisk.dtype import DType
 from obelisk.metal.artifact import EmittedMetal
 from obelisk.nn import YarnRopeScaling
 from obelisk.pipelines.architectures.decoder_common import DecoderConfig
+from obelisk.pipelines.architectures.dory2 import Dory2Config
 
 
 def from_bf16(bits: np.ndarray) -> np.ndarray:
@@ -214,6 +215,8 @@ def rope_frequencies(config: DecoderConfig) -> np.ndarray:
     """The angle per position of each pair of a head, by the definition of the RoPE types
     ``llama3``, a case distinction, and ``yarn``, a ramp over the positions of the pairs."""
     half = config.head_dim // 2
+    assert config.rope_theta is not None
+    log_theta = np.log(config.rope_theta)
     frequencies = config.rope_theta ** (-np.arange(half) / half)
     if (scaling := config.rope_scaling) is None:
         return frequencies
@@ -221,9 +224,7 @@ def rope_frequencies(config: DecoderConfig) -> np.ndarray:
 
         def pair_with_turns(turns: float) -> float:
             context = scaling.original_max_position_embeddings
-            return (
-                half * np.log(context / (turns * 2 * np.pi)) / np.log(config.rope_theta)
-            )
+            return half * np.log(context / (turns * 2 * np.pi)) / log_theta
 
         low = pair_with_turns(scaling.beta_fast)
         high = pair_with_turns(scaling.beta_slow)
@@ -335,9 +336,11 @@ def gated_delta(
     conv: np.ndarray,
     decay_log: np.ndarray,
     decay_bias: np.ndarray,
-    gain: np.ndarray,
     *,
     key_heads: int,
+    key_dim: int,
+    value_dim: int,
+    updates: int,
     eps: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """:func:`obelisk.graph.ops.gated_delta` for all tokens of one sequence, one row each.
@@ -345,33 +348,238 @@ def gated_delta(
     Returns:
         The results, and the state after the last token.
     """
-    heads, dim = len(decay_log), len(gain)
+    heads, length = len(decay_log), len(projections)
     mixed, stored, forgotten = np.split(
-        projections, [len(conv), len(conv) + heads], axis=1
+        projections, [len(conv), len(conv) + updates * heads], axis=1
     )
     before = np.zeros((conv.shape[1] - 1, len(conv)))
     windows = np.lib.stride_tricks.sliding_window_view(
         np.concatenate([before, mixed]), conv.shape[1], axis=0
     )
     x = (windows * conv).sum(-1)
-    x = (x / (1 + np.exp(-x))).reshape(len(x), -1, dim)
-    query, key, value = np.split(x, [key_heads, 2 * key_heads], axis=1)
-
-    def normalized(heads_of_key: np.ndarray) -> np.ndarray:
-        squares = (heads_of_key**2).sum(-1, keepdims=True)
-        unit = heads_of_key / np.sqrt(squares + eps)
-        return unit.repeat(heads // key_heads, axis=1)
-
-    query, key = normalized(query) / np.sqrt(dim), normalized(key)
-    store = 1 / (1 + np.exp(-stored))
+    x = x / (1 + np.exp(-x))
+    keys, values = np.split(x, [(updates + 1) * key_heads * key_dim], axis=1)
+    keys = keys.reshape(length, updates + 1, key_heads, key_dim)
+    keys = keys / np.sqrt((keys**2).sum(-1, keepdims=True) + eps)
+    keys = keys.repeat(heads // key_heads, axis=2)
+    values = values.reshape(length, updates, heads, value_dim)
+    store = 1 / (1 + np.exp(-stored.reshape(length, updates, heads, 1)))
     decay = np.exp(-np.exp(decay_log) * np.logaddexp(0, forgotten + decay_bias))
-    state = np.zeros((heads, dim, dim))
+    state = np.zeros((heads, value_dim, key_dim))
     results = []
-    for q, k, v, s, d in zip(query, key, value, store, decay, strict=True):
-        state *= d[:, None, None]
-        change = s[:, None] * (v - np.einsum("hvk,hk->hv", state, k))
-        state += np.einsum("hv,hk->hvk", change, k)
-        results.append(np.einsum("hvk,hk->hv", state, q))
-    read = np.stack(results)
-    read /= np.sqrt((read**2).mean(-1, keepdims=True) + eps)
-    return (read * gain).reshape(len(read), -1), state
+    for (q, *ks), vs, ss, d in zip(keys, values, store, decay, strict=True):
+        state = state * d[:, None, None]
+        for k, v, s in zip(ks, vs, ss, strict=True):
+            change = s * (v - np.einsum("hvk,hk->hv", state, k))
+            state += np.einsum("hv,hk->hvk", change, k)
+        results.append(np.einsum("hvk,hk->hv", state, q) / np.sqrt(key_dim))
+    return np.stack(results).reshape(length, -1), state
+
+
+def random_dory2(
+    config: Dory2Config, rng: np.random.Generator
+) -> dict[str, np.ndarray]:
+    """A checkpoint with the names and layouts of NVIDIA, and random values."""
+    dim, inner = config.hidden_size, config.loop_conditioning_hidden_size
+    rank = config.loop_adapter_rank
+    heads, updates = config.linear_num_value_heads, config.linear_num_householder
+    query = config.linear_num_key_heads * config.linear_key_head_dim
+    value = heads * config.linear_value_head_dim
+    queries = config.num_attention_heads * config.head_dim
+    # The shape of each projection, and whether it has a bias.
+    projections = {
+        "lm_head": (config.vocab_size, dim, False),
+        "model.loop_conditioner.mlp.0": (inner, 2 * inner, True),
+        "model.loop_conditioner.mlp.2": (inner, inner, True),
+        "model.state_update.proj": (dim, dim, True),
+        **{
+            f"model.loop_seam.{part}": (dim, inner, True)
+            for part in ("entry_gamma", "entry_beta", "exit_gate", "input_mix")
+        },
+    }
+    mixers: dict[str, dict[str, tuple[int, int]]] = {
+        "mlp": {
+            "up": (config.intermediate_size, dim),
+            "down": (dim, config.intermediate_size),
+        },
+        "full_attention": {
+            "q": (queries, dim),
+            "k": (config.kv_dim, dim),
+            "v": (config.kv_dim, dim),
+            "o": (dim, queries),
+        },
+        "linear_attention": {
+            "q": (query, dim),
+            "k": (updates * query, dim),
+            "v": (updates * value, dim),
+            "b": (updates * heads, dim),
+            "a": (heads, dim),
+            "z": (value, dim),
+            "out": (dim, value),
+        },
+    }
+    shapes: dict[str, tuple[int, ...]] = {
+        "model.embed_tokens.weight": (config.vocab_size, dim),
+        "model.norm_f.weight": (dim,),
+        "model.loop_seam.entry_norm.weight": (dim,),
+        "model.state_update.base_alpha_raw": (dim,),
+    }
+    for i, kind in enumerate(config.layer_types):
+        layer = f"model.layers.{i}"
+        shapes[f"{layer}.norm.weight"] = (dim,)
+        for part, shape in mixers[kind].items():
+            projections[f"{layer}.mixer.{part}_proj"] = (*shape, False)
+        if kind == "linear_attention":
+            shapes |= {
+                f"{layer}.mixer.conv1d.weight": (
+                    (updates + 1) * query + updates * value,
+                    1,
+                    config.linear_conv_kernel_dim,
+                ),
+                f"{layer}.mixer.A_log": (heads,),
+                f"{layer}.mixer.dt_bias": (heads,),
+                f"{layer}.mixer.norm.weight": (value,),
+            }
+        if i >= config.n_input_layers:
+            of_loop = f"{layer}.loop_conditioning"
+            projections |= {
+                f"{of_loop}.{part}_head": (dim, inner, True)
+                for part in ("gamma", "beta", "gate")
+            }
+            projections[f"{of_loop}.adapter_gate"] = (rank, inner, True)
+            projections[f"{of_loop}.down_proj"] = (rank, dim, False)
+            projections[f"{of_loop}.up_proj"] = (dim, rank, False)
+    for name, (rows, columns, has_bias) in projections.items():
+        shapes[f"{name}.weight"] = (rows, columns)
+        if has_bias:
+            shapes[f"{name}.bias"] = (rows,)
+
+    def limits(name: str) -> tuple[float, float]:
+        if "norm" in name:
+            return 0.5, 1.5
+        if name.endswith("weight") and "conv1d" not in name:
+            return -0.1, 0.1
+        # A gate far from 1, or a large shift, would leave little of the layers.
+        return (-0.3, 0.3) if name.endswith("bias") else (-1.0, 1.0)
+
+    return {
+        name: to_bf16(rng.uniform(*limits(name), shape))
+        for name, shape in shapes.items()
+    }
+
+
+def dory2_logits(
+    config: Dory2Config, checkpoint: Mapping[str, np.ndarray], tokens: np.ndarray
+) -> np.ndarray:
+    """The logits after every token of ``tokens [length]``, computed all at once.
+
+    ``checkpoint`` has the arrays with the names and layouts of NVIDIA, so that this also checks how
+    they are converted.
+    """
+
+    def get(name: str) -> np.ndarray:
+        return from_bf16(np.asarray(checkpoint[name]))
+
+    def linear(name: str, x: np.ndarray) -> np.ndarray:
+        y = x @ get(f"{name}.weight").T
+        return y + get(f"{name}.bias") if f"{name}.bias" in checkpoint else y
+
+    def silu(x: np.ndarray) -> np.ndarray:
+        return x * sigmoid(x)
+
+    def sigmoid(x: np.ndarray) -> np.ndarray:
+        return 1 / (1 + np.exp(-x))
+
+    def norm(name: str, x: np.ndarray) -> np.ndarray:
+        return rms_norm(x, get(f"{name}.weight"), config.rms_norm_eps)
+
+    def waves(value: float) -> np.ndarray:
+        half = config.loop_conditioning_hidden_size // 2
+        angles = value * np.exp(-np.log(100.0) * np.arange(half) / half) * 100.0
+        return np.concatenate([np.cos(angles), np.sin(angles)])
+
+    def condition(progress: float) -> np.ndarray:
+        budget = config.num_loops / config.loop_conditioning_max_loops
+        x = np.concatenate([waves(progress), waves(budget)])
+        mlp = "model.loop_conditioner.mlp"
+        return linear(f"{mlp}.2", silu(linear(f"{mlp}.0", x)))
+
+    def attention(name: str, x: np.ndarray) -> np.ndarray:
+        q, k, v = (
+            linear(f"{name}.{part}_proj", x).reshape(len(x), -1, config.head_dim)
+            for part in "qkv"
+        )
+        shared = config.num_attention_heads // config.num_key_value_heads
+        k, v = k.repeat(shared, axis=1), v.repeat(shared, axis=1)
+        scores = np.einsum("qhd,khd->hqk", q, k) / np.sqrt(config.head_dim)
+        scores = np.where(np.tri(len(x), dtype=bool), scores, -np.inf)
+        scores = np.exp(scores - scores.max(-1, keepdims=True))
+        scores /= scores.sum(-1, keepdims=True)
+        read = np.einsum("hqk,khd->qhd", scores, v).reshape(len(x), -1)
+        return linear(f"{name}.o_proj", read)
+
+    def recurrence(name: str, x: np.ndarray) -> np.ndarray:
+        q, k, v, b, a, z = (linear(f"{name}.{part}_proj", x) for part in "qkvbaz")
+        conv = get(f"{name}.conv1d.weight")[:, 0]
+        # The filters are stored for the values, the keys and then the query.
+        value_filters, key_filters, query_filters = np.split(
+            conv, [v.shape[1], v.shape[1] + k.shape[1]]
+        )
+        read, _ = gated_delta(
+            np.concatenate([q, k, v, b, a], axis=1),
+            np.concatenate([query_filters, key_filters, value_filters]),
+            get(f"{name}.A_log"),
+            get(f"{name}.dt_bias"),
+            key_heads=config.linear_num_key_heads,
+            key_dim=config.linear_key_head_dim,
+            value_dim=config.linear_value_head_dim,
+            updates=config.linear_num_householder,
+            eps=1e-6,
+        )
+        groups = (read * silu(z)).reshape(len(x), config.linear_num_key_heads, -1)
+        mean = (groups**2).mean(-1, keepdims=True)
+        normalized = (groups / np.sqrt(mean + config.rms_norm_eps)).reshape(z.shape)
+        return linear(f"{name}.out_proj", normalized * get(f"{name}.norm.weight"))
+
+    def layer(i: int, x: np.ndarray, c: np.ndarray | None) -> np.ndarray:
+        name = f"model.layers.{i}"
+        y, gate = norm(f"{name}.norm", x), np.float64(1)
+        if c is not None:
+            of_loop = f"{name}.loop_conditioning"
+            y = (1 + linear(f"{of_loop}.gamma_head", c)) * y
+            y = y + linear(f"{of_loop}.beta_head", c)
+            inner = linear(f"{of_loop}.down_proj", y)
+            inner = linear(f"{of_loop}.adapter_gate", c) * inner
+            y = y + linear(f"{of_loop}.up_proj", inner)
+            gate = 1 + linear(f"{of_loop}.gate_head", c)
+        kind = config.layer_types[i]
+        if kind == "mlp":
+            hidden = np.maximum(linear(f"{name}.mixer.up_proj", y), 0) ** 2
+            return x + gate * linear(f"{name}.mixer.down_proj", hidden)
+        mixer = attention if kind == "full_attention" else recurrence
+        return x + gate * mixer(f"{name}.mixer", y)
+
+    state = get("model.embed_tokens.weight")[tokens]
+    for i in range(config.n_input_layers):
+        state = layer(i, state, None)
+    first = state
+    seam = "model.loop_seam"
+    for loop in range(config.num_loops):
+        c = condition((loop + 1) / config.num_loops)
+        x = begin = state + first
+        if loop > 0:
+            x = (1 + linear(f"{seam}.entry_gamma", c)) * norm(
+                f"{seam}.entry_norm", begin
+            )
+            x = x + linear(f"{seam}.entry_beta", c)
+            x = x + linear(f"{seam}.input_mix", c) * first
+        for i in config.recurrent_layers:
+            x = layer(i, x, c)
+        moved = sigmoid(linear("model.state_update.proj", begin))
+        moved *= np.logaddexp(0, get("model.state_update.base_alpha_raw"))
+        new = state + moved * (x - state)
+        gate = (loop == 0) + linear(f"{seam}.exit_gate", c)
+        state = state + gate * (new - state)
+    for i in config.output_layers:
+        state = layer(i, state, condition(1.0))
+    return linear("lm_head", norm("model.norm_f", state))

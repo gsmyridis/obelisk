@@ -910,13 +910,22 @@ One SIMD group has a threadgroup, and its loops are unrolled.
 
 **Measured** for one layer of Qwen3.8 27B and 512 tokens: 1.49 ms. The earlier version kept the queries in registers and took 4.22 ms with 8 SIMD groups on a core, 5.19 with 4, 6.6 with 12 and 9.2 with 16.
 
-### A recurrence is three kernels
+### A recurrence is two kernels
 
 Three of four layers of Qwen3.8 27B have a Gated DeltaNet instead of attention: a matrix for each head, which every token changes a little.
-One kernel mixes each token with the ones before, one updates the matrix, 8 of its columns in a task, and one normalizes what was read.
-A chunk goes through its tokens in order, but the columns are independent, so there is still enough to do for all cores.
+Dory 2.0 has a gated DeltaProduct, which changes it three times per token.
+One kernel mixes each token with the ones before, and one updates the matrix, 8 of its rows in a task, and reads from it.
+The norm of what was read is an ordinary kernel, because the two models normalize differently.
+A chunk goes through its tokens in order, but the rows are independent, so there is still enough to do for all cores.
 
-**Measured** on a chunk of 512 tokens: 0.09 of 2.44 s are spent in these kernels, and nearly all of the rest in products.
+**Measured** kernel by kernel, for Dory 2.0 with 2 loops and one sequence: the two kernels take 13 us for each of the 34 recurrences of a step, about 0.4 ms of 28.1. We have not measured them against a single kernel.
+
+### What a loop changes is computed once
+
+A layer of Dory 2.0 that runs in several loops scales and shifts its input differently in each, by the results of 4 projections of a vector that says which loop it is.
+That vector is the same for all tokens. So the projections are done when the weights are loaded, and a step only reads their results.
+
+**Derived** from the sizes of these projections: with 2 loops they are 0.31 GB for each step, which take 0.8 ms to read, 3% of a step. With 4 loops it would be 1.4 ms. We never built the version that computes them in every step.
 
 ### The next step starts before the host has the last token
 

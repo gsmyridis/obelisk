@@ -13,7 +13,6 @@ def gated_delta(
     state: StrongTensorValueLike,
     decay_log: StrongTensorValueLike,
     decay_bias: StrongTensorValueLike,
-    gain: StrongTensorValueLike,
     pos: StrongTensorValueLike,
     *,
     eps: float,
@@ -22,7 +21,8 @@ def gated_delta(
 
     Each head remembers the tokens so far in a matrix from keys to values, of a size that does
     not grow. A new token scales the matrix down, stores its value under its key, and reads what is
-    stored under its query.
+    stored under its query. In a `gated DeltaProduct <https://arxiv.org/abs/2502.10297>`_ a token
+    stores several values, one after the other. What is read is usually normalized next.
 
     ``history`` and ``state`` are updated in place. So they must be inputs of the graph that no
     other operation uses, which is checked when the graph is verified. A token at position 0 finds
@@ -45,7 +45,6 @@ def gated_delta(
             gpu(batch, heads, dim, dim, dtype=DType.float32),
             gpu(heads),
             gpu(heads),
-            gpu(dim),
             gpu(batch, dtype=DType.int32),
         ]
         with Graph("remember", types) as graph:
@@ -56,7 +55,8 @@ def gated_delta(
     Args:
         projections: For each new token its queries, keys, values, and for each head how much of the
             value is stored, before a sigmoid, and how fast the head forgets. Consecutive heads
-            share a query and a key.
+            share a query and a key. With several values, first come all keys, then all values,
+            and then how much of each is stored. The sizes tell how many there are.
         conv: The filter that each column of queries, keys and values is convolved with, over a few
             tokens that end with the new one: ``[columns, tokens]``.
         history: These columns of the last ``tokens - 1`` tokens: ``[batch, tokens - 1, columns]``.
@@ -65,10 +65,8 @@ def gated_delta(
         state: The matrices, of shape ``[batch, heads, value_dim, key_dim]`` in float32.
         decay_log: The logarithm of how fast each head forgets.
         decay_bias: What is added to what the token says about that.
-        gain: What the elements of each head of the result are multiplied by, after they are
-            normalized: ``[value_dim]``.
         pos: The position of each new token, counted from 0: an int32 tensor of shape ``[batch]``.
-        eps: What is added to sums and means of squares.
+        eps: What is added to the sums of squares that queries and keys are normalized by.
 
     Returns:
         A tensor of shape ``[batch, heads * value_dim]`` with the dtype of ``projections``.
@@ -84,7 +82,6 @@ def gated_delta(
         state,
         decay_log,
         decay_bias,
-        gain,
         pos,
     )
     return graph._add_op(

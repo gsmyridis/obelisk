@@ -13,7 +13,7 @@
 //! and an Event wait in every layer. Where several Tasks share one long cache, each prepares the
 //! query again instead of waiting for a Task that does it once, and one of them appends.
 //!
-//! The pass changes no result: `mkg.decode_attention` rounds where the separate ops do. If the
+//! A model without RoPE has no `rope`. The pass changes no result: `mkg.decode_attention` rounds where the separate ops do. If the
 //! steps are not those that its kernel has, compilation fails with the reason. Neither attention
 //! nor its steps have a kernel of their own, so a slower program is never the silent outcome.
 //!
@@ -53,7 +53,7 @@ pub struct FuseAttentionErr {
 /// # Errors
 ///
 /// Returns a [`FuseAttentionErr`] for an attention whose steps are others than those in the
-/// [module docs](self), where the norms are optional.
+/// [module docs](self), where the norms and the rotations are optional.
 pub fn fuse_attention(ctx: &mut Context, graph: GraphOp) -> Result<IRStatus> {
     let ops: Vec<_> = graph.get_entry_block(ctx).iter(ctx).collect();
     let mut changed = IRStatus::Unchanged;
@@ -75,15 +75,13 @@ pub fn fuse_attention(ctx: &mut Context, graph: GraphOp) -> Result<IRStatus> {
 fn replace(ctx: &mut Context, attention: AttentionOp, steps: Steps) -> Result<()> {
     let old = attention.get_operation();
     let [k_cache, v_cache] = steps.appends.map(|append| append.get_operand_cache(ctx));
-    let Rotation { cos, sin, pos } = steps.rotation;
     let new = DecodeAttentionOp::new(
         ctx,
         steps.qkv,
         k_cache,
         v_cache,
-        cos,
-        sin,
-        pos,
+        steps.tables,
+        steps.pos,
         steps.optional,
         steps.config,
     )?;
@@ -111,15 +109,16 @@ struct Steps {
     qkv: Value,
     /// Of the keys and of the values.
     appends: [CacheAppendOp; 2],
-    rotation: Rotation,
+    /// `cos` and `sin` of the rotations, if there are any.
+    tables: Option<[Value; 2]>,
+    pos: Value,
     optional: OptionalInputs<Value>,
     config: AttentionConfig,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Rotation {
-    cos: Value,
-    sin: Value,
+    tables: [Value; 2],
     pos: Value,
 }
 
@@ -130,20 +129,21 @@ fn match_steps(ctx: &Context, attention: AttentionOp) -> Match<Steps> {
     let k_append = match_append(ctx, attention.k(ctx))?;
     let v_append = match_append(ctx, attention.v(ctx))?;
     let k_flat = producer::<ReshapeOp>(ctx, k_append.get_operand_row(ctx))
-        .ok_or("the new key must be rotated heads, side by side")?;
+        .ok_or("the new key must be heads, side by side")?;
     let k = match_heads(ctx, k_flat.get_operand_input(ctx))?;
     let (qkv, v) = match_slice(ctx, v_append.get_operand_row(ctx))?;
 
     if q.rotation != k.rotation {
-        return Err("queries and keys must be rotated by the same angles");
+        return Err("queries and keys must be rotated by the same angles, or both not at all");
     }
-    let pos = q.rotation.pos;
-    let positions = [
-        attention.pos(ctx),
-        k_append.get_operand_pos(ctx),
-        v_append.get_operand_pos(ctx),
-    ];
-    if positions.iter().any(|&other| other != pos) {
+    let pos = attention.pos(ctx);
+    let appends = [k_append, v_append].map(|append| append.get_operand_pos(ctx));
+    let rotations = q.rotation.map(|rotation| rotation.pos);
+    if appends
+        .into_iter()
+        .chain(rotations)
+        .any(|other| other != pos)
+    {
         return Err("rotation, caches and attention must use the same positions");
     }
     let side_by_side = q.columns.start == 0
@@ -172,7 +172,8 @@ fn match_steps(ctx: &Context, attention: AttentionOp) -> Match<Steps> {
     Ok(Steps {
         qkv,
         appends: [k_append, v_append],
-        rotation: q.rotation,
+        tables: q.rotation.map(|rotation| rotation.tables),
+        pos,
         optional: OptionalInputs {
             qk_norm,
             sinks: attention.sinks(ctx),
@@ -192,12 +193,12 @@ struct Heads {
     columns: SliceAttr,
     head_dim: i64,
     norm: Option<RmsNormOp>,
-    rotation: Rotation,
+    rotation: Option<Rotation>,
 }
 
 fn match_heads(ctx: &Context, value: Value) -> Match<Heads> {
-    let rope = producer::<RopeOp>(ctx, value).ok_or("queries and keys must be rotated")?;
-    let rotated = rope.get_operand_input(ctx);
+    let rope = producer::<RopeOp>(ctx, value);
+    let rotated = rope.map_or(value, |rope| rope.get_operand_input(ctx));
     // The kernel does not round the product with the gain before it rotates it.
     let norm =
         producer::<RmsNormOp>(ctx, rotated).filter(|_| dtype(ctx, rotated) == Some(DType::F32));
@@ -214,11 +215,10 @@ fn match_heads(ctx: &Context, value: Value) -> Match<Heads> {
         columns,
         head_dim,
         norm,
-        rotation: Rotation {
-            cos: rope.get_operand_cos(ctx),
-            sin: rope.get_operand_sin(ctx),
+        rotation: rope.map(|rope| Rotation {
+            tables: [rope.get_operand_cos(ctx), rope.get_operand_sin(ctx)],
             pos: rope.get_operand_pos(ctx),
-        },
+        }),
     })
 }
 

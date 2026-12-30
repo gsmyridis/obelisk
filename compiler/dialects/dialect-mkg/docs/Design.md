@@ -213,7 +213,7 @@ of interfaces are the whole check.
   the softmax and not to the steps before it. A norm over all heads, as in OLMo 2, would not fit
   either, because a Task sees one KV head. In return, `mkt`, the split of Tasks, `mkgen` and the CPU
   reference would each have to handle the body, with values spread over the lanes of a warp. A layer
-  without RoPE needs only an optional input. Reconsider when two models need different steps on the heads
+  without RoPE needs only optional inputs, which `mkg` and the Apple target have. Reconsider when two models need different steps on the heads
   of one Task.
 
 ### ADR 8: A norm is one op until attention is fused

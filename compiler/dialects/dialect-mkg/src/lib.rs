@@ -39,7 +39,7 @@
 //! | `mkg.cache_append`                    | a KV cache with one more row, written in place       |
 //! | `mkg.attention`                       | one query per row over the tokens of its cache       |
 //! | `mkg.decode_attention`                | attention with all steps that prepare the new token  |
-//! | `mkg.gated_delta`                     | the recurrence of a Gated DeltaNet                   |
+//! | `mkg.gated_delta`                     | the recurrence of a Gated DeltaNet or DeltaProduct   |
 //! | `mkg.gather`                          | rows of a table, chosen by index                     |
 //! | `mkg.argmax`                          | the position of the largest element of each row      |
 //! | `mkg.top_k_softmax`                   | the largest elements of each row, and their softmax  |

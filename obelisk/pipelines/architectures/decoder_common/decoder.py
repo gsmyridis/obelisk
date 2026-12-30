@@ -6,20 +6,24 @@ from collections.abc import Sequence
 
 from obelisk import functional as F
 from obelisk.dtype import DType
-from obelisk.graph import DimLike, Graph, TensorType
+from obelisk.graph import DimLike, TensorType
 from obelisk.nn import Embedding, Linear, Module, ModuleList, RMSNorm, SwiGLU
 from obelisk.tensor import Tensor
 
+from .causal_lm import CausalLM
 from .model_config import DecoderConfig
 
 
-class TokenMixer(Module[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor], Tensor]):
+class TokenMixer(
+    Module[[Tensor, Tensor, Tensor, Tensor | None, Tensor | None, Tensor], Tensor]
+):
     """The part of a decoder layer that tells a token about those before it.
 
     That is attention, or a recurrence.
 
     ``forward`` takes the new tokens, two states that it updates in place, the two tables of
-    :func:`obelisk.nn.rope_tables`, and the positions of the tokens.
+    :func:`obelisk.nn.rope_tables`, or ``None`` for a model without rotations, and the positions
+    of the tokens.
     """
 
     def state_types(
@@ -111,18 +115,18 @@ class DecoderAttention(TokenMixer):
         x: Tensor,
         k_cache: Tensor,
         v_cache: Tensor,
-        cos: Tensor,
-        sin: Tensor,
+        cos: Tensor | None,
+        sin: Tensor | None,
         pos: Tensor,
     ) -> Tensor:
         """Returns what each token gathers from the ones before it, and updates the caches.
 
         Args:
             x: The representation of each new token, of shape ``[batch, hidden_size]``.
-            k_cache: The rotated keys of the tokens so far. See
+            k_cache: The keys of the tokens so far, rotated if there are tables. See
                 :func:`obelisk.graph.ops.cache_append`.
             v_cache: The values of the tokens so far.
-            cos: The first table of :func:`obelisk.nn.rope_tables`.
+            cos: The first table of :func:`obelisk.nn.rope_tables`, or ``None`` to rotate nothing.
             sin: The second one.
             pos: The position of each new token, of shape ``[batch]``.
         """
@@ -135,8 +139,9 @@ class DecoderAttention(TokenMixer):
         k = F.reshape(k, [batch, config.num_key_value_heads, config.head_dim])
         if self.q_norm is not None and self.k_norm is not None:
             q, k = self.q_norm(q), self.k_norm(k)
-        q = F.rope(q, cos, sin, pos, out_dtype=qkv.dtype)
-        k = F.rope(k, cos, sin, pos, out_dtype=qkv.dtype)
+        if cos is not None and sin is not None:
+            q = F.rope(q, cos, sin, pos, out_dtype=qkv.dtype)
+            k = F.rope(k, cos, sin, pos, out_dtype=qkv.dtype)
         k_cache = F.cache_append(k_cache, F.reshape(k, [batch, config.kv_dim]), pos)
         v_cache = F.cache_append(v_cache, v, pos)
         heads = F.attention(
@@ -206,13 +211,11 @@ class DecoderLayer(Module[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor], Tens
         return x + self.mlp(self.post_attention_layernorm(x))
 
 
-class DecoderForCausalLM(Module[..., Tensor]):
+class DecoderForCausalLM(CausalLM):
     """A model that reads one token per sequence and predicts the next.
 
     Each architecture has a subclass with its name. What differs is in its config, or in a
     method that the subclass overrides.
-
-    Trace it with :meth:`trace_decode`, which knows the types of its inputs.
 
     Args:
         config: The hyperparameters of the model.
@@ -306,71 +309,12 @@ class DecoderForCausalLM(Module[..., Tensor]):
         )
         return logits if self.return_logits else F.argmax(logits)
 
-    def trace_decode(
-        self,
-        *,
-        batch_size: DimLike = 1,
-        max_seq_len: DimLike | None = None,
-        name: str | None = None,
-    ) -> Graph:
-        """Traces one decode step into a graph.
-
-        Args:
-            batch_size: The number of sequences.
-            max_seq_len: The number of positions that the KV caches hold. Defaults to
-                ``config.max_position_embeddings``.
-            name: The name of the graph, which the generated functions are named after.
-                Defaults to that of the architecture.
-
-        Returns:
-            The graph. Its inputs are the arguments of :meth:`forward`, and then the
-            parameters.
-        """
-        sequences = [] if batch_size == 1 else [batch_size]
-        types = self._input_types(batch_size, sequences, max_seq_len)
-        return self.trace(*types, name=name or self.config.architecture)
-
-    def trace_prefill(
-        self,
-        *,
-        chunk_size: int,
-        batch_size: int = 1,
-        max_seq_len: DimLike | None = None,
-        name: str | None = None,
-    ) -> Graph:
-        """Traces a graph that reads up to ``chunk_size`` tokens of each prompt at once.
-
-        Its inputs have the names of those of :meth:`trace_decode`, so that both can share the
-        weights and the KV caches. The tokens of a prompt are consecutive rows, and those of the
-        next one follow. A chunk with fewer tokens is filled up with copies of its last token at
-        the same position.
-
-        Args:
-            chunk_size: The number of tokens of each prompt.
-            batch_size: The number of prompts.
-            max_seq_len: The number of positions that the KV caches hold. Defaults to
-                ``config.max_position_embeddings``.
-            name: The name of the graph. Defaults to that of the architecture and ``_prefill``.
-
-        Returns:
-            The graph. Its results are the tokens after those that ``last`` names.
-        """
-        last = TensorType(DType.int32, [batch_size], self.device)
-        sequences: list[DimLike] = [] if batch_size == 1 else [batch_size]
-        types = self._input_types(batch_size * chunk_size, sequences, max_seq_len)
-        name = name or f"{self.config.architecture}_prefill"
-        return self.trace(*types, name=name, last=last)
-
     def _input_types(
         self,
         rows: DimLike,
         sequences: list[DimLike],
-        max_seq_len: DimLike | None,
+        max_seq_len: DimLike,
     ) -> list[TensorType]:
-        """The types of the positional arguments of :meth:`forward`, for ``rows`` tokens and
-        states with the leading dimensions ``sequences``."""
-        if max_seq_len is None:
-            max_seq_len = self.config.max_position_embeddings
         device = self.device
         per_token = TensorType(DType.int32, [rows], device)
         table = TensorType(

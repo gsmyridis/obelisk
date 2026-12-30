@@ -16,8 +16,9 @@ from obelisk.artifact import EmittedMojo
 from obelisk.dtype import DType
 from obelisk.graph import Graph, TensorType
 from obelisk.metal.artifact import EmittedMetal
-from obelisk.nn import Linear, ReLU, Sequential, SwiGLUBlock, rope_tables
+from obelisk.nn import Linear, ReLU, Sequential, SwiGLUBlock
 from obelisk.pipelines.architectures.decoder_common import DecoderConfig
+from obelisk.pipelines.architectures.dory2 import Dory2Config
 from obelisk.pipelines.architectures.gpt_oss import GptOssConfig, GptOssForCausalLM
 from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
@@ -54,6 +55,34 @@ QWEN3_5 = Qwen3_5Config(
     linear_num_value_heads=4,
     linear_num_key_heads=2,
     weight_dtype=DType.affine4,
+)
+# Each kind of layer in and after the loops. Only a third loop reads what the second one did to the
+# state.
+DORY2 = Dory2Config(
+    hidden_size=DIM,
+    intermediate_size=HIDDEN,
+    num_hidden_layers=7,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    head_dim=64,
+    vocab_size=VOCAB,
+    layer_types=(
+        *("linear_attention", "mlp"),
+        *("linear_attention", "full_attention", "mlp"),
+        *("full_attention", "mlp"),
+    ),
+    linear_num_value_heads=4,
+    linear_num_key_heads=2,
+    linear_key_head_dim=64,
+    linear_value_head_dim=32,
+    linear_num_householder=3,
+    num_loops=3,
+    n_input_layers=2,
+    n_recurrent_layers=3,
+    n_output_layers=2,
+    loop_conditioning_max_loops=4,
+    loop_conditioning_hidden_size=32,
+    loop_adapter_rank=64,
 )
 # With so many positions, a B200 streams the cache through SMEM, although it splits each row and KV
 # head into 4 parts.
@@ -227,9 +256,7 @@ class GraphChecks[Emitted: (EmittedMojo, EmittedMetal)](unittest.TestCase):
         # 64 rows on an H100, a tie in a first token put two later ones 0.135 and 0.121 off, whether
         # rows were computed together or each by itself.
         was_decided = np.logical_and.accumulate(is_decided, axis=1)
-        cos, sin = rope_tables(
-            max_seq_len, config.head_dim, config.rope_theta, scaling=config.rope_scaling
-        )
+        cos, sin = config.rope_tables(max_seq_len)
         fixed = {**bits, "cos": cos, "sin": sin}
         for mode, model in self.load(emitted, fixed, {}):
             for pos in range(tokens.shape[1]):

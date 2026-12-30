@@ -542,7 +542,7 @@ impl NativeContext {
     }
 
     /// Appends `mkg.gated_delta(..) <eps>` to `graph_handle`, with the operands in the order of the op.
-    #[pyo3(signature = (graph_handle, projections_handle, conv_handle, history_handle, state_handle, decay_log_handle, decay_bias_handle, gain_handle, pos_handle, eps, loc_name=None))]
+    #[pyo3(signature = (graph_handle, projections_handle, conv_handle, history_handle, state_handle, decay_log_handle, decay_bias_handle, pos_handle, eps, loc_name=None))]
     #[allow(clippy::too_many_arguments)]
     fn add_gated_delta(
         &mut self,
@@ -553,7 +553,6 @@ impl NativeContext {
         state_handle: u32,
         decay_log_handle: u32,
         decay_bias_handle: u32,
-        gain_handle: u32,
         pos_handle: u32,
         eps: f64,
         loc_name: Option<&str>,
@@ -565,7 +564,6 @@ impl NativeContext {
             self.values.get(state_handle)?,
             self.values.get(decay_log_handle)?,
             self.values.get(decay_bias_handle)?,
-            self.values.get(gain_handle)?,
             self.values.get(pos_handle)?,
         ];
         self.append(graph_handle, loc_name, |ctx| {

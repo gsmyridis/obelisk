@@ -39,7 +39,7 @@ pub enum DecodeAttentionErr {
     #[error("invalid mkg.decode_attention config: {reason}")]
     InvalidConfig { reason: &'static str },
     #[error(
-        "mkg.decode_attention expects 6 operands, 2 more with QK-norm and 1 more with sinks, got {found}"
+        "mkg.decode_attention expects 4 operands, 2 more with RoPE, 2 more with QK-norm and 1 more with sinks, got {found}"
     )]
     OperandCount { found: usize },
     #[error("mkg.decode_attention {0}")]
@@ -54,8 +54,8 @@ pub enum DecodeAttentionErr {
 
 /// Grouped-query attention with a KV cache. In a decode step each of the `B` rows is the new token of
 /// another sequence. If the cache has fewer sequences, each has several consecutive rows, a chunk of its
-/// prompt. The op applies the rotary position embedding (RoPE), appends the new key and value
-/// to the KV cache, and attends to all of it. With `q_norm` and `k_norm` it first applies an
+/// prompt. The op applies the rotary position embedding (RoPE) if the config says so, appends the new key and
+/// value to the KV cache, and attends to all of it. With `q_norm` and `k_norm` it first applies an
 /// RMSNorm to each head of the queries and keys, as Qwen3 does and Llama 3 does not. `sinks` add
 /// a score to every softmax as [`OptionalInputs`] says, as in GPT-OSS, and the config may limit
 /// attention to a sliding window.
@@ -70,6 +70,8 @@ pub enum DecodeAttentionErr {
 /// - `6`: `q_norm`, optional `[D_h]` (same dtype as `qkv`)
 /// - `7`: `k_norm`, optional `[D_h]` (same dtype as `qkv`)
 /// - `6` or `8`, the last one: `sinks`, optional `[H_q]` (same dtype as `qkv`)
+///
+/// Without RoPE there are no `cos` and `sin`, and the others have the next numbers.
 ///
 /// `k_cache` and `v_cache` are updated in place: row `pos` is overwritten. They must be inputs of
 /// the graph that nothing else uses, which [`StructuredOpInterface`] verifies.
@@ -100,7 +102,8 @@ impl StructuredOpInterface for DecodeAttentionOp {
     fn operand_reads(&self, ctx: &Context, operand: usize) -> Vec<DimRead> {
         match operand {
             0 => vec![DimRead::Axis(0), DimRead::Whole],
-            5 => vec![DimRead::Axis(0)],
+            // The positions are the last of the operands that are always there.
+            pos if pos + 1 == self.config(ctx).num_inputs() => vec![DimRead::Axis(0)],
             _ => {
                 let operand = self.get_operation().deref(ctx).get_operand(operand);
                 let rank = TensorType::of_value(ctx, operand).map_or(0, |t| t.rank());
@@ -115,8 +118,9 @@ impl StructuredOpInterface for DecodeAttentionOp {
 }
 
 impl DecodeAttentionOp {
-    /// Creates an `mkg.decode_attention`, with the operands that the op's documentation lists. The new
-    /// op is not inserted into any block.
+    /// Creates an `mkg.decode_attention`, with the operands that the op's documentation lists. `tables` are
+    /// `cos` and `sin`, and without them there is no RoPE, whatever `config` says. The new op is not inserted
+    /// into any block.
     ///
     /// # Errors
     ///
@@ -128,13 +132,15 @@ impl DecodeAttentionOp {
         qkv: Value,
         k_cache: Value,
         v_cache: Value,
-        cos: Value,
-        sin: Value,
+        tables: Option<[Value; 2]>,
         pos: Value,
         optional: OptionalInputs<Value>,
         config: AttentionConfig,
     ) -> Result<Self> {
-        let mut operands = vec![qkv, k_cache, v_cache, cos, sin, pos];
+        let config = config.with_rotation(tables.is_some());
+        let mut operands = vec![qkv, k_cache, v_cache];
+        operands.extend(tables.into_iter().flatten());
+        operands.push(pos);
         operands.extend(optional.iter());
         let res_ty = {
             let types = shapes_and_dtypes(ctx, &operands)?;
@@ -161,9 +167,6 @@ impl DecodeAttentionOp {
     }
 }
 
-/// How many operands are always there: `qkv`, `k_cache`, `v_cache`, `cos`, `sin` and `pos`.
-const NUM_INPUTS: usize = 6;
-
 /// The shapes and dtypes of `operands`.
 ///
 /// # Errors
@@ -186,7 +189,8 @@ fn result_type(
         .validate()
         .map_err(|reason| DecodeAttentionErr::InvalidConfig { reason })?;
     let found = operands.len();
-    if !(NUM_INPUTS..=NUM_INPUTS + 3).contains(&found) {
+    let required = config.num_inputs();
+    if !(required..=required + 3).contains(&found) {
         return Err(DecodeAttentionErr::OperandCount { found });
     }
     let (batch, dtype) = config

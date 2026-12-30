@@ -40,10 +40,9 @@ static void append_chunk(
         const HeadPart<C> key = normalize_head<C>(
             HeadPart<C>(heads[(C::HEADS + head) * LANES]), k_gain, at.lane
         );
-        const uint angles = position * (C::HEAD_DIM / 2);
         const uint place = row / C::TOKENS * C::MAX_TOKENS + position;
         const uint slot = (place * C::KV_HEADS + head) * LANES + at.lane;
-        ((FOR_ALL_CORES E*)k_cache)[slot] = E(rotate<C>(key, cos_table + angles, sin_table + angles, at.lane));
+        ((FOR_ALL_CORES E*)k_cache)[slot] = E(rotate<C>(key, cos_table, sin_table, position, at.lane));
         ((FOR_ALL_CORES E*)v_cache)[slot] = heads[(C::HEADS + C::KV_HEADS + head) * LANES];
     }
 }
@@ -97,7 +96,8 @@ static void attend_chunk(
         device const float2* cos = (device const float2*)(cos_table + position * (C::HEAD_DIM / 2) + tile.column);
         device const float2* sin = (device const float2*)(sin_table + position * (C::HEAD_DIM / 2) + tile.column);
         for (uint b = 0; b < BLOCKS / 2; ++b) {
-            const float2 c = cos[b * 4] * C::SCALE, s = sin[b * 4] * C::SCALE;
+            const float2 c = cos_table == nullptr ? C::SCALE : cos[b * 4] * C::SCALE;
+            const float2 s = cos_table == nullptr ? 0.0f : sin[b * 4] * C::SCALE;
             const float2 x = mine[b], y = mine[b + BLOCKS / 2];
             queries[b * LANES] = transposed(x * c - y * s, tile);
             queries[(b + BLOCKS / 2) * LANES] = transposed(y * c + x * s, tile);

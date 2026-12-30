@@ -36,7 +36,8 @@ pub enum GatedDeltaErr {
     )]
     State,
     #[error(
-        "mkg.gated_delta projections must be [B, 2 * H_k * D_k + H * D_v + 2 * H], with H_k a divisor of H"
+        "mkg.gated_delta projections must be [B, C + (M + 1) * H], where C is the number of columns of conv, \
+         [C, J], and of M updates: (M + 1) * H_k * D_k + M * H * D_v, with H_k a divisor of H"
     )]
     Projections,
     #[error("mkg.gated_delta operand `{name}` must be {expected}")]
@@ -53,29 +54,31 @@ pub enum GatedDeltaErr {
 // =======================================================================
 
 /// The recurrence of a [Gated DeltaNet](https://arxiv.org/abs/2412.06464), which stands in for attention:
-/// each head remembers the tokens so far in a matrix of fixed size, from keys to values.
+/// each head remembers the tokens so far in a matrix of fixed size, from keys to values. A token makes `M`
+/// updates to it, each with a key and a value of its own, as in a
+/// [gated DeltaProduct](https://arxiv.org/abs/2502.10297). A Gated DeltaNet has `M = 1`.
 ///
-/// Each row of `projections` is what the layer projects a token to: queries and keys with `H_k` heads of
-/// `D_k` elements, values with `H` heads of `D_v`, and for each of the `H` heads two numbers `b` and `a`.
-/// Consecutive value heads share a query and a key. For a token at position `t`:
+/// Each row of `projections` is what the layer projects a token to: a query and then `M` keys, each with
+/// `H_k` heads of `D_k` elements, `M` values with `H` heads of `D_v`, `M` numbers `b` for each of the `H`
+/// heads, and one number `a` for each. Consecutive value heads share a query and keys. For a token at
+/// position `t`:
 ///
 /// ```text
-/// q, k, v = silu (sum over j of conv[:, j] * rows[t - J + 1 + j])     J tokens, zeros before the first
-/// q, k    = q / |q| / sqrt (D_k),  k / |k|                           |x| = sqrt (sum (x * x) + eps)
+/// q, k[..], v[..] = silu (sum over j of conv[:, j] * rows[t - J + 1 + j])     J tokens, zeros before the first
+/// q, k[m] = q / |q| / sqrt (D_k),  k[m] / |k[m]|                     |x| = sqrt (sum (x * x) + eps)
 /// decay   = exp (-exp (decay_log) * log (1 + exp (a + decay_bias)))
-/// S[t]    = decay * S[t-1]
-/// S[t]   += (sigmoid (b) * (v - S[t] k)) k^T
-/// result  = S[t] q, over its root mean square with the same eps, times gain
+/// S       = decay * S
+/// S      += (sigmoid (b[m]) * (v[m] - S k[m])) k[m]^T                for m = 0 .. M - 1, in this order
+/// result  = S q
 /// ```
 ///
-/// Operands:
-/// - `0`: `projections`, `[B, 2 * H_k * D_k + H * D_v + 2 * H]`
-/// - `1`: `conv`, `[2 * H_k * D_k + H * D_v, J]`, the filter of each column
-/// - `2`: `history`, `[B, J - 1, 2 * H_k * D_k + H * D_v]`: the queries, keys and values of the last tokens
+/// Operands, where `C` is `(M + 1) * H_k * D_k + M * H * D_v`:
+/// - `0`: `projections`, `[B, C + (M + 1) * H]`
+/// - `1`: `conv`, `[C, J]`, the filter of each column
+/// - `2`: `history`, `[B, J - 1, C]`: the queries, keys and values of the last tokens
 /// - `3`: `state`, `[B, H, D_v, D_k]` in `f32`
 /// - `4`, `5`: `decay_log` and `decay_bias`, `[H]`
-/// - `6`: `gain`, `[D_v]`
-/// - `7`: `pos`, `[B]` in `si32`
+/// - `6`: `pos`, `[B]` in `si32`
 ///
 /// `history` and `state` are updated in place. They may have fewer sequences than there are rows, or no first
 /// dimension for a single one. Each sequence then has several consecutive tokens, with positions as for [`CacheAppendOp`](super::CacheAppendOp): copies of the
@@ -91,15 +94,15 @@ pub enum GatedDeltaErr {
     attributes = (norm_eps: FPDoubleAttr),
     operands = (
         projections: TensorType, conv: TensorType, history: TensorType, state: TensorType,
-        decay_log: TensorType, decay_bias: TensorType, gain: TensorType, pos: TensorType,
+        decay_log: TensorType, decay_bias: TensorType, pos: TensorType,
     ),
     results = (res: TensorType),
-    interfaces = [NOpdsInterface<8>, OneResultInterface, SingleDeviceInterface],
+    interfaces = [NOpdsInterface<7>, OneResultInterface, SingleDeviceInterface],
 )]
 #[derive(Debug)]
 pub struct GatedDeltaOp;
 
-/// The sizes of an [`GatedDeltaOp`], all of which its types imply.
+/// The sizes of a [`GatedDeltaOp`], all of which its types imply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GatedDeltaSizes {
     /// Value heads, each with a state.
@@ -110,12 +113,19 @@ pub struct GatedDeltaSizes {
     pub value_dim: i64,
     /// Tokens that the convolution covers.
     pub kernel_size: i64,
+    /// Updates of the state by one token.
+    pub num_updates: i64,
 }
 
 impl GatedDeltaSizes {
-    /// The columns of the queries, keys and values together.
+    /// The columns of the query and the keys together, which are the ones that are normalized.
+    pub const fn keys_dim(&self) -> i64 {
+        (self.num_updates + 1) * self.num_key_heads * self.key_dim
+    }
+
+    /// The columns of the query, the keys and the values together.
     pub const fn mixed_dim(&self) -> i64 {
-        2 * self.num_key_heads * self.key_dim + self.num_heads * self.value_dim
+        self.keys_dim() + self.num_updates * self.num_heads * self.value_dim
     }
 }
 
@@ -129,7 +139,7 @@ impl StructuredOpInterface for GatedDeltaOp {
     fn operand_reads(&self, ctx: &Context, operand: usize) -> Vec<DimRead> {
         match operand {
             0 => vec![DimRead::Axis(0), DimRead::Whole],
-            7 => vec![DimRead::Axis(0)],
+            6 => vec![DimRead::Axis(0)],
             _ => {
                 let operand = self.get_operation().deref(ctx).get_operand(operand);
                 let rank = TensorType::of_value(ctx, operand).map_or(0, |t| t.rank());
@@ -150,7 +160,7 @@ impl GatedDeltaOp {
     ///
     /// Returns an error if an operand does not have the type that the documentation gives, or if `eps` is
     /// not finite and positive.
-    pub fn new(ctx: &mut Context, operands: [Value; 8], eps: f64) -> Result<Self> {
+    pub fn new(ctx: &mut Context, operands: [Value; 7], eps: f64) -> Result<Self> {
         let [projections, _, _, state, ..] = operands;
         let res_ty = {
             let rows = TensorType::of_value(ctx, projections)?;
@@ -172,7 +182,7 @@ impl GatedDeltaOp {
         Ok(this)
     }
 
-    /// The number added to sums of squares.
+    /// The number added to the sums of squares of queries and keys.
     ///
     /// # Panics
     ///
@@ -206,13 +216,8 @@ impl GatedDeltaOp {
         let [_, Dim::Static(columns)] = *rows.shape() else {
             return verify_err!(loc, GatedDeltaErr::Projections);
         };
-        let keys = columns - num_heads * value_dim - 2 * num_heads;
-        let num_key_heads = keys / (2 * key_dim);
-        if keys <= 0 || keys % (2 * key_dim) != 0 || num_heads % num_key_heads != 0 {
-            return verify_err!(loc, GatedDeltaErr::Projections);
-        }
-        let [_, Dim::Static(kernel_size @ 2..)] = *conv.shape() else {
-            let expected = "[columns, J] with a static J of at least 2".to_string();
+        let [Dim::Static(mixed), Dim::Static(kernel_size @ 2..)] = *conv.shape() else {
+            let expected = "[C, J] with static C and J, which is at least 2".to_string();
             return verify_err!(
                 loc,
                 GatedDeltaErr::Operand {
@@ -221,13 +226,28 @@ impl GatedDeltaOp {
                 }
             );
         };
-        Ok(GatedDeltaSizes {
+        // What is not convolved are the numbers: one of each update, and one more, for each head.
+        let numbers = columns - mixed;
+        let num_updates = numbers / num_heads - 1;
+        let keys = mixed - num_updates * num_heads * value_dim;
+        let num_key_heads = keys / ((num_updates + 1).max(1) * key_dim);
+        let sizes = GatedDeltaSizes {
             num_heads,
             num_key_heads,
             key_dim,
             value_dim,
             kernel_size,
-        })
+            num_updates,
+        };
+        let is_legal = numbers % num_heads == 0
+            && num_updates > 0
+            && num_key_heads > 0
+            && num_heads % num_key_heads == 0
+            && sizes.mixed_dim() == mixed;
+        if !is_legal {
+            return verify_err!(loc, GatedDeltaErr::Projections);
+        }
+        Ok(sizes)
     }
 
     /// Checks the epsilon and the types.
@@ -273,12 +293,6 @@ impl GatedDeltaOp {
                 dtype,
             ),
             ("decay_bias", self.get_operand_decay_bias(ctx), heads, dtype),
-            (
-                "gain",
-                self.get_operand_gain(ctx),
-                vec![Dim::Static(sizes.value_dim)],
-                dtype,
-            ),
             (
                 "pos",
                 self.get_operand_pos(ctx),

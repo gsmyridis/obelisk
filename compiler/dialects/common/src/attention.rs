@@ -8,7 +8,7 @@ use std::{
 
 use pliron::{
     builtin::attributes::FPDoubleAttr,
-    combine::{Parser, optional, token},
+    combine::{Parser, attempt, optional, token},
     impl_printable_for_display,
     irfmt::parsers::spaced,
     parsable::{Parsable, ParseResult, StateStream},
@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::{DType, Dim, fmt_shape};
 
-/// Hyperparameters of decode attention with grouped queries and rotary position embedding.
+/// Hyperparameters of decode attention with grouped queries.
 ///
 /// Grouped-query attention has fewer key/value heads than query heads, so
 /// [`group_size`](Self::group_size) query heads read the same keys and values. In the IR:
@@ -25,6 +25,7 @@ use crate::{DType, Dim, fmt_shape};
 /// ```text
 /// <heads = 16, kv_heads = 8, head_dim = 128, scale = 0.08838834764831845, eps = 1e-6>
 /// <heads = 64, kv_heads = 8, head_dim = 64, scale = 0.125, eps = 1e-6, window = 128>
+/// <heads = 24, kv_heads = 8, head_dim = 128, scale = 0.08838834764831845, eps = 1e-6, unrotated>
 /// ```
 ///
 /// Two configurations are equal when their floats have the same bits. IR attributes must
@@ -44,10 +45,13 @@ pub struct AttentionConfig {
     /// How many tokens a query attends to at most: the new one and those right before it. `None`
     /// means all of them.
     pub sliding_window: Option<i64>,
+    /// Whether queries and keys are rotated by their positions (RoPE). In a model without it, other
+    /// layers tell tokens at different positions apart.
+    pub is_rotated: bool,
 }
 
 impl AttentionConfig {
-    /// Collects the hyperparameters of attention to all tokens. Nothing is checked until
+    /// Collects the hyperparameters of attention to all tokens, with RoPE. Nothing is checked until
     /// [`validate`](Self::validate).
     pub const fn new(
         num_heads: i64,
@@ -63,6 +67,7 @@ impl AttentionConfig {
             scale,
             rms_norm_eps,
             sliding_window: None,
+            is_rotated: true,
         }
     }
 
@@ -72,6 +77,16 @@ impl AttentionConfig {
             sliding_window,
             ..self
         }
+    }
+
+    /// The same attention, with RoPE or without it.
+    pub const fn with_rotation(self, is_rotated: bool) -> Self {
+        Self { is_rotated, ..self }
+    }
+
+    /// How many inputs are always there. See [`check_inputs`](Self::check_inputs).
+    pub const fn num_inputs(self) -> usize {
+        if self.is_rotated { 6 } else { 4 }
     }
 
     /// Number of query heads that share one key/value head.
@@ -132,8 +147,8 @@ impl AttentionConfig {
     /// | `qkv`     | `[B, qkv_dim]`                                          | floating point  |
     /// | `k_cache` | `[B, S_max, kv_dim]`, or `[S_max, kv_dim]`              | that of `qkv`   |
     /// | `v_cache` | that of `k_cache`                                       | that of `qkv`   |
-    /// | `cos`     | `[S_max, head_dim / 2]`                                 | `f32`           |
-    /// | `sin`     | `[S_max, head_dim / 2]`                                 | `f32`           |
+    /// | `cos`     | `[S_max, head_dim / 2]`, only with RoPE                 | `f32`           |
+    /// | `sin`     | `[S_max, head_dim / 2]`, only with RoPE                 | `f32`           |
     /// | `pos`     | `[B]`                                                   | `si32`          |
     /// | `q_norm`  | `[head_dim]`, optional                                  | that of `qkv`   |
     /// | `k_norm`  | `[head_dim]`, optional                                  | that of `qkv`   |
@@ -150,13 +165,14 @@ impl AttentionConfig {
     ///
     /// # Panics
     ///
-    /// Panics if there are fewer than 6 inputs, or more than [`OptionalInputs`] knows.
+    /// Panics if there are fewer than [`num_inputs`](Self::num_inputs), or more than [`OptionalInputs`] knows.
     pub fn check_inputs(
         self,
         inputs: &[(Vec<Dim>, DType)],
     ) -> Result<(Dim, DType), AttentionInputErr> {
-        let [qkv, k_cache, v_cache, cos, sin, pos, optional @ ..] = inputs else {
-            panic!("attention has at least 6 inputs, not {}", inputs.len());
+        let (required, optional) = inputs.split_at(self.num_inputs());
+        let [qkv, k_cache, v_cache, tables @ .., pos] = required else {
+            unreachable!("attention has at least 4 inputs");
         };
         let optional: Vec<_> = optional.iter().collect();
         let OptionalInputs { qk_norm, sinks } =
@@ -186,8 +202,8 @@ impl AttentionConfig {
         let expected = [
             ("k_cache", Some(k_cache), &k_cache.0[..], dtype),
             ("v_cache", Some(v_cache), &k_cache.0, dtype),
-            ("cos", Some(cos), &angles, DType::F32),
-            ("sin", Some(sin), &angles, DType::F32),
+            ("cos", tables.first(), &angles, DType::F32),
+            ("sin", tables.last(), &angles, DType::F32),
             ("pos", Some(pos), std::slice::from_ref(batch), DType::SI32),
             ("q_norm", qk_norm.map(|(q, _)| q), &gain, dtype),
             ("k_norm", qk_norm.map(|(_, k)| k), &gain, dtype),
@@ -265,6 +281,7 @@ impl PartialEq for AttentionConfig {
             && self.scale.to_bits() == other.scale.to_bits()
             && self.rms_norm_eps.to_bits() == other.rms_norm_eps.to_bits()
             && self.sliding_window == other.sliding_window
+            && self.is_rotated == other.is_rotated
     }
 }
 
@@ -278,6 +295,7 @@ impl Hash for AttentionConfig {
         self.scale.to_bits().hash(state);
         self.rms_norm_eps.to_bits().hash(state);
         self.sliding_window.hash(state);
+        self.is_rotated.hash(state);
     }
 }
 
@@ -292,6 +310,9 @@ impl fmt::Display for AttentionConfig {
         )?;
         if let Some(tokens) = self.sliding_window {
             write!(f, ", window = {tokens}")?;
+        }
+        if !self.is_rotated {
+            write!(f, ", unrotated")?;
         }
         write!(f, ">")
     }
@@ -324,16 +345,21 @@ impl Parsable for AttentionConfig {
             .and(fp_field("scale"))
             .skip(spaced(token(',')))
             .and(fp_field("eps"))
-            .and(optional(token(',').with(int_field("window"))))
+            .and(optional(attempt(token(',').with(int_field("window")))))
+            .and(optional(token(',').with(spaced(string("unrotated")))))
             .skip(spaced(token('>')))
             .map(
-                |(((((num_heads, num_kv_heads), head_dim), scale), eps), sliding_window)| Self {
+                |(
+                    (((((num_heads, num_kv_heads), head_dim), scale), eps), sliding_window),
+                    unrotated,
+                )| Self {
                     num_heads,
                     num_kv_heads,
                     head_dim,
                     scale: scale.into(),
                     rms_norm_eps: eps.into(),
                     sliding_window,
+                    is_rotated: unrotated.is_none(),
                 },
             )
             .parse_stream(state_stream)

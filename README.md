@@ -11,7 +11,7 @@ A Task starts as soon as the data that it needs is ready, no matter what the res
 Obelisk plans the tiles, the memory and the dependencies at compile time, and checks in the task graph that no Task reads data too early or waits forever.
 
 It targets NVIDIA Hopper (H100, H200) and Blackwell for data centers (B200), and can compile a whole decode step of Qwen3 (1.7B and 8B), Llama 3.2 (1B and 3B) and GPT-OSS 20B, a mixture of experts.
-On a Mac with an M3 or later it runs the same models as a [megakernel in Metal](docs/apple/Design.md), and also Qwen3 8B, Qwen3 30B-A3B and Qwen3.8 27B with 4-bit weights.
+On a Mac with an M3 or later it runs the same models as a [megakernel in Metal](docs/apple/Design.md), and also Qwen3 8B, Qwen3 30B-A3B and Qwen3.8 27B with 4-bit weights, and Dory 2.0 4B, whose middle layers run 1 to 4 times per token.
 It is a research project: there is no server, prompts are read in chunks only on a Mac, and only a few models and tile sizes [have run on GPUs](docs/Improvements.md#correctness).
 
 ## Example

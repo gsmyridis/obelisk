@@ -48,8 +48,13 @@ A `Tensor` here never holds numbers.
 It is either the *declaration* of a parameter ("there will be a weight of shape `[2048, 6144]`"), or a *symbol* for the result of an operation in a graph that is being built.
 
 Generic building blocks, such as linear layers and normalizations, live in `obelisk.nn`.
-Complete models, such as Qwen3, Qwen3.5, Llama 3 and GPT-OSS, live in `obelisk.pipelines.architectures`.
+Complete models, such as Qwen3, Qwen3.5, Llama 3, GPT-OSS and Dory 2.0, live in `obelisk.pipelines.architectures`.
 Many models are the same decoder with other sizes and small variations, so what they share is written once, and an architecture only says what differs: Qwen3 normalizes the heads of queries and keys, Llama 3.2 slows down some of the rotations that encode positions, and Qwen3.5 has a recurrence instead of attention in most layers.
+
+Dory 2.0 runs the layers in its middle several times.
+In the graph these **loops** are written out: the same modules are called once per loop, so they share their weights, and every call gets KV caches and states of its own.
+What a layer does differently in each loop depends only on the number of the loop, so it is computed when the weights are loaded and not in every step.
+The number of loops is therefore fixed when the model is compiled.
 
 A parameter may have another dtype than the rest of the model. GPT-OSS declares the weights of its experts as `DType.mxfp4`, with 4 bits per element. Only a product can read these, and `obelisk.mxfp4.pack` brings those of a checkpoint into the form that kernels read.
 

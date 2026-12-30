@@ -13,13 +13,14 @@
 //! | `reduce`                               | `mkf.reduce`                                 | `reduce.rs`      |
 //! | `relu`, `silu`, `rsqrt`, `cast`, `add`, `mul`, `min`, `max` | the `mkf` op of the same name         | `elementwise.rs` |
 //! | `broadcast`, `transpose`, `take`, `const` | nothing: folded into the kernels that read it | `views.rs`      |
+//! | `reshape`                              | itself: a target may read the same memory under another shape | |
 //! | structured ops (`attention`, `gather`, `argmax`, `top_k_softmax`) | itself: no kernel can express it   |                  |
 
 use common::DType;
 use dialect_mkg::{
     interfaces::StructuredOpInterface,
     ops::{
-        GraphOp, MatmulOp as MkgMatmulOp, OutputOp, ReduceOp as MkgReduceOp,
+        GraphOp, MatmulOp as MkgMatmulOp, OutputOp, ReduceOp as MkgReduceOp, ReshapeOp,
         TransposeOp as MkgTransposeOp, VecmatOp,
     },
 };
@@ -153,6 +154,7 @@ fn lower_op(
         lower_elementwise(ctx, op).map(Some)
     } else if is_view(ctx, op)
         || op_impls::<dyn StructuredOpInterface>(&*Operation::get_op_dyn(op, ctx))
+        || Operation::is_op::<ReshapeOp>(op, ctx)
         || Operation::is_op::<OutputOp>(op, ctx)
         || Operation::is_op::<KernelOp>(op, ctx)
     {

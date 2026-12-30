@@ -8,11 +8,11 @@ from typing import Any, ClassVar
 
 from obelisk.dtype import DType
 
-from ..decoder_common import DecoderConfig
+from ..decoder_common import DecoderConfig, GatedDeltaConfig
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class Qwen3_5Config(DecoderConfig):
+class Qwen3_5Config(GatedDeltaConfig):
     """Hyperparameters of the language model of a Qwen3.5 checkpoint."""
 
     architecture: ClassVar[str] = "qwen3_5"
@@ -24,39 +24,15 @@ class Qwen3_5Config(DecoderConfig):
     rope_theta: float = 10_000_000.0
     tie_word_embeddings: bool = False
 
-    layer_types: tuple[str, ...]
-    """For each layer ``full_attention`` or ``linear_attention``, which is the recurrence."""
-
-    linear_num_value_heads: int
-    """The heads of the recurrence, each with a state."""
-
-    linear_num_key_heads: int
-    """Its queries and keys, each shared by a group of heads."""
-
-    linear_key_head_dim: int = 128
-    """The size of one of its queries or keys."""
-
-    linear_value_head_dim: int = 128
-    """The size of one of its values."""
-
-    linear_conv_kernel_dim: int = 4
-    """The number of tokens that its queries, keys and values are convolved over."""
-
     partial_rotary_factor: float = 0.25
     """The part of each attention head that is rotated."""
 
-    @property
-    def linear_mixed_dim(self) -> int:
-        """The size of a token's queries, keys and values for the recurrence, packed together."""
-        return (
-            2 * self.linear_num_key_heads * self.linear_key_head_dim
-            + self.linear_num_value_heads * self.linear_value_head_dim
-        )
-
     def check_checkpoint(self, huggingface_config: Mapping[str, Any]) -> None:
         """As for any decoder. The checkpoint also has a model for images, and nests the values."""
+        # It does not mention that a token stores one value.
+        values = {"linear_num_householder": 1, **huggingface_config}
         DecoderConfig.check_checkpoint(
-            self, {**huggingface_config, **huggingface_config["text_config"]}
+            self, {**values, **huggingface_config["text_config"]}
         )
 
     @classmethod

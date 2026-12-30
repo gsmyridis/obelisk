@@ -70,14 +70,18 @@ pub fn index(
     buffers: &[MetalBuffer],
     skipped: Option<AccessEntry>,
 ) -> Result<String, CodegenErr> {
-    let buffer = &buffers[at.buffer];
-    let Layout::Strided(order) = &buffer.layout else {
-        return Err(CodegenErr::unsupported(
-            "single elements of a 4-bit weight, which only sums can read",
-        ));
+    let order = match &buffers[at.buffer].layout {
+        Layout::Strided(order) if order.len() == at.shape.len() => order.clone(),
+        // Only what is stored in the order of the graph is reshaped.
+        Layout::Strided(_) => (0..at.shape.len()).collect(),
+        Layout::PackedRows => {
+            return Err(CodegenErr::unsupported(
+                "single elements of a 4-bit weight, which only sums can read",
+            ));
+        }
     };
     let mut index = String::new();
-    for &dimension in order {
+    for dimension in order {
         let entry = at.map.entries()[dimension];
         let position = match entry {
             _ if skipped == Some(entry) => "0u".to_string(),
@@ -85,7 +89,7 @@ pub fn index(
             AccessEntry::PinnedZero => "0u".to_string(),
             AccessEntry::Gathered { operand } => gathered_position(operands, operand, buffers)?,
         };
-        let size = dim(&buffer.shape[dimension]);
+        let size = dim(&at.shape[dimension]);
         index = match (&index[..], &position[..]) {
             ("", _) => position,
             ("0u", _) => position,
