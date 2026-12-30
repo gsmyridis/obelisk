@@ -122,15 +122,17 @@ Before a commit: `cargo fmt`, `cargo clippy --workspace --all-targets` and `ruff
 ## Performance
 
 Median time per output token when generating 1024 tokens from prompts of 64, with greedy decoding and `bf16`.
+GPT-OSS 20B generates 256 tokens from prompts of 128, and the weights of its experts have 4 bits in every engine.
 The dashed line is the limit set by the memory bandwidth: no engine can be faster than reading the weights and the caches once per token.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/decode-h100-dark.svg">
-  <img alt="Bar graph of the time per output token on an H100. Obelisk is the fastest engine on Qwen3-1.7B at batch sizes 1, 4 and 16. On Llama 3.2 1B, MegaKittens is faster at batch size 1 and vLLM at 16." src="docs/assets/decode-h100-light.svg">
+  <img alt="Bar graph of the time per output token on an H100. Obelisk is the fastest engine on Qwen3-1.7B at batch sizes 1, 4 and 16. On Llama 3.2 1B it is the fastest at 1 and 4, and vLLM takes 2% less time at 16. In a separate run, Obelisk takes 8% less time than MegaKittens at batch size 1. On GPT-OSS 20B it is the fastest at 1 and 4, and vLLM takes 1% less time at 16." src="docs/assets/decode-h100-light.svg">
 </picture>
 
-All engines ran on the same H100 on 27 December 2026.
-Obelisk's kernels have become faster since then: on another H100, Qwen3-1.7B took 1.686, 1.837 and 2.257 ms on 28 December.
+The engines in one group of bars ran on the same H100, but each date is another machine, so compare only within a group.
+Obelisk's kernels have become faster since 27 December 2026: on another H100, Qwen3-1.7B took 1.686, 1.837 and 2.257 ms the day after.
+With prompts of 2048 tokens, vLLM takes 3% less time than Obelisk on GPT-OSS 20B at batch size 16.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/decode-b200-dark.svg">
@@ -148,6 +150,7 @@ On an M4 Max, with prompts of 64 tokens and one sequence, in milliseconds per to
 | Qwen3 30B-A3B, 4 bits | 6.86 | 8.24, MLX |
 | GPT-OSS 20B | 10.55 | 12.23, llama.cpp |
 | Qwen3.8 27B, 4 bits | 42.28 | 43.81, MLX |
+| Dory 2.0 4B, 2 loops | 28.10 | 32.28, MLX |
 
 [Results](docs/benchmarking/Results.md) has all numbers, for every supported model, and what limits each comparison.
 [Performance Choices](docs/performance/Choices.md) explains why the kernels are built as they are, and [Improvements](docs/Improvements.md#performance) where time is still lost.

@@ -2,6 +2,7 @@
 <title>B200 (8 TB/s): milliseconds per output token, lower is better</title>
 <text x="0.0" y="14.0" fill="#666666" >B200 (8 TB/s): milliseconds per output token, lower is better</text>
 <text x="0.0" y="49.0" fill="#191919" font-size="15" font-weight="600">Qwen3-1.7B</text>
+<text x="880.0" y="49.0" fill="#666666" text-anchor="end">27 and 28 December 2026, two machines</text>
 <text x="96.0" y="72.0" fill="#191919" font-weight="600">Batch size 1</text>
 <text x="0.0" y="115.0" fill="#191919" font-weight="600">Obelisk</text>
 <path fill="#257de0" d="M96.0 104.0h62.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-62.2z"/>
@@ -50,6 +51,7 @@
 <path stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4" d="M648.9 96.0V210.0"/>
 <text x="618.7" y="91.0" fill="#666666" font-size="11">memory limit 0.562</text>
 <text x="0.0" y="247.0" fill="#191919" font-size="15" font-weight="600">Llama 3.2 1B</text>
+<text x="880.0" y="247.0" fill="#666666" text-anchor="end">27 December 2026, two machines</text>
 <text x="96.0" y="270.0" fill="#191919" font-weight="600">Batch size 1</text>
 <text x="0.0" y="313.0" fill="#191919" font-weight="600">Obelisk</text>
 <path fill="#257de0" d="M96.0 302.0h40.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-40.4z"/>

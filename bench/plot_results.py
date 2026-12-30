@@ -66,15 +66,19 @@ def draw_model(
     """Returns the elements of one model: a panel per batch size with a bar per engine."""
     bottom = top + HEADER + ROW * len(model["engines"])
     out = [
-        text(0, top + 15, model["name"], theme.text, 'font-size="15" font-weight="600"')
+        text(
+            0, top + 15, model["name"], theme.text, 'font-size="15" font-weight="600"'
+        ),
+        text(WIDTH, top + 15, model["note"], theme.muted, 'text-anchor="end"'),
     ]
-    for column, batch in enumerate(batch_sizes):
+    # A model that ran only at the first batch sizes has fewer times, and so fewer panels.
+    columns = len(model["engines"][0]["ms"])
+    limits = model.get("limit_ms")
+    for column, batch in enumerate(batch_sizes[:columns]):
         x = LABEL_WIDTH + column * PANEL_WIDTH
         out.append(
             text(x, top + 38, f"Batch size {batch}", theme.text, 'font-weight="600"')
         )
-        limit = model["limit_ms"][column]
-        at = x + limit * scale
         for row, engine in enumerate(model["engines"]):
             y = top + HEADER + row * ROW + (ROW - BAR) / 2
             ours = engine["name"] == "Obelisk"
@@ -83,14 +87,20 @@ def draw_model(
                 out.append(text(0, y + 11, engine["name"], theme.text, weight))
             ms = engine["ms"][column]
             if math.isnan(ms):
-                out.append(text(at + 6, y + 11, "not run", theme.muted))
+                out.append(text(x + 6, y + 11, "not run", theme.muted))
                 continue
             out.append(bar(x, y, ms * scale, theme.obelisk if ours else theme.others))
             out.append(
                 text(x + ms * scale + 6, y + 11, f"{ms:.3f}", theme.text, weight)
             )
+        out.append(
+            f'<path stroke="{theme.axis}" d="M{x:.1f} {top + HEADER}V{bottom}"/>'
+        )
+        if limits is None:
+            continue
+        limit = limits[column]
+        at = x + limit * scale
         out += [
-            f'<path stroke="{theme.axis}" d="M{x:.1f} {top + HEADER}V{bottom}"/>',
             f'<path stroke="{theme.muted}" stroke-width="1.5" stroke-dasharray="6 4" '
             f'd="M{at:.1f} {top + HEADER - 4}V{bottom}"/>',
             text(

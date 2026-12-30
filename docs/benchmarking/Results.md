@@ -43,7 +43,14 @@ Three things limit what the numbers of this table say:
 | PyTorch 2.16, compiled | 2.947 | 3.847 | 6.372 |
 | MAX 26.7.0 | 3.477 | 3.713 | 4.279 |
 
-MAX varied by up to 8% around its median between repetitions. This is its second run, because the first varied more.
+On 30 December 2026, Obelisk ran with 256 generated tokens on another H100, without other engines:
+
+| Batch size, prompt | 1, 128 | 16, 128 | 1, 2048 | 16, 2048 |
+| --- | --- | --- | --- | --- |
+| *Memory limit* | *1.036* | *1.167* | *1.102* | *2.219* |
+| Obelisk | 1.615 | 1.941 | 1.714 | 3.413 |
+
+MAX varied by up to 8% around its median between repetitions. The table has its second run, because the first varied more.
 
 ### B200
 
@@ -78,7 +85,7 @@ Obelisk and SGLang on one machine on 28 December 2026, the other engines on anot
 | MAX 26.7.0 | 1.430 | 2.256 | 3.259 |
 
 - MegaKittens' kernels are written by hand for this model at batch 1. In a run right beside it, Obelisk took 1.392 ms.
-  On 29 December 2026 the two ran again on one machine, another one than above. Obelisk had become faster than it: **1.112 ms** against 1.204. Obelisk predicted what HuggingFace does for all 1088 tokens, except for near-ties, and MegaKittens for the 564 that were compared.
+  On 29 December 2026 the two ran again on one machine, another one than above. Obelisk had become faster than it: **1.112 ms** against 1.205. Obelisk predicted what HuggingFace does for all 1088 tokens, except for near-ties, and MegaKittens for the 564 that were compared.
 - One repetition of MAX at batch 1 took 1.958 ms.
 
 ### B200
@@ -298,8 +305,8 @@ Before the third, Tasks waited once instead of in every stream step, steps becam
 
 ## Correctness
 
-In every run above of 27 and 28 December, Obelisk was fed HuggingFace's text and predicted the next token at every position.
-No prediction was beyond the allowed margin.
+In every run above of 27 to 30 December, Obelisk was fed HuggingFace's text and predicted the next token at every position.
+No prediction was beyond the allowed margin, except on GPT-OSS 20B: 1 of 2304 at batch 1, 3 of 9216 at 4 and 6 of 36,864 at 16, by a gap of at most 0.81 instead of 0.5. The check allows a few such cases.
 MPK and MegaKittens passed a weaker check, up to the first difference between the texts.
 The output of the other engines is not checked.
 
