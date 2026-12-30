@@ -62,11 +62,16 @@ def bytes_per_step(model: str) -> dict | None:
     tensors: dict[str, int] = {}
     for p in snap.glob("*.safetensors"):
         tensors.update(_tensor_bytes(p))
+    # A step of a text does not use what reads images.
+    tensors = {n: b for n, b in tensors.items() if not n.startswith("vision_tower.")}
     total = sum(tensors.values())
-    embed = sum(b for n, b in tensors.items() if n.endswith("embed_tokens.weight"))
+    # Its scales and biases too, if it is quantized.
+    embed = sum(b for n, b in tensors.items() if "embed_tokens." in n)
     has_lm_head = any(n.endswith("lm_head.weight") for n in tensors)
 
-    layers = text_cfg["num_hidden_layers"]
+    # Layers with a recurrence have a state of constant size instead of a KV cache.
+    kinds = text_cfg.get("layer_types") or ["attention"] * text_cfg["num_hidden_layers"]
+    layers = sum(kind != "linear_attention" for kind in kinds)
     heads = text_cfg["num_attention_heads"]
     kv_heads = text_cfg.get("num_key_value_heads", heads)
     head_dim = text_cfg.get("head_dim") or text_cfg["hidden_size"] // heads

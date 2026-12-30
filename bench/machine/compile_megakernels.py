@@ -26,15 +26,30 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from obelisk.compiler import Target  # noqa: E402
+from obelisk.compiler import MOJO_TARGETS  # noqa: E402
 from obelisk.pipelines.architectures.gpt_oss import GptOssConfig, GptOssForCausalLM  # noqa: E402
 from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM  # noqa: E402
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM  # noqa: E402
+from obelisk.pipelines.architectures.qwen3_5 import (  # noqa: E402
+    Qwen3_5Config,
+    Qwen3_5ForCausalLM,
+)
+from obelisk.pipelines.architectures.qwen3_moe import (  # noqa: E402
+    Qwen3MoeConfig,
+    Qwen3MoeForCausalLM,
+)
 from obelisk.tests import test_megakernels  # noqa: E402
 
 MODELS = {
     "Qwen/Qwen3-1.7B": Qwen3ForCausalLM(Qwen3Config.qwen3_1_7b()),
     "Qwen/Qwen3-8B": Qwen3ForCausalLM(Qwen3Config.qwen3_8b()),
+    "mlx-community/Qwen3-8B-4bit": Qwen3ForCausalLM(Qwen3Config.qwen3_8b_4bit()),
+    "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit": Qwen3MoeForCausalLM(
+        Qwen3MoeConfig.qwen3_30b_a3b_4bit()
+    ),
+    "mlx-community/Qwen3.8-27B-4bit": Qwen3_5ForCausalLM(
+        Qwen3_5Config.qwen3_8_27b_4bit()
+    ),
     "meta-llama/Llama-3.2-1B-Instruct": Llama3ForCausalLM(Llama3Config.llama3_2_1b()),
     "meta-llama/Llama-3.2-3B-Instruct": Llama3ForCausalLM(Llama3Config.llama3_2_3b()),
     "openai/gpt-oss-20b": GptOssForCausalLM(GptOssConfig.gpt_oss_20b()),
@@ -104,7 +119,7 @@ def main() -> None:
     parser.add_argument("--models", nargs="+", required=True)
     parser.add_argument("--batches", nargs="+", type=int, required=True)
     parser.add_argument("--max-seq-len", type=int, required=True)
-    parser.add_argument("--target", choices=[t.value for t in Target], required=True)
+    parser.add_argument("--target", choices=MOJO_TARGETS, required=True)
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
