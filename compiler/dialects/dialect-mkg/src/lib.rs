@@ -26,7 +26,7 @@
 //! | `mkg.graph`, `mkg.output`             | the program, and the values it returns               |
 //! | `mkg.matmul`                          | `[.., M, K] @ [.., K, N]`, with batch broadcasting   |
 //! | `mkg.vecmat`                          | `[.., K] x [.., K, N]`: each vector has its own matrix |
-//! | `mkg.relu`, `mkg.silu`, `mkg.rsqrt`   | a function of each element                           |
+//! | `mkg.relu`, `mkg.silu`, `mkg.sigmoid`, `mkg.rsqrt` | a function of each element                           |
 //! | `mkg.add`, `mkg.mul`, `mkg.min`, `mkg.max` | two tensors of the same type, element by element     |
 //! | `mkg.cast`                            | the same elements in another dtype                   |
 //! | `mkg.reduce`                          | the sum along some dimensions, which disappear       |
@@ -39,11 +39,12 @@
 //! | `mkg.cache_append`                    | a KV cache with one more row, written in place       |
 //! | `mkg.attention`                       | one query per row over the tokens of its cache       |
 //! | `mkg.decode_attention`                | attention with all steps that prepare the new token  |
+//! | `mkg.gated_delta`                     | the recurrence of a Gated DeltaNet or DeltaProduct   |
 //! | `mkg.gather`                          | rows of a table, chosen by index                     |
 //! | `mkg.argmax`                          | the position of the largest element of each row      |
 //! | `mkg.top_k_softmax`                   | the largest elements of each row, and their softmax  |
 //!
-//! `decode_attention`, `gather`, `argmax` and `top_k_softmax` are *structured ops*: no `mkf.kernel` can express
+//! `decode_attention`, `gated_delta`, `gather`, `argmax` and `top_k_softmax` are *structured ops*: no `mkf.kernel` can express
 //! them, so they pass through `mkf` unchanged and describe themselves to the scheduler with
 //! [`StructuredOpInterface`](interfaces::StructuredOpInterface).
 //!

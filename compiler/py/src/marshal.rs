@@ -5,7 +5,13 @@
 use common::{BinaryKind, Combiner, DType, Device, Dim, UnaryKind};
 use dialect_mkg::passes::{InitSplit, InputSource, RewriteOptions};
 use dialect_mkg::types::TensorType;
-use mkgen::{BufferAccess, BufferSpec, EmittedMojo, target::Target};
+use mkgen::{
+    BufferAccess, BufferSpec, EmittedMojo,
+    target::{
+        Platform,
+        apple::{Content, Dispatch, EmittedMetal, Layout, MetalBuffer},
+    },
+};
 use pliron::identifier::Identifier;
 use pyo3::PyResult;
 
@@ -45,6 +51,40 @@ pub type RawEmittedMojo = (
 /// The fields of a [`TaskFamilyInfo`](mkgen::TaskFamilyInfo): `(name, kind, code, weight_bytes)`.
 pub type RawTaskFamily = (String, &'static str, usize, Option<u64>);
 
+/// The fields of an [`EmittedMetal`]: `(source, graph_name, buffers, sym_dims, init, main)`.
+pub type RawEmittedMetal = (
+    String,
+    String,
+    Vec<RawMetalBuffer>,
+    Vec<String>,
+    Vec<RawDispatch>,
+    Vec<RawDispatch>,
+);
+
+/// `(content, index, is_state, dtype, dims, order)`. `index` counts the inputs of the graph that
+/// `content` names, and `order` is `None` for rows of 4-bit weights.
+pub type RawMetalBuffer = (
+    &'static str,
+    usize,
+    bool,
+    &'static str,
+    Vec<RawDim>,
+    Option<Vec<usize>>,
+);
+
+/// `(kernel, kind, args, tasks, simdgroups, threadgroup_per_task, threadgroup_bytes, waits)`, where an
+/// argument is `(buffer, writes)` and `tasks` are pairs of a size and a tile.
+pub type RawDispatch = (
+    usize,
+    &'static str,
+    Vec<(usize, bool)>,
+    Vec<(RawDim, i64)>,
+    u32,
+    bool,
+    usize,
+    bool,
+);
+
 // =======================================================================
 // From Python
 // =======================================================================
@@ -80,8 +120,9 @@ pub fn parse_device(kind: &str, id: u32) -> PyResult<Device> {
 }
 
 /// Parses the value of an `obelisk.compiler.Target`.
-pub fn parse_target(name: &str) -> PyResult<Target> {
-    Target::from_name(name).ok_or_else(|| CompileError::new_err(format!("unknown target `{name}`")))
+pub fn parse_platform(name: &str) -> PyResult<Platform> {
+    Platform::from_name(name)
+        .ok_or_else(|| CompileError::new_err(format!("unknown target `{name}`")))
 }
 
 /// Parses a name that Python passed as `field`.
@@ -117,12 +158,15 @@ pub fn parse_rewrites(raw: RawRewrites) -> RewriteOptions {
 // To Python
 // =======================================================================
 
-fn raw_dims(shape: &[Dim]) -> Vec<RawDim> {
-    let raw = |dim: &Dim| match dim {
+fn raw_dim(dim: &Dim) -> RawDim {
+    match dim {
         Dim::Static(size) => (false, *size, None),
         Dim::Symbolic(name) => (true, 0, Some(name.to_string())),
-    };
-    shape.iter().map(raw).collect()
+    }
+}
+
+fn raw_dims(shape: &[Dim]) -> Vec<RawDim> {
+    shape.iter().map(raw_dim).collect()
 }
 
 pub fn raw_tensor_type(ty: &TensorType) -> RawTensorType {
@@ -171,5 +215,47 @@ pub fn raw_emitted_mojo(emitted: EmittedMojo) -> RawEmittedMojo {
             .map(|f| (f.name, f.kind, f.code, f.weight_bytes))
             .collect(),
         emitted.num_event_families,
+    )
+}
+
+fn raw_metal_buffer(buffer: MetalBuffer) -> RawMetalBuffer {
+    let (content, index, is_state) = match buffer.content {
+        Content::Input { index, is_state } => ("input", index, is_state),
+        Content::Output => ("output", 0, false),
+        Content::InitInput { index } => ("init_input", index, false),
+        Content::Scratch => ("scratch", 0, false),
+    };
+    let order = match buffer.layout {
+        Layout::Strided(order) => Some(order),
+        Layout::PackedRows => None,
+    };
+    let dtype = buffer.dtype.keyword();
+    let dims = raw_dims(&buffer.shape);
+    (content, index, is_state, dtype, dims, order)
+}
+
+fn raw_dispatch(dispatch: Dispatch) -> RawDispatch {
+    let args = dispatch.args.iter().map(|arg| (arg.buffer, arg.writes));
+    let tasks = dispatch.work.tasks.iter();
+    (
+        dispatch.kernel,
+        dispatch.kind,
+        args.collect(),
+        tasks.map(|(size, tile)| (raw_dim(size), *tile)).collect(),
+        dispatch.work.simdgroups,
+        dispatch.work.threadgroup_per_task,
+        dispatch.work.threadgroup_bytes,
+        dispatch.waits,
+    )
+}
+
+pub fn raw_emitted_metal(emitted: EmittedMetal) -> RawEmittedMetal {
+    (
+        emitted.source,
+        emitted.graph_name,
+        emitted.buffers.into_iter().map(raw_metal_buffer).collect(),
+        emitted.sym_dims,
+        emitted.init.into_iter().map(raw_dispatch).collect(),
+        emitted.main.into_iter().map(raw_dispatch).collect(),
     )
 }

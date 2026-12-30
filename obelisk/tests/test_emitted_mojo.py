@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 
 from obelisk.artifact import EmittedMojo
-from obelisk.compiler import Target
+from obelisk.compiler import MOJO_TARGETS, Target
 from obelisk.engine import InferenceSession
 from obelisk.graph import Graph, TensorType
 from obelisk.nn import (
@@ -32,13 +32,12 @@ from obelisk.nn import (
     RMSNorm,
     Sequential,
     SwiGLUBlock,
-    rope_tables,
 )
 from obelisk.pipelines.architectures.decoder_common import DecoderForCausalLM
 from obelisk.pipelines.architectures.gpt_oss import (
     GptOssConfig,
     GptOssForCausalLM,
-    MixtureOfExperts,
+    GptOssMixtureOfExperts,
 )
 from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
@@ -101,7 +100,7 @@ ACCELERATORS = {Target.HOPPER: "sm_90", Target.BLACKWELL: "sm_100"}
 class _ResidualBlock(Module[[Tensor], Tensor]):
     """``x + mlp(norm(x))``."""
 
-    def __init__(self, mlp: MixtureOfExperts, norm: RMSNorm) -> None:
+    def __init__(self, mlp: GptOssMixtureOfExperts, norm: RMSNorm) -> None:
         self.mlp = mlp
         self.norm = norm
 
@@ -135,7 +134,7 @@ class EmittedMojoTests(unittest.TestCase):
         expected = reference.swiglu_block(from_bf16(x), bits, eps=1e-6)
         reference.assert_rows_close(got, expected, 2e-2)
 
-        for target in Target:
+        for target in MOJO_TARGETS:
             with self.subTest(target):
                 # On Hopper the service warpgroup needs more than its 40 registers.
                 audit_ptx(
@@ -156,7 +155,7 @@ class EmittedMojoTests(unittest.TestCase):
             )
             x_type = TensorType(block.dtype, [rows, DIM], device=block.device)
             graph = block.trace(x_type, name=f"biased_{rows}")
-            for target in Target:
+            for target in MOJO_TARGETS:
                 with self.subTest(target, rows=rows):
                     # On Hopper the service warpgroup needs more than its 40 registers if the
                     # number of rows is symbolic, with a bias or without.
@@ -180,7 +179,7 @@ class EmittedMojoTests(unittest.TestCase):
     def test_mixture_of_experts(self) -> None:
         """Catches rows that read the weights or the bias of another expert, a weighted sum over
         the wrong axis, and a gate or a clamp that is not GPT-OSS's."""
-        moe = MixtureOfExperts(
+        moe = GptOssMixtureOfExperts(
             DIM, HIDDEN, num_experts=32, experts_per_token=4, clamp=0.5
         )
         block = _ResidualBlock(moe, RMSNorm(DIM, 1e-5))
@@ -188,7 +187,7 @@ class EmittedMojoTests(unittest.TestCase):
         rows = 5
         x_type = TensorType(block.dtype, [rows, DIM], device=block.device)
         graph = block.trace(x_type, name="moe")
-        for target in Target:
+        for target in MOJO_TARGETS:
             with self.subTest(target):
                 audit_ptx(graph.emit_mojo(target=target, emit_checks=True), self.dir)
 
@@ -234,9 +233,7 @@ class EmittedMojoTests(unittest.TestCase):
         emitted = graph.emit_mojo(emit_checks=True)
 
         bits = reference.random_weights(emitted, self.rng)
-        cos, sin = rope_tables(
-            MAX_SEQ_LEN, config.head_dim, config.rope_theta, scaling=config.rope_scaling
-        )
+        cos, sin = config.rope_tables(MAX_SEQ_LEN)
         tokens = self.rng.integers(0, config.vocab_size, (1, 4)).astype(np.int32)
         steps = [
             {
@@ -282,7 +279,7 @@ class EmittedMojoTests(unittest.TestCase):
         """Catches kernels that do not compile or that spill accumulators, and launchers or
         a Python binding that do not compile. Mojo only instantiates the latter for an NVIDIA
         GPU, so they would first fail on the GPU."""
-        for target in Target:
+        for target in MOJO_TARGETS:
             with self.subTest(target):
                 self.check_compiles(
                     graph.emit_mojo(target=target, emit_checks=True), target
@@ -298,7 +295,7 @@ class EmittedMojoTests(unittest.TestCase):
         """Catches recording code that does not compile or that makes accumulators spill, and
         any of it in a megakernel that did not ask for it, which would slow that down."""
         graph = Qwen3ForCausalLM(QWEN3).trace_decode(max_seq_len=MAX_SEQ_LEN)
-        for target in Target:
+        for target in MOJO_TARGETS:
             with self.subTest(target):
                 self.assertNotIn("Recorder", graph.emit_mojo(target=target).source)
                 self.check_compiles(

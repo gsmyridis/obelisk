@@ -33,6 +33,16 @@ A memory in each SM of a Blackwell GPU in which matrix products accumulate: 128 
 of 32-bit numbers. Threads copy results out of it before they compute with them.
 _Avoid_: TMEM (in prose), accumulator registers
 
+**Core**:
+One of the independent processing units of an Apple GPU. What an SM is on a GPU of NVIDIA.
+
+**SIMD group**:
+32 threads of an Apple GPU that run in step. What a warp is on a GPU of NVIDIA. One of its threads is
+a **lane**.
+
+**Threadgroup**:
+The SIMD groups that run on one core together and share its threadgroup memory.
+
 ### The math
 
 **Dimension**:
@@ -244,6 +254,34 @@ A linear receipt (`mkt.token`) returned by an asynchronous operation (`load_asyn
 `mma_async`). Must be redeemed exactly once by `mkt.wait` or transferred across a Channel via
 `mkt.ch_push_async`.
 _Avoid_: future, handle, barrier
+
+### Execution on a Mac
+
+**Dispatch**:
+One launch of a Metal kernel, with the buffers that it gets.
+_Avoid_: kernel launch, encoder call
+
+**Stage** (of a megakernel on a Mac):
+What would be a dispatch if kernels were launched one by one. All cores work on a stage together.
+
+**Barrier**:
+What a dispatch or stage waits at until all before it are done. It is the only thing that orders two
+of one run.
+_Avoid_: event, fence
+
+**task** (of a dispatch):
+The outputs that one SIMD group, or the SIMD groups of one threadgroup, compute at a time. It waits for nothing, unlike a Task.
+
+**Chunk**:
+Consecutive tokens of a sequence, 512 or 64, that a graph reads at once to get a prompt into the KV cache. A graph may read a chunk of several sequences.
+_Avoid_: prefill batch
+
+**Loop**:
+One pass of a token through layers that a model runs several times with the same weights. Each loop has caches and states of its own. The number of loops is fixed when the graph is traced.
+_Avoid_: iteration, recurrence (a layer that carries a state from token to token)
+
+**Expert group**:
+Pairs of a row and one of its choices that all chose the same expert, so that they multiply the same weights: 8 or 16 in a chunk, and one in a step.
 
 ### Running a graph
 

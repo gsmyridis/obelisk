@@ -7,7 +7,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
-from obelisk.nn import Llama3RopeScaling, RopeScaling, YarnRopeScaling
+import numpy as np
+
+from obelisk import affine4
+from obelisk.dtype import DType
+from obelisk.nn.rope import (
+    Llama3RopeScaling,
+    RopeScaling,
+    YarnRopeScaling,
+    rope_tables,
+)
 
 ROPE_SCALINGS = (Llama3RopeScaling, YarnRopeScaling)
 """The scalings of RoPE that a checkpoint may ask for."""
@@ -35,6 +44,9 @@ class DecoderConfig:
     """Whether each query head has a learned score that takes part in its softmax without a token
     behind it, so that a head can attend to nothing."""
 
+    attention_gate: ClassVar[bool] = False
+    """Whether the elements of all heads are scaled by the sigmoid of one more projection."""
+
     hidden_size: int
     """The size of the vector that represents a token between layers."""
 
@@ -60,14 +72,19 @@ class DecoderConfig:
     rms_norm_eps: float
     """The epsilon of every RMS normalization."""
 
-    rope_theta: float
-    """The base of the rotation angles. See :func:`obelisk.nn.rope_tables`."""
+    rope_theta: float | None
+    """The base of the rotation angles, or ``None`` if queries and keys are not rotated. See
+    :func:`obelisk.nn.rope_tables`."""
 
     tie_word_embeddings: bool
     """Whether the LM head is the transpose of the embedding rather than its own weight."""
 
     rope_scaling: RopeScaling | None = None
     """How the rotations are slowed down for long contexts, or ``None`` if they are not."""
+
+    weight_dtype: DType | None = None
+    """The type of the matrices that projections multiply by, or ``None`` for that of the other
+    parameters. Checkpoints that MLX quantized to 4 bits have :attr:`.DType.affine4`."""
 
     max_position_embeddings: int = 4096
     """The length of the KV caches if ``trace_decode`` is not given one. It is not the
@@ -87,6 +104,18 @@ class DecoderConfig:
         """How many tokens a query of layer ``layer`` attends to at most, or ``None`` for all."""
         return None
 
+    def rope_tables(self, max_seq_len: int) -> tuple[np.ndarray, np.ndarray]:
+        """Returns the tables of :func:`obelisk.nn.rope_tables` for ``max_seq_len`` positions.
+
+        Raises:
+            ValueError: If the model rotates nothing.
+        """
+        if self.rope_theta is None:
+            raise ValueError(f"{self.architecture} does not rotate queries and keys")
+        return rope_tables(
+            max_seq_len, self.head_dim, self.rope_theta, scaling=self.rope_scaling
+        )
+
     @classmethod
     def from_dict(cls, values: Mapping[str, Any]) -> Self:
         """Returns the config that :func:`dataclasses.asdict` made ``values`` from."""
@@ -95,6 +124,8 @@ class DecoderConfig:
         if scaling := values["rope_scaling"]:
             kind = next(c for c in ROPE_SCALINGS if _field_names(c) == set(scaling))
             values["rope_scaling"] = kind(**scaling)
+        if values.get("weight_dtype"):
+            values["weight_dtype"] = DType(values["weight_dtype"])
         return cls(**values)
 
     def check_checkpoint(self, huggingface_config: Mapping[str, Any]) -> None:
@@ -115,6 +146,7 @@ class DecoderConfig:
             "rope_theta": nested.get("rope_theta"),
             **{name: _hashable(value) for name, value in huggingface_config.items()},
             "rope_scaling": _rope_scaling(huggingface_config),
+            "weight_dtype": _weight_dtype(huggingface_config),
         }
         wrong = {
             name: (getattr(self, name), theirs.get(name))
@@ -133,6 +165,19 @@ def _field_names(config: type) -> set[str]:
 def _hashable(value: Any) -> Any:
     """Lists of a JSON file as the tuples that a config has."""
     return tuple(value) if isinstance(value, list) else value
+
+
+def _weight_dtype(huggingface_config: Mapping[str, Any]) -> DType | dict | None:
+    """What MLX quantized projections to, or its raw settings if they are unsupported."""
+    raw = huggingface_config.get("quantization")
+    if raw is None:
+        return None
+    is_affine4 = (
+        raw.get("bits") == 4
+        and raw.get("group_size") == affine4.GROUP
+        and raw.get("mode", "affine") == "affine"
+    )
+    return DType.affine4 if is_affine4 else dict(raw)
 
 
 def _rope_scaling(

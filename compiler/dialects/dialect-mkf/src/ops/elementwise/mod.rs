@@ -5,7 +5,7 @@
 //! the axis sets already do.
 
 pub mod unary;
-pub use unary::{ReluOp, RsqrtOp, SiluOp};
+pub use unary::{ReluOp, RsqrtOp, SigmoidOp, SiluOp};
 
 pub mod binary;
 pub use binary::{AddOp, MaxOp, MinOp, MulOp};
@@ -17,7 +17,7 @@ use common::{DType, impl_elementwise_ops};
 use thiserror::Error;
 
 impl_elementwise_ops! {
-    Unary { Relu => ReluOp, Silu => SiluOp, Rsqrt => RsqrtOp }
+    Unary { Relu => ReluOp, Silu => SiluOp, Sigmoid => SigmoidOp, Rsqrt => RsqrtOp }
     Binary { Add => AddOp, Mul => MulOp, Min => MinOp, Max => MaxOp }
 }
 

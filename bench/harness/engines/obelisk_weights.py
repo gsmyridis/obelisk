@@ -17,22 +17,35 @@ import numpy as np
 from obelisk import mxfp4
 from obelisk.nn import rope
 from obelisk.pipelines.architectures.decoder_common import weight_adapters
+from obelisk.pipelines.architectures.dory2 import Dory2Config
+from obelisk.pipelines.architectures.dory2 import weight_adapters as dory2
 from obelisk.pipelines.architectures.gpt_oss import GptOssConfig
 from obelisk.pipelines.architectures.gpt_oss import weight_adapters as gpt_oss
 from obelisk.pipelines.architectures.llama3 import Llama3Config
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config
+from obelisk.pipelines.architectures.qwen3_5 import Qwen3_5Config
+from obelisk.pipelines.architectures.qwen3_5 import weight_adapters as qwen3_5
+from obelisk.pipelines.architectures.qwen3_moe import Qwen3MoeConfig
+from obelisk.pipelines.architectures.qwen3_moe import weight_adapters as qwen3_moe
 
 ARCHITECTURES = {
     config.architecture: (config, adapter)
     for config, adapter in (
+        (Dory2Config, dory2),
         (GptOssConfig, gpt_oss),
         (Llama3Config, weight_adapters),
         (Qwen3Config, weight_adapters),
+        (Qwen3_5Config, qwen3_5),
+        (Qwen3MoeConfig, qwen3_moe),
     )
 }
 """The config of each architecture, and the module that converts its checkpoints."""
 
-DTYPES = {"BF16": np.dtype(np.uint16), "U8": np.dtype(np.uint8)}
+DTYPES = {
+    "BF16": np.dtype(np.uint16),
+    "U8": np.dtype(np.uint8),
+    "U32": np.dtype(np.uint32),
+}
 """What the tensors of a checkpoint are read as. Numpy has no bf16, so such a tensor is the uint16
 array of its bits. Weights of 4 bits are stored as bytes."""
 

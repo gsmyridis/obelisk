@@ -2,8 +2,8 @@
 
 A tensor of type :attr:`.DType.mxfp4` can only be the right operand of a product, directly or
 after :func:`.functional.take`. The engine takes it as an array of 32-bit words, which hold the
-codes of its elements and their scales in the order in which a kernel reads them. This module makes
-that array. ``compiler/mkgen/src/extract/mxfp4.rs`` describes the order, and why it is so.
+codes of its elements and their scales in the order in which a megakernel reads them. This module
+makes that array. ``compiler/mkgen/src/extract/mxfp4.rs`` describes the order, and why it is so.
 
 This runs where the weights are, on the GPU machine, so it does not need the compiler.
 """
@@ -108,3 +108,48 @@ def pack(blocks: np.ndarray, scales: np.ndarray) -> np.ndarray:
         axis=-1,
     )
     return words.reshape(*outputs, -1).swapaxes(-1, -2)
+
+
+def _checkpoint_half(shift: int) -> np.ndarray:
+    """What the 16 bits of a stored word from ``shift`` on add to the word of codes in the order of
+    a checkpoint, for each of their values. The inverse of :func:`_arranged_half`."""
+    bits = np.arange(1 << 16, dtype=np.uint32)
+    codes = np.zeros_like(bits)
+    for i, bit in enumerate(bit for code in _CODE_BITS for bit in code):
+        if shift <= bit < shift + 16:
+            codes |= (bits >> (bit - shift) & 1) << i
+    return codes
+
+
+def unpack(words: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Returns what :func:`pack` was called with, padded to whole groups.
+
+    .. code-block:: python
+
+        import numpy as np
+
+        from obelisk import mxfp4
+
+        blocks = np.arange(64 * 8 * 16, dtype=np.uint8).reshape(64, 8, 16)
+        scales = np.full([64, 8], 120, np.uint8)
+        unpacked, _ = mxfp4.unpack(mxfp4.pack(blocks, scales))
+        assert (unpacked == blocks).all()
+
+    Args:
+        words: The packed weights of one matrix, of shape ``[17 * groups, out_dim]``.
+
+    Returns:
+        The codes, of shape ``[out_dim, 4 * groups, 16]``, and the scales, of shape
+        ``[out_dim, 4 * groups]``.
+    """
+    outputs = words.shape[1]
+    groups = words.T.reshape(outputs, -1, 17)
+    stored = groups[..., :16]
+    codes = (
+        _checkpoint_half(0)[stored & 0xFFFF] | _checkpoint_half(16)[stored >> 16]
+    ).astype("<u4", copy=False)
+    scales = np.ascontiguousarray(groups[..., 16:]).astype("<u4", copy=False)
+    return (
+        np.ascontiguousarray(codes).view(np.uint8).reshape(outputs, -1, _BLOCK // 2),
+        scales.view(np.uint8).reshape(outputs, -1),
+    )

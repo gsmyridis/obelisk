@@ -1,5 +1,11 @@
-//! The GPUs that megakernels are emitted for: one module per GPU generation, and [`nvidia`] for
-//! what those of NVIDIA share. A generation uses the shared module, never another generation.
+//! The GPUs that code is emitted for.
+//!
+//! Megakernels run on GPUs of NVIDIA: one module per GPU generation, and [`nvidia`] for what they
+//! share. A generation uses the shared module, never another generation. [`apple`] emits separate
+//! dispatches instead, and shares nothing with them but the math.
+
+pub mod apple;
+pub use apple::emit_metal;
 
 pub mod blackwell;
 
@@ -15,7 +21,35 @@ use pliron::context::Context;
 use self::nvidia::generation::Generation;
 use crate::{CodegenErr, EmittedMojo, pipeline::ChooseConfigs};
 
-/// A GPU generation.
+/// What a graph is compiled for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    /// A megakernel for a GPU of NVIDIA.
+    Nvidia(Target),
+    /// Dispatches for an Apple GPU ([`apple`]).
+    Apple,
+}
+
+impl Platform {
+    /// The platform with this name, if there is one. The names are the values of
+    /// `obelisk.compiler.Target`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "apple" => Some(Self::Apple),
+            name => Target::from_name(name).map(Self::Nvidia),
+        }
+    }
+
+    /// The policy that schedules kernels as Tasks, or `None` if the platform has no such stage.
+    pub fn choose_configs(self) -> Option<ChooseConfigs> {
+        match self {
+            Self::Nvidia(target) => Some(target.choose_configs()),
+            Self::Apple => None,
+        }
+    }
+}
+
+/// A GPU generation that megakernels are emitted for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     /// NVIDIA Hopper (`sm_90a`), such as the H100.
@@ -25,9 +59,8 @@ pub enum Target {
 }
 
 impl Target {
-    /// The target with this name, if there is one. The names are the values of
-    /// `obelisk.compiler.Target`.
-    pub fn from_name(name: &str) -> Option<Self> {
+    /// The target with this name, if there is one.
+    fn from_name(name: &str) -> Option<Self> {
         match name {
             "hopper" => Some(Self::Hopper),
             "blackwell" => Some(Self::Blackwell),

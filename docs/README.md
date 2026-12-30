@@ -29,16 +29,21 @@ For the exact rules of an IR, see the specifications at the end.
 13. [mkt](./compiler/04-mkt/mkt.md): the task graph, with Events between SMs and roles inside them.
 14. [mkgen](./compiler/05-mkgen/mkgen.md): from the task graph to one GPU program.
 
+**On a Mac**
+
+15. [The GPU of a Mac](./apple/Hardware.md): how it differs from a data center GPU, in numbers.
+16. [Compiling for a Mac](./apple/Design.md): why its path through the compiler is another one, and why the result is correct.
+
 **Results and related work**
 
-15. [Benchmarking](./benchmarking/Benchmarking.md): what is measured, why in this way, and what the numbers do not say.
-16. [Results](./benchmarking/Results.md): how fast each supported model decodes, next to other engines.
-17. [Performance Choices](./performance/Choices.md): what we do to be fast, why, and how sure we are that it helps.
-18. [MegaKittens](./prior-work/MegaKittens.md): notes on a related system.
+17. [Benchmarking](./benchmarking/Benchmarking.md): what is measured, why in this way, and what the numbers do not say.
+18. [Results](./benchmarking/Results.md): how fast each supported model decodes, next to other engines.
+19. [Performance Choices](./performance/Choices.md): what we do to be fast, why, and how sure we are that it helps.
+20. [MegaKittens](./prior-work/MegaKittens.md): notes on a related system.
 
 **What comes next**
 
-19. [Improvements to Make](./Improvements.md): known gaps, and everything that could still make kernels faster.
+21. [Improvements to Make](./Improvements.md): known gaps, and everything that could still make kernels faster.
 
 If you have little time, read 2, 7 and 14.
 

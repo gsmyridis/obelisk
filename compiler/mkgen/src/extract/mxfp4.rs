@@ -44,8 +44,14 @@ const WORD: DType = DType::UI32;
 
 /// The shape and element type in which a buffer `shape` of `dtype` is stored.
 pub fn stored(name: &str, shape: &[Dim], dtype: DType) -> Result<(Vec<Dim>, DType), CodegenErr> {
-    if dtype != DType::MXFP4 {
-        return Ok((shape.to_vec(), dtype));
+    match dtype {
+        DType::MXFP4 => {}
+        DType::AFFINE4 => {
+            return Err(CodegenErr::unsupported(format!(
+                "`{name}` has elements of type `{dtype}`, which only Apple GPUs have kernels for"
+            )));
+        }
+        _ => return Ok((shape.to_vec(), dtype)),
     }
     let [stack @ .., Dim::Static(steps), cols] = shape else {
         return Err(CodegenErr::unsupported(format!(

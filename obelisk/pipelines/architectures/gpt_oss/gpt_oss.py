@@ -6,7 +6,7 @@ from obelisk.dtype import DType
 
 from ..decoder_common import DecoderForCausalLM
 from .model_config import GptOssConfig
-from .moe import MixtureOfExperts
+from .moe import GptOssMixtureOfExperts
 
 
 class GptOssForCausalLM(DecoderForCausalLM):
@@ -26,10 +26,10 @@ class GptOssForCausalLM(DecoderForCausalLM):
     config: GptOssConfig
     """The hyperparameters of the model."""
 
-    def make_mlp(self) -> MixtureOfExperts:
+    def make_mlp(self) -> GptOssMixtureOfExperts:
         """Returns a new mixture of experts for one decoder layer."""
         config = self.config
-        return MixtureOfExperts(
+        return GptOssMixtureOfExperts(
             config.hidden_size,
             config.intermediate_size,
             num_experts=config.num_local_experts,

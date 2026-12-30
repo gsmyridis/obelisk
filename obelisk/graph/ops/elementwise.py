@@ -111,6 +111,18 @@ def rsqrt(x: StrongTensorValueLike) -> TensorValue:
     return _add_unary("rsqrt", x)
 
 
+def sigmoid(x: StrongTensorValueLike) -> TensorValue:
+    """Computes the logistic function, ``1 / (1 + exp(-x))``, of each element.
+
+    Args:
+        x: The input.
+
+    Returns:
+        A tensor of the same type as ``x``.
+    """
+    return _add_unary("sigmoid", x)
+
+
 def silu(x: StrongTensorValueLike) -> TensorValue:
     """Computes the sigmoid linear unit, ``x * sigmoid(x)``, of each element.
 

@@ -4,6 +4,8 @@ Small-batch LLM decode (batch 1–16, bf16, greedy), the workload that megakerne
 ForgeMegakernel) are judged on. `cli.py` runs on the laptop. It sets up a GPU machine, runs the
 benchmark there and fetches the results. [METRICS.md](METRICS.md) defines what is measured.
 
+For the GPU of a Mac there is a benchmark of its own, in [mac/](mac/README.md).
+
 ## Commands
 
 The laptop needs [uv](https://docs.astral.sh/uv/) and ssh, and for Obelisk also pixi and cargo.

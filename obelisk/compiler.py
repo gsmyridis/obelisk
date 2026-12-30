@@ -2,7 +2,7 @@
 
 :meth:`obelisk.graph.Graph.compile` lowers a graph to a :class:`Stage` for a :class:`Target`,
 applying the algebraic :class:`Rewrites` on the way. The result is a :class:`LoweredGraph`, which
-can be printed at any stage and turned into Mojo at the last one.
+can be printed at any stage and turned into Mojo or Metal source at the last one.
 """
 
 from __future__ import annotations
@@ -14,9 +14,10 @@ from typing import TYPE_CHECKING
 
 from .artifact import BufferRole, BufferSpec, EmittedMojo, TaskFamilySpec
 from .dtype import DType
+from .metal.artifact import DispatchSpec, EmittedMetal, StoredBuffer
 
 if TYPE_CHECKING:
-    from ._native import NativeContext, RawBuffer
+    from ._native import NativeContext, RawBuffer, RawDim, RawDispatch, RawMetalBuffer
 
 __all__ = [
     "LoweredGraph",
@@ -30,7 +31,8 @@ __all__ = [
 class Target(StrEnum):
     """The GPU generation that a graph is compiled for.
 
-    It decides tile sizes from :attr:`Stage.MKS` on, and the instructions in the Mojo source.
+    It decides tile sizes from :attr:`Stage.MKS` on, and the instructions in the Mojo source. A
+    graph for an Apple GPU skips the stages after :attr:`Stage.MKF_FUSED`, and becomes Metal source.
     """
 
     HOPPER = "hopper"
@@ -38,6 +40,18 @@ class Target(StrEnum):
 
     BLACKWELL = "blackwell"
     """NVIDIA Blackwell for data centers (``sm_100a``), such as the B200."""
+
+    APPLE = "apple"
+    """Apple silicon from the family Apple9 on, such as the M3 and M4."""
+
+    @property
+    def last_stage(self) -> Stage:
+        """The stage that source is generated from."""
+        return Stage.MKF_FUSED if self is Target.APPLE else Stage.MKT_STAGE_B
+
+
+MOJO_TARGETS = (Target.HOPPER, Target.BLACKWELL)
+"""The targets that :meth:`LoweredGraph.emit_mojo` generates code for."""
 
 
 class Stage(IntEnum):
@@ -139,7 +153,8 @@ class LoweredGraph:
     """The stage it was lowered to, or ``None`` if it was parsed."""
 
     target: Target
-    """The GPU it was lowered for, and that :meth:`emit_mojo` generates code for."""
+    """The GPU it was lowered for, and that :meth:`emit_mojo` or :meth:`emit_metal` generates code
+    for."""
 
     name: str | None
     """The name of the graph, or ``None`` if it was parsed."""
@@ -250,6 +265,35 @@ class LoweredGraph:
             events,
         )
 
+    def emit_metal(self) -> EmittedMetal:
+        """Generates Metal source for :attr:`Target.APPLE`.
+
+        Returns:
+            The generated source, and the dispatches that run it.
+
+        Raises:
+            CompileError: If this graph is not at :attr:`Stage.MKF_FUSED`, or has an operation
+                that this target lacks.
+        """
+        is_weight = [
+            role in (BufferRole.WEIGHT, BufferRole.DERIVED) for _, role in self.inputs
+        ]
+        source, graph_name, buffers, dims, init, main = self._native.emit_metal(
+            self._handle, is_weight
+        )
+        init_inputs = self.init.inputs if self.init is not None else ()
+        stored = _stored_buffers(buffers, self.inputs, init_inputs)
+        specs = {b.name: b.spec for b in stored if b.role is not None}
+        return EmittedMetal(
+            source,
+            graph_name,
+            stored,
+            tuple(specs[name] for name, _ in init_inputs),
+            tuple(dims),
+            tuple(_dispatch_spec(dispatch) for dispatch in init),
+            tuple(_dispatch_spec(dispatch) for dispatch in main),
+        )
+
     def __str__(self) -> str:
         return self.to_ir()
 
@@ -275,9 +319,59 @@ def _buffer_specs(
             name, role = inputs[i] if inputs else (f"input_{i}", BufferRole.INPUT)
             if access == "read_write":
                 role = BufferRole.STATE
-        shape = tuple(sym if is_sym and sym else size for is_sym, size, sym in dims)
+        shape = tuple(_size(dim) for dim in dims)
         specs.append(BufferSpec(name, DType(dtype), shape, role))
     return tuple(specs)
+
+
+def _stored_buffers(
+    buffers: Sequence[RawMetalBuffer],
+    inputs: Sequence[tuple[str, BufferRole]],
+    init_inputs: Sequence[tuple[str, BufferRole]],
+) -> tuple[StoredBuffer, ...]:
+    """Combines what the emitter knows of each buffer with what the graph called it."""
+    stored = []
+    num_outputs = num_scratch = 0
+    for content, index, is_state, dtype, dims, order in buffers:
+        name: str
+        role: BufferRole | None
+        if content == "input":
+            name, role = (
+                inputs[index] if inputs else (f"input_{index}", BufferRole.INPUT)
+            )
+            role = BufferRole.STATE if is_state else role
+        elif content == "init_input":
+            name, role = init_inputs[index]
+        elif content == "output":
+            name, role = f"output_{num_outputs}", BufferRole.OUTPUT
+            num_outputs += 1
+        else:
+            name, role = f"scratch_{num_scratch}", None
+            num_scratch += 1
+        shape = tuple(_size(dim) for dim in dims)
+        layout = None if order is None else tuple(order)
+        stored.append(StoredBuffer(name, DType(dtype), shape, role, layout))
+    return tuple(stored)
+
+
+def _dispatch_spec(raw: RawDispatch) -> DispatchSpec:
+    kernel, kind, args, tasks, simdgroups, per_task, threadgroup_bytes, waits = raw
+    return DispatchSpec(
+        kernel,
+        kind,
+        tuple(buffer for buffer, _ in args),
+        tuple(writes for _, writes in args),
+        tuple((_size(dim), tile) for dim, tile in tasks),
+        simdgroups,
+        per_task,
+        threadgroup_bytes,
+        waits,
+    )
+
+
+def _size(dim: RawDim) -> int | str:
+    is_symbolic, size, symbol = dim
+    return symbol if is_symbolic and symbol else size
 
 
 def parse_ir(ir_text: str, *, target: Target = Target.HOPPER) -> LoweredGraph:

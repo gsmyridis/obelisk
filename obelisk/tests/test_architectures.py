@@ -137,6 +137,10 @@ class FakeCheckpoint(Mapping[str, np.ndarray]):
         }
         self.read: list[str] = []
 
+    def __contains__(self, name: object) -> bool:
+        # The default reads the array.
+        return name in self.arrays
+
     def __getitem__(self, name: str) -> np.ndarray:
         self.read.append(name)
         return self.arrays[name]
@@ -347,7 +351,7 @@ def attend(
     swap_tables: bool = False,
     other_pos: bool = False,
     read_again: bool = False,
-    rotate: bool = True,
+    rotate_keys: bool = True,
 ) -> TensorValue:
     """Attention with 4 query heads and 2 KV heads of 64 elements. Its inputs have the types
     ``ATTENTION_INPUTS``, and each option changes one step."""
@@ -360,11 +364,9 @@ def attend(
     q = q if q_norm is None else q_norm(q, q_gain)
     k = k if k_norm is None else k_norm(k, k_gain)
     k_tables = (sin, cos) if swap_tables else (cos, sin)
-    if rotate:
-        q = ops.rope(q, cos, sin, pos, out_dtype=qkv.dtype)
+    q = ops.rope(q, cos, sin, pos, out_dtype=qkv.dtype)
+    if rotate_keys:
         k = ops.rope(k, *k_tables, pos, out_dtype=qkv.dtype)
-    else:
-        q, k = ops.cast(q, qkv.dtype), ops.cast(k, qkv.dtype)
     k_all = ops.cache_append(k_cache, ops.reshape(k, [1, 128]), pos)
     v_all = ops.cache_append(v_cache, parts["v"], pos2 if other_pos else pos)
     y = ops.attention(q, k_all, v_all, pos)
@@ -448,7 +450,11 @@ class GraphTests(unittest.TestCase):
             ("angles swapped for keys", {"swap_tables": True}, "same angles"),
             ("cache written elsewhere", {"other_pos": True}, "same positions"),
             ("cache read again", {"read_again": True}, "nothing else may use"),
-            ("not rotated", {"rotate": False}, "must be rotated"),
+            (
+                "keys are not rotated",
+                {"q_norm": None, "k_norm": None, "rotate_keys": False},
+                "must be rotated",
+            ),
         ]
         for case, change, reason in cases:
             with (

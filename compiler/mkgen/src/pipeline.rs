@@ -33,6 +33,7 @@ use dialect_mkt::{
     WarpSpecializeConfig, lower_mks_to_mkt, verify_mkt_graph, warp_specialize_graph,
 };
 use pliron::{
+    arg_err_noloc,
     context::{Context, Ptr},
     irbuild::cloning::IrMapping,
     op::Op,
@@ -40,6 +41,7 @@ use pliron::{
     pass::{AnalysisManager, Pass},
     result::Result,
 };
+use thiserror::Error;
 
 /// How far a graph has been lowered. The numbers are those of `obelisk.compiler.Stage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,13 +130,20 @@ pub struct StageConfigs {
 /// A target's policy: picks the parameters for a graph at [`Stage::MkfFused`].
 pub type ChooseConfigs = fn(&Context, GraphOp) -> StageConfigs;
 
+/// Why a graph could not be lowered further.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("this target has no stage after `mkf_fused`: its code is emitted from the fused kernels")]
+pub struct NoSchedule;
+
 /// What a caller decides about a compilation.
 pub struct CompileOptions<'a> {
     /// Whether each graph input is a parameter, fixed before the graph first runs. Whatever
     /// depends only on parameters moves into the init graph.
     pub params: &'a [bool],
     pub rewrites: RewriteOptions,
-    pub choose_configs: ChooseConfigs,
+    /// The policy of the target, or `None` if it has no schedule for `mks`. A graph can then only be
+    /// lowered to [`Stage::MkfFused`].
+    pub choose_configs: Option<ChooseConfigs>,
 }
 
 /// A compiled graph.
@@ -155,7 +164,7 @@ pub fn compile(
     compile_with(ctx, source, options, last, |_, _, _| Ok(()))
 }
 
-/// Runs every stage and writes the result of each to `dir`, as text (`<stage>.plir`) and as a
+/// Runs every stage that the target has and writes the result of each to `dir`, as text (`<stage>.plir`) and as a
 /// diagram (`<stage>.dot`). An init graph is written once, as `0-mkg-init`.
 pub fn compile_and_dump(
     ctx: &mut Context,
@@ -170,21 +179,19 @@ pub fn compile_and_dump(
             .with_bindings(kernel_bindings)
             .run(op, ctx, &mut analyses)
     };
-    compile_with(
-        ctx,
-        source,
-        options,
-        Stage::MktStageB,
-        |ctx, stage, compiled| {
-            if stage == Stage::MkgRewritten
-                && let Some(split) = &compiled.init
-            {
-                dump(ctx, "0-mkg-init", split.init.get_operation())?;
-            }
-            dump(ctx, stage.snapshot_name(), compiled.graph.operation())?;
-            Ok(())
-        },
-    )?;
+    let last = match options.choose_configs {
+        Some(_) => Stage::MktStageB,
+        None => Stage::MkfFused,
+    };
+    compile_with(ctx, source, options, last, |ctx, stage, compiled| {
+        if stage == Stage::MkgRewritten
+            && let Some(split) = &compiled.init
+        {
+            dump(ctx, "0-mkg-init", split.init.get_operation())?;
+        }
+        dump(ctx, stage.snapshot_name(), compiled.graph.operation())?;
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -239,7 +246,10 @@ fn compile_with(
         return Ok(compiled);
     }
 
-    let configs = (options.choose_configs)(ctx, main);
+    let Some(choose_configs) = options.choose_configs else {
+        return arg_err_noloc!(NoSchedule);
+    };
+    let configs = choose_configs(ctx, main);
     schedule_graph(ctx, main, &configs.schedule)?;
     if finish(ctx, Stage::Mks, &compiled)? {
         return Ok(compiled);

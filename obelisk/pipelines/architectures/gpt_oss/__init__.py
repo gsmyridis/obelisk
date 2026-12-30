@@ -2,6 +2,6 @@
 
 from .gpt_oss import GptOssForCausalLM
 from .model_config import GptOssConfig
-from .moe import MixtureOfExperts
+from .moe import GptOssMixtureOfExperts
 
-__all__ = ["GptOssConfig", "GptOssForCausalLM", "MixtureOfExperts"]
+__all__ = ["GptOssConfig", "GptOssForCausalLM", "GptOssMixtureOfExperts"]

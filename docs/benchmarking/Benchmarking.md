@@ -173,7 +173,7 @@ Two numbers can be compared if everything is equal except the thing in question:
 
 ### What Obelisk's numbers do not show
 
-- **TTFT.** Obelisk has no prefill yet. It feeds the prompt token by token, as if it were generating it. For 64 tokens at about 2.1 ms, the first token takes about 135 ms, where a real prefill processes the whole prompt in one run. The subtraction removes this from TPOT, but **Obelisk's TTFT, and end-to-end latency, must not be compared with other engines today**.
+- **TTFT.** On NVIDIA GPUs, Obelisk has no prefill. It feeds the prompt token by token, as if it were generating it. For 64 tokens at about 2.1 ms, the first token takes about 135 ms, where a real prefill processes the whole prompt in one run. The subtraction removes this from TPOT, but **Obelisk's TTFT, and end-to-end latency, must not be compared with other engines today**.
 - **A server under load.** All sequences of a batch start and end together. Real requests come and go, and an engine that serves them has to schedule them. Obelisk does not have this part.
 - **Sampling.** Always taking the best token is cheaper than drawing a random one.
 

@@ -54,7 +54,8 @@ class RunTests(unittest.TestCase):
 
     def test_run_and_report_again(self) -> None:
         """An engine that is not installed is a recorded failure and does not cost the others."""
-        run_dir = run.run("id", "context", ["vllm", "fake"], ["a/b"], self.dir)
+        # MPK runs only on NVIDIA GPUs, so a Mac that compares engines does not have it.
+        run_dir = run.run("id", "context", ["mpk", "fake"], ["a/b"], self.dir)
         first = (run_dir / "summary.md").read_text()
         self.assertIn("not installed", first)
         (fake,) = (

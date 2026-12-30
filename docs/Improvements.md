@@ -20,6 +20,7 @@ Each entry says how sure we are.
    The stamp right after the barrier that ends a Task came up to 4 us too early, and it is not known why. The analysis ends a Task at its last other stamp instead, so a `store` time leaves out the barrier itself. Parts of a split Task stamp `STORED` after a barrier too, so the check of the clocks may miss an error.
    In a Task with two consumer warpgroups only the first is recorded, and the loads of attention are not told apart from its arithmetic.
 9. **A sum along a row also adds the zeros after the end of the row** (read). A page has 128 steps, and the last one of a row, or of a part of a split product, may reach past the end. If the summed function is not zero at zero, the sum is wrong. All our models sum squares, and nothing refuses other functions yet.
+10. **The Mac target has run on one machine.** An M4 Max with 32 cores matched HuggingFace on Llama 3.2 1B and 3B, Qwen3-1.7B and GPT-OSS 20B, and MLX on Qwen3 8B, Qwen3 30B-A3B and Qwen3.8 27B in 4 bits. Dory 2.0 has no released implementation to compare with, so its reference is our own PyTorch version of NVIDIA's definition. Other chips are refused if they are older than an M3, and untested otherwise. Its attention does not run on any other GPU, so an error there would not show elsewhere.
 
 ## Performance
 
@@ -77,8 +78,16 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | [Group rows by expert](#group-rows-by-expert) (MAX, vLLM) | experts at batch 4 and more | loss measured | done for Hopper; idea for Blackwell |
 | [Sum the experts inside the last product](#sum-the-experts-inside-the-last-product) | experts | suspected | idea |
 | [Faster arithmetic for 4-bit weights](#faster-arithmetic-for-4-bit-weights) | experts, both GPUs | loss measured | idea |
+| **On a Mac** | | | |
+| [Waits only for what is needed](#waits-only-for-what-is-needed) | small batches | suspected | idea |
+| [Eight rows with 4-bit weights](#eight-rows-with-4-bit-weights) | batch 8 | loss measured | idea |
+| [Task sizes for other Macs](#task-sizes-for-other-macs) | other chips | suspected | needs the machines |
+| [Split attention by its current length](#split-attention-by-its-current-length) | short contexts | measured | idea |
+| [Load 4-bit weights faster](#load-4-bit-weights-faster) | startup | loss measured | idea |
+| [Weights for each loop](#weights-for-each-loop) | models with loops | estimated | idea |
 | **Larger projects** | | | |
 | [A graph for the prompt](#a-graph-for-the-prompt) | time to the first token | known gap | design proposed |
+| [Speculative decoding](#speculative-decoding) (SG, MAX) | small batches, all models | estimated | issue 32 |
 | [Fewer bytes per token](#fewer-bytes-per-token) (SG, MAX) | the limit itself | estimated | idea |
 
 One [open question](#llama-32-3b-at-batch-4) and the [order that we suggest](#a-suggested-order) are at the end.
@@ -505,15 +514,79 @@ A Blackwell GPU can also multiply 4-bit weights itself, with a left operand in 8
 
 *First step:* compile the experts with two consumer warpgroups and look for spills. That needs no GPU.
 
+### On a Mac
+
+[Compiling for a Mac](./apple/Design.md) explains this target, and [the choices](./performance/Choices.md#on-a-mac) say what is already done.
+
+#### Waits only for what is needed
+
+In a megakernel on a Mac, all cores wait for each other between two kernels, so a slow core holds up all others.
+On NVIDIA GPUs a Task waits only for the Tasks that it needs.
+We have not measured how long cores wait here.
+
+*First step:* record when each core arrives at each wait.
+
+#### Eight rows with 4-bit weights
+
+With Qwen3 8B we are about level with MLX at batches 4 and 8 instead of ahead.
+Arithmetic is the limit there, and decoding the weights is a large part of it.
+Seven other ways to load, decode and divide the work [gained nothing](./performance/Choices.md#what-we-decided-against) in whole steps.
+With one product alone, loads that turn bytes into numbers were 8.5% faster, so something in the real kernels takes that gain away.
+
+*First step:* find out what, by adding the parts of a real kernel to the single product one at a time.
+
+#### Task sizes for other Macs
+
+The sizes of tasks were chosen on one M4 Max with 32 cores.
+A smaller GPU has less bandwidth for each core or more, so other sizes may be best there.
+The M5 has matrix units in its cores, which would help at large batches, and we don't use them.
+
+*First step:* the same sweeps on an M3 or a smaller M4.
+
+#### Split attention by its current length
+
+The split of attention depends on the largest number of tokens that fit in the cache.
+Up to a few hundred tokens, no split was 0.3 to 0.5% faster.
+The host knows the positions, so it could choose between two lists of dispatches.
+
+#### Load 4-bit weights faster
+
+Loading GPT-OSS 20B on a Mac takes 17 s if its files are in the memory already, and about twice that if not.
+More than half goes into bringing the codes into the order of a megakernel, which the Mac then undoes.
+A direct way from the checkpoint would save both steps, but the engine would need a second format for these weights.
+
+#### Weights for each loop
+
+In each loop, a layer of Dory 2.0 scales and shifts its input and adds a low-rank projection of it.
+All of that is linear, so it could be multiplied into the weights of the next product when they are loaded, once for each loop.
+Kernel by kernel, the two products of that projection take about 1.1 ms of 28.1 with 2 loops, so this is the most that it could save.
+Every loop after the first would need 1.8 GB more memory, and the rounding would change, so it has to be a rewrite that can be turned off.
+
 ### Larger projects
 
 #### A graph for the prompt
 
-We feed the prompt token by token, so the first token comes late.
+On NVIDIA GPUs we feed the prompt token by token, so the first token comes late. [On a Mac](./apple/Design.md#how-a-prompt-is-read) a graph for chunks reads it.
 A graph that takes many tokens at once computes far more per byte, so its limit is the tensor cores, and the tiles for large batches fit.
 It would not change the time per output token.
 It would make the time to the first token, the total latency and the batch throughput comparable with other engines.
-A design exists and waits for a decision.
+A design exists, but we put it aside to work on the steps after the prompt.
+
+#### Speculative decoding
+
+A cheap drafter guesses a few tokens, and one step checks them all. The weights are read once for all of them, and tiles for few rows compute the extra rows cheaply.
+How often a guess is right depends on the text and the drafter.
+A lookup in the text so far works for every model, some models have trained drafters, and Dory 2.0 can draft with one loop and check with more.
+
+Which position comes next depends on how many guesses were right. If the host decides that, it is back in every step.
+So draft, check and acceptance should be one graph and one megakernel, with the number of accepted tokens as an integer on the GPU.
+The number of guesses is fixed when compiling, so there is still nothing to branch on.
+
+**Estimated** for a Mac: 8 sequences of Dory 2.0 with 2 loops take 32.4 ms per step and one takes 28.1, so checking 7 guesses should cost about 15% more than one token.
+On a Mac the attention for chunks already takes several tokens of a sequence, but it runs as separate dispatches. On NVIDIA GPUs it is missing.
+A recurrence changes its state in place, so its state after each guess has to be kept until it is known which ones were right.
+
+*First step:* measure a step with 2 to 16 rows of one sequence, and count on real prompts how many guesses would be right. [Issue 32](https://github.com/gsmyridis/obelisk/issues/32) has the plan and the prior art.
 
 #### Fewer bytes per token
 
@@ -521,7 +594,7 @@ All of the above brings us closer to the limit that the memory sets.
 Only two things move the limit:
 
 - **Smaller weights.** With 8 bits per weight instead of 16, a step has half the bytes to read. It changes results, so it is a property of the model and not of a schedule. The compiler takes weights of [4 bits](./performance/Choices.md#4-bit-weights-stay-4-bits-until-a-thread-multiplies-them) for models that are published with them, and no format of 8 bits yet.
-- **Several tokens per step.** A small model or a lookup guesses a few tokens, and one step checks them all. The weights are read once for all of them, and tiles for few rows compute the extra rows cheaply. How often a guess is right depends on the text.
+- **Several tokens per step,** by [speculative decoding](#speculative-decoding).
 
 ### Llama 3.2 3B at batch 4
 
@@ -549,9 +622,10 @@ This is a proposal and not a decision.
 - The choice of schedule for small batches lives in `mkgen`. It belongs with the scheduler.
 - In `mkt` only `mkt.tasks` has a location. An error about an op inside of it does not say which line of the model it comes from, and neither does any error of `mkgen`. Copying the location to every op would make lowering 32 layers to `mkt` 60% slower and the text of the IR much longer, so the errors should look at the op around instead.
 - The scan of a row for its largest element is written twice in `runtime/nvidia/argmax.mojo`, for whole rows and for a part of one.
-- Attention compiles only with one sequence of steps in front of it: slices of one product, an optional RMSNorm on queries and keys, RoPE and the appends. A model without RoPE, with another norm or with separate products for queries, keys and values is refused. A body of steps in the Task was [considered and rejected](../compiler/dialects/dialect-mkg/docs/Design.md#adr-7-attention-is-several-ops-in-the-graph-and-one-task-on-the-gpu) for now.
-- `mkg.slice`, `mkg.reshape`, `mkg.rope` and `mkg.cache_append` compile only in front of attention, because no lowering to `mkf` exists for them.
+- Attention compiles only with one sequence of steps in front of it: slices of one product, an optional RMSNorm on queries and keys, RoPE, which only the Mac target can do without, and the appends. A model with another norm or with separate products for queries, keys and values is refused. A body of steps in the Task was [considered and rejected](../compiler/dialects/dialect-mkg/docs/Design.md#adr-7-attention-is-several-ops-in-the-graph-and-one-task-on-the-gpu) for now.
+- `mkg.slice`, `mkg.rope` and `mkg.cache_append` compile only in front of attention, because no lowering to `mkf` exists for them. So does `mkg.reshape` for NVIDIA GPUs. On a Mac it is another view of the same memory, but no kernel is fused across it.
 - Weights of 4 bits (`mxfp4`) and functions of a left operand, such as the gains of a norm that no weight can take, compile only in products with few rows. The templates for tensor cores refuse them.
+- Recurrences (`mkg.gated_delta`), sigmoids, chunks of a prompt and weights in the 4-bit format of MLX compile only for a Mac. The compiler for NVIDIA GPUs refuses them.
 - A purely elementwise kernel lowers to Stage A but cannot be specialized for warps.
 - `mks` accepts several stream axes and several passes over one, which `mkt` cannot lower yet.
 

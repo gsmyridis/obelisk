@@ -36,8 +36,8 @@ impl LowerOptions {
     pub fn accum_dtype_for(&self, input_dtype: DType, res_dtype: DType) -> DType {
         use DType::*;
         match (input_dtype, res_dtype) {
-            (F16 | BF16 | F8E4M3FN | F8E5M2 | MXFP4 | F32 | F64, F64) | (F64, _) => F64,
-            (F16 | BF16 | F8E4M3FN | F8E5M2 | MXFP4, _) => self.low_precision_accum,
+            (F16 | BF16 | F8E4M3FN | F8E5M2 | MXFP4 | AFFINE4 | F32 | F64, F64) | (F64, _) => F64,
+            (F16 | BF16 | F8E4M3FN | F8E5M2 | MXFP4 | AFFINE4, _) => self.low_precision_accum,
             (F32, _) => F32,
             (SI8 | SI16 | SI32, SI64 | UI64 | F64) | (SI64, _) => SI64,
             (SI8 | SI16 | SI32, _) => SI32,

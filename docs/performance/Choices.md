@@ -1,6 +1,6 @@
 # Performance Choices
 
-Every choice we have made so far to make a megakernel fast: what we do, why, and how sure we are that it helps.
+Every choice we have made so far to make kernels fast: what we do, why, and how sure we are that it helps.
 What we have not done yet is in [Improvements](../Improvements.md#performance).
 
 A choice belongs here if another compiler could reasonably choose otherwise.
@@ -697,6 +697,242 @@ If a sequence ends, the step that was already started is wasted.
 **Measured** with the same kernels: about 12 us less per step on an H100 and 12 to 15 us on a B200, for both models at every batch size.
 A slower host would make the wait longer.
 
+## On a Mac
+
+These choices are for GPUs of Apple.
+[Compiling for a Mac](../apple/Design.md) explains the design, and [The GPU of a Mac](../apple/Hardware.md) what we measured before we wrote it.
+
+All numbers are from one M4 Max with 32 GPU cores, on 30 December 2026.
+Times are what the GPU took for a step at a context of 64 tokens.
+To compare two versions, both were loaded in one process and took turns, 24 steps at a time, for 4 to 24 rounds. Two copies of the same kernels differed by at most 0.2% this way.
+
+### A megakernel, also on a Mac
+
+One dispatch runs all kernels of a step. Every core has one threadgroup, and they wait for each other where a kernel needs the result of another.
+Between two dispatches the GPU is idle for some microseconds: one ends, its memory becomes visible, the next one starts, and its first loads are on their way. A step has 80 to 440 of these gaps.
+
+**Measured** against the same kernels as separate dispatches, on the same weights, at a context of 500 tokens. The tokens were identical.
+
+| Model | Batch | Separate, ms | Megakernel, ms | Difference |
+| --- | --- | --- | --- | --- |
+| Llama 3.2 1B, `bf16` | 1 | 6.95 | 6.62 | -4.7% |
+| Llama 3.2 1B, `bf16` | 4 | 7.16 | 6.84 | -4.5% |
+| Qwen3 1.7B, `bf16` | 1 | 10.09 | 9.52 | -5.5% |
+| Qwen3 8B, 4 bits | 1 | 13.22 | 12.45 | -5.7% |
+| Qwen3 8B, 4 bits | 8 | 19.88 | 19.62 | -1.3% |
+| Qwen3 30B-A3B, 4 bits | 1 | 8.06 | 7.01 | -13.0% |
+| GPT-OSS 20B, `mxfp4` | 1 | 11.09 | 10.55 | -4.8% |
+
+The gain grows with the number of kernels and shrinks with the work in each.
+
+Metal does not promise that waiting threadgroups make progress, so every wait is [bounded](../apple/Design.md#it-always-ends). A prototype ran 2784 steps of Qwen3 30B-A3B, almost half of them while another program multiplied matrices on the same GPU. No wait gave up and no token was wrong.
+
+### Weights are stored along the axis that is summed
+
+The graph has a weight as `[in, out]`. We store it as `[out, in]`, so the 32 lanes of a SIMD group read one stretch of memory together.
+
+**Derived** from how caches work. The other order was not measured.
+
+### Few outputs per task, and many loads on their way
+
+| Rows of the batch | Weights | Outputs per task | SIMD groups on a core |
+| --- | --- | --- | --- |
+| 1 or 2 | `bf16` | 4 columns for each row | 8 |
+| 3 or 4 | `bf16` | 2 columns for each row | 16 |
+| 5 to 8 | `bf16` | 1 column for each row | 16 |
+| 1 or 2 | 4 bits, in blocks of 64 | 3 columns for each row, over all products of the kernel | 16 |
+| any | `mxfp4` | 1 column for each row | 24 |
+
+With more outputs or SIMD groups, registers run out. With fewer, memory waits.
+More rows with 4-bit weights are multiplied [as tiles](#several-rows-with-4-bit-weights-are-multiplied-as-tiles).
+
+**Measured:**
+
+- Llama 3.2 1B at batch 8 took 8.04 ms with 1 column and 9.87 with 2.
+- At batch 4, 16 SIMD groups took 6.84 ms, 12 took 7.13 and 8 took 8.30.
+- GPT-OSS 20B took 10.80 ms at batch 1 with 1 column and 24 SIMD groups, and 10.93 with 2 and 16. At batch 4 it was 19.99 against 21.13.
+- Qwen3 8B in 4 bits took 12.66 ms at batch 1 with 3 columns and 16 SIMD groups, the best of 13 ways, and 13.51 with 1 and 24.
+
+### Loops are unrolled twice
+
+The Metal compiler does not unroll the loop over a row by itself.
+Two steps at a time let the next loads start before the products of this one are added up.
+
+**Measured** on Llama 3.2 1B: 7.9% less at batch 8, 0.4% less at batch 1, and 0.2% more at batch 4. On GPT-OSS 20B at batch 1 it was 1.0% less. Four steps at a time took 0.9% more at batch 1.
+
+### A small product gives every core a task
+
+The router of a mixture of experts has 32 outputs. With 4 in a task, only 8 of the 32 cores had one.
+If there are fewer tasks than cores, a task now computes one column.
+
+**Measured** on GPT-OSS 20B at batch 1: a step takes 0.3% less. Together with the unrolling, a router went from 21 us to 10.
+
+### The sum of a norm is part of the loop
+
+A norm that was moved past the product needs the sum of the squares of its row.
+The loop over the row computes it along the way.
+Before, a loop of its own did, in front of the other one.
+
+**Measured** on Llama 3.2 1B: 1.4% less at batch 1 and 3.1% less at batch 4.
+
+### Attention is split from 128 tokens on
+
+The tokens of a pair of query heads are shared by up to 8 threadgroups, and a second dispatch merges what they found.
+A split helps when there are many tokens and costs the merge when there are few.
+The choice depends on the largest number of tokens, not on the current one.
+
+**Measured** on Llama 3.2 1B at batch 1 with a cache for 4096 tokens. Without a split, a step took 0.5% less at 64 tokens, 0.3% less at 256 and 0.8% more at 1000. We keep the split, because the loss grows with the tokens and the gain does not.
+
+### Weights of 4 bits are turned into numbers with shifts
+
+A few shifts and masks place the bits of a code where a half-precision number has its sign, exponent and fraction.
+The codes come out too small by a constant factor, which goes into the scale.
+
+**Measured** in a probe: 377 GB/s, against 362 with a table.
+
+### Several rows with 4-bit weights are multiplied as tiles
+
+A step with `bf16` weights waits for memory. With 4-bit weights there are four times as many products for each byte, and every code has to be turned into a number first, so from a few rows on arithmetic is the limit.
+A SIMD group then computes 8 rows and 8 columns together. Its lanes hold small matrices, and Metal has an operation that multiplies these. Each weight is decoded once for 8 rows.
+
+What the loop would compute again in every task goes into kernels of its own in front, such as the product of `x` with the gains of a norm.
+
+**Measured** on Qwen3 8B at batch 8: a step went from 60 to 23.4 ms with the first version, and to 19.6 with better sizes.
+For `bf16` weights at few rows it was slower, by 18% on Llama 3.2 1B at batch 4 and 10% at batch 8, so these keep the loop for few rows.
+
+### Products of codes, and the scale at the end
+
+In the format of MLX, a weight is `scale * code + offset`, with one scale and offset for 64 weights.
+So a sum over 64 products is
+
+```text
+sum of x * w  =  scale * (sum of x * code)  +  offset * (sum of x)
+```
+
+The loop adds up products with whole numbers and applies the scale once for 64 of them.
+The sum of `x` is the same for all outputs, so each core computes it once for its tasks if all of them have the same rows.
+It changes the order of roundings, and no more than that.
+
+**Measured** on Qwen3 8B, products of codes: 3.8% less at batch 8 and 4.1% at batch 4. With the shared sums of `x` it is 5.6% and 7.1%.
+Measured again on the final kernels, batch 8 takes 1.9% longer without the shared sums.
+
+### SIMD groups share a sum if there are few tasks
+
+A kernel with few outputs has fewer tiles than the GPU has SIMD groups.
+Up to 4 SIMD groups then split the 4096 numbers of a row, and add up their parts in threadgroup memory.
+
+**Measured** without it: 10.3% more for Qwen3 8B at batch 8, 7.4% more for Qwen3 30B-A3B at batch 4, and no clear difference for GPT-OSS 20B at batch 8.
+
+### Four query heads in one task of attention
+
+If four or more query heads share keys and values, one task computes four of them and reads the keys and values once instead of twice.
+It needs more registers, so it is only done if at least 64 tasks are left, which takes several rows.
+
+**Measured** on Qwen3 8B at batch 8: 1.1 to 1.2% less. On Llama 3.2 1B at batch 8 it was 1.3% less at a context of 500 tokens and 1.1% more at 2500. At batch 1 it was 2 to 3% slower, which is why it needs the 64 tasks.
+
+### Prompts are read in chunks
+
+A graph of its own reads 512 tokens of a prompt at once, and another one 64. They share weights and caches with the graph for single tokens.
+All rows of a chunk multiply the same weights, so the limit is arithmetic, and all products use tiles.
+
+The tasks go through the rows first and then through the columns.
+All cores then need the same weights at about the same time, and find them in the last cache in front of the memory.
+In the other order each group of rows would read all of them from memory again.
+
+**Measured** on Llama 3.2 1B, 512 tokens: 100 ms with the rows first, 157 with the columns first.
+
+A step for few rows does not want this order. With one row in each task, Qwen3 8B at batch 8 took 58 to 82 ms instead of 17 to 19.
+
+### A chunk unpacks 4-bit weights once for many rows
+
+Decoding took half of the time of a chunk, because each task decoded the weights again for its 16 rows.
+Now up to 4 SIMD groups, with 16 rows each, unpack a block of weights into threadgroup memory together. Each then multiplies all of it with its own rows.
+
+SIMD groups that wait for each other need a threadgroup of their own for each task.
+So these graphs run as separate dispatches and not as a megakernel. A chunk takes so long that the time between kernels does not matter.
+
+**Measured** for the product of 512 rows with a matrix of 4096 x 12288: 4.64 ms instead of 5.84. One chunk of Qwen3 8B went from 773 to 657 ms.
+
+| SIMD groups that share, rows and columns of tiles for each | Time |
+| --- | --- |
+| **4, 2 x 4** | 4.64 ms |
+| 8, 2 x 4 | 4.75 ms |
+| 2, 2 x 4 | 4.82 ms |
+| 4 x 2, 2 x 2 | 5.25 ms |
+| 1, 2 x 4 | 5.08 ms, with weights rounded to `bf16` |
+
+Rounding the unpacked weights to `bf16` would save another 0.2 ms, but a schedule may not change what is computed.
+
+### A chunk is sorted by expert
+
+In a mixture of experts, each row reads the weights of the experts that it chose. A chunk has far more rows than there are experts, so many rows choose the same one.
+A first kernel sorts the pairs of a row and a choice by expert, into groups of 8 or 16. All rows of a group then multiply the same weights, as tiles.
+The kernel for the sum over the choices puts everything back in order, because each result is written to its own place.
+
+**Measured** for 512 tokens: GPT-OSS 20B went from 1738 to 378 ms, and Qwen3 30B-A3B from 1300 to 392.
+
+### Sequences that choose the same expert take turns with it
+
+In a step, each sequence chooses its own experts, but often several choose the same one.
+Their tasks used to be far apart, so each read the weights from memory.
+The kernel that sorts a chunk now also sorts the few rows of a step. Tasks with the same expert follow each other, and all but the first find it in the last cache.
+A group is a single pair here, because groups of 8 would be almost empty.
+
+**Measured** with different tokens in each sequence, paired:
+
+| | Batch 4 | Batch 8 |
+| --- | --- | --- |
+| Qwen3 30B-A3B | 2.3 to 2.5% less | 14.3% less |
+| GPT-OSS 20B | 7.1% less | not clear, the runs varied too much |
+
+How much it gives depends on how often the sequences agree.
+The norm has to be in a kernel of its own for this: without that, Qwen3 30B-A3B gained only 5.0% at batch 8 and lost 0.7% at batch 4.
+
+### Short prompts are read together
+
+64 rows do not keep the GPU busy. So a chunk of 64 tokens is read for all sequences of the batch at once, and only chunks of 512 for one after the other.
+
+**Measured** with one run before and one after, at batch 8 and prompts of 64 tokens: the first tokens came after 734 instead of 847 ms for Qwen3 8B, and after 586 instead of 734 for Qwen3 30B-A3B.
+
+### The memory of a model stays with the GPU between runs
+
+About a second after the last run, macOS makes the memory of a model available to others, and the next prompt has to wait until the GPU has it back.
+An empty run each second prevents that, for three minutes after the last real one. It names all buffers and launches nothing.
+
+**Measured** after a pause of 3 to 4 s, with prompts of 64 tokens: the first token of Llama 3.2 1B came after 28 ms instead of 79, and those of four sequences of GPT-OSS 20B after 239 to 260 ms instead of 407 to 432. An empty run takes less than 3 ms.
+
+During these three minutes, other programs cannot have the memory.
+
+### Attention of a chunk rotates its queries once
+
+A task computes 8 tokens of one query head against all cached tokens. It puts the rotated and normalized queries into threadgroup memory, where all lanes can read them.
+One SIMD group has a threadgroup, and its loops are unrolled.
+
+**Measured** for one layer of Qwen3.8 27B and 512 tokens: 1.49 ms. The earlier version kept the queries in registers and took 4.22 ms with 8 SIMD groups on a core, 5.19 with 4, 6.6 with 12 and 9.2 with 16.
+
+### A recurrence is two kernels
+
+Three of four layers of Qwen3.8 27B have a Gated DeltaNet instead of attention: a matrix for each head, which every token changes a little.
+Dory 2.0 has a gated DeltaProduct, which changes it three times per token.
+One kernel mixes each token with the ones before, and one updates the matrix, 8 of its rows in a task, and reads from it.
+The norm of what was read is an ordinary kernel, because the two models normalize differently.
+A chunk goes through its tokens in order, but the rows are independent, so there is still enough to do for all cores.
+
+**Measured** kernel by kernel, for Dory 2.0 with 2 loops and one sequence: the two kernels take 13 us for each of the 34 recurrences of a step, about 0.4 ms of 28.1. We have not measured them against a single kernel.
+
+### What a loop changes is computed once
+
+A layer of Dory 2.0 that runs in several loops scales and shifts its input differently in each, by the results of 4 projections of a vector that says which loop it is.
+That vector is the same for all tokens. So the projections are done when the weights are loaded, and a step only reads their results.
+
+**Derived** from the sizes of these projections: with 2 loops they are 0.31 GB for each step, which take 0.8 ms to read, 3% of a step. With 4 loops it would be 1.4 ms. We never built the version that computes them in every step.
+
+### The next step starts before the host has the last token
+
+As [on NVIDIA GPUs](#start-the-next-step-before-the-host-has-the-last-token). Sending a command buffer and waiting for it takes 127 us, 2% of a step of Llama 3.2 1B.
+
+**Derived** from that number. With it, the time between tokens is the time of the GPU, to within 0.1%.
+
 ## What we decided against
 
 | Alternative | Why not |
@@ -714,3 +950,18 @@ A slower host would make the wait longer.
 | A pause of 8 ns between looks at an Event | Measured: no gain on a B200. |
 | Choosing the SM of a merge | See [above](#merges-get-no-special-place). |
 | A faster conversion from `bf16` | We use a shift and a mask now. It made no measurable difference. |
+| On a Mac: load the input of a product into registers or threadgroup memory first | Measured in the probe: 8.0 ms instead of 6.6 for a step. The cache already serves it. |
+| On a Mac: let dispatches overlap | Measured in the probe: without any barrier, 7.9 to 8.0 ms instead of 6.6. Many kernels at once compete for a core. |
+| On a Mac: fast math | It may reorder and drop operations, so results could change with the compiler. Multiply-adds are written out instead. |
+| On a Mac: more columns in a tile task at batch 8 | Measured on the largest kernel of Qwen3 8B: 203 us with 1 tile, 208 with 2, 233 with 3 and 245 with 4. Registers run out. |
+| On a Mac: 16, 24 or 28 SIMD groups for tiles | Measured: 24 take 3.5% longer than 32 for Qwen3 8B at batch 8, and 16 or 24 take 10 to 14% longer for a chunk. |
+| On a Mac: load the next block of weights ahead of its use | Measured: 5% more with tiles, and no difference in the loop for few rows. |
+| On a Mac: two sets of sums that take turns | Measured: 0.6% more. |
+| On a Mac: compute norms inside the kernel with tiles | Measured on Qwen3 8B: 2.8% more if every task does it, 2.3% more at batch 8 if one SIMD group of each core does, and no difference if all of them share the work, although nearly half of the kernels disappear. |
+| On a Mac: other ways to decode 4 bits (insert bits, masks, conversion of whole numbers) | Measured on the largest kernel of Qwen3 8B: 2 to 20% more. |
+| On a Mac: let the load instruction turn bytes into numbers (`rgba8unorm`), and split each into two codes | Measured with one product alone: 8.5% less. In whole steps of Qwen3 8B at batch 8: 3.0% more, and 1.7% more if the inputs are also stored by column. We don't know why the two disagree. |
+| On a Mac: read 4-bit weights as a texture | Measured with one product alone: no difference. |
+| On a Mac: store the inputs of tiles by column | Measured on Qwen3 8B: 0.4 and 0.7% less at batch 8, 0.1% more at batch 4. Too little for a second layout. |
+| On a Mac: two or four SIMD groups for each task of the gate and up projections at batch 8 | Measured: 206 and 214 us instead of 187. |
+| On a Mac: the loop for few rows with 4-bit weights at batch 4 | Measured on Qwen3 8B, with 8 to 32 SIMD groups: 39 to 80% more than with tiles that are half empty. |
+| On a Mac: residency sets, on the queue or for each model, to keep weights in memory | Measured: no effect on the first token after a pause, also not with repeated requests. [Empty runs](#the-memory-of-a-model-stays-with-the-gpu-between-runs) work. |

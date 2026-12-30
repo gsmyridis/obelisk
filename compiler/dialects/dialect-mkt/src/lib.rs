@@ -123,8 +123,8 @@ pub use ops::{
     PartStepOp, ReadIndexOp, ReadPageOp, RoleEndOp, RoleOp, StoreAsyncOp, StoreTileOp,
     StructuredTaskOpInterface, TasksOp, TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp,
     TileMathOpInterface, TileMaxOp, TileMinOp, TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp,
-    TileSiluOp, TileZeroOp, TopKSoftmaxRowsOp, TransferOp, WaitOp, WritePageOp, YieldOp,
-    is_tile_math,
+    TileSigmoidOp, TileSiluOp, TileZeroOp, TopKSoftmaxRowsOp, TransferOp, WaitOp, WritePageOp,
+    YieldOp, is_tile_math,
 };
 
 pub mod passes;

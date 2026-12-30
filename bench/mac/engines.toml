@@ -1,0 +1,88 @@
+# The engines that `mac.run` benchmarks, with the environment of each under envs/.
+#
+# kind = "driver": a program in mac/drivers/, run in the engine's environment. `arguments` are added to
+#   --model, --snapshot, --batch and --max-len.
+# kind = "server": an OpenAI-compatible server. Placeholders of `command`, which runs in bench/:
+#   {model} {gguf} {port} {batch} {max_len} {loops}, which is what follows @ in the name of the model
+#
+# `batches` and `models` say what the engine can run, default everything. README.md has the reasons.
+
+[obelisk]
+kind = "driver"
+python = "../.pixi/envs/default/bin/python"
+driver = "obelisk"
+
+[lithos]
+kind = "driver"
+python = "envs/lithos/bin/python"
+driver = "lithos"
+packages = ["lithos-metal"]
+batches = [1]
+models = ["meta-llama/Llama-3.2-1B-Instruct", "meta-llama/Llama-3.2-3B-Instruct", "Qwen/Qwen3-1.7B", "mlx-community/Qwen3-8B-4bit", "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit", "mlx-community/Qwen3.8-27B-4bit"]
+
+[mlx]
+kind = "driver"
+python = "envs/mlx/bin/python"
+driver = "mlx_lm"
+packages = ["mlx", "mlx-lm"]
+
+[mlx-vlm]
+kind = "driver"
+python = "envs/mlx-vlm/bin/python"
+driver = "mlx_vlm"
+packages = ["mlx", "mlx-vlm"]
+models = ["nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@1", "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@2", "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@4"]
+
+[torch-compile]
+models = ["meta-llama/Llama-3.2-1B-Instruct", "meta-llama/Llama-3.2-3B-Instruct", "Qwen/Qwen3-1.7B"]
+kind = "driver"
+python = "envs/torch/bin/python"
+driver = "torch_mps"
+arguments = ["--compile"]
+packages = ["torch", "transformers"]
+
+[torch-eager]
+models = ["meta-llama/Llama-3.2-1B-Instruct", "meta-llama/Llama-3.2-3B-Instruct", "Qwen/Qwen3-1.7B"]
+kind = "driver"
+python = "envs/torch/bin/python"
+driver = "torch_mps"
+packages = ["torch", "transformers"]
+
+[max]
+models = ["meta-llama/Llama-3.2-1B-Instruct", "meta-llama/Llama-3.2-3B-Instruct", "Qwen/Qwen3-1.7B"]
+kind = "server"
+python = "envs/max/bin/python"
+packages = ["modular", "max"]
+command = "envs/max/bin/max serve --model {snapshot} --port {port} --max-batch-size {batch} --max-length {max_len} --allow-extra-request-fields"
+
+[vllm]
+kind = "server"
+python = "envs/vllm/bin/python"
+packages = ["vllm", "vllm-metal", "mlx"]
+command = "envs/vllm/bin/vllm serve {model} --port {port} --dtype bfloat16 --max-num-seqs {batch} --max-model-len {max_len} --generation-config vllm"
+
+[sglang]
+models = ["meta-llama/Llama-3.2-1B-Instruct", "meta-llama/Llama-3.2-3B-Instruct", "Qwen/Qwen3-1.7B"]
+kind = "server"
+python = "envs/sglang/bin/python"
+packages = ["sglang", "mlx"]
+env = { SGLANG_USE_MLX = "1" }
+command = "envs/sglang/bin/python -m sglang.launch_server --model-path {snapshot} --port {port} --max-running-requests {batch} --context-length {max_len} --disable-decode-cuda-graph --disable-prefill-cuda-graph"
+
+[llama-cpp]
+kind = "server"
+command = "envs/llama.cpp/llama-b13810/llama-server --host 127.0.0.1 -m {gguf} --alias {model} --port {port} -np {batch} -c {total_len} -ngl 99 -fa on --no-webui"
+version = "b13810"
+
+# The branch of https://github.com/ggml-org/llama.cpp/pull/32766, built from source.
+[llama-cpp-dory2]
+kind = "server"
+command = "envs/llama.cpp-dory2/build/bin/llama-server --host 127.0.0.1 -m {gguf} --alias {model} --port {port} -np {batch} -c {total_len} -ngl 99 -fa on --no-webui --override-kv dory2.num_loops=int:{loops},dory2.recurrent_kv_cache_mode=str:per_loop"
+version = "c7a2009"
+models = ["nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@1", "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@2", "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@4"]
+
+[ollama]
+kind = "server"
+command = "mac/ollama.sh {gguf} {model} {port} {batch} {max_len}"
+version = "0.40.26"
+takes_text = true

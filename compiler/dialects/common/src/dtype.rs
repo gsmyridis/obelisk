@@ -13,6 +13,10 @@ keyword_enum! {
     /// real number like any other, but it cannot be read alone: 32 consecutive elements along the
     /// second-to-last dimension share a scale. So it is only a type for weights, which a product reads
     /// as its right operand: see [`DType::is_packed`].
+    ///
+    /// `AFFINE4` is a 4-bit integer `q` that stands for `scale * q + offset`. 64 consecutive elements
+    /// along the second-to-last dimension share the scale and the offset, which are `bf16`. It is packed
+    /// too.
     pub enum DType {
         Bool = "bool",
         SI8 = "si8",
@@ -30,6 +34,7 @@ keyword_enum! {
         F8E4M3FN = "f8E4M3FN",
         F8E5M2 = "f8E5M2",
         MXFP4 = "mxfp4",
+        AFFINE4 = "affine4",
     }
     /// The keyword used for this dtype in the textual IR.
     keyword;
@@ -55,7 +60,7 @@ impl DType {
     /// Whether elements are stored in groups, so that one has no address of its own. Only products
     /// read such elements, as their right operand.
     pub const fn is_packed(self) -> bool {
-        matches!(self, DType::MXFP4)
+        matches!(self, DType::MXFP4 | DType::AFFINE4)
     }
 
     /// Whether a product can have a left operand of this type and a right one of type `rhs`: one of
@@ -69,6 +74,8 @@ impl DType {
         match self {
             // 32 codes of 4 bits, and the byte of their scale.
             DType::MXFP4 => elements / 32 * 17,
+            // 64 codes of 4 bits, and two `bf16`.
+            DType::AFFINE4 => elements / 64 * 36,
             _ => elements * self.size_bytes(),
         }
     }
@@ -85,7 +92,7 @@ impl DType {
             DType::SI16 | DType::UI16 | DType::F16 | DType::BF16 => 2,
             DType::SI32 | DType::UI32 | DType::F32 => 4,
             DType::SI64 | DType::UI64 | DType::F64 => 8,
-            DType::MXFP4 => panic!("one element of a packed type has no size"),
+            DType::MXFP4 | DType::AFFINE4 => panic!("one element of a packed type has no size"),
         }
     }
 }

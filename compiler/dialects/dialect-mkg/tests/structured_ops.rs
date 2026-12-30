@@ -5,13 +5,17 @@ use common::{AttentionConfig, DType, Dim, OptionalInputs, test::parse_values};
 use dialect_mkg::{
     attributes::SliceAttr,
     ops::{
-        AttentionOp, CacheAppendOp, DecodeAttentionOp, GatherOp, GraphOp, ReshapeOp, RmsNormOp,
-        RopeOp, SliceOp,
+        AttentionOp, CacheAppendOp, DecodeAttentionOp, GatedDeltaOp, GatherOp, GraphOp, ReshapeOp,
+        RmsNormOp, RopeOp, SliceOp,
     },
 };
 use pliron::{
-    common_traits::Verify, context::Context, operation::Operation, parsable::parse_from_str,
-    printable::Printable, result::ExpectOk,
+    common_traits::Verify,
+    context::Context,
+    operation::Operation,
+    parsable::{Parsable, parse_from_str},
+    printable::Printable,
+    result::ExpectOk,
 };
 use rstest::rstest;
 
@@ -36,8 +40,13 @@ fn attention(
     config: AttentionConfig,
 ) -> pliron::result::Result<DecodeAttentionOp> {
     let v = parse_values(ctx, types);
-    let optional = OptionalInputs::of(&v[6..]).expect("at most 3 optional inputs");
-    DecodeAttentionOp::new(ctx, v[0], v[1], v[2], v[3], v[4], v[5], optional, config)
+    let (inputs, optional) = v.split_at(config.num_inputs());
+    let optional = OptionalInputs::of(optional).expect("at most 3 optional inputs");
+    let &[qkv, k_cache, v_cache, ref tables @ .., pos] = inputs else {
+        panic!("at least 4 operands");
+    };
+    let tables = tables.first_chunk().copied();
+    DecodeAttentionOp::new(ctx, qkv, k_cache, v_cache, tables, pos, optional, config)
 }
 
 /// Catches an op whose printed text does not parse, and an attention config that loses digits.
@@ -104,11 +113,27 @@ fn gather_needs_integer_indices() {
     assert!(GatherOp::new(ctx, v[0], v[1]).is_err());
 }
 
-/// The head counts must divide, and the row count of a cache must fit the batch: a cache without
-/// a batch dimension is for one sequence only. Seven operands end with one sink per query head, and
+/// Without RoPE, the positions follow the caches. An op that kept the places of the others would read a gain
+/// as positions.
+#[test]
+fn attention_without_rope_has_no_tables() {
+    let ctx = &mut Context::new();
+    let config = CONFIG.with_rotation(false);
+    let [qkv, k_cache, v_cache, _, _, pos, q_norm, k_norm] = OPERANDS;
+    let types = [qkv, k_cache, v_cache, pos, q_norm, k_norm];
+    let op = attention(ctx, &types, config).expect_ok(ctx);
+    let text = op.config(ctx).disp(ctx).to_string();
+    let parsed: AttentionConfig =
+        parse_from_str(AttentionConfig::parser(()), ctx, &text).expect_ok(ctx);
+    assert_eq!(parsed, config);
+    assert!(attention(ctx, &types, CONFIG).is_err());
+}
+
+/// The head counts must divide, and a cache per sequence must fit the batch. Without a batch
+/// dimension, it is one that all rows belong to. Seven operands end with one sink per query head, and
 /// not with half of the gains.
 #[test]
-fn attention_rejects_bad_heads_shared_cache_and_missing_sinks() {
+fn attention_rejects_bad_heads_other_batch_and_missing_sinks() {
     let ctx = &mut Context::new();
     attention(ctx, &OPERANDS, CONFIG).expect_ok(ctx);
     let five_heads = AttentionConfig::new(5, 2, 64, 0.125, 1e-6);
@@ -119,6 +144,10 @@ fn attention_rejects_bad_heads_shared_cache_and_missing_sinks() {
     let mut batch = OPERANDS;
     batch[0] = "mkg.tensor <[2, 512], bf16, gpu:0>";
     batch[5] = "mkg.tensor <[2], si32, gpu:0>";
+    attention(ctx, &batch, CONFIG).expect_ok(ctx);
+    for cache in &mut batch[1..3] {
+        *cache = "mkg.tensor <[3, 16, 128], bf16, gpu:0>";
+    }
     assert!(attention(ctx, &batch, CONFIG).is_err());
 
     let mut sinks = OPERANDS;
@@ -270,11 +299,13 @@ fn rope_checks_its_operands(
     assert_eq!(rope.is_ok(), legal);
 }
 
-/// A cache without a batch dimension is for one sequence only.
+/// Each sequence of a cache has the same number of rows, and one without a batch dimension has them all.
 #[rstest]
 #[case::one_sequence("[16, 128], bf16", "[1, 128], bf16", "[1], si32", true)]
 #[case::batch("[2, 16, 128], bf16", "[2, 128], bf16", "[2], si32", true)]
-#[case::shared("[16, 128], bf16", "[2, 128], bf16", "[2], si32", false)]
+#[case::chunk("[16, 128], bf16", "[2, 128], bf16", "[2], si32", true)]
+#[case::chunks("[2, 16, 128], bf16", "[6, 128], bf16", "[6], si32", true)]
+#[case::uneven_chunks("[2, 16, 128], bf16", "[5, 128], bf16", "[5], si32", false)]
 #[case::other_width("[16, 128], bf16", "[1, 64], bf16", "[1], si32", false)]
 #[case::other_dtype("[16, 128], bf16", "[1, 128], f32", "[1], si32", false)]
 fn cache_append_checks_its_operands(
@@ -303,4 +334,42 @@ fn attention_checks_its_operands(#[case] cache: &str, #[case] scale: f64, #[case
     let v = parse_values(ctx, &types.each_ref().map(String::as_str));
     let attention = AttentionOp::new(ctx, v[0], v[1], v[2], v[3], None, scale, None);
     assert_eq!(attention.is_ok(), legal);
+}
+
+/// The kernels index with sizes that they take from these types: here 2 heads of 64 elements that share a
+/// query and a key of 32, so 192 mixed columns, and 4 numbers for the heads. A second update adds a key, 2
+/// values and 2 numbers.
+#[rstest]
+#[case::batch("[4, 196]", "[192, 4]", "[4, 3, 192]", "[4, 2, 64, 32], f32", true)]
+#[case::chunk("[4, 196]", "[192, 4]", "[3, 192]", "[2, 64, 32], f32", true)]
+#[case::two_updates("[4, 358]", "[352, 4]", "[4, 3, 352]", "[4, 2, 64, 32], f32", true)]
+#[case::half_an_update("[4, 278]", "[272, 4]", "[4, 3, 272]", "[4, 2, 64, 32], f32", false)]
+#[case::other_batch("[4, 196]", "[192, 4]", "[4, 3, 192]", "[2, 2, 64, 32], f32", false)]
+#[case::chunks("[4, 196]", "[192, 4]", "[2, 3, 192]", "[2, 2, 64, 32], f32", true)]
+#[case::history_of_a_batch("[4, 196]", "[192, 4]", "[4, 3, 192]", "[2, 64, 32], f32", false)]
+#[case::no_numbers("[4, 192]", "[192, 4]", "[4, 3, 192]", "[4, 2, 64, 32], f32", false)]
+#[case::long_history("[4, 196]", "[192, 4]", "[4, 4, 192]", "[4, 2, 64, 32], f32", false)]
+#[case::rounded_state("[4, 196]", "[192, 4]", "[4, 3, 192]", "[4, 2, 64, 32], bf16", false)]
+fn gated_delta_checks_its_operands(
+    #[case] projections: &str,
+    #[case] conv: &str,
+    #[case] history: &str,
+    #[case] state: &str,
+    #[case] legal: bool,
+) {
+    let ctx = &mut Context::new();
+    let [projections, conv, history] = [projections, conv, history].map(|t| format!("{t}, bf16"));
+    let types = [
+        &projections,
+        &conv,
+        &history,
+        state,
+        "[2], bf16",
+        "[2], bf16",
+        "[4], si32",
+    ];
+    let types = types.map(|t| format!("mkg.tensor <{t}, gpu:0>"));
+    let v = parse_values(ctx, &types.each_ref().map(String::as_str));
+    let operands = v.try_into().expect("seven types");
+    assert_eq!(GatedDeltaOp::new(ctx, operands, 1e-6).is_ok(), legal);
 }

@@ -1,6 +1,6 @@
-//! Writing one row per sequence into a KV cache (`mkg.cache_append`).
+//! Writing rows into KV caches (`mkg.cache_append`).
 
-use common::{DType, Dim, TypeExt};
+use common::{DType, Dim, TypeExt, rows_per_sequence};
 use pliron::{
     builtin::op_interfaces::{NOpdsInterface, OneResultInterface},
     common_traits::Verify,
@@ -27,7 +27,9 @@ use crate::{
 /// Errors from building or verifying an `mkg.cache_append`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CacheAppendErr {
-    #[error("mkg.cache_append writes rows [B, C] to a cache [B, positions, C] of the same dtype")]
+    #[error(
+        "mkg.cache_append writes rows [B, C] to a cache [B, positions, C] or [positions, C] of the same dtype"
+    )]
     Row,
     #[error("mkg.cache_append needs one si32 position for each of the B rows")]
     Positions,
@@ -41,8 +43,13 @@ pub enum CacheAppendErr {
 
 /// The cache with `row[b]` at position `pos[b]` of sequence `b`, and all else as it was.
 ///
-/// Operands: `cache: [B, positions, C]`, or `[positions, C]` if `B` is 1; `row: [B, C]`; and
-/// `pos: [B]` in `si32`. A position outside the cache is not checked.
+/// Operands: `cache: [B, positions, C]`, `row: [B, C]`, and `pos: [B]` in `si32`. A position outside
+/// the cache is not checked.
+///
+/// A cache may have fewer sequences than there are rows. Each then has the same number of consecutive rows,
+/// a chunk of its prompt, and a cache `[positions, C]` is that of a single one. Within a chunk, positions must
+/// not decrease. If two are the same, so must be the rows, which allows a caller to fill up a chunk by
+/// repeating the last token.
 ///
 /// As a value the result is a new tensor, but the row is written in place. So the cache must be an
 /// input of the graph that nothing else uses, and the op is no dead code if its result is unused:
@@ -100,12 +107,11 @@ impl CacheAppendOp {
     }
 }
 
-/// The columns of a KV cache for `rows` sequences: `[rows, positions, columns]`, or
-/// `[positions, columns]` for one sequence. `None` if `cache` is no such shape.
+/// The columns of a KV cache to which `rows` rows are written, with the sequences that
+/// [`rows_per_sequence`] allows. `None` if `cache` is no such shape.
 pub(super) fn cache_columns<'a>(cache: &'a [Dim], rows: &Dim) -> Option<&'a Dim> {
     match cache {
-        [_, cols] if *rows == Dim::ONE => Some(cols),
-        [b, _, cols] if b == rows => Some(cols),
+        [sequences @ .., _, cols] if rows_per_sequence(rows, sequences).is_some() => Some(cols),
         _ => None,
     }
 }

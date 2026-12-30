@@ -31,8 +31,8 @@ pub use isolation::IsolationErr;
 mod math;
 pub use math::{
     TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMathErr, TileMathOpInterface,
-    TileMaxOp, TileMinOp, TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp,
-    build_elementwise, is_tile_math,
+    TileMaxOp, TileMinOp, TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp, TileSigmoidOp,
+    TileSiluOp, TileZeroOp, build_elementwise, is_tile_math,
 };
 
 mod mma;

@@ -11,8 +11,8 @@ from ..value import StrongTensorValueLike, TensorValue
 def reshape(x: StrongTensorValueLike, shape: ShapeLike) -> TensorValue:
     """Gives a tensor another shape. The elements keep their order.
 
-    So far it can only be compiled where it separates or joins the heads of
-    :func:`attention`.
+    It moves nothing, but no kernel computes what is on both sides of it. For GPUs of NVIDIA it can
+    so far only be compiled where it separates or joins the heads of :func:`attention`.
 
     .. code-block:: python
 

@@ -31,6 +31,8 @@ keyword_enum! {
         Relu = "relu",
         /// `x / (1 + exp(-x))`.
         Silu = "silu",
+        /// `1 / (1 + exp(-x))`.
+        Sigmoid = "sigmoid",
         /// `1 / sqrt(x)`.
         Rsqrt = "rsqrt",
     }
@@ -77,7 +79,7 @@ pub fn elementwise_kind(ctx: &Context, op: Ptr<Operation>) -> Option<Elementwise
 ///
 /// ```text
 /// impl_elementwise_ops! {
-///     Unary { Relu => ReluOp, Silu => SiluOp, Rsqrt => RsqrtOp }
+///     Unary { Relu => ReluOp, Silu => SiluOp, Sigmoid => SigmoidOp, Rsqrt => RsqrtOp }
 ///     Binary { Add => AddOp, Mul => MulOp, Min => MinOp, Max => MaxOp }
 /// }
 /// ```

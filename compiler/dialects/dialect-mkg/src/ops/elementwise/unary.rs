@@ -1,4 +1,4 @@
-//! Elementwise ops on one tensor: `relu`, `silu` and `rsqrt`.
+//! Elementwise ops on one tensor: `relu`, `silu`, `sigmoid` and `rsqrt`.
 //!
 //! The result has exactly the operand's type, so the type is printed once. Any shape is accepted,
 //! including rank 0 and symbolic dimensions, and so is any dtype.
@@ -57,6 +57,15 @@ unary_op! {
     /// v1 = mkg.silu (v0) : mkg.tensor <[B, 6144], bf16, gpu:0>
     /// ```
     SiluOp = "mkg.silu"
+}
+
+unary_op! {
+    /// The logistic function `sigmoid(x) = 1 / (1 + exp(-x))`, applied to each element.
+    ///
+    /// ```text
+    /// v1 = mkg.sigmoid (v0) : mkg.tensor <[B, 6144], bf16, gpu:0>
+    /// ```
+    SigmoidOp = "mkg.sigmoid"
 }
 
 unary_op! {

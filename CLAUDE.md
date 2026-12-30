@@ -2,7 +2,7 @@
 
 A general-purpose **GPU megakernel compiler** for tensor programs. Python (and Rust) front-end → multi-dialect compiler in Rust on [Pliron](https://github.com/vaivaswatha/pliron)
 (an MLIR-like framework) → emits **Mojo** source for kernels and runtime → `mojo build` does
-the final GPU codegen.
+the final GPU codegen. For a Mac it emits **Metal** source instead.
 
 ## How to work with me
 
@@ -135,6 +135,11 @@ boundaries) from **target-neutral IR and verifiers** (shared across all GPUs eve
   `mbarrier`, WGMMA/`tcgen05`), SMEM swizzles, SM mapping, runtime choice, possibly splitting the
   megakernel into smaller kernels, and emitting `.mojo` source. Build it only when a real target
   forces a choice.
+
+- **Mac (`mkgen::target::apple`):** leaves the pipeline after `mkf`, because pages, roles and Events
+  do not fit a GPU with unified memory whose caches fill themselves. It emits Metal source and a list
+  of stages, which a verifier checks for races. One megakernel runs the list, with bounded waits, or
+  separate dispatches do. See [`docs/apple/Design.md`](docs/apple/Design.md).
 
 **mkt (tGraph) V1 abstract machine** (working names, not final):
 
@@ -287,6 +292,10 @@ leave it out.
 - **Emit code only if it depends on the graph.** Everything else is the Mojo package `runtime`
   in `obelisk/mojo/`, which emitted source imports: `nvidia/` (what kernels are made of),
   `host/` (buffers and the Python module of a graph) and `testing/` (CPU references, PTX audit).
+- For a Mac, what does not depend on the graph is in `obelisk/metal/`: `runtime/` (Metal kernels that
+  emitted source calls), `runtime.m` (buffers and dispatches) and `model.py`. `python -m unittest
+  obelisk.tests.test_metal` runs it, and `MTL_SHADER_VALIDATION=1` checks every access to memory.
+  `python -m mac.run` in `bench/` compares it with other engines (`bench/mac/README.md`).
 - Megakernels run from Python through `obelisk.engine.InferenceSession`. `obelisk.engine` and
   `obelisk.artifact` must not import the compiler, because GPU machines do not have it.
 - To see where a step loses time, benchmark the engine `obelisk-profile` (`bench/README.md`). Kernels

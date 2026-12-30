@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import ClassVar
+
+from obelisk.dtype import DType
 
 from ..decoder_common import DecoderConfig
 
@@ -43,3 +45,8 @@ class Qwen3Config(DecoderConfig):
             num_key_value_heads=8,
             tie_word_embeddings=False,
         )
+
+    @classmethod
+    def qwen3_8b_4bit(cls) -> Qwen3Config:
+        """Returns the hyperparameters of ``mlx-community/Qwen3-8B-4bit``."""
+        return replace(cls.qwen3_8b(), weight_dtype=DType.affine4)

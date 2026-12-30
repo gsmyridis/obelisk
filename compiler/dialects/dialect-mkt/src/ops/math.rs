@@ -159,6 +159,11 @@ unary_op! {
 }
 
 unary_op! {
+    /// `sigmoid(x) = 1 / (1 + exp(-x))` on every element.
+    TileSigmoidOp = "mkt.tile_sigmoid"
+}
+
+unary_op! {
     /// `rsqrt(x) = 1 / sqrt(x)` on every element.
     TileRsqrtOp = "mkt.tile_rsqrt"
 }
@@ -184,7 +189,7 @@ binary_op! {
 }
 
 impl_elementwise_ops! {
-    Unary { Relu => TileReluOp, Silu => TileSiluOp, Rsqrt => TileRsqrtOp }
+    Unary { Relu => TileReluOp, Silu => TileSiluOp, Sigmoid => TileSigmoidOp, Rsqrt => TileRsqrtOp }
     Binary { Add => TileAddOp, Mul => TileMulOp, Min => TileMinOp, Max => TileMaxOp }
 }
 
