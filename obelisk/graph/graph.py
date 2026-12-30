@@ -12,6 +12,7 @@ from typing import Any
 from ..artifact import BufferRole, EmittedMojo
 from ..compiler import LoweredGraph, Rewrites, Stage, Target
 from ..errors import GraphBuildError
+from ..metal.artifact import EmittedMetal
 from .type import TensorType
 from .value import StrongTensorValueLike, TensorValue
 
@@ -176,7 +177,7 @@ class Graph:
 
     def compile(
         self,
-        stage: Stage | str = Stage.MKT_STAGE_B,
+        stage: Stage | str | None = None,
         *,
         target: Target = Target.HOPPER,
         rewrites: Rewrites = Rewrites(),
@@ -184,7 +185,7 @@ class Graph:
         """Lowers a copy of the graph to ``stage``, verifying it after every pass.
 
         Args:
-            stage: The stage to stop at. Defaults to the last one before Mojo.
+            stage: The stage to stop at. Defaults to the last one of ``target``.
             target: The GPU to compile for.
             rewrites: The algebraic rewrites to apply on the way.
 
@@ -194,7 +195,7 @@ class Graph:
         Raises:
             CompileError: If a pass does not support the graph.
         """
-        stage = Stage.parse(stage)
+        stage = target.last_stage if stage is None else Stage.parse(stage)
         is_parameter = self._parameter_flags()
         handle, init_handle, sources = self._native.compile_graph(
             self._handle, int(stage), is_parameter, rewrites._as_tuple(), target
@@ -283,6 +284,29 @@ class Graph:
             emit_checks=emit_checks,
             profile=profile,
         )
+
+    def emit_metal(self, *, rewrites: Rewrites = Rewrites()) -> EmittedMetal:
+        """Compiles the graph and generates Metal source for Apple GPUs.
+
+        .. code-block:: python
+
+            from obelisk.graph import TensorType
+            from obelisk.nn import SwiGLUBlock
+
+            block = SwiGLUBlock(2048, 6144)
+            graph = block.trace(TensorType(block.dtype, ["B", 2048], block.device))
+            assert graph.emit_metal().buffers[0].name == "x"
+
+        Args:
+            rewrites: The algebraic rewrites to apply.
+
+        Returns:
+            The generated source, and the dispatches that run it.
+
+        Raises:
+            CompileError: If the graph cannot be compiled for this target.
+        """
+        return self.compile(target=Target.APPLE, rewrites=rewrites).emit_metal()
 
     def dump_stages(
         self,

@@ -38,6 +38,7 @@ __all__ = [
     "cast",
     "constant",
     "functional",
+    "gated_delta",
     "gather",
     "matmul",
     "max",
@@ -48,6 +49,7 @@ __all__ = [
     "rms_norm",
     "rope",
     "rsqrt",
+    "sigmoid",
     "silu",
     "split",
     "sum",
@@ -93,6 +95,7 @@ attention = functional(ops.attention)
 broadcast_to = functional(ops.broadcast_to)
 cache_append = functional(ops.cache_append)
 cast = functional(ops.cast)
+gated_delta = functional(ops.gated_delta)
 gather = functional(ops.gather)
 matmul = functional(ops.matmul)
 max = functional(ops.max)
@@ -103,6 +106,7 @@ reshape = functional(ops.reshape)
 rms_norm = functional(ops.rms_norm)
 rope = functional(ops.rope)
 rsqrt = functional(ops.rsqrt)
+sigmoid = functional(ops.sigmoid)
 silu = functional(ops.silu)
 sum = functional(ops.sum)
 take = functional(ops.take)

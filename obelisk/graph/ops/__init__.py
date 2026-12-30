@@ -12,7 +12,8 @@ from .broadcast_to import broadcast_to
 from .cache_append import cache_append
 from .cast import cast
 from .constant import constant
-from .elementwise import add, max, min, mul, relu, rsqrt, silu
+from .elementwise import add, max, min, mul, relu, rsqrt, sigmoid, silu
+from .gated_delta import gated_delta
 from .gather import gather
 from .matmul import matmul
 from .reduction import sum
@@ -33,6 +34,7 @@ __all__ = [
     "cache_append",
     "cast",
     "constant",
+    "gated_delta",
     "gather",
     "matmul",
     "max",
@@ -43,6 +45,7 @@ __all__ = [
     "rms_norm",
     "rope",
     "rsqrt",
+    "sigmoid",
     "silu",
     "split",
     "sum",

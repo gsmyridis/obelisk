@@ -39,6 +39,8 @@ The first two levels know nothing about GPUs.
 In `mks`, numbers that were chosen for a GPU enter, but the IR and its checks mean the same on any GPU.
 Only `mkgen` knows instructions.
 
+For a Mac, the path ends after `mkf`: its kernels become Metal source directly. [Compiling for a Mac](../apple/Design.md) says why.
+
 ## The program
 
 Our example is a multilayer perceptron with two layers:

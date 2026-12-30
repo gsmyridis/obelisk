@@ -30,12 +30,15 @@ class DType(StrEnum):
     float8_e5m2 = "f8E5M2"
     mxfp4 = "mxfp4"
     """4-bit floats, of which 32 share a scale. Only for weights: see :mod:`obelisk.mxfp4`."""
+    affine4 = "affine4"
+    """4-bit integers, of which 64 share a scale and an offset. Only for weights, and only on Apple
+    GPUs: see :mod:`obelisk.affine4`."""
 
     @property
     def is_packed(self) -> builtins.bool:
         """Whether elements are stored in groups. Such weights are only the right operand of
         products, and nothing else computes with this type."""
-        return self is DType.mxfp4
+        return self in (DType.mxfp4, DType.affine4)
 
     def __repr__(self) -> str:
         return f"DType.{self.name}"

@@ -9,8 +9,8 @@ use common::{DType, Dim, ElementwiseKind, TypeExt};
 use dialect_mkg::{
     attributes::SliceAttr,
     ops::{
-        ArgmaxOp, AttentionOp, BroadcastOp, CacheAppendOp, CastOp, ConstOp, GatherOp, GraphOp,
-        MatmulOp, ReduceOp, ReshapeOp, RmsNormOp, RopeOp, SliceOp, TakeOp, TopKSoftmaxOp,
+        ArgmaxOp, AttentionOp, BroadcastOp, CacheAppendOp, CastOp, ConstOp, GatedDeltaOp, GatherOp,
+        GraphOp, MatmulOp, ReduceOp, ReshapeOp, RmsNormOp, RopeOp, SliceOp, TakeOp, TopKSoftmaxOp,
         TransposeOp, VecmatOp, build_elementwise,
     },
     passes::InitSplit,
@@ -18,7 +18,7 @@ use dialect_mkg::{
 };
 use mkgen::{
     pipeline::{CompileOptions, Stage, StageGraph, compile, compile_and_dump},
-    target::{MegakernelConfig, Target},
+    target::{MegakernelConfig, Platform, emit_metal},
 };
 use pliron::{
     builtin::given_names::set_block_arg_name,
@@ -42,9 +42,10 @@ use crate::{
     },
     handles::Handles,
     marshal::{
-        RawDim, RawEmittedMojo, RawInputSource, RawRewrites, RawTensorType, parse_binary_kind,
-        parse_combiner, parse_device, parse_dtype, parse_identifier, parse_rewrites, parse_shape,
-        parse_target, parse_unary_kind, raw_emitted_mojo, raw_input_sources, raw_tensor_type,
+        RawDim, RawEmittedMetal, RawEmittedMojo, RawInputSource, RawRewrites, RawTensorType,
+        parse_binary_kind, parse_combiner, parse_device, parse_dtype, parse_identifier,
+        parse_platform, parse_rewrites, parse_shape, parse_unary_kind, raw_emitted_metal,
+        raw_emitted_mojo, raw_input_sources, raw_tensor_type,
     },
 };
 
@@ -109,11 +110,15 @@ impl NativeContext {
     }
 }
 
-fn compile_options(params: &[bool], rewrites: RawRewrites, target: Target) -> CompileOptions<'_> {
+fn compile_options(
+    params: &[bool],
+    rewrites: RawRewrites,
+    platform: Platform,
+) -> CompileOptions<'_> {
     CompileOptions {
         params,
         rewrites: parse_rewrites(rewrites),
-        choose_configs: target.choose_configs(),
+        choose_configs: platform.choose_configs(),
     }
 }
 
@@ -536,6 +541,38 @@ impl NativeContext {
         })
     }
 
+    /// Appends `mkg.gated_delta(..) <eps>` to `graph_handle`, with the operands in the order of the op.
+    #[pyo3(signature = (graph_handle, projections_handle, conv_handle, history_handle, state_handle, decay_log_handle, decay_bias_handle, gain_handle, pos_handle, eps, loc_name=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn add_gated_delta(
+        &mut self,
+        graph_handle: u32,
+        projections_handle: u32,
+        conv_handle: u32,
+        history_handle: u32,
+        state_handle: u32,
+        decay_log_handle: u32,
+        decay_bias_handle: u32,
+        gain_handle: u32,
+        pos_handle: u32,
+        eps: f64,
+        loc_name: Option<&str>,
+    ) -> PyResult<u32> {
+        let operands = [
+            self.values.get(projections_handle)?,
+            self.values.get(conv_handle)?,
+            self.values.get(history_handle)?,
+            self.values.get(state_handle)?,
+            self.values.get(decay_log_handle)?,
+            self.values.get(decay_bias_handle)?,
+            self.values.get(gain_handle)?,
+            self.values.get(pos_handle)?,
+        ];
+        self.append(graph_handle, loc_name, |ctx| {
+            Ok(GatedDeltaOp::new(ctx, operands, eps)?.get_operation())
+        })
+    }
+
     /// Appends `mkg.argmax(input)` to `graph_handle`.
     #[pyo3(signature = (graph_handle, input_handle, loc_name=None))]
     fn add_argmax(
@@ -631,7 +668,7 @@ impl NativeContext {
             CompileError::new_err(format!("unknown compilation stage `{target_stage}`"))
         })?;
         let source = self.mkg_graph(graph_handle)?;
-        let options = compile_options(&params, rewrites, parse_target(target)?);
+        let options = compile_options(&params, rewrites, parse_platform(target)?);
         let compiled = compile(&mut self.ctx, source, &options, last)
             .map_err(|e| compile_error(&self.ctx, e))?;
 
@@ -656,7 +693,7 @@ impl NativeContext {
         target: &str,
     ) -> PyResult<()> {
         let source = self.mkg_graph(graph_handle)?;
-        let options = compile_options(&params, rewrites, parse_target(target)?);
+        let options = compile_options(&params, rewrites, parse_platform(target)?);
         compile_and_dump(&mut self.ctx, source, &options, Path::new(out_dir))
             .map_err(|e| compile_error(&self.ctx, e))
     }
@@ -688,7 +725,11 @@ impl NativeContext {
                 "emit_mojo expects a Stage-B mkt.graph (call compile('mkt') first)",
             ));
         };
-        let target = parse_target(target)?;
+        let Platform::Nvidia(target) = parse_platform(target)? else {
+            return Err(CompileError::new_err(format!(
+                "`{target}` runs no Mojo: use emit_metal"
+            )));
+        };
         let config = MegakernelConfig {
             group_m,
             emit_baseline,
@@ -701,6 +742,15 @@ impl NativeContext {
         target
             .emit_mojo(&mut self.ctx, graph, init, &config)
             .map(raw_emitted_mojo)
+            .map_err(|e| CompileError::new_err(e.to_string()))
+    }
+    /// Emits Metal source and the dispatches that run it from a graph lowered to fused kernels.
+    /// `is_weight[i]` says whether input `i` of that graph keeps its value from run to run.
+    fn emit_metal(&self, graph_handle: u32, is_weight: Vec<bool>) -> PyResult<RawEmittedMetal> {
+        let graph = self.mkg_graph(graph_handle)?;
+        let init = self.inits.get(&graph_handle);
+        emit_metal(&self.ctx, graph, init, &is_weight)
+            .map(raw_emitted_metal)
             .map_err(|e| CompileError::new_err(e.to_string()))
     }
 }

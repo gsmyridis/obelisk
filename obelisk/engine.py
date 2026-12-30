@@ -1,6 +1,7 @@
-"""Builds megakernels and runs them.
+"""Builds graphs and runs them: megakernels on an NVIDIA H100, H200 or B200, and Metal source on a
+Mac with an M3 or later.
 
-On a machine with an NVIDIA H100, H200 or B200, with ``graph`` a :class:`~obelisk.graph.Graph` and
+With ``graph`` a :class:`~obelisk.graph.Graph` and
 ``weights`` the array of each of its parameters by name::
 
     from obelisk.engine import InferenceSession
@@ -32,12 +33,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
 from .arrays import NUMPY_DTYPES, as_array, check_names, shape_of
 from .artifact import RUNTIME_DIR, BufferRole, BufferSpec, EmittedMojo, runtime_digest
+from .metal.artifact import EmittedMetal
+from .metal.device import Device, is_available
+from .metal.model import MetalModel
 from .timeline import Timeline
 
 if TYPE_CHECKING:
@@ -45,6 +49,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BuildError",
+    "CompiledMetal",
     "CompiledModel",
     "InferenceSession",
     "KernelResources",
@@ -83,6 +88,15 @@ class CompiledModel:
     """The shared library, which is a Python extension module."""
 
 
+@dataclass(frozen=True, slots=True)
+class CompiledMetal:
+    """A graph for the GPU of a Mac. Metal compiles its source when it is loaded, because the source
+    depends on the size of each symbolic dimension."""
+
+    emitted: EmittedMetal
+    """The graph."""
+
+
 class InferenceSession:
     """Compiles graphs and loads them onto the GPU.
 
@@ -91,28 +105,51 @@ class InferenceSession:
             ``$OBELISK_CACHE_DIR``, or else ``~/.cache/obelisk``.
     """
 
+    _metal_device: Device | None = None
+
     def __init__(self, *, cache_dir: str | Path | None = None) -> None:
         default = os.environ.get("OBELISK_CACHE_DIR", "~/.cache/obelisk")
         self._cache_dir = Path(cache_dir or default).expanduser()
 
+    @overload
     def compile(
-        self, model: Graph | EmittedMojo, *, target_accelerator: str | None = None
-    ) -> CompiledModel:
+        self, model: EmittedMojo, *, target_accelerator: str | None = None
+    ) -> CompiledModel: ...
+    @overload
+    def compile(
+        self, model: EmittedMetal, *, target_accelerator: str | None = None
+    ) -> CompiledMetal: ...
+    @overload
+    def compile(
+        self, model: Graph, *, target_accelerator: str | None = None
+    ) -> CompiledModel | CompiledMetal: ...
+
+    def compile(
+        self,
+        model: Graph | EmittedMojo | EmittedMetal,
+        *,
+        target_accelerator: str | None = None,
+    ) -> CompiledModel | CompiledMetal:
         """Builds ``model`` for this machine.
 
         Args:
             model: A graph, or what the compiler emitted for one. The latter does not need
-                the compiler, only Mojo.
+                the compiler, only Mojo. A graph becomes Metal source on a Mac.
             target_accelerator: The GPU to build for, such as ``"sm_90"``. Defaults to the
-                one in this machine.
+                one in this machine. Metal ignores it.
 
         Returns:
-            The built megakernel. The same ``model`` is built only once.
+            The built megakernel, or the Metal source as it is. The same ``model`` is built only
+            once.
 
         Raises:
             CompileError: If the graph cannot be compiled.
             BuildError: If Mojo rejects the generated source.
         """
+        if isinstance(model, EmittedMetal):
+            return CompiledMetal(model)
+        if not isinstance(model, EmittedMojo) and is_available():
+            return CompiledMetal(model.emit_metal())
         emitted = model if isinstance(model, EmittedMojo) else model.emit_mojo()
         key = hashlib.sha256()
         # A library holds the path of the Mojo installation that built it.
@@ -132,6 +169,7 @@ class InferenceSession:
             _build(emitted, library, target_accelerator)
         return CompiledModel(emitted, library)
 
+    @overload
     def init(
         self,
         compiled: CompiledModel,
@@ -139,17 +177,48 @@ class InferenceSession:
         weights_registry: Mapping[str, Any] = MappingProxyType({}),
         dim_sizes: Mapping[str, int] = MappingProxyType({}),
         separate_kernels: bool = False,
-    ) -> Model:
-        """Loads a built megakernel and its weights onto the GPU.
+    ) -> Model: ...
+    @overload
+    def init(
+        self,
+        compiled: CompiledMetal,
+        *,
+        weights_registry: Mapping[str, Any] = MappingProxyType({}),
+        dim_sizes: Mapping[str, int] = MappingProxyType({}),
+        separate_kernels: bool = False,
+        shared_with: MetalModel | None = None,
+    ) -> MetalModel: ...
+    @overload
+    def init(
+        self,
+        compiled: CompiledModel | CompiledMetal,
+        *,
+        weights_registry: Mapping[str, Any] = MappingProxyType({}),
+        dim_sizes: Mapping[str, int] = MappingProxyType({}),
+        separate_kernels: bool = False,
+    ) -> Model | MetalModel: ...
+
+    def init(
+        self,
+        compiled: CompiledModel | CompiledMetal,
+        *,
+        weights_registry: Mapping[str, Any] = MappingProxyType({}),
+        dim_sizes: Mapping[str, int] = MappingProxyType({}),
+        separate_kernels: bool = False,
+        shared_with: MetalModel | None = None,
+    ) -> Model | MetalModel:
+        """Loads a built graph and its weights onto the GPU.
 
         Args:
-            compiled: The megakernel.
+            compiled: What :meth:`compile` returned.
             weights_registry: The array of each weight by name. Arrays are read one at a
                 time, so a mapping can load them lazily. It may also hold inputs that are
                 the same for every run, which :meth:`Model.execute` then does not take.
             dim_sizes: The size of each symbolic dimension.
             separate_kernels: Whether to run each task family as a kernel of its own, to
                 measure what fusing them gains.
+            shared_with: On a Mac, a model that already has the weights and the state. See
+                :class:`~obelisk.metal.model.MetalModel`.
 
         Returns:
             The model, ready to run.
@@ -157,7 +226,21 @@ class InferenceSession:
         Raises:
             KeyError: If a weight or size is missing, or names nothing in the graph.
             ValueError: If an array has the wrong dtype or shape.
+            MetalError: If Metal cannot load the graph.
         """
+        if isinstance(compiled, CompiledMetal):
+            if self._metal_device is None:
+                self._metal_device = Device(self._cache_dir)
+            return MetalModel(
+                self._metal_device,
+                compiled.emitted,
+                weights_registry,
+                dim_sizes,
+                separate_kernels,
+                shared_with,
+            )
+        if shared_with is not None:
+            raise ValueError("only models on a Mac can share buffers")
         return Model(compiled, weights_registry, dim_sizes, separate_kernels)
 
 

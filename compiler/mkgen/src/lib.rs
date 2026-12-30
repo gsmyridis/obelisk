@@ -1,4 +1,4 @@
-//! `mkgen`: from math to one GPU megakernel, as Mojo source.
+//! `mkgen`: from math to one GPU megakernel, as Mojo source, or to Metal source for a Mac.
 //!
 //! The dialects lower a tensor program step by step to a verified Stage-B `mkt.graph`: Tasks
 //! that wait on and signal Events, each split into the roles loader, consumer and storer. This
@@ -54,6 +54,7 @@
 //! | [`target::nvidia`] | What NVIDIA targets share: limits, checks and templates |
 //! | [`target::hopper`] | The Hopper target: tile sizes, register budgets and WGMMA |
 //! | [`target::blackwell`] | The Blackwell target: tile sizes, `tcgen05` and tensor memory |
+//! | [`target::apple`] | Metal source for Apple GPUs. It starts from fused kernels and uses no plan |
 //! | `elementwise` | The math of an epilogue or a row sum, as a list of ops |
 //! | `init` | The host function that computes derived weights |
 //! | `mojo` | How sizes, dtypes and Events are spelled in Mojo |
@@ -64,7 +65,7 @@
 //! # Adding a target
 //!
 //! Add a module under [`target`] and a case to [`target::Target`]; targets use the shared modules,
-//! never each other. Any target needs
+//! never each other. Any target that runs Tasks needs
 //!
 //! 1. its hardware limits, and a check that refuses a plan beyond them with a [`CodegenErr`],
 //! 2. a [`pipeline::ChooseConfigs`] function that picks tile sizes and register budgets,

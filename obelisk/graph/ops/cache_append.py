@@ -36,7 +36,8 @@ def cache_append(
 
     Args:
         cache: The rows so far, of shape ``[batch, max_seq_len, dim]``. A batch of 1 may
-            leave out the first dimension.
+            leave out the first dimension. There may be more rows than sequences: each then has
+            the same number of consecutive ones, a chunk of its prompt.
         row: The new rows, of shape ``[batch, dim]``.
         pos: Where to write each of them, counted from 0: an int32 tensor of shape
             ``[batch]``.

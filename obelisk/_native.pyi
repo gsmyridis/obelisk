@@ -16,6 +16,23 @@ type RawDim = tuple[bool, int, str | None]
 type RawTensorType = tuple[list[RawDim], str, Literal["cpu", "gpu"], int]
 """``(dims, dtype, device_type, device_id)``."""
 
+type RawMetalBuffer = tuple[
+    Literal["input", "output", "init_input", "scratch"],
+    int,
+    bool,
+    str,
+    list[RawDim],
+    list[int] | None,
+]
+"""The content, which input, whether it is state, the element type, the shape, and the order of
+the dimensions in memory, or ``None`` for rows of 4-bit weights."""
+
+type RawDispatch = tuple[
+    int, str, list[tuple[int, bool]], list[tuple[RawDim, int]], int, bool, int, bool
+]
+"""The fields of :class:`obelisk.metal.artifact.DispatchSpec`, with a buffer and whether it is
+written for each argument."""
+
 type RawBuffer = tuple[list[RawDim], str, Literal["read", "write", "read_write"]]
 """``(dims, dtype, access)`` of a buffer that the megakernel's caller provides."""
 
@@ -174,6 +191,20 @@ class NativeContext:
         sliding_window: int | None,
         loc_name: str | None = None,
     ) -> int: ...
+    def add_gated_delta(
+        self,
+        graph_handle: int,
+        projections_handle: int,
+        conv_handle: int,
+        history_handle: int,
+        state_handle: int,
+        decay_log_handle: int,
+        decay_bias_handle: int,
+        gain_handle: int,
+        pos_handle: int,
+        eps: float,
+        loc_name: str | None = None,
+    ) -> int: ...
     def add_argmax(
         self,
         graph_handle: int,
@@ -218,6 +249,14 @@ class NativeContext:
         target: str,
     ) -> None:
         """Writes the graph to ``out_dir`` after each stage, as text and as a diagram."""
+
+    def emit_metal(
+        self, graph_handle: int, is_weight: Sequence[bool]
+    ) -> tuple[
+        str, str, list[RawMetalBuffer], list[str], list[RawDispatch], list[RawDispatch]
+    ]:
+        """Returns the source, the name of the graph, its buffers, its symbolic dimensions, and the
+        dispatches of the init graph and of the graph."""
 
     def emit_mojo(
         self,

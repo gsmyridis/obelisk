@@ -66,6 +66,17 @@ pub struct ElementwiseFn {
 }
 
 impl ElementwiseFn {
+    /// The same function with input `position(i)` for each input `i`.
+    pub fn with_inputs(&self, position: impl Fn(usize) -> usize) -> Self {
+        let mut f = self.clone();
+        for op in &mut f.ops {
+            if let ElementwiseOp::Input(i) = &mut op.op {
+                *i = position(*i);
+            }
+        }
+        f
+    }
+
     pub fn result_dtype(&self) -> DType {
         self.ops[self.result].dtype
     }
