@@ -18,7 +18,7 @@ The *memory limit* is the time to read the weights and the caches once at the pe
 | GPT-OSS 20B | fastest at batch 1 and 4; vLLM takes 1 to 3% less time at 16 | timed, but not against other engines |
 | Qwen3-8B | not run | not run |
 
-[On a Mac](#on-a-mac), Obelisk is the fastest engine on five models, except on Qwen3 8B at batch 4 and 8, where it is level with MLX.
+[On a Mac](#on-a-mac), Obelisk is the fastest engine on six models, except on Qwen3 8B at batch 4 and 8, where it is level with MLX.
 
 Three things limit what the numbers of this table say:
 
@@ -158,7 +158,7 @@ It compiles, but no GPU has run its current kernels, so there is no time to repo
 30 December 2026, on an M4 Max with 32 GPU cores and 36 GB, on mains power.
 The [benchmark for Macs](../../bench/mac/README.md) measures the time between tokens over 128 new tokens instead of 1024, with prompts of 64 tokens.
 Every engine was started three times, in another order in each round, and a number is the median of all its runs.
-Llama and GPT-OSS have their original weights, and the other models the 4-bit weights of `mlx-community`.
+Llama, GPT-OSS and Dory 2.0 have their original weights, and the other models the 4-bit weights of `mlx-community`.
 
 ### Time per output token
 
@@ -179,6 +179,22 @@ Llama and GPT-OSS have their original weights, and the other models the 4-bit we
 | Qwen3.8 27B | 1 | **42.28** | 43.81 | 49.42 | | 47.79 | 37.28 |
 
 Bold is the fastest engine. On Qwen3 8B at batch 4 and 8, Obelisk and MLX are level.
+
+Dory 2.0 4B runs its middle layers several times for each token. NVIDIA recommends 2 of these loops, and the checkpoint is set to 4.
+More loops give another text, so only rows with the same number compare.
+
+| Loops | Batch | Obelisk | MLX | llama.cpp | Memory limit |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 1 | **19.82** | 22.58 | 23.26 | 18.70 |
+| | 8 | **23.00** | 25.30 | 31.12 | 18.76 |
+| 2 | 1 | **28.10** | 32.28 | 33.24 | 26.35 |
+| | 4 | **29.43** | 34.13 | 39.10 | 26.39 |
+| | 8 | **32.37** | 35.81 | 44.36 | 26.44 |
+| 4 | 1 | **45.66** | 51.89 | 54.30 | 41.65 |
+| | 8 | **51.94** | 58.02 | 71.66 | 41.80 |
+
+MLX is `mlx-vlm` 0.8.6 here, and llama.cpp is the branch that adds this model. The other engines were not tried.
+All three continued the 8 prompts like the reference, up to near-ties.
 
 The other engines on Llama 3.2 1B:
 
@@ -203,14 +219,16 @@ In milliseconds, at batch 1 after a pause. The best other engine is in brackets.
 | Qwen3 30B-A3B | 91 (306, MLX) | 398 (641, MLX) |
 | GPT-OSS 20B | 91 (134, llama.cpp) | 432 (585, MLX) |
 | Qwen3.8 27B | 341 (566, MLX) | 2381 (2775, vLLM) |
+| Dory 2.0 4B, 2 loops | 91 (185, llama.cpp) | 534 (598, MLX) |
 
-With 512 tokens, only MLX, vLLM and lithos-metal took part.
+With 512 tokens, only MLX, vLLM and lithos-metal took part, and for Dory 2.0 MLX and llama.cpp.
 Part of the lead is that Obelisk [keeps the memory of a model](../performance/Choices.md#the-memory-of-a-model-stays-with-the-gpu-between-runs) with the GPU during the pause.
 An engine that has just run another prompt starts faster than these numbers say.
 
 ### What limits the comparison
 
 - **One Mac.** On other chips the order may be another one.
+- **Short runs.** Over 256 tokens and several runs, the steps of Qwen3.8 27B rose from 42.4 ms to between 43 and 57, while macOS reported a normal temperature. The GPU itself took longer, with older kernels too. We do not know why, and did not run other engines that long.
 - **Servers.** vLLM, SGLang, MAX, llama.cpp and Ollama are measured through HTTP, the others inside their process.
 - **Missing engines.** lithos-metal decodes only one sequence, and does not load the experts of the 4-bit Qwen3 30B-A3B. The [list of engines](../../bench/mac/README.md#the-engines) says what the others cannot do.
 
