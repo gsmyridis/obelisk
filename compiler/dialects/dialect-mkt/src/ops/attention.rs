@@ -5,7 +5,7 @@
 //! `mkt.decode_attn_merge` combines what the parts of a Task found. See
 //! [`split_reductions`](mod@crate::passes::split_reductions).
 
-use common::{AttentionConfig, DType, Dim, OptionalInputs, TypeExt};
+use common::{AttentionConfig, DType, Dim, OptionalInputs, TypeExt, rows_per_sequence};
 use pliron::{
     builtin::op_interfaces::{NOpdsInterface, NResultsInterface},
     common_traits::Verify,
@@ -230,6 +230,13 @@ impl<'a> BufferChecks<'a> {
             Ok((ty.shape().to_vec(), ty.dtype()))
         };
         let types: Vec<_> = inputs.iter().map(describe).collect::<Result<_>>()?;
+        // A Task appends one token and attends right after. The tokens of a chunk would need each
+        // other's keys, which no Event orders yet.
+        if let ([rows, _], [sequences @ .., _, _]) = (&types[0].0[..], &types[1].0[..])
+            && rows_per_sequence(rows, sequences).is_some_and(|tokens| tokens != Dim::ONE)
+        {
+            return self.mismatch("k_cache", format!("[{rows}, S_max, C], a cache per row"));
+        }
         config
             .check_inputs(&types)
             .or_else(|e| self.mismatch(e.name, e.expected))

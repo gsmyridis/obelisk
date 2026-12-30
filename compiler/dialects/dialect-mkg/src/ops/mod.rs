@@ -16,7 +16,7 @@ pub use vecmat::VecmatOp;
 
 pub mod elementwise;
 pub use elementwise::{
-    AddOp, CastOp, MaxOp, MinOp, MulOp, ReluOp, RsqrtOp, SiluOp, build_elementwise,
+    AddOp, CastOp, MaxOp, MinOp, MulOp, ReluOp, RsqrtOp, SigmoidOp, SiluOp, build_elementwise,
 };
 
 pub mod constant;
@@ -57,6 +57,9 @@ pub use attention::AttentionOp;
 
 pub mod decode_attention;
 pub use decode_attention::DecodeAttentionOp;
+
+pub mod gated_delta;
+pub use gated_delta::{GatedDeltaOp, GatedDeltaSizes};
 
 pub mod argmax;
 pub use argmax::ArgmaxOp;

@@ -1,6 +1,6 @@
 //! How plan values are spelled in Mojo. Knows the language, but no hardware.
 
-use common::{BinaryKind, DType, Dim};
+use common::{BinaryKind, DType, Dim, UnaryKind};
 use dialect_mkt::{BoundExpr, DimTriggerCount};
 
 use crate::{
@@ -31,7 +31,9 @@ pub fn dtype(dtype: DType) -> &'static str {
         DType::F64 => "DType.float64",
         DType::F8E4M3FN => "DType.float8_e4m3fn",
         DType::F8E5M2 => "DType.float8_e5m2",
-        DType::MXFP4 => unreachable!("a plan stores 4-bit elements as 32-bit words"),
+        DType::MXFP4 | DType::AFFINE4 => {
+            unreachable!("a plan stores 4-bit elements as 32-bit words")
+        }
     }
 }
 
@@ -287,7 +289,11 @@ pub fn emit_elementwise_fn(
             }
             ElementwiseOp::Const(c) => format!("{VECTOR}({c:e})"),
             ElementwiseOp::Cast(x) => format!("v{x}"),
-            // `runtime` has a function with the name of each.
+            // No model for these targets needs it yet.
+            ElementwiseOp::Unary(UnaryKind::Sigmoid, _) => {
+                return Err(CodegenErr::unsupported("`sigmoid` in Mojo"));
+            }
+            // `runtime` has a function with the name of each other one.
             ElementwiseOp::Unary(kind, x) => format!("{}(v{x})", kind.name()),
             ElementwiseOp::Binary(BinaryKind::Add, x, y) => format!("v{x} + v{y}"),
             ElementwiseOp::Binary(BinaryKind::Mul, x, y) => format!("v{x} * v{y}"),

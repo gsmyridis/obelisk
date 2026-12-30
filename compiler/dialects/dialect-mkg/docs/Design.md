@@ -118,7 +118,7 @@ shaped them:
   they are written once. Three things do: the value an accumulator starts from, the rewrites that may
   move an op past the reduction, and the emitted code. `mkf.reduce` and `mkt.tile_reduce` carry the same
   attribute. `mkg.argmax` is its own op, because it returns a position and not a combined element.
-- **`gather`, `decode_attention`, `argmax` and `top_k_softmax` are structured ops.** No `mkf.kernel` can express them, so they
+- **`gather`, `decode_attention`, `gated_delta`, `argmax` and `top_k_softmax` are structured ops.** No `mkf.kernel` can express them, so they
   describe how they split into Tasks through `StructuredOpInterface` and keep their form down to `mks`.
 
 - **Attention is written as separate ops and compiled as one** (ADR 7). `slice`, `reshape`, `rope`,

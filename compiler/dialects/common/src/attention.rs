@@ -130,7 +130,7 @@ impl AttentionConfig {
     /// | Input     | Shape                                                   | Dtype           |
     /// | --------- | ------------------------------------------------------- | --------------- |
     /// | `qkv`     | `[B, qkv_dim]`                                          | floating point  |
-    /// | `k_cache` | `[B, S_max, kv_dim]`, or `[S_max, kv_dim]` if `B` is 1  | that of `qkv`   |
+    /// | `k_cache` | `[B, S_max, kv_dim]`, or `[S_max, kv_dim]`              | that of `qkv`   |
     /// | `v_cache` | that of `k_cache`                                       | that of `qkv`   |
     /// | `cos`     | `[S_max, head_dim / 2]`                                 | `f32`           |
     /// | `sin`     | `[S_max, head_dim / 2]`                                 | `f32`           |
@@ -138,6 +138,9 @@ impl AttentionConfig {
     /// | `q_norm`  | `[head_dim]`, optional                                  | that of `qkv`   |
     /// | `k_norm`  | `[head_dim]`, optional                                  | that of `qkv`   |
     /// | `sinks`   | `[num_heads]`, optional                                 | that of `qkv`   |
+    ///
+    /// With a cache `[S_max, kv_dim]` all rows belong to one sequence, whatever their number. A cache of
+    /// several sequences may have fewer of them than there are rows, as [`rows_per_sequence`] says.
     ///
     /// Returns `B` and the dtype of `qkv`, which are also those of the result.
     ///
@@ -167,8 +170,11 @@ impl AttentionConfig {
         };
         let kv = Dim::Static(self.kv_dim());
         let s_max = match &k_cache.0[..] {
-            [s_max, cols] if *batch == Dim::ONE && *cols == kv => s_max,
-            [b, s_max, cols] if b == batch && *cols == kv => s_max,
+            [sequences @ .., s_max, cols]
+                if *cols == kv && rows_per_sequence(batch, sequences).is_some() =>
+            {
+                s_max
+            }
             _ => return mismatch("k_cache", format!("[{batch}, S_max, {kv}] {dtype}")),
         };
 
@@ -193,6 +199,22 @@ impl AttentionConfig {
             }
         }
         Ok((batch.clone(), dtype))
+    }
+}
+
+/// How many of `rows` belong to each sequence of a state, such as a KV cache, whose leading dimensions are
+/// `sequences`. `None` if they cannot be spread evenly.
+///
+/// The rows of a sequence are consecutive tokens, and come before those of the next one. Without a leading
+/// dimension there is one sequence. In a decode step each has one row, and in a chunk of prompts several.
+pub fn rows_per_sequence(rows: &Dim, sequences: &[Dim]) -> Option<Dim> {
+    match (rows, sequences) {
+        (_, []) => Some(rows.clone()),
+        (_, [count]) if count == rows => Some(Dim::ONE),
+        (&Dim::Static(rows), &[Dim::Static(count)]) if count > 0 && rows % count == 0 => {
+            Some(Dim::Static(rows / count))
+        }
+        _ => None,
     }
 }
 

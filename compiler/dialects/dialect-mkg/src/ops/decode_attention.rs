@@ -52,8 +52,9 @@ pub enum DecodeAttentionErr {
 // DecodeAttentionOp (`mkg.decode_attention`)
 // =======================================================================
 
-/// One decode step of grouped-query attention: each of the `B` rows is the new token of one
-/// sequence. The op applies the rotary position embedding (RoPE), appends the new key and value
+/// Grouped-query attention with a KV cache. In a decode step each of the `B` rows is the new token of
+/// another sequence. If the cache has fewer sequences, each has several consecutive rows, a chunk of its
+/// prompt. The op applies the rotary position embedding (RoPE), appends the new key and value
 /// to the KV cache, and attends to all of it. With `q_norm` and `k_norm` it first applies an
 /// RMSNorm to each head of the queries and keys, as Qwen3 does and Llama 3 does not. `sinks` add
 /// a score to every softmax as [`OptionalInputs`] says, as in GPT-OSS, and the config may limit
@@ -61,7 +62,7 @@ pub enum DecodeAttentionErr {
 ///
 /// Operands:
 /// - `0`: `qkv`, `[B, (H_q + 2*H_kv) * D_h]` (`f16` / `bf16` / `f32`)
-/// - `1`: `k_cache`, `[S_max, H_kv * D_h]` (when `B == 1`) or `[B, S_max, H_kv * D_h]`
+/// - `1`: `k_cache`, `[B, S_max, H_kv * D_h]`, or `[S_max, H_kv * D_h]` for one sequence
 /// - `2`: `v_cache`, same shape and dtype as `k_cache`
 /// - `3`: `cos`, `[S_max, D_h / 2]` (`f32`)
 /// - `4`: `sin`, `[S_max, D_h / 2]` (`f32`)

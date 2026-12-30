@@ -1,4 +1,4 @@
-//! Elementwise ops on one field: `relu`, `silu` and `rsqrt`.
+//! Elementwise ops on one field: `relu`, `silu`, `sigmoid` and `rsqrt`.
 //!
 //! Operand and result have the same type, so the type is printed once. The ops say
 //! `verifier = "succ"` because their interfaces already check everything: one operand, one
@@ -53,6 +53,15 @@ unary_op! {
     /// v1 = mkf.silu (v0) : mkf.field <{d0, d1}, bf16>
     /// ```
     SiluOp = "mkf.silu"
+}
+
+unary_op! {
+    /// The logistic function `sigmoid(x) = 1 / (1 + exp(-x))`.
+    ///
+    /// ```text
+    /// v1 = mkf.sigmoid (v0) : mkf.field <{d0, d1}, bf16>
+    /// ```
+    SigmoidOp = "mkf.sigmoid"
 }
 
 unary_op! {

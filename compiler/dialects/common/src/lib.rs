@@ -36,7 +36,7 @@ pub mod elementwise;
 pub use elementwise::{BinaryKind, ElementwiseKind, UnaryKind, elementwise_kind};
 
 pub mod attention;
-pub use attention::{AttentionConfig, AttentionInputErr, OptionalInputs};
+pub use attention::{AttentionConfig, AttentionInputErr, OptionalInputs, rows_per_sequence};
 
 pub mod device;
 pub use device::Device;
