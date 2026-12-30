@@ -122,6 +122,7 @@ def attention[
         window,
         tokens_at_once,
         0,
+        False,
     ](
         qkv,
         k_cache,
@@ -185,6 +186,7 @@ def attention_split[
         window,
         tokens_at_once,
         0,
+        False,
         num_splits,
     ](
         qkv,

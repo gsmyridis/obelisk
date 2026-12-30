@@ -181,10 +181,11 @@ A Task first reads which expert it works for, and then loads the tiles of that e
 Nothing else depends on the router: the number of experts per row is fixed, so all Tasks, Events and trigger counts are known at compile time.
 It took a new kind of entry in the access maps of `mkf`, and no operation that knows about experts.
 
-What it costs: two rows that chose the same expert both read its weights ([idea](../Improvements.md#group-rows-by-expert)).
-At batch 1 there are no such rows. At batch 16 more than half of the reads would be repeated.
+What it costs: two Tasks whose rows chose the same expert both read its weights.
+At batch 1 there are no such rows. At batch 16 more than half of the reads are repeated.
+On Hopper an SM therefore [runs such Tasks together](#hopper-rows-with-the-same-expert-are-computed-together), which the graph does not have to know. On Blackwell that is an [idea](../Improvements.md#group-rows-by-expert).
 
-**Derived.** GPT-OSS 20B runs this way. We chose it over grouping the rows by expert, where the amount of work per expert is known only at run time.
+**Derived.** GPT-OSS 20B runs this way. We chose it over a Task per expert, whose amount of work would be known only at run time.
 
 ### Weights of an expert are loaded as soon as the router is done
 
@@ -287,6 +288,7 @@ A tensor core pads one row to 64 and wants 64 columns, which leads to too few Ta
 With few rows, a Task is instead as wide as it takes for every SM to have one.
 All of `x` stays in SMEM, and only the weights stream by.
 Nothing is split, so there is no merge.
+Where that would be wider than 256 columns, every SM gets [several Tasks](#few-rows-whole-rounds-of-tasks).
 
 How the product is computed depends on the GPU:
 
@@ -303,6 +305,27 @@ How the product is computed depends on the GPU:
 | Llama 3.2 1B, tiles for few rows | 1174 | 1289 |
 
 **Measured together** with early loads and attention by windows on a B200: they took Qwen3-1.7B from 1.862, 2.101 and 2.717 ms to 1.378, 1.749 and 1.807.
+
+### Few rows: whole rounds of Tasks
+
+A product with experts has a matrix of its own for every row, so a Task computes one row, and the columns are cut for each row separately.
+We used to divide the columns of all rows together by the SMs, which gives tiles that fit only if a Task could go on in the next row.
+At batch 4, GPT-OSS 20B has 16 rows of 2880 columns.
+Tiles of 176 columns gave 17 Tasks per row and 272 together: two rounds on the 132 SMs of an H100, and a third one for 8 Tasks, in which all other SMs waited.
+
+Now we count the rounds that the widest tile needs, and then how many Tasks per row fit into them.
+Here at most 16 fit, which takes tiles of 192 columns and gives 15 Tasks per row, so 240 in two rounds.
+Products whose rows share their weights get the same tiles as before.
+
+**Measured** for GPT-OSS 20B on one H100 on 29 December 2026, in microseconds per step, with the same tokens from both:
+
+| Batch | Columns before | Columns now | Before | Now |
+| --- | --- | --- | --- | --- |
+| 2 | 176 | 192 | 4242 | 3064 |
+| 4 | 176 | 192 | 5831 | 4521 |
+
+At batch 1 and 16 an H100 gets the same tiles as before.
+On a B200 they change from 208 to 224 columns at batch 8, and from 256 to 224 at batch 16. That is **not measured**.
 
 ### Few rows: at most 6 pages of weights
 
@@ -339,8 +362,9 @@ How they are stored follows from how a kernel reads them:
 - **A word has 8 consecutive steps of one column.** A thread computes 4 columns, so one load of 16 bytes brings it 32 weights.
 - **Decoding takes one rotation and one mask.** The 3 bits of a magnitude, put at the right place of an `f32`, are the number itself, up to a factor that is the same for all codes. The factor and the scale are applied once per 32 weights, to the sum.
 - **The bits of a word are mixed for that.** An `f32` has its sign at bit 31 and these three at 22 to 24, but a code has its four bits side by side. So each word is packed such that a rotation brings all four bits of a code to their places at once. This works for 6 of the 8 codes, and the other two take a second rotation.
+- **Codes that follow each other lie 16 bits apart.** So one rotation and one mask also decode two codes at once, into two numbers of `bf16` in one register, which is what [tensor cores](#hopper-rows-with-the-same-expert-are-computed-together) take. For `f32` it costs nothing: the assembled loops for a B200 have as many instructions as with the order before.
 
-The threads always compute these products, also on a B200 at batch 16, where tensor cores would take over with 16-bit weights.
+Threads compute these products unless rows are computed together, also on a B200 at batch 16, where tensor cores would take over with 16-bit weights.
 A thread computes as few columns as 128 threads need to cover the tile, at most 4. For the 96 and 192 columns of GPT-OSS at batch 1 that is 3, because with 4 a quarter of the threads would have no work.
 
 **Measured together** for GPT-OSS 20B on one H100 on 29 December 2026, in microseconds per step, with real weights and the same tokens from both:
@@ -351,7 +375,66 @@ A thread computes as few columns as 128 threads need to cover the tile, at most 
 | Mixed bits, 3 or 4 columns per thread | 2642 | 6215 | 13658 |
 
 The assembled loop has 4.0 to 4.6 instructions per weight and row, and had 5.8 before.
-Arithmetic is still the limit, not memory ([idea](../Improvements.md#decode-4-bit-weights-for-the-tensor-cores)).
+Arithmetic is still the limit, not memory ([idea](../Improvements.md#faster-arithmetic-for-4-bit-weights)).
+With one row per Task, the tensor cores of Hopper [did not help](#what-we-decided-against).
+
+### Hopper: rows with the same expert are computed together
+
+At batch 16, the rows pick 64 experts in each layer of GPT-OSS 20B, but only about 23 different ones.
+So an SM of an H100 takes all Tasks that need the same tile of the same expert, reads that tile once, and multiplies up to 8 rows by it.
+
+- **Nothing changes in the IR.** There is still one Task per row, with the same Events and trigger counts, and the proof that the program cannot race or hang allows any assignment of Tasks to SMs. Only the assignment now depends on the router. Every SM works it out alone and by the same rule, so the SMs exchange nothing.
+- **Every SM gets the same share.** All tiles of all groups are numbered, and an SM takes consecutive ones, so it mostly keeps the left operand.
+- **Tensor cores multiply, threads decode.** With several rows per tile, decoding is done once for all of them. WGMMA takes the decoded weights from registers, so they never go back to the SM's memory. No weight is rounded: a scale is a power of two, and `obelisk.mxfp4.pack` refuses scales outside `2^-65` to `2^61`. Those of GPT-OSS 20B are `2^-12` to `2^9`.
+- **The left operand is reordered instead of the weights.** WGMMA fixes which thread holds which steps, and in the stored order a thread would use half of each word that it loads. A sum does not depend on the order of its steps, so each thread takes whole words, and the left operand is written once per group in the order that fits.
+- **Both warpgroups multiply.** The service warpgroup has nothing else to do here, and has enough registers.
+- **[Extra threads load](#hopper-extra-threads-load-the-weights-of-shared-experts).**
+- **Tiles have 96 columns.** That is where the arithmetic is about as fast as an SM's share of the memory, which is 48 weights per ns:
+
+| Columns | 64 | 96 | 128 |
+| --- | --- | --- | --- |
+| ns for a page of 128 steps per warpgroup, both computing | 193 to 209 | 249 | 320 to 345 |
+| Weights per ns and SM | 42 | 49 | 50 |
+
+**Measured** alone, on an H100 on 29 December 2026, with pages that already lie in SMEM. 4, 8 and 16 rows took nearly the same.
+In the model, 96 columns were not compared with others.
+
+**Measured together** with attention to [long caches on tensor cores](#hopper-long-caches-with-8-query-heads-per-kv-head-go-to-the-tensor-cores), for GPT-OSS 20B on an H100, in ms per token, for prompts of 128 and 2048 tokens. Before and after ran on different machines of the same kind (29 and 30 December 2026). The last column also has the extra threads and what came with them:
+
+| Batch | Before | Both | With extra threads |
+| --- | --- | --- | --- |
+| 1 | 2.38 / 2.45 | 2.35 / 2.45 | 2.37 / 2.43 |
+| 4 | 4.51 / 5.01 | 3.98 / 4.10 | 3.61 / 3.71 |
+| 16 | 13.55 / 14.96 | 6.48 / 6.85 | 5.32 / 5.63 |
+
+It applies to 4-bit weights that each row picks for itself, if an SM would otherwise get more than one Task. So GPT-OSS at batch 1 and 2 keeps its kernels, and so does every model without experts.
+
+### Hopper: extra threads load the weights of shared experts
+
+A warp that multiplies rows with the same expert is busy for a whole page. While it also issued the loads, a free page waited until the warp had finished the one it was working on.
+So a megakernel with such products gets a third warpgroup. Two of its warps each fill the ring of one multiplying warpgroup, and do nothing else.
+
+All threads then have to share the registers of the SM: 3 warpgroups of 168 instead of 2 with 168 and 232.
+That is the most that fits, because each of the SM's 4 schedulers has 512 registers per lane for its 3 warps.
+All other Tasks of the megakernel run with the smaller budget, too, and spill no more than before.
+Megakernels without such products keep their two warpgroups.
+
+Two smaller changes came with it:
+
+- **The rows are sorted into groups with bit masks**, in one pass, because all threads wait for that in every layer.
+- **A split product may have a shorter last part.** Before, the number of steps had to be divisible by the number of parts, and the router with its 23 steps was not split at all. A product that waits for an Event in the middle of its steps is still divided evenly.
+
+**Measured** for GPT-OSS 20B on one H100 on 30 December 2026, in microseconds per step with a prompt of 128 tokens. The tokens stayed the same:
+
+| | Batch 4 | Batch 16 |
+| --- | --- | --- |
+| Before | 4167 | 6862 |
+| With sorting by bit masks and shorter last parts | 4050 to 4123 | 6355 to 6470 |
+| With the extra threads, too | 3731 | 5641 to 5774 |
+
+Qwen3-1.7B took as long as before on the same machine: 1.613 / 1.718 and now 1.615 / 1.714 ms at batch 1, and 1.941 / 3.414 and now 1.941 / 3.413 at batch 16.
+
+**6 pages** per ring are the best of those we tried at batch 16: 4, 6, 8 and 12 took 5862, 5762, 5808 and 5919 us.
 
 ### Hopper: 128 columns where every SM still has two Tasks
 
@@ -567,6 +650,7 @@ The first pages are requested before the wait for the queries, which hides a par
 A thread holds one product for every pair of a query head and a token of its window.
 Models with 2 to 4 query heads per KV head fit with the full window. With 8, as in GPT-OSS, the megakernel spilled on both GPUs, up to 224 bytes per thread, inside the loop over the cached tokens.
 A spilled register costs a trip to memory each time it is used.
+(On Hopper, [long caches](#hopper-long-caches-with-8-query-heads-per-kv-head-go-to-the-tensor-cores) now take another kernel.)
 
 So the window stays as it is, 8 tokens on Hopper and 16 on Blackwell, but with 8 heads a warp multiplies 4 of its tokens at once:
 
@@ -576,7 +660,23 @@ So the window stays as it is, 8 tokens on Hopper and 16 on Blackwell, but with 8
 
 An earlier version took a window of 4 on Hopper instead. That halved the loads on their way, and on Blackwell some registers were still spilled.
 
-**Derived** from the assembled code of two attention layers of GPT-OSS's size, at batch 1, 4 and 16. Nothing spills there, and the megakernel for Blackwell takes 190 registers instead of all 255. With all 24 layers 4 to 32 bytes spill at batch 4 and 16, most of them used once per layer ([Improvements](../Improvements.md)). These kernels run on both GPUs since then, but were not timed against the ones that spill. With 8 tokens at once both still spill.
+**Derived** from the assembled code of two attention layers of GPT-OSS's size, at batch 1, 4 and 16. Nothing spills there, and the megakernel for Blackwell takes 190 registers instead of all 255. With all 24 layers, 40 and 56 bytes spill on Hopper at batch 4 and 16. They are counters of the loop over the layers, which the assembled code reads once per round of two layers and never in an inner loop. These kernels run on both GPUs since then, but were not timed against the ones that spill. With 8 tokens at once both still spill.
+
+### Hopper: long caches with 8 query heads per KV head go to the tensor cores
+
+Every cached token has to be multiplied by each query head that shares its KV head.
+So the arithmetic per byte grows with that number, and with 8 it is the limit: an SM of an H100 needed about 60 ns per token of GPT-OSS 20B at batch 16, and its share of the memory brings one in 10.
+
+Attention to cached tokens is two matrix products with a softmax in between, and so tensor cores can do most of it:
+
+- **A page has 128 tokens**, and each of the two warpgroups takes 64, which are the rows of a WGMMA. The first product gives the scores, `keys @ queries`. The second gives the weighted sums, `valuesᵀ @ weights`. TMA brings keys and values as both products read them, so threads write only the queries and the weights.
+- **A thread keeps the same heads in both products.** So the peak and the sum of a head never move between threads. All warps exchange only the largest score of each head, once per page.
+- **No weight is rounded.** Tensor cores take 16 bits and a weight of the softmax has 32. It is cut into three numbers of `bf16` that add up to it exactly, and all three are multiplied. That takes 24 columns instead of 8, which is still little work for tensor cores.
+- **Split-KV stays as it is.** Each warpgroup leaves a softmax like a warp did before, and they are merged in the same way.
+
+The rule follows from the shape, not from a model: `bf16` caches, heads of 64 elements (the 128 bytes that a swizzle permutes), 8 or 16 query heads per KV head (WGMMA computes at least 8 columns), and room for at least 512 tokens per Task. All other attention keeps its kernels: with 1 to 4 query heads per KV head, as in Qwen3 and Llama 3.2, the PTX of our test graphs is identical for both GPUs. For GPT-OSS 20B with 4096 positions, the full-attention layers change at batch 4, 8 and 16, and those with a window and batch 1 do not.
+
+**Derived.** The 60 ns come from recorded steps on an H100 (29 December 2026), and the 10 ns from the bandwidth. The kernel compiles for batch 1 to 16 without spilling, and gives the tokens of HuggingFace. It was only measured [together](#hopper-rows-with-the-same-expert-are-computed-together) with the grouped experts. Neither the 512 tokens nor the 4 pages of the ring are tuned.
 
 ### A sliding window needs few parts
 
@@ -607,6 +707,10 @@ A slower host would make the wait longer.
 | Tiles of 48 columns for the gate and up projections at batch 16 on an H100 | Tensor cores need at least 64, and plain arithmetic for 16 rows took 5.65 ms per step instead of 2.46. Those kernels also spilled registers. |
 | At most 2 parts for a split product | Measured on an H100: 133 us slower for Qwen3-1.7B at batch 16. |
 | General tiles for queries, keys and values at batch 16 on a B200 | Measured: 22 us slower. |
+| The tensor cores of Hopper for 4-bit weights, with one row per Task | Threads decoded the weights to `bf16` in their registers, and WGMMA multiplied. Measured for GPT-OSS 20B on an H100, against threads that also multiply, with the same tiles: 1% slower at batch 1 (2.39 against 2.38 ms), 3% slower at batch 4 (4.64 against 4.52) and 2% faster at batch 16 (13.19 against 13.45). Decoding is most of the work, and it stays with the threads. With several rows it [looks different](#hopper-rows-with-the-same-expert-are-computed-together). |
+| Dividing the pages of shared experts evenly among SMs, instead of whole tiles | Measured without the merge that it needs, so with wrong results: 3 to 4% faster at most for GPT-OSS 20B at batch 16 on an H100. The merge would take part of that. |
+| Loads of shared experts issued by a warp that also multiplies, or 2 and 3 pages per load | Measured on an H100: neither was faster. |
+| All threads of a warpgroup add up the squares of a norm, if a page has at most 16 rows | Measured for GPT-OSS 20B at batch 16 on an H100: 5649 against 5659 us, which is no difference. Now a quarter of the threads do it. |
 | A pause of 8 ns between looks at an Event | Measured: no gain on a B200. |
 | Choosing the SM of a merge | See [above](#merges-get-no-special-place). |
 | A faster conversion from `bf16` | We use a shift and a mask now. It made no measurable difference. |

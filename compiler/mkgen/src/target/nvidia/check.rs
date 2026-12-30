@@ -10,7 +10,7 @@ use common::{DType, Device, Dim};
 
 use super::{
     cta::CtaLayout,
-    emit::gemm::few_rows::{self, FewRowProducts},
+    emit::gemm::{GemmForm, few_rows, shared_rhs},
     generation::Generation,
     limits::{
         MAX_SMEM_BYTES, MBARRIER_BYTES, SWIZZLE_SPAN, THREADS_PER_WARP, TMA_MAX_BOX,
@@ -20,8 +20,8 @@ use super::{
 use crate::{
     CodegenErr, mojo,
     plan::{
-        AttentionTask, Buffer, BufferId, GemmTask, MegakernelPlan, RhsFormat, TaskKind, TileInput,
-        TopKSoftmaxTask,
+        AttentionTask, Buffer, BufferId, GemmTask, MegakernelPlan, RhsFormat, TaskFamily, TaskKind,
+        TileInput, TopKSoftmaxTask,
     },
 };
 
@@ -43,7 +43,7 @@ pub fn check_plan(
     let mut written = HashSet::new();
     for task in &plan.tasks {
         match &task.kind {
-            TaskKind::Gemm(g) => check_gemm(generation, &task.name, g, &written)?,
+            TaskKind::Gemm(g) => check_gemm(generation, plan, task, g, &written)?,
             TaskKind::Attention(a) => {
                 check_attention(&task.name, a)?;
                 check_early_loads(&task.name, a, &written)?;
@@ -141,15 +141,25 @@ fn check_top_k_softmax(
 
 fn check_gemm(
     generation: &dyn Generation,
-    task_name: &str,
+    plan: &MegakernelPlan,
+    task: &TaskFamily,
     t: &GemmTask,
     written: &HashSet<BufferId>,
 ) -> Result<(), CodegenErr> {
+    let task_name = &task.name;
     check_dtypes(generation, task_name, t)?;
     check_roles(task_name, t)?;
-    if let Some(products) = FewRowProducts::of(generation, t) {
-        few_rows::check(products, task_name, t, written)?;
-        return CtaLayout::for_gemm(t).check(generation, task_name);
+    match GemmForm::of(generation, task, t) {
+        GemmForm::FewRows(products) => {
+            few_rows::check(products, task_name, t, written)?;
+            return CtaLayout::for_gemm(t).check(generation, task_name);
+        }
+        GemmForm::SharedRhs => {
+            let [_, lhs_cols] = mojo::static_matrix(plan.buffer(t.a.load.buffer));
+            shared_rhs::check(task_name, t, lhs_cols, written)?;
+            return CtaLayout::for_gemm(t).check(generation, task_name);
+        }
+        GemmForm::Whole | GemmForm::Split => {}
     }
     if !t.index_reads.is_empty() || t.side.iter().any(TileInput::is_per_row) {
         return Err(CodegenErr::unsupported(format!(
@@ -165,8 +175,9 @@ fn check_gemm(
     generation.check_gemm(task_name, t)?;
 
     // Pages, the mbarriers, and the padding in front of the 128-byte aligned pool.
-    let needed_bytes =
-        t.page_bytes() + num_mbarriers(generation, t) as usize * MBARRIER_BYTES + SWIZZLE_SPAN;
+    let needed_bytes = t.page_bytes()
+        + num_mbarriers(generation, task, t) as usize * MBARRIER_BYTES
+        + SWIZZLE_SPAN;
     if needed_bytes > MAX_SMEM_BYTES {
         return Err(CodegenErr::SmemBudgetExceeded {
             task: task_name.to_string(),
@@ -179,10 +190,11 @@ fn check_gemm(
 
 /// The mbarriers of a GEMM Task: for every page one that says it is full and one that says it is
 /// empty, and then those of the generation.
-pub fn num_mbarriers(generation: &dyn Generation, t: &GemmTask) -> u32 {
-    match FewRowProducts::of(generation, t) {
-        Some(products) => few_rows::num_mbarriers(products, t),
-        None => t.num_page_mbarriers() + generation.extra_mbarriers(t),
+pub fn num_mbarriers(generation: &dyn Generation, task: &TaskFamily, t: &GemmTask) -> u32 {
+    match GemmForm::of(generation, task, t) {
+        GemmForm::FewRows(products) => few_rows::num_mbarriers(products, t),
+        GemmForm::SharedRhs => shared_rhs::num_mbarriers(),
+        GemmForm::Whole | GemmForm::Split => t.num_page_mbarriers() + generation.extra_mbarriers(t),
     }
 }
 

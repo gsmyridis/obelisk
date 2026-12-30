@@ -2,10 +2,13 @@
 
 - `events`: signal and wait on Events, the counters that order Tasks across SMs.
 - `tiles`: which Task computes which tile, and which thread holds which element of it.
-- `gather`, `attention`, `argmax`, `top_k`: whole kernels for the ops that are not a GEMM. They use no
-  tensor cores, so any GPU with 32-wide warps can run them.
+- `gather`, `attention`, `argmax`, `top_k`: whole kernels for the ops that are not a GEMM. Any GPU with
+  32-wide warps can run them, except attention on tensor cores.
+- `cache_products`: the matrix products of attention, on the tensor cores of Hopper.
 - `few_rows`: matrix products in plain arithmetic, for so few rows that tensor cores do not pay.
 - `mxfp4`: how weights of 4 bits are decoded.
+- `mxfp4_products`: matrix products with few rows and such weights, on the tensor cores of Hopper.
+- `row_groups`: which rows of a product read the same matrix.
 - `launch`: host code that fills the tables of descriptors and addresses that Tasks read.
 - `registers`: the registers that a kernel is launched with, and how to keep few of them occupied.
 - `tensor_memory`: matrix products on Blackwell, and who reads which element of them.
@@ -19,11 +22,14 @@ from .aligned import load_aligned, store_aligned
 from .argmax import argmax_rows, argmax_rows_merge, argmax_rows_split
 
 from .attention import (
+    attention_floats_on_tensor_cores,
     decode_attention,
     decode_attention_merge,
     decode_attention_split,
     describe_cache,
 )
+
+from .cache_products import CACHE_ROWS, CacheProducts, split_weights
 
 from .events import (
     dim_trigger_count,
@@ -44,6 +50,7 @@ from .few_rows import (
     lhs_offset,
     lhs_vecs_per_thread,
     load_lhs_factor,
+    total_of_shares,
 )
 
 from .gather import gather_rows
@@ -56,6 +63,10 @@ from .launch import (
     pointer_at,
     tensor_bytes,
 )
+
+from .mxfp4_products import Mxfp4Products
+
+from .row_groups import PageCursor, RowGroups
 
 from .registers import (
     MAX_REGISTERS_METADATA,

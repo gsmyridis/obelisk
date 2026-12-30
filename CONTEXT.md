@@ -153,6 +153,15 @@ An axis whose size is not a multiple of its tile size, so the last tile is partl
 The unit of work that runs on one SM: one tile of a kernel's grid.
 _Avoid_: instruction, job, block
 
+**Row group**:
+Rows of a Task family that picked the same matrix, such as an expert, and that one SM computes together.
+Which rows these are is known only at run time.
+_Avoid_: batch, expert group
+
+**Group tile**:
+One tile of columns for one row group: all Tasks that read the same tile of the same matrix, up to the size
+of a row group. SMs divide these among themselves instead of single Tasks.
+
 **Task family**:
 All Tasks of one kernel: one Task per tile of its grid.
 _Avoid_: task type, task group

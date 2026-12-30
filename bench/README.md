@@ -118,16 +118,28 @@ so the wrong tokens can be studied without a GPU.
 
 ### Which engines run GPT-OSS 20B
 
-Read in the source of the pinned versions, unless it says otherwise. None of them has been timed on it
-here yet. HuggingFace's model has run, for the reference tokens.
+Read in the source of the pinned versions, unless it says otherwise. vLLM, SGLang and MAX were tried on
+an H100. HuggingFace's model has run, for the reference tokens.
 
 | engine | GPT-OSS 20B |
 |---|---|
-| vLLM 0.35.0, SGLang 1.0.1 | yes, with the published 4-bit weights. Not tried: whether `--dtype bfloat16`, which we pass, goes with them |
-| MAX 26.7.0 | probably: a later nightly has the architecture, 26.7.0 was not looked at |
+| vLLM 0.35.0, SGLang 1.0.1 | yes, with the published 4-bit weights. `--dtype bfloat16`, which we pass, is the type that both use next to them. SGLang chooses Marlin's kernels for the experts on Hopper and FlashInfer's on Blackwell |
+| MAX 26.7.0 | yes, it reads the published 4-bit weights. It converts all experts to `bf16` on the GPU before it multiplies, so it reads more memory per step. On an H100 it fails to compile the model: "constraint failed: Coord is not a value type", in its own `sm90/matmul_kernels.mojo` |
 | `torch-eager` | yes, with the weights converted to `bf16` (about 42 GB). It writes the reference tokens |
 | `torch-compile` | unknown: the experts are a loop whose work depends on the data |
 | MPK, MegaKittens | no, their demos are for one model each |
+
+Milliseconds per token on one H100 on 30 December 2026, for prompts of 128 and 2048 tokens (one start of
+each engine, workload `gpt-oss`):
+
+| engine | batch 1 | batch 4 | batch 16 |
+|---|---|---|---|
+| Obelisk | 2.37 / 2.43 | 3.61 / 3.71 | 5.32 / 5.63 |
+| vLLM | 3.09 / 3.13 | 4.12 / 4.04 | 5.27 / 5.46 |
+| SGLang | 2.95 / 2.99 | 4.12 / 4.15 | 5.54 / 5.89 |
+
+vLLM is 1 to 3% faster at batch 16. What Obelisk could still do is in
+[Improvements](../docs/Improvements.md#mixture-of-experts).
 
 transformers would download kernels for the 4-bit weights when it loads the model, which fails offline.
 `harness/engines/finish_torch.sh` removes the package that does so, and transformers converts the

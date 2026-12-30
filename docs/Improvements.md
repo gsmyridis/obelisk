@@ -11,7 +11,7 @@ Each entry says how sure we are.
    That number is what the kernel is launched with, not what a role needs, so nothing compares it with the budgets yet.
    In the graphs with a 40-register service warpgroup (MLP and SwiGLU in the tests), `ptxas` reports C7507: it ignores `setmaxnreg`, because the code needs more than 40 registers there. They run without spilling, but every thread keeps the registers it was launched with. The decode graphs are not affected. The tests see such remarks and spills only with `OBELISK_PTXAS` ([README](../README.md#build-and-test)), and only in small graphs, so none would notice that a larger model spills again. On 27 December 2026 the `ptxas` of CUDA 13 was run by hand on Qwen3-1.7B, Qwen3-8B and Llama 3.2 1B and 3B, at batch sizes 1 to 128, and found none. The Blackwell kernels of 28 December 2026 were assembled for the same 1.7B model at batch 1 and 16 and for Llama 3.2 1B at batch 4 and 16, and none spills. Two layers of Qwen3-8B at batch 16 do, on Blackwell: four products as kernels of their own, whose threads get 40 registers, spill one register each. Its megakernel does not. **Two layers are not enough to look at**: all 24 layers of GPT-OSS 20B in one megakernel spill a few registers that two layers do not, 4 bytes at batch 4 and 32 at batch 16 on Hopper, and 28 at batch 16 on Blackwell (29 December 2026). In the assembled code most of them are used once per layer. At batch 16 on Hopper, one is also read twice in each round of four loops that wait for pages. On the H100 these spill the same bytes, and on the B200 the driver reports none. What they cost was not measured.
 2. **The thresholds of the benchmark's check are estimates.** It fails if a predicted token's logit is more than 2.0 below HuggingFace's best one, or if more than 0.5% of the positions miss the margin. Both numbers need a run on a GPU to be calibrated (`bench/harness/reference_tokens.py`).
-3. **Llama-3.2-3B and Qwen3-8B are tested less than the smaller models.** The kernels of 28 December 2026 match HuggingFace on Qwen3-1.7B on both GPUs. Those of Llama 3.2 1B were timed that day with weights of zero, which says nothing about their results; its last check, and that of 3B, was on 27 December with older kernels. The small Llama graph of the tests passes on both GPUs. No GPU has run the current kernels of Qwen3-8B.
+3. **Llama-3.2-3B and Qwen3-8B are tested less than the smaller models.** The kernels of 28 December 2026 match HuggingFace on Qwen3-1.7B on both GPUs. Those of Llama 3.2 1B and 3B match it on an H100, at batch 1, 4 and 16 with 2304 tokens per sequence (29 December 2026). On a B200 only older ones of 1B were checked. The small Llama graph of the tests passes on both GPUs. No GPU has run the current kernels of Qwen3-8B.
 4. **On a B200, few shapes have run.** Qwen3-1.7B and GPT-OSS 20B matched HuggingFace at batch 1, 4 and 16 on 29 December 2026, and Llama 3.2 1B on 27 December with older kernels. The small test graphs pass, some with more Tasks than SMs and one that streams the attention cache in parts. Other tile sizes and page counts were only assembled.
 5. **Tiny products with a bias spill on Blackwell.** With 4 rows of a few hundred columns, as in the small graph of GPT-OSS, separate kernels spill 8 bytes on a B200. The products of real models do not, and neither does the megakernel of that graph. So `test_megakernels` checks for spills only in megakernels.
 6. **GPT-OSS 20B matches HuggingFace, but not in every token.** On both GPUs, 98.7% of 3328 predictions at batch 1, 98.6% of 13,312 at 4 and 98.9% of 53,248 at 16 are the same. The others are near-ties, with logits at most 0.81 below the best one. On 29 December 2026 the test graph showed one cause: where two experts score almost the same, rounding decides which one is picked.
@@ -19,6 +19,7 @@ Each entry says how sure we are.
 8. **Some times of the timeline are not what they seem.** Every Task now reads the shared timer, so the clocks of SMs are aligned piece by piece, and no merge seems to start before its parts are done. The timer advances by 32 ns, and times are no more precise than that. Recording made a step of GPT-OSS 20B 2 to 5% slower on an H100.
    The stamp right after the barrier that ends a Task came up to 4 us too early, and it is not known why. The analysis ends a Task at its last other stamp instead, so a `store` time leaves out the barrier itself. Parts of a split Task stamp `STORED` after a barrier too, so the check of the clocks may miss an error.
    In a Task with two consumer warpgroups only the first is recorded, and the loads of attention are not told apart from its arithmetic.
+9. **A sum along a row also adds the zeros after the end of the row** (read). A page has 128 steps, and the last one of a row, or of a part of a split product, may reach past the end. If the summed function is not zero at zero, the sum is wrong. All our models sum squares, and nothing refuses other functions yet.
 
 ## Performance
 
@@ -53,11 +54,13 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | [Keep SMs from idling on Blackwell](#keep-sms-from-idling-on-blackwell) | small batches, B200 | loss measured | idea |
 | [Choose sizes with a cost model](#choose-sizes-with-a-cost-model) (SG, MAX) | everything | suspected | idea |
 | [Stream the other axis](#stream-the-other-axis) (MK) | few rows, un-rewritten norms | suspected | idea |
+| [Norms that every Task computes again](#norms-that-every-task-computes-again) | few rows, products after a norm | loss measured | idea |
 | [Constants that were never swept](#constants-that-were-never-swept) (SG, MAX) | everything | suspected | needs a GPU |
 | [Batch sizes with an upper bound](#batch-sizes-with-an-upper-bound) | batches of changing size | suspected | idea |
 | **Attention** | | | |
 | [Three small savings](#three-small-savings-in-attention) (MK) | attention | others' numbers | idea |
 | [Fewer registers for all attention](#fewer-registers-for-all-attention) | attention | suspected | needs a GPU |
+| [Tensor cores for more shapes of attention](#tensor-cores-for-more-shapes-of-attention) | attention at batch 16 | loss measured | done for Hopper with 8 query heads per KV head; idea for others |
 | [Short caches for sliding windows](#short-caches-for-sliding-windows) | memory | calculated | idea |
 | **Rewrites and fusion** | | | |
 | [Weigh shared-stream fusion](#weigh-shared-stream-fusion) | small batches | suspected | issue 23 |
@@ -71,9 +74,9 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | **Blackwell hardware** | | | |
 | [Pairs of SMs](#pairs-of-sms) (SG, MAX) | large tiles, shared loads | suspected | idea |
 | **Mixture of experts** | | | |
-| [Group rows by expert](#group-rows-by-expert) (MAX) | experts at batch 4 and more | loss measured | idea |
+| [Group rows by expert](#group-rows-by-expert) (MAX, vLLM) | experts at batch 4 and more | loss measured | done for Hopper; idea for Blackwell |
 | [Sum the experts inside the last product](#sum-the-experts-inside-the-last-product) | experts | suspected | idea |
-| [Decode 4-bit weights for the tensor cores](#decode-4-bit-weights-for-the-tensor-cores) | experts, both GPUs | loss measured | next for GPT-OSS |
+| [Faster arithmetic for 4-bit weights](#faster-arithmetic-for-4-bit-weights) | experts, both GPUs | loss measured | idea |
 | **Larger projects** | | | |
 | [A graph for the prompt](#a-graph-for-the-prompt) | time to the first token | known gap | design proposed |
 | [Fewer bytes per token](#fewer-bytes-per-token) (SG, MAX) | the limit itself | estimated | idea |
@@ -276,6 +279,14 @@ This works for any contraction in which the small operand fits into SMEM next to
 `mks` would need a second loop inside a stream step.
 An RMSNorm that was not moved past its product could then share the kernel too, since `x` stays and can be read twice.
 
+#### Norms that every Task computes again
+
+All Tasks of a product after an RMSNorm add up the squares of the same rows, 80 of them for the queries, keys and values of GPT-OSS 20B.
+Skipping three quarters of that work (with wrong results) made a step at batch 16 on an H100 about 1 to 3% faster (30 December 2026: 5588 us, against 5641 to 5774 with it).
+[Spreading it over more threads](./performance/Choices.md#what-we-decided-against) did not help.
+The kernel in front could add up the squares once instead, while it computes the elements.
+The Tasks would then wait for one number per row more. That is a choice about fusion, so it concerns all models.
+
 #### Constants that were never swept
 
 | Constant | Now | What it trades |
@@ -327,6 +338,16 @@ Ours is built differently, so check first which of them apply.
 With 8 query heads per KV head, a warp [multiplies its window in parts](./performance/Choices.md#many-query-heads-per-kv-head-multiply-a-window-in-parts) and replaces each value right after its use. That takes far fewer registers.
 Models with fewer query heads still do both for the whole window, because their kernels were measured that way.
 With parts, they may have room for a larger window, and so for more loads on their way.
+
+#### Tensor cores for more shapes of attention
+
+On Hopper, attention to long caches [runs on the tensor cores](./performance/Choices.md#hopper-long-caches-with-8-query-heads-per-kv-head-go-to-the-tensor-cores) if 8 or 16 query heads of 64 elements share a KV head.
+The 512 tokens from which it is used and the 4 pages of its ring were never swept.
+What is open besides:
+
+- **Fewer query heads per KV head**, such as 2 in Qwen3-1.7B and 3 or 4 in Llama 3.2. WGMMA computes at least 8 columns, so the others would be padding. That costs tensor cores nothing that we need, but every page has two barriers for all warps. Whether it pays off has to be measured.
+- **Heads of 128 elements**, as in Qwen3. They are two panels of 128 bytes, so each product takes twice as many instructions.
+- **Blackwell.** Its tensor cores leave their result in tensor memory, and threads would have to read the scores from there and add up the sums in it.
 
 #### Short caches for sliding windows
 
@@ -409,21 +430,35 @@ Reading weights is what takes the time of a small batch, so this limits how well
 
 | Batch | Picks | Distinct experts |
 |---|---|---|
-| 1 | 4 | 4 |
-| 4 | 16 | about 13 |
-| 16 | 64 | about 28 |
+| 1 | 4 | 4.0 |
+| 2 | 8 | 7.1 |
+| 4 | 16 | 11.5 |
+| 8 | 32 | 17.7 |
+| 16 | 64 | 23.4 |
 
-The last column is calculated for rows that pick evenly and independently. Real rows may agree more often.
+The last column is the mean over the layers of GPT-OSS 20B and the decoded tokens of our benchmark.
 At batch 16 more than half of the reads would be repeated, and at batch 1 none.
 
 Sorting the picks by expert and multiplying all rows of an expert at once reads each one once.
 MAX does this: it sorts the picks, runs one grouped product per expert, and then restores the order and sums (read in its code, not run).
-The difficulty is that the size of a group changes with every step, while Tasks and trigger counts are fixed at compile time.
-One idea is a Task for every expert that only signals if no row picked it. Nobody has tried it.
+The size of a group changes with every step, while Tasks and trigger counts are fixed at compile time.
+On Hopper we keep a Task per row, and an SM [runs those of an expert together](./performance/Choices.md#hopper-rows-with-the-same-expert-are-computed-together).
+That halved a step at batch 16 on an H100. The numbers below are from before.
 At batch 16 the experts take about 70% of the time of all SMs, in recorded steps on both GPUs (29 December 2026).
 Such a step loads 23.2 GB of weights, and one at batch 1 loads 3.7 GB.
 But SMs load only 1.1 to 1.8 TB/s in them, far below what either memory delivers, because threads are busy with the arithmetic.
-So [faster arithmetic](#decode-4-bit-weights-for-the-tensor-cores) comes first. Grouping would help it too: a tile that is decoded once can be multiplied with several rows.
+Grouping helps there, too: a tile is decoded once for all rows of its expert, and tensor cores can multiply several rows at once.
+In a [test of the arithmetic alone](#faster-arithmetic-for-4-bit-weights), four rows were 2.8 times as fast that way.
+
+What is open:
+
+- **Blackwell.** Its tensor cores read only SMEM, so threads would write the decoded weights to a second ring of pages. The groups and the division among SMs could stay the same.
+- **Weights of 16 bits.** Only 4-bit weights are grouped. We address no model with experts in 16 bits.
+- **The balance.** An SM has a whole number of tiles, 5 or 6 of them at batch 16. Dividing pages instead would gain [3 to 4% at most](./performance/Choices.md#what-we-decided-against).
+- **The profile** counts the weights of such a kernel once per row, and so shows more bytes than it reads.
+
+On a B200 this is the largest loss of GPT-OSS 20B that we know. On an H100, only vLLM at batch 16 is still faster than we are ([table](../bench/README.md#which-engines-run-gpt-oss-20b)).
+vLLM runs the Triton kernels that OpenAI published with the model, which sort the picks by expert and then multiply the rows of an expert together (its log names them, and we read that in the installed code).
 
 #### Sum the experts inside the last product
 
@@ -434,7 +469,7 @@ That saves the last kernel, its wait and four `f32` values of traffic per elemen
 It needs a stream over two axes, and the weight `p` of an expert has to move from after the product to before it.
 There would be a quarter of the Tasks, each four times as long, so at batch 1 it needs a split.
 
-#### Decode 4-bit weights for the tensor cores
+#### Faster arithmetic for 4-bit weights
 
 Threads [decode 4-bit weights and multiply them](./performance/Choices.md#4-bit-weights-stay-4-bits-until-a-thread-multiplies-them) in `f32`, with 4.0 to 4.6 instructions per weight and row.
 That is the limit of GPT-OSS 20B, not memory. Recorded steps of 29 December 2026 at batch 1:
@@ -448,18 +483,27 @@ That is the limit of GPT-OSS 20B, not memory. Recorded steps of 29 December 2026
 
 The H100 was recorded before [L2 dropped weights first](./performance/Choices.md#l2-drops-weights-first).
 
-Threads could instead only decode, to `bf16`, and tensor cores could multiply with the operands swapped, as they do for [few rows](./performance/Choices.md#few-rows-tasks-are-as-wide-as-it-takes) of 16-bit weights.
-Decoding to `bf16` takes about half the instructions, because two weights fit in a register, and does not grow with the number of rows.
-How the decoded weights get to the tensor cores depends on the GPU:
+To see what the arithmetic alone takes, we ran it on an H100 with pages that already lie in SMEM (29 December 2026).
+These are nanoseconds for one page of 128 steps, on all 132 SMs at once:
 
-- **On Hopper**, a WGMMA can take its left operand from registers: 64 columns by 16 steps, of which each thread holds 8 values. So a thread could decode the values that it holds, and nothing goes back to SMEM. That needs another order of the words in a page.
-- **On Blackwell**, the tensor cores read only SMEM, so threads would fill a second ring of `bf16` pages. Writing and reading that ring takes SMEM bandwidth, which may become the next limit.
+| Rows and columns | Warpgroups | Threads decode and multiply | Threads decode, WGMMA multiplies | Only the WGMMAs | Only the decoding |
+| --- | --- | --- | --- | --- | --- |
+| 1 × 96 | 1 | 351 | 377 | 152 | 244 |
+| 1 × 96 | 2 | 277 | 249 | 107 | 172 |
+| 1 × 192 | 1 | 630 | 690 | 292 | 371 |
+| 1 × 192 | 2 | 521 | 476 | 199 | 312 |
+| 4 × 256 | 1 | 2386 | 861 | 351 | 576 |
 
-The scales can be put into the exponent of the `bf16` numbers. Those of GPT-OSS 20B are all large enough for that (115 to 136 as stored), so no weight would be rounded.
+For a page of 96 columns, an SM's share of the memory needs about 260 ns.
 
+- **With one row, the tensor cores do not help** ([measured](./performance/Choices.md#what-we-decided-against) in the whole model, too). Decoding is most of the work.
+- **With several rows they do.** Four rows take 2.8 times as long without them, because the weights are decoded once for all rows. So this belongs together with [grouping rows by expert](#group-rows-by-expert), which Hopper does.
+- **A second consumer warpgroup** takes 17% to 21% off the time of threads that multiply. It has to fit into the registers of the SM: together with a service warpgroup of 168, each consumer could have 168 instead of 232. Whether that spills is not known.
+
+On Blackwell, the tensor cores read only SMEM, so threads would have to fill a second ring of `bf16` pages, which takes SMEM bandwidth.
 A Blackwell GPU can also multiply 4-bit weights itself, with a left operand in 8 bits (MXFP8). That would save the decoding, but rounding `x` to 8 bits changes results, so it would have to be asked for.
 
-*First step:* write the Hopper kernel for one product and time it alone.
+*First step:* compile the experts with two consumer warpgroups and look for spills. That needs no GPU.
 
 ### Larger projects
 
@@ -492,7 +536,7 @@ The older version chose idle SMs, and at batch 4 attention has four times as man
 
 This is a proposal and not a decision.
 
-1. **[Tensor cores for 4-bit weights](#decode-4-bit-weights-for-the-tensor-cores)**, the largest measured loss of GPT-OSS 20B.
+1. **[Grouping rows by expert](#group-rows-by-expert) on Blackwell**, where a step of GPT-OSS 20B at batch 16 still reads every pick on its own. On an H100, grouping halved the step.
 2. **[Uneven rows of attention](#share-uneven-tasks-at-run-time)**: first more parts for long rows, which needs no scheduler.
 3. **The epilogue of the gate and up projections on Blackwell**, which needs one more time stamp.
 4. **Llama 3.2 3B at batch 4**, with several starts, and the current kernels of Qwen3-8B.

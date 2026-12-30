@@ -13,14 +13,14 @@ The *memory limit* is the time to read the weights and the caches once at the pe
 | Model | H100 SXM | B200 |
 | --- | --- | --- |
 | Qwen3-1.7B | fastest of the engines at every batch size | level with SGLang: 3% less time at batch 1, 1% less at 4 and 16 |
-| Llama 3.2 1B | fastest at batch 4, MegaKittens is faster at 1, level with vLLM and SGLang at 16 | fastest at every batch size, 29 to 35% less time than SGLang |
+| Llama 3.2 1B | 8% less time than MegaKittens at batch 1; with older kernels fastest at 4, and level with vLLM and SGLang at 16 | fastest at every batch size, 29 to 35% less time than SGLang |
 | Llama 3.2 3B | timed, but not against other engines | not run |
-| GPT-OSS 20B | timed, but not against other engines | timed, but not against other engines |
+| GPT-OSS 20B | fastest at batch 1 and 4; vLLM takes 1 to 3% less time at 16 | timed, but not against other engines |
 | Qwen3-8B | not run | not run |
 
 Three things limit what these numbers say:
 
-- **The comparisons on an H100 are of older kernels.** The kernels of 28 December 2026 take 13 to 19% less time on Qwen3-1.7B, but ran on another H100, without other engines beside them.
+- **Most comparisons on an H100 are of older kernels**: all but those of GPT-OSS 20B, and of Llama 3.2 1B with MegaKittens. The kernels of 28 December 2026 take 13 to 19% less time on Qwen3-1.7B, but ran on another H100, without other engines beside them.
 - **On the B200, only Obelisk and SGLang on Qwen3-1.7B ran on one machine.** The other numbers come from several.
 - **Most numbers come from one start of an engine.** Two starts of the same Obelisk kernels differed by up to 3.3%, so read differences of 1 to 3% as a tie.
 
@@ -76,6 +76,7 @@ Obelisk and SGLang on one machine on 28 December 2026, the other engines on anot
 | MAX 26.7.0 | 1.430 | 2.256 | 3.259 |
 
 - MegaKittens' kernels are written by hand for this model at batch 1. In a run right beside it, Obelisk took 1.392 ms.
+  On 29 December 2026 the two ran again on one machine, another one than above. Obelisk had become faster than it: **1.112 ms** against 1.204. Obelisk predicted what HuggingFace does for all 1088 tokens, except for near-ties, and MegaKittens for the 564 that were compared.
 - One repetition of MAX at batch 1 took 1.958 ms.
 
 ### B200
@@ -102,11 +103,40 @@ Only Obelisk has been timed, on one H100 SXM on 27 December 2026, with one start
 | Obelisk `abeb449`, the newer one | 3.373 | 3.678 | 3.841 |
 | Obelisk `9ff7017` | 3.419 | 3.416 | 3.982 |
 
-Batch 4 became 8% slower between the two. Whether that is real is open ([Improvements](../Improvements.md#llama-32-3b-at-batch-4)).
+The [longer prompts](#llama-32-with-long-prompts) below ran newer kernels. Batch 4 became 8% slower between these two. Whether that is real is open ([Improvements](../Improvements.md#llama-32-3b-at-batch-4)).
+
+## Llama 3.2 with long prompts
+
+Only Obelisk, on one H100 SXM on 29 December 2026, with one start. Prompts have 2048 tokens and 256 are generated, 3 repetitions. All predictions match HuggingFace, except for near-ties.
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| Llama 3.2 1B | 1.200 | 1.912 | 1.758 |
+| Llama 3.2 3B | 2.668 | 3.062 | 4.506 |
+
+Llama 3.2 1B takes longer at batch 4 than at 16, which nobody has explained yet.
 
 ## GPT-OSS 20B
 
-Only Obelisk has been timed, on 29 December 2026. Prompts have 128 tokens, 256 tokens are generated, and the weights of the experts have 4 bits.
+### H100 SXM, all engines on one machine
+
+30 December 2026, 256 tokens generated. The weights of the experts have 4 bits in every engine.
+
+| Batch size, prompt | 1, 128 | 4, 128 | 16, 128 | 1, 2048 | 4, 2048 | 16, 2048 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Obelisk** | **2.373** | **3.608** | 5.316 | **2.426** | **3.705** | 5.626 |
+| *Obelisk, 29 December, another machine* | *2.379* | *4.510* | *13.545* | *2.449* | *5.005* | *14.957* |
+| vLLM 0.35.0 | 3.091 | 4.115 | **5.273** | 3.133 | 4.036 | **5.462** |
+| SGLang 1.0.1 | 2.950 | 4.122 | 5.544 | 2.993 | 4.154 | 5.890 |
+
+- MAX 26.7.0 does not compile this model for an H100: a constraint in its own kernels fails.
+- On 29 December, rows that picked the same expert each read its weights. Now an SM [computes them together](../performance/Choices.md#hopper-rows-with-the-same-expert-are-computed-together).
+- The predictions of Obelisk match HuggingFace, except for near-ties: 2275 of 2304 are the same at batch 1, 9096 of 9216 at 4 and 36,408 of 36,864 at 16.
+
+### Before whole rounds of Tasks
+
+
+Only Obelisk, on 29 December 2026, before [Tasks filled whole rounds](../performance/Choices.md#few-rows-whole-rounds-of-tasks). Prompts have 128 tokens, 256 tokens are generated, and the weights of the experts have 4 bits.
 
 | Batch size | 1 | 4 | 16 |
 | --- | --- | --- | --- |

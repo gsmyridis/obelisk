@@ -83,6 +83,7 @@ impl Generation for Blackwell {
     fn cta_without_gemms(&self) -> CtaLayout {
         CtaLayout {
             consumer_wgs: 1,
+            loader_wgs: 0,
             service_regs: MAX_REGS_PER_THREAD,
             consumer_regs: MAX_REGS_PER_THREAD,
             smem_bytes: 0,

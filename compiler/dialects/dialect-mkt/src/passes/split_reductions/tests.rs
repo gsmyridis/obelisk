@@ -51,18 +51,27 @@ fn family(name: &str, grid: &[i64]) -> (String, Vec<BoundExpr>) {
     (name.to_string(), grid)
 }
 
-/// Catches a merge that comes before its parts, more parts than the stream steps allow, and an op
-/// that prints something that does not parse. Verification is part of the pass.
-#[test]
-fn splits_matrix_products() {
+/// Catches a merge that comes before its parts, parts with a single step, and an op that prints
+/// something that does not parse. Verification is part of the pass.
+///
+/// The second product waits for an Event in each step. Catches parts of it that go beyond the last one.
+#[rstest]
+// 33 SMs per Task, but with more than 4 parts one would have a single step.
+#[case::evenly(8, [4, 4])]
+// Three parts of the first product have 3 steps each, so 1 more than there are.
+#[case::with_padding(3, [3, 2])]
+fn splits_matrix_products(#[case] max_split_k: u32, #[case] parts: [i64; 2]) {
     let ctx = &mut Context::new();
-    let (graph, _) = split_text(ctx, &small_batch_two_layer(), &CONFIG);
+    let config = SplitConfig {
+        max_split_k,
+        ..CONFIG
+    };
+    let (graph, _) = split_text(ctx, &small_batch_two_layer(), &config);
     let graph = reparse(ctx, graph);
-    // 33 SMs per Task, but with more than 4 parts one would have a single step.
     let expected = [
-        family("first_parts", &[1, 4, 4]),
+        family("first_parts", &[1, 4, parts[0]]),
         family("first_merge", &[1, 4]),
-        family("second_parts", &[1, 4, 4]),
+        family("second_parts", &[1, 4, parts[1]]),
         family("second_merge", &[1, 4]),
     ];
     assert_eq!(families(ctx, graph), expected);
@@ -122,6 +131,7 @@ fn splits_attention(#[case] window: &str, #[case] parts: i64) {
 /// Task that has no template for its parts.
 #[rstest]
 #[case::no_idle_sms(small_batch_two_layer(), SplitConfig { num_sms: 7, ..CONFIG })]
+#[case::fewer_sms_than_tasks(small_batch_two_layer(), SplitConfig { num_sms: 3, ..CONFIG })]
 #[case::symbolic_grid(TWO_LAYER.to_string(), CONFIG)]
 #[case::few_rows_per_task(small_batch_two_layer(), SplitConfig { min_split_k_rows: 129, ..CONFIG })]
 fn leaves_a_graph_whole(#[case] text: String, #[case] config: SplitConfig) {

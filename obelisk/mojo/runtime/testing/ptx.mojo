@@ -12,6 +12,28 @@ environment has `OBELISK_PTX_DIR`, each kernel is also written there as `<name>.
 from std.os import getenv
 
 
+def _shares_unfenced_mbarriers(asm: String) -> Bool:
+    """Whether a TMA load or a `barrier()` comes after an mbarrier was initialized and before both
+    fences of `fence_new_mbarriers`.
+
+    Goes through the text from top to bottom. That suffices because one thread initializes the
+    mbarriers, fences them, may start loads, and falls through to the `barrier()`.
+    """
+    var initialized = False
+    var fenced_for_cluster = False
+    for line in asm.split("\n"):
+        if "mbarrier.init." in line:
+            initialized = True
+            fenced_for_cluster = False
+        elif "fence.mbarrier_init." in line:
+            fenced_for_cluster = True
+        elif "fence.proxy.async.shared::cta" in line and fenced_for_cluster:
+            initialized = False
+        elif initialized and ("bar.sync" in line or "cp.async.bulk.tensor" in line):
+            return True
+    return initialized
+
+
 def audit_ptx(
     name: StaticString,
     asm: String,
@@ -85,6 +107,12 @@ def audit_ptx(
         (
             expect_events and (signals == 0 or waits == 0),
             String("missing cross-SM release/acquire events"),
+        ),
+        # Whether such a kernel hangs depends on timing: on a B200, the same kernel hung or not
+        # with a different order of loads and `barrier()`. So a run on a GPU cannot rule it out.
+        (
+            _shares_unfenced_mbarriers(asm),
+            String("mbarriers are shared before `fence_new_mbarriers`, so TMA may miss them"),
         ),
         # TMA reads descriptors from global memory; a stack copy faults at the first TMA.
         (

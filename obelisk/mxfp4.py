@@ -18,19 +18,23 @@ _BLOCK = 32
 _GROUP_BLOCKS = 4
 """Blocks whose codes and scales are stored together."""
 
-_MAX_SCALE = 228
-"""The largest scale byte that kernels can decode, for a scale of ``2**101``."""
+_MIN_SCALE = 62
+"""The smallest scale byte that kernels can decode, for a scale of ``2**-65``. ``_LHS_EXPONENT`` in
+``obelisk/mojo/runtime/nvidia/mxfp4.mojo`` decides this and the largest one."""
+
+_MAX_SCALE = 188
+"""The largest scale byte that kernels can decode, for a scale of ``2**61``."""
 
 
 _CODE_BITS = (
+    (6, 7, 8, 15),
     (22, 23, 24, 31),
-    (26, 27, 28, 3),
-    (0, 1, 2, 9),
-    (4, 5, 6, 13),
     (10, 11, 12, 19),
+    (26, 27, 28, 3),
     (16, 17, 18, 25),
-    (14, 7, 8, 15),
-    (20, 21, 30, 29),
+    (0, 1, 2, 9),
+    (4, 5, 30, 13),
+    (20, 21, 14, 29),
 )
 """Where a stored word has the four bits of each of its 8 codes, the lowest bit first."""
 
@@ -73,19 +77,21 @@ def pack(blocks: np.ndarray, scales: np.ndarray) -> np.ndarray:
         A ``uint32`` array of shape ``[..., 17 * ceil(num_blocks / 4), out_dim]``.
 
     Raises:
-        ValueError: If the shapes do not fit, or a scale is larger than ``2**101``.
+        ValueError: If the shapes do not fit, or a scale is not between ``2**-65`` and ``2**61``.
     """
     if blocks.shape != (*scales.shape, _BLOCK // 2):
         raise ValueError(
             f"blocks of shape {blocks.shape} do not fit scales of shape {scales.shape}"
         )
-    if scales.size and (largest := int(scales.max())) > _MAX_SCALE:
+    # A block whose codes are zero is zero with any small scale.
+    too_small = (scales < _MIN_SCALE) & (blocks & 0x77).any(-1)
+    refused = scales[too_small | (scales > _MAX_SCALE)]
+    if refused.size:
         raise ValueError(
-            f"a scale byte is {largest}, but at most {_MAX_SCALE} is supported"
+            f"a scale byte is {refused[0]}, but only {_MIN_SCALE} to {_MAX_SCALE} are supported"
         )
     *outputs, num_blocks = scales.shape
     missing = -num_blocks % _GROUP_BLOCKS
-    # A block whose codes are zero is zero with any scale.
     padding = [(0, 0)] * len(outputs) + [(0, missing)]
     blocks = np.pad(blocks, [*padding, (0, 0)])
     scales = np.pad(scales, padding)

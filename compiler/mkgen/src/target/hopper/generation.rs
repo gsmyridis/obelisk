@@ -61,6 +61,7 @@ impl Generation for Hopper {
         // The origin of the budgets is not recorded.
         CtaLayout {
             consumer_wgs: 1,
+            loader_wgs: 0,
             service_regs: 40,
             consumer_regs: 128,
             smem_bytes: 0,
@@ -119,6 +120,14 @@ impl Generation for Hopper {
         Ok(())
     }
 
+    fn multiplies_from_registers(&self) -> bool {
+        true
+    }
+
+    fn attends_on_tensor_cores(&self) -> bool {
+        true
+    }
+
     // =======================================================================
     // Around the Tasks
     // =======================================================================
@@ -131,9 +140,13 @@ impl Generation for Hopper {
             from layout.tensor_core_async import TensorCoreAsync
             from runtime.nvidia import (
                 MAX_REGISTERS_METADATA,
+                Mxfp4Products,
+                PageCursor,
+                RowGroups,
                 half_row_offset,
                 share_row_sum,
                 summed_row,
+                total_of_shares,
                 wgmma_fragment_coord,
             )
             "#,

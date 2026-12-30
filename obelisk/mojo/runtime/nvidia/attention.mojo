@@ -27,6 +27,11 @@ their way at once. With `ring_depth > 0`, TMA streams the tokens through a ring 
 (`_CacheRing`) instead, and the loads go on during the arithmetic. This order starts later: the first
 page is requested *after* `wait_for_input`. So it pays off for slices with hundreds of tokens.
 
+**Tensor cores.** With 8 query heads per KV head, threads take several times as long to multiply
+as TMA to bring the tokens. On Hopper, tensor cores then compute both the scores and the weighted sums
+of a page (`CacheProducts`), and the threads only the softmax in between
+(`_add_pages_on_tensor_cores`). Its states are merged like those of warps.
+
 **Whole or split.** `decode_attention` does all of this in one Task. With few rows there are fewer
 such Tasks than SMs, so Split-KV cuts the cached tokens into `num_splits` slices as well: each
 `decode_attention_split` Task attends to one slice and writes its softmax to HBM, and a
@@ -51,13 +56,16 @@ from layout.tma_async import SharedMemBarrier, TMATensorTile, create_tensor_tile
 from max.gpu import WARP_SIZE
 from max.gpu.host import DeviceContext
 from max.gpu.host.nvidia.tma import TensorMapSwizzle, TMADescriptor
-from max.gpu.memory import AddressSpace
 from max.gpu.primitives import warp
-from max.gpu.sync import barrier, syncwarp
+from max.gpu.memory import AddressSpace, fence_async_view_proxy
+from max.gpu.sync import barrier, named_barrier, syncwarp
 
 from ..scalar import round_to, widen
 from .aligned import load_aligned, store_aligned
+from .cache_products import CACHE_ROWS, CacheProducts
 from .events import fence_new_mbarriers
+
+comptime WARPS_PER_WG = 4
 
 comptime _LOG2_E = Float32(1.4426950408889634)
 """Turns a power of e into a power of two: the GPU has an instruction for `exp2` only."""
@@ -89,6 +97,7 @@ def decode_attention[
     window: Int,
     tokens_at_once: Int,
     ring_depth: Int,
+    on_tensor_cores: Bool,
     Wait: def() -> None,
 ](
     qkv: MutPointer[Scalar[dtype], _],
@@ -136,6 +145,9 @@ def decode_attention[
             group.
         ring_depth: If not 0, TMA streams the cached tokens through as many pages of SMEM, with
             `num_warps * window` tokens each. See `_CacheRing`.
+        on_tensor_cores: Whether tensor cores multiply, which only Hopper can (`CacheProducts`). It
+            takes a ring, a window of 16, heads of 64 elements in `bf16`, whole warpgroups, and a
+            multiple of 8 query heads per KV head.
         Wait: The type of `wait_for_input`.
 
     Args:
@@ -154,8 +166,9 @@ def decode_attention[
         cache_descs: What `describe_cache` returned for `k_cache`, and then for `v_cache`. Not used
             without a ring.
         mbars: `2 * ring_depth` mbarriers.
-        smem: Room for `num_warps * group * (head_dim + 4)` floats, and then from the next multiple
-            of 1024 bytes on for the ring.
+        smem: Room for `num_warps * group * (head_dim + 4)` floats, or with tensor cores for
+            `attention_floats_on_tensor_cores`, and then from the next multiple of 1024 bytes on for
+            the ring.
         row_start: The first row of this Task.
         row_end: The end of its rows, exclusive.
         s_max: How many tokens the cache holds per row.
@@ -169,6 +182,7 @@ def decode_attention[
     comptime E = head_dim // WARP_SIZE
     comptime group = num_heads // num_kv_heads
     comptime State = _RunningSoftmax[E, group]
+    comptime num_states = _num_states[num_warps, on_tensor_cores]
 
     var lane = tid % WARP_SIZE
     var w = tid // WARP_SIZE - first_warp
@@ -186,6 +200,7 @@ def decode_attention[
             window,
             tokens_at_once,
             ring_depth,
+            on_tensor_cores,
             1,
         ](
             qkv,
@@ -213,7 +228,7 @@ def decode_attention[
         if active:
             comptime for g in range(group):
                 if w == g % num_warps:
-                    var merged = State.merge_head[num_warps](smem, 0, g, lane)
+                    var merged = State.merge_head[num_states](smem, 0, g, lane)
                     _store_result[num_heads, head_dim](dst, r, h_kv * group + g, lane, merged)
         barrier()
 
@@ -232,6 +247,7 @@ def decode_attention_split[
     window: Int,
     tokens_at_once: Int,
     ring_depth: Int,
+    on_tensor_cores: Bool,
     num_splits: Int,
     Wait: def() -> None,
 ](
@@ -276,6 +292,7 @@ def decode_attention_split[
     comptime E = head_dim // WARP_SIZE
     comptime group = num_heads // num_kv_heads
     comptime State = _RunningSoftmax[E, group]
+    comptime num_states = _num_states[num_warps, on_tensor_cores]
 
     var lane = tid % WARP_SIZE
     var w = tid // WARP_SIZE - first_warp
@@ -291,6 +308,7 @@ def decode_attention_split[
         window,
         tokens_at_once,
         ring_depth,
+        on_tensor_cores,
         num_splits,
     ](
         qkv,
@@ -318,7 +336,7 @@ def decode_attention_split[
     if active:
         comptime for g in range(group):
             if w == g % num_warps:
-                var merged = State.merge_head[num_warps](smem, 0, g, lane)
+                var merged = State.merge_head[num_states](smem, 0, g, lane)
                 var at = (tile_idx * num_splits + split_idx) * group + g
                 merged.store_head[0](partial.unsafe_offset(at * State.num_floats), lane)
     barrier()
@@ -514,6 +532,7 @@ def _attend_to_slice[
     window: Int,
     tokens_at_once: Int,
     ring_depth: Int,
+    on_tensor_cores: Bool,
     num_splits: Int,
 ](
     qkv: MutPointer[Scalar[dtype], _],
@@ -538,8 +557,8 @@ def _attend_to_slice[
     lane: Int,
     wait_for_input: Wait,
 ):
-    """Leaves in `smem` the softmax of each of the `num_warps` warps over its tokens of slice
-    `split_idx`. The new token and the sinks belong to warp 0 of slice 0.
+    """Leaves in `smem` the softmaxes over disjoint tokens of slice `split_idx`, `_num_states` of them.
+    Without tensor cores, each warp has one. The new token and the sinks belong to the first of slice 0.
 
     Every thread of the CTA calls this, and it ends with a `barrier()`. Those whose `w` is not in
     `0..num_warps` only wait.
@@ -564,8 +583,11 @@ def _attend_to_slice[
     var end = min(start + slice_len, p)
     var cache_at = (r * s_max) * kv_stride + h_kv * head_dim + lane * E
     comptime Ring = _CacheRing[dtype, head_dim, num_warps, window, ring_depth]
+    comptime ring_at = _TensorCoreRooms[group, num_warps].end if on_tensor_cores else (
+        num_warps * group * State.num_floats
+    )
     var ring = Ring(
-        smem.unsafe_offset(_aligned_floats(num_warps * group * State.num_floats)),
+        smem.unsafe_offset(_aligned_floats(ring_at)),
         start,
         end,
         r * s_max,
@@ -612,7 +634,14 @@ def _attend_to_slice[
                 eps,
                 scale_log2,
             )
-        comptime if ring_depth > 0:
+        comptime if on_tensor_cores:
+            if w == 0:
+                comptime for g in range(group):
+                    state.store_head[g](smem.unsafe_offset(g * State.num_floats), lane)
+            _add_pages_on_tensor_cores[group=group](
+                q, ring, cache_descs, mbars, smem, end - start, scale_log2, w, lane
+            )
+        elif ring_depth > 0:
             for page in range(ring.num_pages):
                 # The page before the last one is free once the slowest warp is done with it. To wait
                 # for the last one would make this warp wait for the others in every step.
@@ -686,9 +715,214 @@ def _attend_to_slice[
                     tokens.values[u] = tokens.load_token[u, kv_stride, num_warps](v_cache, cache_at)
             comptime if not one_by_one:
                 tokens.load_values[kv_stride, num_warps](v_cache, cache_at)
-        comptime for g in range(group):
-            state.store_head[g](smem.unsafe_offset((w * group + g) * State.num_floats), lane)
+        comptime if not on_tensor_cores:
+            comptime for g in range(group):
+                state.store_head[g](smem.unsafe_offset((w * group + g) * State.num_floats), lane)
     barrier()
+
+
+# =======================================================================
+# Cached tokens on tensor cores
+# =======================================================================
+
+
+comptime _num_states[num_warps: Int, on_tensor_cores: Bool] = (
+    1 + num_warps // WARPS_PER_WG if on_tensor_cores else num_warps
+)
+"""How many softmaxes `_attend_to_slice` leaves: one for each warp, or one for the new token and one for
+each warpgroup."""
+
+
+struct _TensorCoreRooms[group: Int, num_warps: Int]:
+    """Where attention on tensor cores keeps what in SMEM, in floats, before the ring."""
+
+    comptime Products = CacheProducts[Self.group]
+    comptime num_wgs = Self.num_warps // WARPS_PER_WG
+    comptime states = _num_states[Self.num_warps, True] * Self.group * (
+        CACHE_ROWS + _RunningSoftmax[2, Self.group].HEADER_FLOATS
+    )
+    comptime queries = _aligned_floats(Self.states)
+    comptime weights = Self.queries + Self.Products.query_elems // 2
+    """Of each warpgroup in turn."""
+    comptime by_warp = Self.weights + Self.num_wgs * Self.Products.weight_elems // 2
+    """`[num_warps, group]` numbers that the warps exchange."""
+    comptime end = Self.by_warp + Self.num_warps * Self.group
+
+
+def attention_floats_on_tensor_cores[group: Int, num_warps: Int]() -> Int:
+    """Returns the floats that attention on tensor cores needs in SMEM besides its ring."""
+    return _TensorCoreRooms[group, num_warps].end
+
+
+@inline(.always)
+def _add_pages_on_tensor_cores[
+    dtype: DType,
+    E: Int,
+    head_dim: Int,
+    num_warps: Int,
+    window: Int,
+    depth: Int,
+    //,
+    group: Int,
+](
+    q: StaticTuple[SIMD[.float32, E], group],
+    ring: _CacheRing[dtype, head_dim, num_warps, window, depth],
+    cache_descs: MutPointer[TMADescriptor, _],
+    mbars: MutPointer[SharedMemBarrier, _, address_space=AddressSpace.shared],
+    smem: MutPointer[Float32, _, address_space=AddressSpace.shared],
+    num_tokens: Int,
+    scale_log2: Float32,
+    w: Int,
+    lane: Int,
+):
+    """Attends to the `num_tokens` tokens of `ring`. The softmax of warpgroup `i` is then state `1 + i`
+    in `smem`. All `num_warps` warps call this.
+
+    In each page a warpgroup has 64 tokens. All warpgroups scale the weights of a head by the same peak,
+    so a thread can keep its own elements of the sums and scale them by itself.
+    """
+    comptime Rooms = _TensorCoreRooms[group, num_warps]
+    comptime Products = CacheProducts[group]
+    comptime State = _RunningSoftmax[E, group]
+    comptime assert dtype == .bfloat16 and head_dim == CACHE_ROWS, "TMA rows must have 128 bytes"
+    comptime assert num_warps % WARPS_PER_WG == 0, "WGMMA takes whole warpgroups"
+    comptime assert window * WARPS_PER_WG == CACHE_ROWS, "a warpgroup takes 64 tokens of a page"
+    comptime num_threads = Int32(num_warps * WARP_SIZE)
+    # `barrier()` has number 0, and waits for threads that do not compute, too.
+    comptime BARRIER = 1
+
+    var wg = w // WARPS_PER_WG
+    var tid_in_wg = (w % WARPS_PER_WG) * WARP_SIZE + lane
+    var queries = smem.unsafe_offset(Rooms.queries).unsafe_bitcast[BFloat16]()
+    var weights = (
+        smem.unsafe_offset(Rooms.weights)
+        .unsafe_bitcast[BFloat16]()
+        .unsafe_offset(wg * Products.weight_elems)
+    )
+    var by_warp = smem.unsafe_offset(Rooms.by_warp)
+    if w == 0:
+        comptime for g in range(group):
+            Products.store_query(queries, g, lane * E, q[g])
+    fence_async_view_proxy()
+    named_barrier[num_threads](BARRIER)
+
+    var peak = Products.Heads(_NO_PEAK)
+    var total = Products.Heads(0.0)
+    var sums = Products.Rows(fill=0.0)
+    for page in range(ring.num_pages):
+        if w == 0 and lane == 0 and page > 0 and page - 1 + depth < ring.num_pages:
+            ring.wait_empty(mbars, page - 1)
+            ring.load(cache_descs, mbars, page - 1 + depth)
+        ring.wait_full(mbars, page)
+        var own_page = wg * CACHE_ROWS * head_dim
+        var keys = ring.keys(page).unsafe_offset(own_page).unsafe_bitcast[BFloat16]()
+        var values = ring.values(page).unsafe_offset(own_page).unsafe_bitcast[BFloat16]()
+        # Of this warpgroup, in this page.
+        var end = num_tokens - (page * ring.tokens + wg * CACHE_ROWS)
+
+        var scores = Products.scores(keys, queries)
+        comptime for half in range(2):
+            var exists = Products.row[half](tid_in_wg) < end
+            scores[half] = scores[half] * scale_log2 if exists else Products.Heads(_NO_TOKEN)
+        var largest = _over_tokens_of_warp[take_max=True](math_max(scores[0], scores[1]))
+        _store_heads[group](by_warp, w, lane, largest)
+        named_barrier[num_threads](BARRIER)
+        var new_peak = peak
+        comptime for other in range(num_warps):
+            new_peak = math_max(new_peak, _heads_of_warp[group](by_warp, other, lane))
+        var decay = exp2(peak - new_peak)
+        peak = new_peak
+        total *= decay
+        comptime for half in range(2):
+            scores[half] = exp2(scores[half] - new_peak)
+            total += scores[half]
+        Products.store_weights(weights, tid_in_wg, scores)
+        if end < CACHE_ROWS:
+            _clear_values(values, max(end, 0), tid_in_wg)
+        # Tensor cores read through the async proxy.
+        fence_async_view_proxy()
+        named_barrier[num_threads](BARRIER)
+
+        var added = Products.weighted_sums(values, weights)
+        comptime for half in range(2):
+            sums[half] = sums[half] * decay + added[half]
+        syncwarp()
+        if lane == 0:
+            ring.release(mbars, page)
+
+    # No warp still reads the peaks: all came through the second barrier of the last page.
+    _store_heads[group](by_warp, w, lane, _over_tokens_of_warp[take_max=False](total))
+    named_barrier[num_threads](BARRIER)
+    var state = smem.unsafe_offset((1 + wg) * group * State.num_floats)
+    var total_of_wg = Products.Heads(0.0)
+    comptime for other in range(WARPS_PER_WG):
+        total_of_wg += _heads_of_warp[group](by_warp, wg * WARPS_PER_WG + other, lane)
+    comptime for i in range(Products.own_heads):
+        var head = state.unsafe_offset(Products.head[i](tid_in_wg) * State.num_floats)
+        if tid_in_wg < 4:
+            head[unsafe_offset=0] = peak[i]
+            head[unsafe_offset=1] = total_of_wg[i]
+        comptime for half in range(2):
+            var at = State.HEADER_FLOATS + Products.row[half](tid_in_wg)
+            head[unsafe_offset=at] = sums[half][i]
+
+
+@inline(.always)
+def _over_tokens_of_warp[
+    n: SIMDLength, //, take_max: Bool
+](heads: SIMD[.float32, n]) -> SIMD[.float32, n]:
+    """Returns the maximum or the sum over the lanes that have the same heads: every fourth one."""
+    var result = heads
+    comptime for level in range(2, log2_floor(WARP_SIZE)):
+        var others = SIMD[.float32, n](0.0)
+        comptime for i in range(Int(n)):
+            others[i] = warp.shuffle_xor(result[i], UInt32(1 << level))
+        comptime if take_max:
+            result = math_max(result, others)
+        else:
+            result += others
+    return result
+
+
+@inline(.always)
+def _store_heads[
+    group: Int
+](
+    by_warp: MutPointer[Float32, _, address_space=_],
+    w: Int,
+    lane: Int,
+    heads: CacheProducts[group].Heads,
+):
+    """Writes a number for each head, for the other warps. All lanes of warp `w` call this."""
+    if lane < 4:
+        comptime for i in range(CacheProducts[group].own_heads):
+            by_warp[unsafe_offset=w * group + CacheProducts[group].head[i](lane)] = heads[i]
+
+
+@inline(.always)
+def _heads_of_warp[
+    group: Int
+](by_warp: MutPointer[Float32, _, address_space=_], w: Int, lane: Int) -> CacheProducts[
+    group
+].Heads:
+    """Returns what warp `w` wrote for the heads of this lane."""
+    var heads = CacheProducts[group].Heads(0.0)
+    comptime for i in range(CacheProducts[group].own_heads):
+        heads[i] = by_warp[unsafe_offset=w * group + CacheProducts[group].head[i](lane)]
+    return heads
+
+
+@inline(.always)
+def _clear_values(
+    values: MutPointer[BFloat16, _, address_space=_], first_token: Int, tid_in_wg: Int
+):
+    """Writes zeros over the values of a warpgroup's tokens from `first_token` on, which do not exist.
+    A weight of zero is not enough: a cache may hold numbers there that are not finite."""
+    comptime VEC = 8
+    comptime vecs_per_token = CACHE_ROWS // VEC
+    for vec in range(tid_in_wg, CACHE_ROWS * vecs_per_token, WARPS_PER_WG * WARP_SIZE):
+        if vec // vecs_per_token >= first_token:
+            store_aligned[VEC](values, vec * VEC, SIMD[.bfloat16, VEC](0.0))
 
 
 struct _TokenWindow[dtype: DType, E: Int, size: Int](TrivialRegisterPassable):
@@ -805,7 +1039,7 @@ comptime _CacheTile[dtype: DType, tokens: Int, head_dim: Int] = TMATensorTile[
 
 
 def describe_cache[
-    dtype: DType, //, tokens: Int, head_dim: Int
+    dtype: DType, //, tokens: Int, head_dim: Int, on_tensor_cores: Bool
 ](ctx: DeviceContext, cache: TileTensor[dtype, _, _]) raises -> TMADescriptor:
     """Returns the descriptor with which attention streams a KV cache.
 
@@ -813,6 +1047,7 @@ def describe_cache[
         dtype: The dtype of the cache.
         tokens: The tokens of a page: `num_warps * window` of the kernel.
         head_dim: Elements per head.
+        on_tensor_cores: As for the kernel. Tensor cores want the 16-byte pieces of a row permuted.
 
     Args:
         ctx: The device of the cache.
@@ -821,7 +1056,9 @@ def describe_cache[
     return create_tensor_tile[
         Coord(Idx[tokens], Idx[head_dim]),
         k_major_tma=True,
-        swizzle_mode=TensorMapSwizzle.SWIZZLE_NONE,
+        swizzle_mode=(
+            TensorMapSwizzle.SWIZZLE_128B if on_tensor_cores else TensorMapSwizzle.SWIZZLE_NONE
+        ),
         __desc_shape=Coord(Idx[tokens], Idx[head_dim]),
     ](ctx, cache).descriptor
 

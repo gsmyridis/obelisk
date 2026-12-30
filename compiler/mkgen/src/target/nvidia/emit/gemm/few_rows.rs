@@ -226,7 +226,7 @@ pub fn addresses(t: &GemmTask) -> Vec<Address> {
 }
 
 /// The tiles that the left operand is combined with before it is multiplied.
-fn factors(t: &GemmTask) -> &[TileInput] {
+pub fn factors(t: &GemmTask) -> &[TileInput] {
     t.lhs_map.as_ref().map_or(&[], |map| &map.factors)
 }
 
@@ -555,6 +555,25 @@ fn emit_for_vectors(
     w.indented(|w| w.indented(body));
 }
 
+/// Emits the load of vector `v` of side tile `i`, for the body of a loop over the vectors of the result
+/// that a thread computes.
+pub fn emit_side_load(w: &mut SourceWriter, family: &LoweredFamily, side: &TileInput, i: usize) {
+    let [_, cols] = mojo::matrix_dims(family.plan.buffer(side.load.buffer));
+    let pointer = family.pointer(side.load.buffer);
+    let element = side_element(side, &cols);
+    if side.is_per_row() {
+        emit!(
+            w,
+            "side{i}[v] = SIMD[DType.float32, SUM_COLUMNS](widen(load_aligned[1]({pointer}, {element})))"
+        );
+    } else {
+        emit!(
+            w,
+            "side{i}[v] = widen(load_aligned[SUM_COLUMNS]({pointer}, {element}))"
+        );
+    }
+}
+
 fn emit_consumer(
     w: &mut SourceWriter,
     family: &LoweredFamily,
@@ -575,20 +594,7 @@ fn emit_consumer(
         }
         emit_for_vectors(w, family, t, |w| {
             for (i, side) in t.side.iter().enumerate() {
-                let [_, cols] = mojo::matrix_dims(family.plan.buffer(side.load.buffer));
-                let pointer = family.pointer(side.load.buffer);
-                let element = side_element(side, &cols);
-                if side.is_per_row() {
-                    emit!(
-                        w,
-                        "side{i}[v] = SIMD[DType.float32, SUM_COLUMNS](widen(load_aligned[1]({pointer}, {element})))"
-                    );
-                } else {
-                    emit!(
-                        w,
-                        "side{i}[v] = widen(load_aligned[SUM_COLUMNS]({pointer}, {element}))"
-                    );
-                }
+                emit_side_load(w, family, side, i);
             }
         });
     }

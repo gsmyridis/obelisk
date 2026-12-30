@@ -6,14 +6,17 @@
 //! - [`whole`]: Tasks that one SM runs.
 //! - [`split_k`]: Tasks that several SMs share.
 //! - [`few_rows`]: Tasks with fewer rows than tensor cores compute at once.
+//! - [`shared_rhs`]: Tasks whose rows choose a right operand each, computed together if they chose
+//!   the same.
 //! - [`descriptors`]: the host function that builds the TMA descriptors.
 //!
-//! [`GemmForm`] says which of the three templates a family uses.
+//! [`GemmForm`] says which of the four templates a family uses.
 
 pub mod channels;
 pub mod constants;
 pub mod descriptors;
 pub mod few_rows;
+pub mod shared_rhs;
 pub mod split_k;
 pub mod stream;
 pub mod whole;
@@ -36,11 +39,16 @@ pub enum GemmForm {
     /// Several SMs share the stream steps of a Task.
     Split,
     FewRows(FewRowProducts),
+    /// An SM runs the Tasks of all rows that read the same right operand together.
+    SharedRhs,
 }
 
 impl GemmForm {
     /// The form of `task`, whose kind is `t`.
     pub fn of(generation: &dyn Generation, task: &TaskFamily, t: &GemmTask) -> Self {
+        if shared_rhs::applies(generation, task, t) {
+            return Self::SharedRhs;
+        }
         match FewRowProducts::of(generation, t) {
             Some(products) => Self::FewRows(products),
             None if task.split.is_some() => Self::Split,
@@ -55,6 +63,7 @@ pub fn emit_loops(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
         GemmForm::Whole => whole::emit_loop(w, family, t),
         GemmForm::Split => split_k::emit_loops(w, family, t),
         GemmForm::FewRows(products) => few_rows::emit_loop(w, family, t, products),
+        GemmForm::SharedRhs => shared_rhs::emit_loop(w, family, t),
     }
 }
 

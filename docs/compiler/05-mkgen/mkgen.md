@@ -222,8 +222,11 @@ Without the declaration, the assembler ignores the instructions that move regist
 This happens once, not once per Task, since the consumers would otherwise have to wait for registers again and again.
 
 For decoding with small batches the numbers are different: one consumer warpgroup with 232 registers, and a service warpgroup that keeps 168.
-Attention and the final search for the best token do not use the tensor cores, and there the service warps should help with the arithmetic.
+In attention and the final search for the best token the service warps should help with the arithmetic.
 With only 40 registers they would spill.
+
+On Hopper, a megakernel whose Tasks [share picked matrices](#rows-that-pick-the-same-matrix) has a third warpgroup, the **loader warpgroup**, which only loads tiles in those Tasks and is idle in all others.
+Then all three warpgroups keep the 168 registers of the launch.
 
 ### Attention over a cache
 
@@ -251,7 +254,7 @@ The generator checks that (`check.rs`) and refuses a graph where it does not hol
 
 Registers still limit how much is on its way at once.
 So where a Task may have to read more than 1024 tokens, Blackwell streams them with TMA through a ring of pages in SMEM (`_CacheRing`), and loads the next pages during the arithmetic.
-The first page is requested only after the wait, so a short slice does better without the ring.
+The ring starts with a trip to memory, so a short slice does better without it.
 A step of Qwen3-1.7B with 16 sequences on a B200, in microseconds:
 
 | tokens in the cache | registers | ring |
@@ -262,6 +265,22 @@ A step of Qwen3-1.7B with 16 sequences on a B200, in microseconds:
 | 3500 | 2792 | 2298 |
 
 From 1088 tokens on, the ring reads the cache at the bandwidth of the memory.
+
+With 8 query heads per KV head, arithmetic takes several times as long as loading, and a ring alone would not help.
+Hopper then gives the pages to the tensor cores (`CacheProducts` in the runtime):
+
+```text
+write the queries to SMEM
+loop over pages of 128 tokens:            warpgroup w has tokens 64 w .. 64 w + 63
+    scores = keys @ queries               WGMMA, 8 columns
+    peak   = largest score of each head   shuffles in a warp, then SMEM and a barrier for all 8 warps
+    write the softmax weights to SMEM     each as three numbers of bf16 that add up to it
+    sums   = sums · decay + valuesᵀ @ weights      WGMMA, 24 columns
+```
+
+A thread holds the same heads in the scores and in the sums, which is why it can rescale its sums alone.
+Tokens behind the end get the weight zero, and their values are cleared in SMEM, because a cache may hold numbers there that are not finite.
+[Choices](../../performance/Choices.md#hopper-long-caches-with-8-query-heads-per-kv-head-go-to-the-tensor-cores) says when this kernel is used, and why.
 
 ### Keeping values out of registers
 
@@ -428,7 +447,7 @@ It has nothing else to do at that point.
 There is a second one, on both GPUs.
 A thread sets up an mbarrier with ordinary writes, but TMA completes it along another path of the hardware, the *async proxy*.
 Without a fence between the two, TMA may still see the old mbarrier, and whoever waits for the new one waits forever.
-`fence_new_mbarriers` is that fence, and every family calls it after setting up its mbarriers.
+`fence_new_mbarriers` is that fence, and every family calls it after setting up its mbarriers. A missing one may not show in a run, so the audit of the PTX looks for it.
 Before it existed, attention with pages that were requested right after the setup hung on a B200.
 
 ### Two Tasks at once
@@ -467,7 +486,7 @@ That alone would not matter, because arithmetic is not the limit.
 The harm is in the columns: a tile cannot be narrower than 64, so there are too few Tasks, and Split-K has to add partial sums through HBM and an extra round of waiting.
 
 So a product with few rows, at most 7 on Hopper and 16 on Blackwell, gets Tasks that are as wide as it takes for every SM to have one, for example 48 columns for a result with 6144.
-On Hopper, threads compute it in plain arithmetic.
+On Hopper, threads compute it in plain arithmetic, unless [rows read the same matrix](#rows-that-read-the-same-matrix).
 On Blackwell, each Task computes in the cheaper of two ways, neither of which needs wide tiles:
 
 - **Plain arithmetic.** The 128 consumer threads divide the columns and the steps of a page among them, and add up through SMEM. The time grows with every column and every row.
@@ -516,8 +535,29 @@ rows 0..16    one word per column: the codes of 8 consecutive steps
 row  16       one word per column: the scales of steps 0..32, 32..64, 64..96 and 96..128
 ```
 
-Only the code that multiplies knows what is in the words. The four bits of a code are not side by side in a word: they lie such that one rotation and one mask, or two for a quarter of the codes, turn it into an `f32`. The code then applies the scale to the sum of 32 products.
+Only the code that multiplies knows what is in the words. The four bits of a code are not side by side in a word: they lie such that one rotation and one mask, or two for a quarter of the codes, turn it into an `f32`, or two codes at once into two numbers of `bf16`. For `f32`, the scale is applied to the sum of 32 products.
 `extract/mxfp4.rs` describes the format, `obelisk/mxfp4.py` packs a checkpoint into it, and `runtime/nvidia/mxfp4.mojo` decodes it.
+
+### Rows that read the same matrix
+
+When many rows pick a matrix, several pick the same one. On Hopper, the Tasks of a family with 4-bit weights are then not divided among the SMs one by one (`emit/gemm/shared_rhs.rs`).
+Each SM reads all picks, which are there before the first Task can start, and sorts the rows into **row groups** of up to 8 with the same matrix (`runtime/nvidia/row_groups.mojo`).
+A **group tile** is one tile of columns for one row group, so it stands for up to 8 Tasks. The SMs divide the group tiles evenly:
+
+```text
+picks          row 0: 9    row 1: 4    row 2: 9
+row groups     {0, 2} read 9      {1} reads 4
+group tiles    ({0, 2}, columns 0..96)  ({0, 2}, columns 96..192)  ...  ({1}, columns 0..96)  ...
+SMs            └──────── SM 0 ────────┘ └──────── SM 1 ────────┘
+```
+
+It is safe because the proof about the Tasks never said which SM runs which. A group tile waits for everything that its Tasks wait for, and then signals for each of them.
+
+The threads of the service warpgroup and of the consumer warpgroup decode the weights to `bf16`, and WGMMA multiplies `wᵀ · xᵀ` with `wᵀ` from their registers.
+WGMMA says which thread holds which 16 of the steps. So that a thread can use all 8 codes of a word that it loads, `x` lies in SMEM with its steps in the order in which the threads decode them.
+A product has 64 rows, which a tile of 96 columns does not fill. It is computed in two *shares*, each with half of the steps and its own columns of `x`: 192 rows, for three instructions. The epilogue adds the shares up.
+
+Each of the two has a ring of pages, which a warp of the loader warpgroup fills. It refills a page only after all four warps that multiply said that they no longer read it. A WGMMA that is complete for one warp may still read for another.
 
 ### A left operand that is changed first
 

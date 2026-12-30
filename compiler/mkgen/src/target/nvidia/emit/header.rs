@@ -2,7 +2,6 @@
 
 use super::{Emission, emit_title};
 use crate::{
-    plan::TaskFamily,
     source::{SourceWriter, emit},
     target::nvidia::{check::num_mbarriers, cta::SERVICE_WGS},
 };
@@ -24,7 +23,7 @@ fn emit_summary(w: &mut SourceWriter, e: &Emission) {
         Task families   : {tasks}
         Event families  : {events}
         Persistent grid : up to {sms} SMs, clamped to the device at launch (GROUP_M = {group_m})
-        CTA layout      : {threads} threads ({SERVICE_WGS} service WG @ {service_regs} regs + {consumer_wgs} consumer WGs @ {consumer_regs} regs = {regs} regs/CTA)
+        CTA layout      : {threads} threads ({SERVICE_WGS} service WG @ {service_regs} regs + {consumer_wgs} consumer WGs{loader_wgs} @ {consumer_regs} regs = {regs} regs/CTA)
         Dynamic SMEM    : {smem} bytes ({smem_kb} KB)
         """
 
@@ -39,6 +38,10 @@ fn emit_summary(w: &mut SourceWriter, e: &Emission) {
         threads = e.cta.threads(),
         service_regs = e.cta.service_regs,
         consumer_wgs = e.cta.consumer_wgs,
+        loader_wgs = match e.cta.loader_wgs {
+            0 => String::new(),
+            n => format!(" + {n} loader WG"),
+        },
         consumer_regs = e.cta.consumer_regs,
         regs = e.cta.regs(),
         smem = e.cta.smem_bytes,
@@ -92,6 +95,7 @@ fn emit_imports(w: &mut SourceWriter, e: &Emission) {
             argmax_rows,
             argmax_rows_merge,
             argmax_rows_split,
+            attention_floats_on_tensor_cores,
             decode_attention,
             decode_attention_merge,
             decode_attention_split,
@@ -158,10 +162,9 @@ fn emit_cta_constants(w: &mut SourceWriter, e: &Emission) {
         .plan
         .tasks
         .iter()
-        .filter_map(TaskFamily::as_gemm)
-        .map(|t| num_mbarriers(e.generation, t))
+        .filter_map(|task| Some(num_mbarriers(e.generation, task, task.as_gemm()?)))
         // Each page of a cache has one that says that it is full, and one that says it is empty.
-        .chain(e.families.all.iter().map(|f| 2 * f.cache_ring as u32))
+        .chain(e.families.all.iter().map(|f| 2 * f.cache_ring.depth as u32))
         .max()
         .unwrap_or(0)
         .max(1);

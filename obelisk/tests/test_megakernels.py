@@ -42,10 +42,15 @@ GRAPHS = (
     "qwen3",
     "llama3",
     "gpt_oss",
+    "gpt_oss_many_rows",
+    "gpt_oss_long",
     "qwen3_long",
     "qwen3_profile",
 )
 DIM, HIDDEN, VOCAB, MAX_SEQ_LEN, BATCH = 256, 512, 256, 64, 4
+MANY_ROWS = 64
+"""A batch with which an H100 computes the rows of an expert together. For each row, half of the 8
+experts are chosen, so an expert also has more rows than are computed at once."""
 
 
 TARGETS = {"H100": "hopper", "H200": "hopper", "B200": "blackwell"}
@@ -104,6 +109,12 @@ GPT_OSS = GptOssConfig(
     sliding_window=20,
     num_local_experts=8,
 )
+# With 8 KV heads and 16 rows, an H100 has a Task for each SM without splitting any. So a Task has
+# more tokens than its ring holds, and tensor cores attend to them.
+GPT_OSS_LONG = dataclasses.replace(
+    GPT_OSS, num_attention_heads=64, num_key_value_heads=8
+)
+GPT_OSS_LONG_ROWS = 16
 
 
 def emit(name: str, target: str | None = None) -> EmittedMojo:
@@ -123,14 +134,20 @@ def emit(name: str, target: str | None = None) -> EmittedMojo:
         "qwen3": lambda: Qwen3ForCausalLM(QWEN3, return_logits=True),
         "llama3": lambda: Llama3ForCausalLM(LLAMA3, return_logits=True),
         "gpt_oss": lambda: GptOssForCausalLM(GPT_OSS, return_logits=True),
+        "gpt_oss_many_rows": lambda: GptOssForCausalLM(GPT_OSS, return_logits=True),
+        "gpt_oss_long": lambda: GptOssForCausalLM(GPT_OSS_LONG, return_logits=True),
         "qwen3_long": lambda: Qwen3ForCausalLM(QWEN3_LONG, return_logits=True),
         "qwen3_profile": lambda: Qwen3ForCausalLM(QWEN3, return_logits=True),
     }
     if name in decoders:
         model = decoders[name]()
         batch, max_seq_len = BATCH, MAX_SEQ_LEN
-        if name == "qwen3_long":
+        if name in ("qwen3_long", "gpt_oss_long"):
             max_seq_len = LONG_MAX_SEQ_LEN
+        if name == "gpt_oss_many_rows":
+            batch = MANY_ROWS
+        if name == "gpt_oss_long":
+            batch = GPT_OSS_LONG_ROWS
         graph = model.trace_decode(batch_size=batch, max_seq_len=max_seq_len, name=name)
         return graph.emit_mojo(target=chosen, profile=name == "qwen3_profile")
     block = {
@@ -234,6 +251,10 @@ class MegakernelTests(unittest.TestCase):
             # On an H100, rounding changed the choice for 15 of 960 tokens, whose margins were at
             # most 0.0136. With the other choice, the reference was as close as for other tokens.
             is_decided = np.min(margins, axis=0).reshape(tokens.shape) > 0.03
+        # Another choice stays in the KV cache, so the later tokens of its row are further off. With
+        # 64 rows on an H100, a tie in a first token put two later ones 0.135 and 0.121 off, whether
+        # rows were computed together or each by itself.
+        was_decided = np.logical_and.accumulate(is_decided, axis=1)
         cos, sin = rope_tables(
             max_seq_len, config.head_dim, config.rope_theta, scaling=config.rope_scaling
         )
@@ -245,9 +266,10 @@ class MegakernelTests(unittest.TestCase):
                         tokens[:, pos], np.full(batch, pos, np.int32)
                     )
                     # On the CPU, correct bf16 rounding is up to 6.4e-2 off for this model.
+                    tol = np.where(was_decided[:, pos], 0.12, 0.2)[:, None]
                     rows = is_decided[:, pos]
                     reference.assert_rows_close(
-                        from_bf16(logits)[rows], expected[rows, pos], 0.12
+                        from_bf16(logits)[rows], expected[rows, pos], tol[rows]
                     )
 
     def test_qwen3_decode(self) -> None:
@@ -270,7 +292,32 @@ class MegakernelTests(unittest.TestCase):
     def test_gpt_oss_decode(self) -> None:
         """Adds a window, sinks and biases to attention, and experts, whose weights are loaded from
         an address that another Task computed."""
-        experts_per_token = GPT_OSS.num_experts_per_tok
+        self.check_gpt_oss("gpt_oss", GPT_OSS, BATCH)
+
+    def test_gpt_oss_decode_of_many_rows(self) -> None:
+        """Computes the rows of an expert together, on an H100."""
+        self.check_gpt_oss("gpt_oss_many_rows", GPT_OSS, MANY_ROWS)
+
+    def test_long_gpt_oss_decode(self) -> None:
+        """Attends to the KV cache on tensor cores of an H100, and goes round the ring of pages."""
+        self.check_gpt_oss(
+            "gpt_oss_long",
+            GPT_OSS_LONG,
+            GPT_OSS_LONG_ROWS,
+            length=600,
+            max_seq_len=LONG_MAX_SEQ_LEN,
+        )
+
+    def check_gpt_oss(
+        self,
+        name: str,
+        config: GptOssConfig,
+        batch: int,
+        *,
+        length: int = 40,
+        max_seq_len: int = MAX_SEQ_LEN,
+    ) -> None:
+        experts_per_token = config.num_experts_per_tok
         margins: list[np.ndarray] = []
 
         def experts(x: np.ndarray, w: Arrays) -> np.ndarray:
@@ -278,10 +325,18 @@ class MegakernelTests(unittest.TestCase):
                 reference.expert_margins(x, w, experts_per_token=experts_per_token)
             )
             return reference.mixture_of_experts(
-                x, w, experts_per_token=experts_per_token, clamp=GPT_OSS.swiglu_limit
+                x, w, experts_per_token=experts_per_token, clamp=config.swiglu_limit
             )
 
-        self.check_decode("gpt_oss", GPT_OSS, mlp=experts, margins=margins)
+        self.check_decode(
+            name,
+            config,
+            mlp=experts,
+            margins=margins,
+            batch=batch,
+            length=length,
+            max_seq_len=max_seq_len,
+        )
 
     def test_profile(self) -> None:
         """Catches recording that changes the result, a role that writes to the record of

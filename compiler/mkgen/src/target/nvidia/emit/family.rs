@@ -11,7 +11,7 @@ use common::DType;
 use super::{
     attention::{self, CacheRing},
     elementwise,
-    gemm::{self, GemmForm, channels::PlacedChannel, few_rows},
+    gemm::{self, GemmForm, channels::PlacedChannel, few_rows, shared_rhs},
     recording, structured,
 };
 use crate::{
@@ -39,7 +39,7 @@ pub struct LoweredFamily<'a> {
     /// The channels of a GEMM, in the order of their TMA descriptors. Empty for other kinds.
     pub channels: Vec<PlacedChannel<'a>>,
     /// The pages through which attention streams the caches, or 0 if it loads them without TMA.
-    pub cache_ring: usize,
+    pub cache_ring: CacheRing,
     /// The family's part of the address table: first buffers, then the counters of finished parts
     /// if the Tasks are split, then one Event per wait and signal.
     pub addresses: Vec<Address>,
@@ -85,6 +85,10 @@ impl<'a> LoweredFamily<'a> {
                     few_rows::place_channels(products, g, id, &options.written),
                     few_rows::addresses(g),
                 ),
+                GemmForm::SharedRhs => (
+                    shared_rhs::place_channels(g, id, &options.written),
+                    shared_rhs::addresses(g),
+                ),
                 GemmForm::Whole | GemmForm::Split => (
                     gemm::channels::place_channels(g, id, &options.written),
                     gemm::split_k::addresses(g, split),
@@ -98,9 +102,9 @@ impl<'a> LoweredFamily<'a> {
         };
         let cache_ring = match &task.kind {
             TaskKind::Attention(a) => {
-                CacheRing::of(generation, plan, a, split, options.structured_warps).depth
+                CacheRing::of(generation, plan, a, split, options.structured_warps)
             }
-            _ => 0,
+            _ => CacheRing::NONE,
         };
         addresses.extend(split.map(|split| Address::Events(split.finished_parts)));
         let steps = task.as_gemm().map_or(&[][..], |g| &g.step_waits);
@@ -133,7 +137,9 @@ impl<'a> LoweredFamily<'a> {
     /// The buffers that TMA descriptors of the family describe, in their order.
     pub fn described_buffers(&self) -> Vec<BufferId> {
         match &self.task.kind {
-            TaskKind::Attention(a) if self.cache_ring > 0 => attention::described_buffers(a).into(),
+            TaskKind::Attention(a) if self.cache_ring.depth > 0 => {
+                attention::described_buffers(a).into()
+            }
             _ => self.channels.iter().map(|c| c.transfer.buffer).collect(),
         }
     }
@@ -212,7 +218,7 @@ impl<'a> LoweredFamily<'a> {
             gemm::descriptors::emit_describe_fn(&mut w, self, g);
         }
         if let TaskKind::Attention(a) = &self.task.kind
-            && self.cache_ring > 0
+            && self.cache_ring.depth > 0
         {
             attention::emit_describe_fn(&mut w, self, a);
         }

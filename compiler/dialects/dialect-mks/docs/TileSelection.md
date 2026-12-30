@@ -11,6 +11,8 @@ kernel. Each target (`choose_configs` in `compiler/mkgen/src/target/*/policy.rs`
 configurations: `64 × 64 × 128` with `wait = task` for a small static batch, and `128 × 128 × 64` with
 `wait = stream_step` otherwise. With `ScheduleConfig::few_rows`, a product with few rows gets tiles of its own,
 as narrow as it takes for each SM to have one Task, unless they would be very long for their width.
+If each row picks a 4-bit matrix of its own and there are too many rows for that, a target can ask for a fixed
+width (`FewRowTiles::shared_tile_n`), because it computes rows with the same matrix together.
 With `ScheduleConfig::many_cols`, a kernel with many columns gets wider tiles instead. The analytical filter and the autotuner of §5 are not written yet.
 
 ---
