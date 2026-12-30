@@ -15,7 +15,7 @@ The *memory limit* is the time to read the weights and the caches once at the pe
 | Qwen3-1.7B | fastest of the engines at every batch size | level with SGLang: 3% less time at batch 1, 1% less at 4 and 16 |
 | Llama 3.2 1B | 8% less time than MegaKittens at batch 1; with older kernels fastest at 4, and level with vLLM and SGLang at 16 | fastest at every batch size, 29 to 35% less time than SGLang |
 | Llama 3.2 3B | timed, but not against other engines | not run |
-| GPT-OSS 20B | fastest at batch 1; vLLM takes 10% less time at 4 and 60% less at 16 | timed, but not against other engines |
+| GPT-OSS 20B | fastest at batch 1 and 4; vLLM takes 1 to 3% less time at 16 | timed, but not against other engines |
 | Qwen3-8B | not run | not run |
 
 Three things limit what these numbers say:
@@ -120,16 +120,18 @@ Llama 3.2 1B takes longer at batch 4 than at 16, which nobody has explained yet.
 
 ### H100 SXM, all engines on one machine
 
-29 December 2026, 256 tokens generated. The weights of the experts have 4 bits in every engine.
+30 December 2026, 256 tokens generated. The weights of the experts have 4 bits in every engine.
 
 | Batch size, prompt | 1, 128 | 4, 128 | 16, 128 | 1, 2048 | 4, 2048 | 16, 2048 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Obelisk** | **2.379** | 4.510 | 13.545 | **2.449** | 5.005 | 14.957 |
-| vLLM 0.35.0 | 3.273 | **4.071** | **5.430** | 3.180 | **4.087** | **5.482** |
-| SGLang 1.0.1 | 2.977 | 4.134 | 5.640 | 2.995 | 4.142 | 5.825 |
+| **Obelisk** | **2.373** | **3.608** | 5.316 | **2.426** | **3.705** | 5.626 |
+| *Obelisk, 29 December, another machine* | *2.379* | *4.510* | *13.545* | *2.449* | *5.005* | *14.957* |
+| vLLM 0.35.0 | 3.091 | 4.115 | **5.273** | 3.133 | 4.036 | **5.462** |
+| SGLang 1.0.1 | 2.950 | 4.122 | 5.544 | 2.993 | 4.154 | 5.890 |
 
 - MAX 26.7.0 does not compile this model for an H100: a constraint in its own kernels fails.
-- Rows that pick the same expert each read its weights here, which is what costs the time at batch 16 ([Improvements](../Improvements.md#group-rows-by-expert)).
+- On 29 December, rows that picked the same expert each read its weights. Now an SM [computes them together](../performance/Choices.md#hopper-rows-with-the-same-expert-are-computed-together).
+- The predictions of Obelisk match HuggingFace, except for near-ties: 2275 of 2304 are the same at batch 1, 9096 of 9216 at 4 and 36,408 of 36,864 at 16.
 
 ### Before whole rounds of Tasks
 
