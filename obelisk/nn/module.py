@@ -144,7 +144,12 @@ class Module[**P, R]:
             raise ValueError(f"parameters have several dtypes: {dtypes}")
         return dtypes.pop() if dtypes else defaults()[0]
 
-    def trace(self, *input_types: TensorType, name: str | None = None) -> Graph:
+    def trace(
+        self,
+        *input_types: TensorType,
+        name: str | None = None,
+        **keyword_types: TensorType,
+    ) -> Graph:
         """Runs :meth:`forward` on symbolic inputs and records what it computes.
 
         .. code-block:: python
@@ -158,9 +163,10 @@ class Module[**P, R]:
             assert graph.outputs[0].shape == ["batch", 4096]
 
         Args:
-            *input_types: The type of each argument of ``forward``.
+            *input_types: The type of each positional argument of ``forward``.
             name: The name of the graph, which the generated functions are named after.
                 Defaults to the name of the class in lower case.
+            **keyword_types: The type of each keyword argument of ``forward``.
 
         Returns:
             A verified graph. Its inputs are named after the arguments of ``forward``,
@@ -172,6 +178,7 @@ class Module[**P, R]:
                 not support.
         """
         inputs = _name_inputs(self, input_types)
+        inputs |= keyword_types
         parameters: dict[str, Tensor] = {}
         for path, tensor in self.parameters:
             parameters[_unique_identifier(path, {*inputs, *parameters})] = tensor
@@ -192,7 +199,10 @@ class Module[**P, R]:
         ):
             # The signature of `forward` is only known to the type checker.
             module: Any = self
-            result = module(*map(Tensor.from_graph_value, graph.inputs))
+            args = [Tensor.from_graph_value(value) for value in graph.inputs]
+            num_positional = len(args) - len(keyword_types)
+            keywords = dict(zip(keyword_types, args[num_positional:], strict=True))
+            result = module(*args[:num_positional], **keywords)
             graph.output(*(result if isinstance(result, (tuple, list)) else [result]))
         return graph
 

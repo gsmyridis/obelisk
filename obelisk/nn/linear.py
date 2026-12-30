@@ -29,6 +29,7 @@ class Linear(Module[[Tensor], Tensor]):
         in_dim: The size of the last dimension of the input.
         out_dim: The size of the last dimension of the result.
         out_dtype: The dtype of the result. Defaults to that of the input.
+        weight_dtype: The dtype of the projection matrix. Defaults to that of other parameters.
         bias: Whether to add a learned value to each element of the last dimension.
     """
 
@@ -47,9 +48,10 @@ class Linear(Module[[Tensor], Tensor]):
         out_dim: DimLike,
         *,
         out_dtype: DType | None = None,
+        weight_dtype: DType | None = None,
         bias: bool = False,
     ) -> None:
-        self.weight = Tensor.declare([in_dim, out_dim])
+        self.weight = Tensor.declare([in_dim, out_dim], weight_dtype)
         self.bias = Tensor.declare([out_dim]) if bias else None
         self.out_dtype = out_dtype
 
@@ -68,6 +70,7 @@ class Linear(Module[[Tensor], Tensor]):
         yield "in_dim", self.in_dim
         yield "out_dim", self.out_dim
         yield "out_dtype", self.out_dtype, None
+        yield "weight_dtype", self.weight.dtype
         yield "bias", self.bias is not None, False
 
     def forward(self, x: Tensor) -> Tensor:

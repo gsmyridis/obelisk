@@ -72,7 +72,7 @@ def emit(name: str, target: str | None = None) -> EmittedMojo:
 
 
 @unittest.skipUnless(target_of_this_machine(), "needs an NVIDIA H100, H200 or B200")
-class MegakernelTests(graphs.GraphChecks):
+class MegakernelTests(graphs.GraphChecks[EmittedMojo]):
     def setUp(self) -> None:
         super().setUp()
         self.session = InferenceSession()

@@ -6,7 +6,7 @@
   graph.
 """
 
-from .decoder import DecoderForCausalLM
+from .decoder import DecoderForCausalLM, TokenMixer
 from .model_config import DecoderConfig
 
-__all__ = ["DecoderConfig", "DecoderForCausalLM"]
+__all__ = ["DecoderConfig", "DecoderForCausalLM", "TokenMixer"]

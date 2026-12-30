@@ -6,20 +6,18 @@ code compare with them, both on the host and on an H100.
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable, Mapping
 
 import numpy as np
 
+from obelisk import affine4
+from obelisk.arrays import to_bf16
 from obelisk.artifact import BufferRole, EmittedMojo
 from obelisk.dtype import DType
+from obelisk.metal.artifact import EmittedMetal
 from obelisk.nn import YarnRopeScaling
 from obelisk.pipelines.architectures.decoder_common import DecoderConfig
-
-
-def to_bf16(x: np.ndarray) -> np.ndarray:
-    """The bits of ``x`` rounded to bfloat16, to nearest and to even on a tie."""
-    bits = np.asarray(x, np.float32).view(np.uint32).astype(np.uint64)
-    return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
 
 
 def from_bf16(bits: np.ndarray) -> np.ndarray:
@@ -60,10 +58,23 @@ def from_mxfp4(words: np.ndarray) -> np.ndarray:
     return (values * 2.0 ** (scales - 127)).reshape(*stack, -1, cols)
 
 
-def weight_values(bits: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
-    """The float64 values of weights by name, given as the engine takes them."""
+def from_affine4(rows: np.ndarray) -> np.ndarray:
+    """The float64 values of rows of 4-bit elements, with the outputs last."""
+    # There are 8 words of codes for each of factors, which are padded to 4.
+    in_dim = next(
+        n for n in itertools.count(64, 64) if affine4.row_words(n) == rows.shape[-1]
+    )
+    return affine4.unpack(rows, in_dim).swapaxes(-1, -2).astype(np.float64)
+
+
+def weight_values(
+    bits: Mapping[str, np.ndarray], packed: DType = DType.mxfp4
+) -> dict[str, np.ndarray]:
+    """The float64 values of weights by name, given as the engine takes them. Those of 4 bits have
+    type ``packed``."""
+    unpack = from_affine4 if packed is DType.affine4 else from_mxfp4
     return {
-        name: from_mxfp4(array) if array.dtype == np.uint32 else from_bf16(array)
+        name: unpack(array) if array.dtype == np.uint32 else from_bf16(array)
         for name, array in bits.items()
     }
 
@@ -88,7 +99,7 @@ def assert_rows_close(
 
 
 def random_weights(
-    emitted: EmittedMojo, rng: np.random.Generator
+    emitted: EmittedMojo | EmittedMetal, rng: np.random.Generator
 ) -> dict[str, np.ndarray]:
     """Random weights of bf16 or 4 bits: the gains of norms around 1, and everything else around 0.
 
@@ -96,6 +107,8 @@ def random_weights(
     that a result without them is far off.
     """
     weights = {}
+    stored = emitted.stored if isinstance(emitted, EmittedMetal) else ()
+    affine = {buffer.name for buffer in stored if buffer.dtype is DType.affine4}
     for spec in (*emitted.buffers, *emitted.init_buffers):
         if spec.role is not BufferRole.WEIGHT:
             continue
@@ -103,6 +116,9 @@ def random_weights(
         if spec.dtype is DType.uint32:
             # Any codes, and scales for elements up to 0.1. The last word of 17 has the scales.
             words = rng.integers(0, 1 << 32, shape, np.uint32)
+            if spec.name in affine:
+                weights[spec.name] = _random_affine4(words, rng)
+                continue
             scales = rng.integers(119, 122, (*shape, 4), np.uint8).view(np.uint32)
             words[..., 16::17, :] = scales[..., 16::17, :, 0]
             weights[spec.name] = words
@@ -116,6 +132,17 @@ def random_weights(
             low, high = -1.0, 1.0
         weights[spec.name] = to_bf16(rng.uniform(low, high, shape))
     return weights
+
+
+def _random_affine4(words: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """The rows with the codes of ``words``, and factors for elements within 0.1."""
+    in_dim = next(
+        n for n in itertools.count(64, 64) if affine4.row_words(n) == words.shape[-1]
+    )
+    shape = (*words.shape[:-1], in_dim // affine4.GROUP)
+    scales = rng.uniform(0.005, 0.012, shape)
+    offsets = -scales * rng.uniform(6, 9, shape)
+    return affine4.pack(words[..., : in_dim // 8], to_bf16(scales), to_bf16(offsets))
 
 
 def rms_norm(x: np.ndarray, gain: np.ndarray, eps: float) -> np.ndarray:
@@ -228,7 +255,7 @@ def decoder_logits(
     ``mlp`` computes a feed-forward layer from its input ``[tokens, hidden_size]`` and its
     weights by name. The default is a SwiGLU.
     """
-    w = weight_values(bits)
+    w = weight_values(bits, config.weight_dtype or DType.mxfp4)
     batch, length = tokens.shape
     heads, kv_heads, dim = (
         config.num_attention_heads,
@@ -301,3 +328,50 @@ def decoder_logits(
         else w["lm_head_weight"]
     )
     return rms_norm(x, w["norm_weight"], eps) @ head
+
+
+def gated_delta(
+    projections: np.ndarray,
+    conv: np.ndarray,
+    decay_log: np.ndarray,
+    decay_bias: np.ndarray,
+    gain: np.ndarray,
+    *,
+    key_heads: int,
+    eps: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """:func:`obelisk.graph.ops.gated_delta` for all tokens of one sequence, one row each.
+
+    Returns:
+        The results, and the state after the last token.
+    """
+    heads, dim = len(decay_log), len(gain)
+    mixed, stored, forgotten = np.split(
+        projections, [len(conv), len(conv) + heads], axis=1
+    )
+    before = np.zeros((conv.shape[1] - 1, len(conv)))
+    windows = np.lib.stride_tricks.sliding_window_view(
+        np.concatenate([before, mixed]), conv.shape[1], axis=0
+    )
+    x = (windows * conv).sum(-1)
+    x = (x / (1 + np.exp(-x))).reshape(len(x), -1, dim)
+    query, key, value = np.split(x, [key_heads, 2 * key_heads], axis=1)
+
+    def normalized(heads_of_key: np.ndarray) -> np.ndarray:
+        squares = (heads_of_key**2).sum(-1, keepdims=True)
+        unit = heads_of_key / np.sqrt(squares + eps)
+        return unit.repeat(heads // key_heads, axis=1)
+
+    query, key = normalized(query) / np.sqrt(dim), normalized(key)
+    store = 1 / (1 + np.exp(-stored))
+    decay = np.exp(-np.exp(decay_log) * np.logaddexp(0, forgotten + decay_bias))
+    state = np.zeros((heads, dim, dim))
+    results = []
+    for q, k, v, s, d in zip(query, key, value, store, decay, strict=True):
+        state *= d[:, None, None]
+        change = s[:, None] * (v - np.einsum("hvk,hk->hv", state, k))
+        state += np.einsum("hv,hk->hvk", change, k)
+        results.append(np.einsum("hvk,hk->hv", state, q))
+    read = np.stack(results)
+    read /= np.sqrt((read**2).mean(-1, keepdims=True) + eps)
+    return (read * gain).reshape(len(read), -1), state

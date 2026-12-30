@@ -51,7 +51,7 @@ class GptOssConfig(DecoderConfig):
     """How many of them each token goes to."""
 
     swiglu_limit: float = 7.0
-    """The bound of the hidden values of an expert. See :class:`.MixtureOfExperts`."""
+    """The bound of the hidden values of an expert. See :class:`.GptOssMixtureOfExperts`."""
 
     def attention_window(self, layer: int) -> int | None:
         """How many tokens a query of layer ``layer`` attends to at most, or ``None`` for all."""

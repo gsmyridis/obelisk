@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .. import functional as F
+from ..dtype import DType
 from ..tensor import Tensor
 from .linear import Linear
 from .module import Module
@@ -17,6 +18,7 @@ class SwiGLU(Module[[Tensor], Tensor]):
     Args:
         dim: The size of the last dimension of the input and of the result.
         hidden_dim: The size that ``gate_proj`` and ``up_proj`` project to.
+        weight_dtype: The dtype of the projection matrices. Defaults to that of other parameters.
     """
 
     gate_proj: Linear
@@ -28,10 +30,12 @@ class SwiGLU(Module[[Tensor], Tensor]):
     down_proj: Linear
     """The projection back to ``dim``."""
 
-    def __init__(self, dim: int, hidden_dim: int) -> None:
-        self.gate_proj = Linear(dim, hidden_dim)
-        self.up_proj = Linear(dim, hidden_dim)
-        self.down_proj = Linear(hidden_dim, dim)
+    def __init__(
+        self, dim: int, hidden_dim: int, *, weight_dtype: DType | None = None
+    ) -> None:
+        self.gate_proj = Linear(dim, hidden_dim, weight_dtype=weight_dtype)
+        self.up_proj = Linear(dim, hidden_dim, weight_dtype=weight_dtype)
+        self.down_proj = Linear(hidden_dim, dim, weight_dtype=weight_dtype)
 
     def forward(self, x: Tensor) -> Tensor:
         """Returns the result of the layer, of the same type as ``x``."""

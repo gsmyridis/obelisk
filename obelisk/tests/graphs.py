@@ -1,6 +1,6 @@
 """Small graphs that use every kind of kernel, and their comparison with their definition.
 
-``test_megakernels`` runs them.
+``test_megakernels`` runs them on NVIDIA GPUs and ``test_metal`` on Apple GPUs.
 """
 
 from __future__ import annotations
@@ -13,12 +13,15 @@ from typing import Protocol
 import numpy as np
 
 from obelisk.artifact import EmittedMojo
+from obelisk.dtype import DType
 from obelisk.graph import Graph, TensorType
+from obelisk.metal.artifact import EmittedMetal
 from obelisk.nn import Linear, ReLU, Sequential, SwiGLUBlock, rope_tables
 from obelisk.pipelines.architectures.decoder_common import DecoderConfig
 from obelisk.pipelines.architectures.gpt_oss import GptOssConfig, GptOssForCausalLM
 from obelisk.pipelines.architectures.llama3 import Llama3Config, Llama3ForCausalLM
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config, Qwen3ForCausalLM
+from obelisk.pipelines.architectures.qwen3_5 import Qwen3_5Config
 from obelisk.tests import reference
 from obelisk.tests.reference import from_bf16, to_bf16
 
@@ -38,12 +41,29 @@ QWEN3 = Qwen3Config(
     head_dim=64,
     vocab_size=VOCAB,
 )
+# A recurrence with groups of 2 heads, and attention with heads of 256 elements.
+QWEN3_5 = Qwen3_5Config(
+    hidden_size=DIM,
+    intermediate_size=HIDDEN,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    head_dim=256,
+    vocab_size=VOCAB,
+    layer_types=("linear_attention", "full_attention"),
+    linear_num_value_heads=4,
+    linear_num_key_heads=2,
+    weight_dtype=DType.affine4,
+)
 # With so many positions, a B200 streams the cache through SMEM, although it splits each row and KV
 # head into 4 parts.
 QWEN3_LONG = dataclasses.replace(
     QWEN3, num_attention_heads=8, num_key_value_heads=8, head_dim=128
 )
 LONG_MAX_SEQ_LEN = 8192
+QWEN3_4BIT = dataclasses.replace(
+    QWEN3, weight_dtype=DType.affine4, tie_word_embeddings=False
+)
 # Groups of 3 and other head sizes than Qwen3's, as in Llama-3.2-3B.
 LLAMA3 = Llama3Config(
     hidden_size=DIM,
@@ -87,11 +107,17 @@ def trace(name: str) -> Graph:
         "gpt_oss": lambda: GptOssForCausalLM(GPT_OSS, return_logits=True),
         "gpt_oss_many_rows": lambda: GptOssForCausalLM(GPT_OSS, return_logits=True),
         "gpt_oss_long": lambda: GptOssForCausalLM(GPT_OSS_LONG, return_logits=True),
+        "qwen3_4bit": lambda: Qwen3ForCausalLM(QWEN3_4BIT, return_logits=True),
+        "qwen3_4bit_alone": lambda: Qwen3ForCausalLM(QWEN3_4BIT, return_logits=True),
         "qwen3_long": lambda: Qwen3ForCausalLM(QWEN3_LONG, return_logits=True),
         "qwen3_profile": lambda: Qwen3ForCausalLM(QWEN3, return_logits=True),
     }
     if name in decoders:
-        batches = {"gpt_oss_many_rows": MANY_ROWS, "gpt_oss_long": GPT_OSS_LONG_ROWS}
+        batches = {
+            "gpt_oss_many_rows": MANY_ROWS,
+            "gpt_oss_long": GPT_OSS_LONG_ROWS,
+            "qwen3_4bit_alone": 1,
+        }
         return decoders[name]().trace_decode(
             batch_size=batches.get(name, BATCH),
             max_seq_len=LONG_MAX_SEQ_LEN if name.endswith("_long") else MAX_SEQ_LEN,
@@ -115,18 +141,18 @@ class Runs(Protocol):
         """Runs it once."""
 
 
-class GraphChecks(unittest.TestCase):
+class GraphChecks[Emitted: (EmittedMojo, EmittedMetal)](unittest.TestCase):
     """Runs the graphs. A subclass says how they are emitted and loaded."""
 
     def setUp(self) -> None:
         self.rng = np.random.default_rng(0)
 
-    def emit(self, name: str) -> EmittedMojo:
+    def emit(self, name: str) -> Emitted:
         raise NotImplementedError
 
     def load(
         self,
-        emitted: EmittedMojo,
+        emitted: Emitted,
         weights: Arrays,
         dim_sizes: Mapping[str, int],
     ) -> Iterator[tuple[str, Runs]]:

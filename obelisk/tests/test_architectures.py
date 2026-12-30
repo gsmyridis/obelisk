@@ -137,6 +137,10 @@ class FakeCheckpoint(Mapping[str, np.ndarray]):
         }
         self.read: list[str] = []
 
+    def __contains__(self, name: object) -> bool:
+        # The default reads the array.
+        return name in self.arrays
+
     def __getitem__(self, name: str) -> np.ndarray:
         self.read.append(name)
         return self.arrays[name]
