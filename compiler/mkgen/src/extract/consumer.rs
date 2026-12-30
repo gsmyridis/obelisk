@@ -7,9 +7,8 @@ use std::collections::HashMap;
 use common::{Combiner, DType, TypeExt};
 use dialect_mkt::{
     BoundExpr, ChannelAcquireOp, ChannelPopOp, ChannelPushOp, ChannelReleaseOp, ForOp, MmaAsyncOp,
-    ReadPageOp, RoleEndOp, RoleOp, TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMulOp,
-    TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileType, TileZeroOp, WaitOp, WritePageOp,
-    YieldOp, is_tile_math,
+    MmaOp, ReadPageOp, RoleEndOp, RoleOp, TileBroadcastOp, TileCastOp, TileConstOp, TileReduceOp,
+    TileType, TileZeroOp, WaitOp, WritePageOp, YieldOp, is_tile_math,
 };
 use pliron::{
     context::{Context, Ptr},
@@ -18,10 +17,11 @@ use pliron::{
     value::Value,
 };
 
-use super::{bindings::Bindings, set_once};
+use super::{bindings::Bindings, gemm::Loader, set_once};
 use crate::{
     CodegenErr,
     elementwise::{ElementwiseFn, ElementwiseOp, ElementwiseScope},
+    plan::TileTransfer,
 };
 
 /// The consumer of a whole Task: its math and the channels it uses, by index in the Task.
@@ -35,11 +35,14 @@ pub struct Consumer {
 }
 
 /// The consumer's stream loop. Every carried tile is `acc += pop(A) @ pop(B_i)` or
-/// `acc += sum over a row of f(pop(A))`.
+/// `acc += sum over a row of f(pop(A))`. Instead of `pop(A)`, all products may multiply
+/// `g(pop(A), pop(F_0), ...)`, where a tile `F_j` has a value per column of `A`.
 pub struct StreamLoop {
     pub num_steps: BoundExpr,
     /// Channel of the left operand, which all products share.
     pub a: usize,
+    /// `g`, and the channels of the tiles `F_j`.
+    pub lhs_map: Option<(ElementwiseFn, Vec<usize>)>,
     /// Channels of the right operands, one per product.
     pub b: Vec<usize>,
     pub row_sums: Vec<ElementwiseFn>,
@@ -120,12 +123,13 @@ pub fn read_consumer_loop(
     })
 }
 
-/// Reads the consumer of a whole Task.
+/// Reads the consumer of a whole Task, whose channels `loader` fills.
 pub fn read_consumer(
     ctx: &Context,
     task_name: &str,
     role: RoleOp,
     task_bindings: &Bindings,
+    loader: &Loader,
 ) -> Result<Consumer, CodegenErr> {
     let bindings = task_bindings.enter_role(ctx, role);
     let unsupported =
@@ -138,7 +142,7 @@ pub fn read_consumer(
 
     let mut pages = PageOrigins::default();
     let mut side: Vec<usize> = Vec::new();
-    let mut scope = ElementwiseScope::default();
+    let mut scope = TileScope::default();
     define_accums(ctx, &mut scope, &stream, for_op);
     let mut epilogue: Option<ElementwiseFn> = None;
     let mut out: Option<usize> = None;
@@ -155,7 +159,11 @@ pub fn read_consumer(
                 side.len() - 1
             });
             let input = stream.num_accums() + position;
-            define_input_tile(ctx, &mut scope, read.get_result_tile(ctx), input)
+            let load = loader
+                .transfer(channel)
+                .ok_or_else(|| unsupported("reads a page that @loader never fills"))?;
+            let tile = read.get_result_tile(ctx);
+            define_input_tile(ctx, &mut scope, tile, input, axis_of_1d(load))
                 .ok_or_else(|| unsupported("mkt.read_page result is not mkt.tile"))?;
             pages.visit(ctx, op, &bindings);
         } else if let Some(write) = Operation::get_op::<WritePageOp>(op, ctx) {
@@ -205,10 +213,21 @@ fn read_stream_loop(
 
     let mut pages = PageOrigins::default();
     let mut popped: Vec<usize> = Vec::new();
-    let mut scope = ElementwiseScope::default();
+    let mut scope = TileScope::default();
+    // The left operands of the products: pages of a channel, or functions of its tiles.
     let mut lhs: Option<usize> = None;
+    let mut lhs_functions: Vec<ElementwiseFn> = Vec::new();
     let mut rhs: Vec<usize> = Vec::new();
+    // Tiles are the right operands of these products, the left operand, or factors of it.
+    let products_of_tiles = body
+        .iter(ctx)
+        .filter_map(|op| Operation::get_op::<MmaOp>(op, ctx));
+    let rhs_tiles: Vec<Value> = products_of_tiles
+        .map(|mma| mma.get_operand_rhs(ctx))
+        .collect();
+    let mut rhs_channels: HashMap<Value, usize> = HashMap::new();
     let mut read_channels: Vec<usize> = Vec::new();
+    let mut factors: Vec<usize> = Vec::new();
     let mut row_sums: Vec<ElementwiseFn> = Vec::new();
     // For a value that holds an accumulator plus this step's share: the position of that
     // accumulator, and what it accumulates. A product is in flight until its `mkt.wait`.
@@ -244,10 +263,35 @@ fn read_stream_loop(
             let channel = pages
                 .channel(read.get_operand_page(ctx))
                 .ok_or_else(|| unsupported("mkt.read_page of an unknown page"))?;
-            read_channels.push(channel);
-            define_input_tile(ctx, &mut scope, read.get_result_tile(ctx), 0)
-                .ok_or_else(|| unsupported("mkt.read_page result is not mkt.tile"))?;
+            let tile = read.get_result_tile(ctx);
+            if rhs_tiles.contains(&tile) {
+                rhs_channels.insert(tile, channel);
+            } else {
+                // The left operand is 2D, and a 1D tile has a value for each of its columns.
+                let is_1d = TileType::of_value(ctx, tile).is_ok_and(|ty| ty.shape().len() == 1);
+                let input = if is_1d {
+                    factors.push(channel);
+                    factors.len()
+                } else {
+                    read_channels.push(channel);
+                    0
+                };
+                define_input_tile(ctx, &mut scope, tile, input, 1)
+                    .ok_or_else(|| unsupported("mkt.read_page result is not mkt.tile"))?;
+            }
             pages.visit(ctx, op, bindings);
+        } else if let Some(mma) = Operation::get_op::<MmaOp>(op, ctx) {
+            let at = position(mma.get_operand_accum(ctx))
+                .ok_or_else(|| unsupported("a product must add to a carried accumulator"))?;
+            let function = scope.function(mma.get_operand_lhs(ctx)).ok_or_else(|| {
+                unsupported("a left operand must be elementwise in the tiles of this step")
+            })?;
+            let channel = rhs_channels.get(&mma.get_operand_rhs(ctx)).ok_or_else(|| {
+                unsupported("a right operand must be popped in the same iteration")
+            })?;
+            done.insert(mma.get_result_res(ctx), (at, Carried::Product(rhs.len())));
+            lhs_functions.push(function);
+            rhs.push(*channel);
         } else if let Some(sum) = Operation::get_op::<TileReduceOp>(op, ctx) {
             let Combiner::Add = sum.combiner(ctx);
             let at = position(sum.get_operand_accum(ctx))
@@ -257,6 +301,9 @@ fn read_stream_loop(
                 .ok_or_else(|| unsupported("a row sum must be elementwise in the left operand"))?;
             if sum.dims(ctx) != [1] || f.result_dtype() != DType::F32 {
                 return Err(unsupported("only f32 sums along a row are supported"));
+            }
+            if f.num_inputs() > 1 {
+                return Err(unsupported("a row sum must read the left operand alone"));
             }
             done.insert(
                 sum.get_result_res(ctx),
@@ -291,9 +338,20 @@ fn read_stream_loop(
         }
     }
 
-    let lhs = lhs.ok_or_else(|| unsupported("missing mkt.mma_async"))?;
+    let lhs_map = match (lhs, lhs_functions.pop()) {
+        (_, None) => None,
+        (None, Some(function)) if lhs_functions.iter().all(|other| *other == function) => {
+            Some((function, factors))
+        }
+        _ => return Err(unsupported("all products must share their left operand")),
+    };
+    let lhs = lhs
+        .or_else(|| lhs_map.as_ref().and(read_channels.first().copied()))
+        .ok_or_else(|| unsupported("missing a product"))?;
     if read_channels.iter().any(|&channel| channel != lhs) {
-        return Err(unsupported("only the left operand can be read as a tile"));
+        return Err(unsupported(
+            "reads a 2D tile that is neither operand of a product",
+        ));
     }
     // A step that is computed but not carried on would silently disappear.
     let mut carried = Vec::with_capacity(accums.len());
@@ -317,12 +375,9 @@ fn read_stream_loop(
         }
     }
     Ok(StreamLoop {
-        num_steps: for_op
-            .get_attr_bound(ctx)
-            .ok_or_else(|| unsupported("missing bound"))?
-            .bound()
-            .clone(),
+        num_steps: for_op.bound(ctx),
         a: lhs,
+        lhs_map,
         b: rhs,
         row_sums,
         accum_dtype: accum_dtype.ok_or_else(|| unsupported("carries no accumulator"))?,
@@ -381,65 +436,95 @@ fn waited_values(ctx: &Context, wait: Ptr<Operation>) -> Vec<(Value, Value)> {
 // Elementwise Tile Math
 // =======================================================================
 
-/// Defines the results of a loop with the accumulators of `stream` as the first inputs.
-pub fn define_accums(
-    ctx: &Context,
-    scope: &mut ElementwiseScope,
-    stream: &StreamLoop,
-    for_op: ForOp,
-) {
-    let results = for_op.get_operation().deref(ctx);
-    for (result, &carried) in results.results().zip(&stream.carried) {
-        let input = ElementwiseOp::Input(stream.input(carried));
-        scope.define(result, input, stream.accum_dtype);
+/// The elementwise math on the tiles of a Task.
+///
+/// A 1D tile holds a value for each row of the output tile, such as a row sum, or one for each
+/// column, such as a bias. Its size does not tell which, because an output tile can be square.
+#[derive(Default)]
+pub struct TileScope {
+    math: ElementwiseScope,
+    /// The axis of the output tile that each 1D tile runs along: 0 for a value per row, 1 for a
+    /// value per column. The tile of a constant has none.
+    axes: HashMap<Value, usize>,
+}
+
+impl TileScope {
+    /// The function computing `tile`, or `None` if it is unknown.
+    pub fn function(&self, tile: Value) -> Option<ElementwiseFn> {
+        self.math.function(tile)
     }
 }
 
-/// Defines `tile` as input `input`. Returns `None` if it is not a tile.
+/// Defines the results of a loop with the accumulators of `stream` as the first inputs.
+pub fn define_accums(ctx: &Context, scope: &mut TileScope, stream: &StreamLoop, for_op: ForOp) {
+    let results = for_op.get_operation().deref(ctx);
+    for (result, &carried) in results.results().zip(&stream.carried) {
+        let input = ElementwiseOp::Input(stream.input(carried));
+        scope.math.define(result, input, stream.accum_dtype);
+        if let Carried::RowSum(_) = carried {
+            scope.axes.insert(result, 0);
+        }
+    }
+}
+
+/// The axis of the output tile that a 1D tile runs along if `load` fills it.
+pub fn axis_of_1d(load: &TileTransfer) -> usize {
+    if load.runs_along_rows() { 0 } else { 1 }
+}
+
+/// Defines `tile` as input `input`. If it is 1D, it runs along `axis` of the output tile. Returns
+/// `None` if it is not a tile.
 pub fn define_input_tile(
     ctx: &Context,
-    scope: &mut ElementwiseScope,
+    scope: &mut TileScope,
     tile: Value,
     input: usize,
+    axis: usize,
 ) -> Option<()> {
-    let dtype = TileType::of_value(ctx, tile).ok()?.dtype();
-    scope.define(tile, ElementwiseOp::Input(input), dtype);
+    let ty = TileType::of_value(ctx, tile).ok()?;
+    scope
+        .math
+        .define(tile, ElementwiseOp::Input(input), ty.dtype());
+    if ty.shape().len() == 1 {
+        scope.axes.insert(tile, axis);
+    }
     Some(())
 }
 
 /// Adds an elementwise tile op to `scope`. Returns `None` if the op or one of its operands
 /// has no elementwise meaning there.
-pub fn define_tile_math(
-    ctx: &Context,
-    scope: &mut ElementwiseScope,
-    op: Ptr<Operation>,
-) -> Option<()> {
+pub fn define_tile_math(ctx: &Context, scope: &mut TileScope, op: Ptr<Operation>) -> Option<()> {
     let res = op.deref(ctx).get_result(0);
     if let Some(b) = Operation::get_op::<TileBroadcastOp>(op, ctx) {
-        // `[m] -> [m, n]`: one value per row, which every column of the row reads. A value per
-        // column has no such form.
-        let keeps_leading_dims = b.dims(ctx).iter().enumerate().all(|(i, &d)| i == d);
-        return keeps_leading_dims.then(|| scope.alias(res, b.get_operand_input(ctx)))?;
+        // Every element of the row or the column reads the same value, so it has to go back along
+        // the axis that it came from. A constant has no axis and may go anywhere.
+        let input = b.get_operand_input(ctx);
+        let dims = b.dims(ctx);
+        let keeps_axes = match scope.axes.get(&input) {
+            Some(&axis) => dims == [axis],
+            None => true,
+        };
+        return keeps_axes.then(|| scope.math.alias(res, input))?;
     }
-    let arg = |i| scope.get(op.deref(ctx).get_operand(i));
     let math = if let Some(c) = Operation::get_op::<TileConstOp>(op, ctx) {
         ElementwiseOp::Const(c.value(ctx))
     } else if Operation::is_op::<TileCastOp>(op, ctx) {
-        ElementwiseOp::Cast(arg(0)?)
-    } else if Operation::is_op::<TileReluOp>(op, ctx) {
-        ElementwiseOp::Relu(arg(0)?)
-    } else if Operation::is_op::<TileSiluOp>(op, ctx) {
-        ElementwiseOp::Silu(arg(0)?)
-    } else if Operation::is_op::<TileRsqrtOp>(op, ctx) {
-        ElementwiseOp::Rsqrt(arg(0)?)
-    } else if Operation::is_op::<TileAddOp>(op, ctx) {
-        ElementwiseOp::Add(arg(0)?, arg(1)?)
-    } else if Operation::is_op::<TileMulOp>(op, ctx) {
-        ElementwiseOp::Mul(arg(0)?, arg(1)?)
+        ElementwiseOp::Cast(scope.math.get(op.deref(ctx).get_operand(0))?)
     } else {
-        return None;
+        scope.math.apply(ctx, op)?
     };
     let dtype = TileType::of_value(ctx, res).ok()?.dtype();
-    scope.define(res, math, dtype);
+    scope.math.define(res, math, dtype);
+    let op_ref = op.deref(ctx);
+    let mut axes = op_ref
+        .operands()
+        .filter_map(|x| scope.axes.get(&x).copied());
+    if let Some(axis) = axes.next() {
+        // A value per row and one per column have no element in common.
+        if axes.any(|other| other != axis) {
+            return None;
+        }
+        scope.axes.insert(res, axis);
+    }
     Some(())
 }

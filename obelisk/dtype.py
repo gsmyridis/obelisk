@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 from enum import StrEnum
 
 
@@ -27,6 +28,14 @@ class DType(StrEnum):
     float64 = "f64"
     float8_e4m3fn = "f8E4M3FN"
     float8_e5m2 = "f8E5M2"
+    mxfp4 = "mxfp4"
+    """4-bit floats, of which 32 share a scale. Only for weights: see :mod:`obelisk.mxfp4`."""
+
+    @property
+    def is_packed(self) -> builtins.bool:
+        """Whether elements are stored in groups. Such weights are only the right operand of
+        products, and nothing else computes with this type."""
+        return self is DType.mxfp4
 
     def __repr__(self) -> str:
         return f"DType.{self.name}"

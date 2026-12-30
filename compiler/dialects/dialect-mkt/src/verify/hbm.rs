@@ -2,15 +2,16 @@
 //!
 //! The proof has four parts. Each holds for all values of the symbolic sizes.
 //!
-//! 1. **One writer.** One store in one `mkt.tasks` writes a buffer, and the tiles that its Tasks
-//!    store cover the buffer exactly once.
+//! 1. **One writer.** The caller fills the inputs of the graph, and no Task stores to them. One store
+//!    in one `mkt.tasks` writes any other buffer that is read or is an output, and the tiles that its
+//!    Tasks store cover the buffer exactly once.
 //! 2. **Events fire.** One `mkt.event_signal` signals the Events of an `mkt.events`. The number of
 //!    Events and their trigger counts are what the grid of the signalling Tasks implies. Those
 //!    Tasks come earlier in program order than every Task that waits. Since each SM runs its Tasks
 //!    in that order, the earliest `mkt.tasks` that is not finished never waits for an unfinished
 //!    one.
-//! 3. **Updates are private.** A buffer that is updated in place, such as a KV cache, belongs to the
-//!    caller. One `mkt.tasks` touches it through one operand, and its tiles are disjoint. No Event
+//! 3. **Updates are private.** A buffer that is updated in place, such as a KV cache, is an input,
+//!    because an update keeps most of what was there before. One `mkt.tasks` touches it through one operand, and its tiles are disjoint. No Event
 //!    orders these accesses, so nothing else may read or write the buffer.
 //! 4. **Waits cover loads.** Before a load there is a wait for an Event that fires only after every
 //!    tile that the load touches has reached HBM.
@@ -29,28 +30,36 @@ use super::{
 };
 use crate::{
     attributes::BoundExpr,
-    ops::EventsOp,
+    ops::{EventsOp, GraphOp},
     types::{EventsType, HbmBufferType},
 };
 
 /// Checks T4. `tasks` are the accesses of every `mkt.tasks` in program order, `events` every
-/// `mkt.events`, and `allocated` the buffers that an `mkt.alloca` creates.
+/// `mkt.events` of `graph`.
 pub(super) fn verify_hbm(
     ctx: &Context,
+    graph: GraphOp,
     events: &[EventsOp],
-    allocated: &HashSet<Value>,
     tasks: &[TaskAccesses],
 ) -> Result<()> {
+    let inputs: HashSet<Value> = graph.inputs(ctx).into_iter().collect();
     let mut writers: HashMap<Value, (usize, &TileAccess)> = HashMap::new();
     for (idx, task) in tasks.iter().enumerate() {
         for store in &task.stores {
+            if inputs.contains(&store.buffer) {
+                return verify_err!(store.loc.clone(), GraphVerifyErr::StoreToInput);
+            }
             if writers.insert(store.buffer, (idx, store)).is_some() {
                 return verify_err!(store.loc.clone(), GraphVerifyErr::MultipleWriters);
             }
             verify_tiles_disjoint(ctx, store, &task.grid, Coverage::Whole)?;
         }
     }
-    verify_updates(ctx, allocated, tasks)?;
+    verify_updates(ctx, &inputs, tasks)?;
+    let mut outputs = graph.outputs(ctx).into_iter();
+    if let Some(index) = outputs.position(|output| !writers.contains_key(&output)) {
+        return verify_err!(graph.loc(ctx), GraphVerifyErr::UnwrittenOutput { index });
+    }
 
     let mut signals: HashMap<Value, (usize, &Signal)> = HashMap::new();
     for (idx, task) in tasks.iter().enumerate() {
@@ -77,7 +86,7 @@ pub(super) fn verify_hbm(
         for load in &task.loads {
             let buffer = load.tile.buffer;
             match writers.get(&buffer) {
-                None if allocated.contains(&buffer) => {
+                None if !inputs.contains(&buffer) => {
                     return verify_err!(
                         load.tile.loc.clone(),
                         GraphVerifyErr::ReadOfUnwrittenBuffer
@@ -104,9 +113,9 @@ pub(super) fn verify_hbm(
     Ok(())
 }
 
-/// Checks that a buffer that is updated in place is touched by one `mkt.tasks` only, through one
+/// Checks that a buffer that is updated in place is an input and is touched by one `mkt.tasks` only, through one
 /// operand, with tiles that do not overlap. No Event orders accesses to it.
-fn verify_updates(ctx: &Context, allocated: &HashSet<Value>, tasks: &[TaskAccesses]) -> Result<()> {
+fn verify_updates(ctx: &Context, inputs: &HashSet<Value>, tasks: &[TaskAccesses]) -> Result<()> {
     let mut touched: HashMap<Value, usize> = HashMap::new();
     for task in tasks {
         let loads = task.loads.iter().map(|l| &l.tile);
@@ -116,7 +125,7 @@ fn verify_updates(ctx: &Context, allocated: &HashSet<Value>, tasks: &[TaskAccess
     }
     for task in tasks {
         for update in &task.updates {
-            if allocated.contains(&update.buffer) || touched[&update.buffer] != 1 {
+            if !inputs.contains(&update.buffer) || touched[&update.buffer] != 1 {
                 return verify_err!(update.loc.clone(), GraphVerifyErr::UpdatedBufferIsShared);
             }
             verify_tiles_disjoint(ctx, update, &task.grid, Coverage::Some)?;
@@ -215,11 +224,7 @@ fn verify_event_fires(ctx: &Context, ev: EventsOp, sig: &Signal, grid: &[BoundEx
         }
     }
 
-    let declared = ev
-        .get_attr_triggers(ctx)
-        .expect("verified EventsOp has triggers")
-        .triggers()
-        .to_vec();
+    let declared = ev.triggers(ctx);
     // The dimensions without a coordinate have one Event, which counts all `collapsed` Tasks. How
     // the declared counts of these dimensions factor that number does not matter.
     let mut declared_collapsed: Option<u64> = Some(1);

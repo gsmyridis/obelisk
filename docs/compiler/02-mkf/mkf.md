@@ -86,7 +86,34 @@ In `mkf.field<{d0, d1}, f32>`, `{d0, d1}` is not a tensor shape or a memory layo
 
 ## `mkf.kernel`
 
-`mkf.kernel` represents a kernel function.
+`mkf.kernel` represents one GPU kernel: everything that is computed between reading tensors from HBM and writing results back to it.
+
+Its operands and results are `mkg.tensor`s. Its body is a list of ops on `mkf.field`s and ends in `mkf.yield`, which names the fields that become the results:
+
+```mlir
+%y = mkf.kernel (%x, %w) [
+    in_accesses:  [[d0, d2], [d2, d1]],
+    out_accesses: [[d0, d1]]
+] : (mkg.tensor<[B, 4096], f16, gpu:0>, mkg.tensor<[4096, 4096], f16, gpu:0>)
+    -> (mkg.tensor<[B, 4096], f16, gpu:0>) {
+  ^body(%a: mkf.field<{d0, d2}, f16>, %b: mkf.field<{d1, d2}, f16>):
+    %s = mkf.contract (%a, %b) reduce {d2} : mkf.field<{d0, d1}, f32>
+    %t = mkf.cast (%s) : (mkf.field<{d0, d1}, f32>) -> (mkf.field<{d0, d1}, f16>)
+    mkf.yield (%t)
+}
+```
+
+There are three things to read in it.
+
+**The access maps connect tensors to axes.** `in_accesses` has one list per operand and `out_accesses` one per result. `[d2, d1]` for `%w` says that its rows are indexed by `d2` and its columns by `d1`. The kernel stands for the formula `y[d0, d1] = sum over d2 of x[d0, d2] * w[d2, d1]`.
+
+**The sizes of the axes follow from the maps.** `%x` is `[B, 4096]` and is read as `[d0, d2]`, so `d0` has size `B` and `d2` has size 4096. Every tensor that uses an axis has to agree on its size.
+
+**The body says what is computed, not when.** `%a` is not a tile and not the whole tensor, but the value of `x` at any point `(d0, d2)`. There is no loop over `d2`. The op `mkf.contract` says that the axis is summed away, and `%s` no longer depends on it. How the axes are cut into tiles, and which of them becomes a loop, is decided in `mks`.
+
+The body may only use its block arguments and what it computes itself. Everything that a kernel reads from HBM is therefore in its operand list, which is what fusion and the analysis of dependencies between kernels look at.
+
+Each op of `mkg` first becomes a kernel of its own, and fusion then merges them. The next section shows why this needs a container with several ops.
 
 # Structural Fusions
 

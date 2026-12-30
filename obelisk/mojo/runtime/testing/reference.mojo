@@ -5,6 +5,7 @@ be in both. They round to the kernel's dtype where the kernel does (`round_to`),
 tolerance of a comparison small. All tensors are lists of `Float32`, integers included.
 """
 
+from std.memory import bitcast
 from std.math import cos, exp, max as math_max, rsqrt, sin
 from max.gpu.host import DeviceBuffer
 
@@ -27,14 +28,45 @@ def fill_rope_tables(
 
 
 def reference_matmul_row(
-    a: List[Float32], b: List[Float32], k: Int, n: Int, row: Int
+    a: List[Float32], b: List[Float32], k: Int, n: Int, row: Int, first_row: Int = 0
 ) -> List[Float32]:
-    """Row `row` of `a @ b`, summed in f32 with a plain loop."""
+    """Row `row` of `a @ b`, summed in f32 with a plain loop. The right operand starts at row
+    `first_row` of `b`, which may be a stack of matrices."""
     var out = List[Float32](length=n, fill=0.0)
     for kk in range(k):
         var av = a[row * k + kk]
         for j in range(n):
-            out[j] += av * b[kk * n + j]
+            out[j] += av * b[(first_row + kk) * n + j]
+    return out^
+
+
+def reference_mxfp4_row(
+    a: List[Float32], b: List[Float32], k: Int, n: Int, row: Int, first_row: Int = 0
+) -> List[Float32]:
+    """As `reference_matmul_row`, for a right operand of 4-bit elements. `b` has the 32-bit words
+    in which they are stored, as the bits of its elements."""
+    var magnitudes: List[Float32] = [0, 0.5, 1, 1.5, 2, 3, 4, 6]
+    # Where a word has the bits of each of its 8 codes, lowest first.
+    # fmt: off
+    var places: List = [
+        22, 23, 24, 31, 26, 27, 28, 3, 0, 1, 2, 9, 4, 5, 6, 13,
+        10, 11, 12, 19, 16, 17, 18, 25, 14, 7, 8, 15, 20, 21, 30, 29,
+    ]
+    # fmt: on
+    var out = List[Float32](length=n, fill=0.0)
+    for kk in range(k):
+        # 128 steps take 16 words of codes and one of scales.
+        var group = first_row + kk // 128 * 17
+        var step = kk % 128
+        for j in range(n):
+            var codes = bitcast[.uint32](b[(group + step // 8) * n + j])
+            var code = 0
+            for bit in range(4):
+                code |= (Int(codes >> UInt32(places[step % 8 * 4 + bit])) & 1) << bit
+            var scales = bitcast[.uint32](b[(group + 16) * n + j])
+            var scale = Int(scales >> UInt32(step // 32 * 8)) & 255
+            var value = magnitudes[code % 8] * Float32(2.0) ** (scale - 127)
+            out[j] += a[row * k + kk] * (-value if code >= 8 else value)
     return out^
 
 
@@ -62,6 +94,7 @@ def reference_decode_attn[
     q_norm: List[Float32],
     k_norm: List[Float32],
     has_qk_norm: Bool,
+    sinks: List[Float32],
     num_rows: Int,
     s_max: Int,
     num_heads: Int,
@@ -69,11 +102,13 @@ def reference_decode_attn[
     head_dim: Int,
     scale: Float32,
     eps: Float32,
+    sliding_window: Int,
 ) -> List[Float32]:
     """One decoding step of attention: `[num_rows, num_heads, head_dim]`.
 
     Like the kernels, it appends the new token at position `pos[r]` to the caches and attends
-    to tokens `0` to `pos[r]`. The arguments have the shapes that `decode_attention` documents.
+    to tokens `0` to `pos[r]`, or to the last `sliding_window` of them if that is not 0. The
+    arguments have the shapes that `decode_attention` documents. Without sinks that list is empty.
     """
     var group = num_heads // num_kv_heads
     var qkv_stride = (num_heads + 2 * num_kv_heads) * head_dim
@@ -103,8 +138,13 @@ def reference_decode_attn[
 
                 var peak = Float32(-1e30)
                 var total = Float32(0.0)
+                if len(sinks) > 0:
+                    peak = sinks[h]
+                    total = 1.0
                 var weighted_sum = List[Float32](length=head_dim, fill=0.0)
                 for t in range(p + 1):
+                    if sliding_window > 0 and p - t >= sliding_window:
+                        continue
                     var at = cache + t * kv_stride
                     var dot = Float32(0.0)
                     for d in range(head_dim):
@@ -161,4 +201,39 @@ def reference_argmax_rows(logits: List[Float32], num_rows: Int, cols: Int) -> Li
                 best_val = v
                 best_idx = c
         out[r] = Float32(best_idx)
+    return out^
+
+
+def reference_top_k_indices(
+    logits: List[Float32], num_rows: Int, cols: Int, k: Int
+) -> List[Float32]:
+    """The columns of the `k` largest elements of each row, the largest first and of equal ones the
+    first."""
+    var out = List[Float32](capacity=num_rows * k)
+    for r in range(num_rows):
+        var is_taken = List[Bool](length=cols, fill=False)
+        for _ in range(k):
+            var best = -1
+            for c in range(cols):
+                if is_taken[c]:
+                    continue
+                if best < 0 or logits[r * cols + c] > logits[r * cols + best]:
+                    best = c
+            is_taken[best] = True
+            out.append(Float32(best))
+    return out^
+
+
+def reference_top_k_probs(logits: List[Float32], num_rows: Int, cols: Int, k: Int) -> List[Float32]:
+    """The softmax over the elements that `reference_top_k_indices` finds."""
+    var indices = reference_top_k_indices(logits, num_rows, cols, k)
+    var out = List[Float32](capacity=num_rows * k)
+    for r in range(num_rows):
+        var peak = logits[r * cols + Int(indices[r * k])]
+        var weights = [exp(logits[r * cols + Int(indices[r * k + i])] - peak) for i in range(k)]
+        var total = Float32(0.0)
+        for weight in weights:
+            total += weight
+        for weight in weights:
+            out.append(weight / total)
     return out^

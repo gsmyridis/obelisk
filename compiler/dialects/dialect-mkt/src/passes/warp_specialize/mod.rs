@@ -6,7 +6,9 @@
 //! three share data only through channels. `stage_a` takes a Task body apart, this file decides
 //! the channels and `roles` writes the roles.
 //!
-//! Tasks that are already specialized, and Tasks that run a structured op, stay as they are.
+//! Tasks that are already specialized stay as they are. So do Tasks without a matrix product, such as
+//! those of structured ops: they do little math per loaded byte, so there is nothing to hide the
+//! transfers behind, and going through SMEM would only add a copy.
 
 use common::TypeExt;
 use pliron::{
@@ -16,7 +18,6 @@ use pliron::{
     linked_list::ContainsLinkedList,
     op::Op,
     operation::Operation,
-    pass::{AnalysisManager, Pass, PassResult},
     result::Result,
     value::Value,
 };
@@ -26,7 +27,7 @@ use crate::{
     attributes::RoleBudget,
     ops::{ChannelOp, GraphOp, LoadTileOp, TasksOp},
     types::{PageType, TileType},
-    verify::{is_task_structured, is_task_warp_specialized, verify_mkt_graph},
+    verify::{is_task_product, is_task_warp_specialized, verify_mkt_graph},
 };
 
 mod roles;
@@ -43,8 +44,6 @@ mod tests;
 /// Reasons why a graph cannot be specialized.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WarpSpecializeErr {
-    #[error("WarpSpecialize expects an mkt.graph op, got `{op_name}`")]
-    NotAGraphOp { op_name: String },
     #[error("warp specialization config `{field}` must be > 0")]
     ZeroConfig { field: &'static str },
     #[error("task needs {needed} bytes of SMEM even at input depth 1, budget is {budget}")]
@@ -110,10 +109,10 @@ impl WarpSpecializeConfig {
 }
 
 // =======================================================================
-// Entry Point and Pass
+// Entry Point
 // =======================================================================
 
-/// Specializes every `mkt.tasks` in `graph` that is still in Stage A.
+/// Specializes every `mkt.tasks` in `graph` that is still in Stage A and multiplies matrices.
 ///
 /// # Errors
 ///
@@ -130,7 +129,7 @@ pub fn warp_specialize_graph(
     let ops = graph.get_entry_block(ctx).deref(ctx).iter(ctx);
     let stage_a_tasks: Vec<TasksOp> = ops
         .filter_map(|op| Operation::get_op::<TasksOp>(op, ctx))
-        .filter(|&t| !is_task_warp_specialized(ctx, t) && !is_task_structured(ctx, t))
+        .filter(|&t| !is_task_warp_specialized(ctx, t) && is_task_product(ctx, t))
         .collect();
     for &tasks in &stage_a_tasks {
         specialize_tasks(ctx, tasks, config)?;
@@ -142,40 +141,6 @@ pub fn warp_specialize_graph(
     } else {
         IRStatus::Changed
     })
-}
-
-/// [`warp_specialize_graph`] as a Pliron [`Pass`].
-#[derive(Debug, Default)]
-pub struct WarpSpecialize {
-    config: WarpSpecializeConfig,
-}
-
-impl WarpSpecialize {
-    /// Creates the pass.
-    pub const fn new(config: WarpSpecializeConfig) -> Self {
-        Self { config }
-    }
-}
-
-impl Pass for WarpSpecialize {
-    fn name(&self) -> &str {
-        "warp-specialize-mkt"
-    }
-
-    fn run(
-        &mut self,
-        op: Ptr<Operation>,
-        ctx: &mut Context,
-        _analyses: &mut AnalysisManager,
-    ) -> Result<PassResult> {
-        let Some(graph) = Operation::get_op::<GraphOp>(op, ctx) else {
-            let op_name = Operation::get_opid(op, ctx).to_string();
-            return input_err_noloc!(WarpSpecializeErr::NotAGraphOp { op_name });
-        };
-        let mut result = PassResult::default();
-        result.ir_changed = warp_specialize_graph(ctx, graph, &self.config)?;
-        Ok(result)
-    }
 }
 
 // =======================================================================
@@ -263,7 +228,7 @@ fn tile_bytes(ctx: &Context, tiles: &[Value]) -> Result<u64> {
     tiles.iter().try_fold(0, |sum, &tile| {
         let tile = TileType::of_value(ctx, tile)?;
         let elements: i64 = tile.shape().iter().product();
-        Ok(sum + elements as u64 * tile.dtype().size_bytes() as u64)
+        Ok(sum + tile.dtype().bytes_of(elements as usize) as u64)
     })
 }
 

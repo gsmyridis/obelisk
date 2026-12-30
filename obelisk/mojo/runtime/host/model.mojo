@@ -9,21 +9,25 @@ Python takes is the same for every graph, and lives here: the module has one cla
     graph.add_param(size, address)              the inputs of the init step, in order,
     graph.share_param(i)                        uploaded or taken from the buffers
     graph.prepare()                             runs the init step, builds the launch tables
-    graph.write(...); graph.launch(separate); graph.read(...); graph.synchronize()
+    graph.add_host_buffer(size)                 host memory for the inputs and results of runs
+    graph.add_marker()                          a place in the queue that can be waited for
+    graph.write(...); graph.copy(i, j); graph.launch(separate); graph.read(...); graph.mark(m)
+    graph.wait(m)                               waits for the run that ended with `mark(m)`
     graph.kernels(separate)                     what the driver made of the kernels, any time
     graph.records_shape(); graph.read_records(address); graph.synchronize()
                                                 the Task records of the last launch, if the
                                                 graph was emitted with `profile`
 
-Copies and launches run in the order they were started and only `add_param`, `prepare` and
-`synchronize` wait for them. Host memory is passed as an address, because `engine.py` checks
+Copies and launches run in the order they were started and only `add_param`, `prepare`, `wait` and
+`synchronize` wait for them. That holds for copies only if their host memory is from
+`add_host_buffer`: CUDA may wait for the queue to copy any other. Host memory is passed as an address, because `engine.py` checks
 the size and dtype of every array before it gets here; nothing here can.
 """
 
 from std.os import abort
 from std.python import Python, PythonObject
 from std.python.bindings import PythonModuleBuilder
-from max.gpu.host import DeviceBuffer, DeviceContext, DeviceFunction
+from max.gpu.host import DeviceBuffer, DeviceContext, DeviceEvent, DeviceFunction, HostBuffer
 
 from .buffers import Buffers
 
@@ -104,6 +108,9 @@ struct LoadedGraph[Graph: GraphProgram](Movable, Writable):
     """The inputs, weights, state and outputs of the graph, in its order."""
     var params: Buffers
     """The inputs of `init`, held only until it has run."""
+    var host_bufs: List[HostBuffer[.uint8]]
+    """What `add_host_buffer` returned the addresses of."""
+    var markers: List[DeviceEvent]
     var dims: List[Int]
     """The sizes of the symbolic dimensions."""
     var prepared: Optional[Self.Graph.Prepared]
@@ -113,6 +120,8 @@ struct LoadedGraph[Graph: GraphProgram](Movable, Writable):
         self.ctx = DeviceContext()
         self.bufs = Buffers()
         self.params = Buffers()
+        self.host_bufs = List[HostBuffer[.uint8]]()
+        self.markers = List[DeviceEvent]()
         self.dims = List[Int]()
         self.prepared = None
         for size in sizes:
@@ -154,6 +163,37 @@ struct LoadedGraph[Graph: GraphProgram](Movable, Writable):
         """Copies buffer `i` to host memory, which is valid after the next `synchronize`."""
         var target = _host_ptr(address)
         self_ptr[].ctx.enqueue_copy(target, self_ptr[].bufs[Int(py=i)])
+
+    @staticmethod
+    def copy(self_ptr: Self.Ptr, source: PythonObject, target: PythonObject) raises:
+        """Copies buffer `source` to buffer `target`, which has the same size."""
+        ref bufs = self_ptr[].bufs
+        self_ptr[].ctx.enqueue_copy(bufs[Int(py=target)], bufs[Int(py=source)])
+
+    @staticmethod
+    def add_host_buffer(self_ptr: Self.Ptr, size: PythonObject) raises -> PythonObject:
+        """Allocates host memory that lives as long as the graph, and returns its address."""
+        var buf = self_ptr[].ctx.enqueue_create_host_buffer[.uint8](Int(py=size))
+        self_ptr[].ctx.synchronize()
+        var address = Int(buf.unsafe_ptr())
+        self_ptr[].host_bufs.append(buf^)
+        return address
+
+    @staticmethod
+    def add_marker(self_ptr: Self.Ptr) raises -> PythonObject:
+        """Returns the number of a new marker."""
+        self_ptr[].markers.append(self_ptr[].ctx.create_event())
+        return len(self_ptr[].markers) - 1
+
+    @staticmethod
+    def mark(self_ptr: Self.Ptr, marker: PythonObject) raises:
+        """Puts `marker` behind everything started so far."""
+        self_ptr[].ctx.stream().record_event(self_ptr[].markers[Int(py=marker)])
+
+    @staticmethod
+    def wait(self_ptr: Self.Ptr, marker: PythonObject) raises:
+        """Waits for everything started before the last `mark(marker)`."""
+        self_ptr[].markers[Int(py=marker)].synchronize()
 
     @staticmethod
     def add_param(self_ptr: Self.Ptr, size: PythonObject, address: PythonObject) raises:
@@ -231,6 +271,11 @@ def python_module[Graph: GraphProgram](name: StaticString) -> PythonObject:
             .def_py_init[Loaded.py_init]()
             .def_method[Loaded.write]("write")
             .def_method[Loaded.read]("read")
+            .def_method[Loaded.copy]("copy")
+            .def_method[Loaded.add_host_buffer]("add_host_buffer")
+            .def_method[Loaded.add_marker]("add_marker")
+            .def_method[Loaded.mark]("mark")
+            .def_method[Loaded.wait]("wait")
             .def_method[Loaded.add_param]("add_param")
             .def_method[Loaded.share_param]("share_param")
             .def_method[Loaded.prepare]("prepare")

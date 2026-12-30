@@ -6,17 +6,18 @@ Hardware limits and the design of the runtime both constrain them.
 Terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md), and "Criterion N" refers to
 [`CLAUDE.md`](../../../../CLAUDE.md). [`Design.md`](Design.md) specifies the schedule attribute and its rules.
 
-**What exists today:** `ScheduleKernels` takes the tile sizes in a `ScheduleConfig` and uses them for every
+**What exists today:** `schedule_graph` takes the tile sizes in a `ScheduleConfig` and uses them for every
 kernel. Each target (`choose_configs` in `compiler/mkgen/src/target/*/policy.rs`) picks one of two fixed
 configurations: `64 × 64 × 128` with `wait = task` for a small static batch, and `128 × 128 × 64` with
 `wait = stream_step` otherwise. With `ScheduleConfig::few_rows`, a product with few rows gets tiles of its own,
-as narrow as it takes for each SM to have one Task, unless they would be very long for their width. The analytical filter and the autotuner of §5 are not written yet.
+as narrow as it takes for each SM to have one Task, unless they would be very long for their width.
+With `ScheduleConfig::many_cols`, a kernel with many columns gets wider tiles instead. The analytical filter and the autotuner of §5 are not written yet.
 
 ---
 
 ## 1. Policy and Mechanism
 
-- **Mechanism** (`dialect-mks`): represents a schedule, checks the rules S1 to S5, derives phases, and
+- **Mechanism** (`dialect-mks`): represents a schedule, checks the rules S1 to S6, derives phases, and
   computes constant trigger counts. It knows nothing about SMEM, instructions, warps or SM counts.
 - **Policy** (a heuristic or an autotuner): picks the numbers `(BM, BN, BK)` and the wait granularity. It
   needs both the limits of the hardware and those of the runtime, such as register budgets and page size.

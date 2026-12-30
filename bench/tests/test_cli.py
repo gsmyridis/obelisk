@@ -8,12 +8,13 @@ import shutil
 import signal
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from unittest import mock
 
 import cli
 from harness import run as harness_run
-from harness.config import CONFIGS, EngineCatalog
+from harness.config import CONFIGS, EngineCatalog, EngineConfig
 from harness.gpu import load_profiles
 from machine import components, stored_references
 from machine.components import reference_stamp
@@ -28,7 +29,8 @@ STUBS = {
 case "$*" in
   *=name,*) echo "NVIDIA H200, 595.1, 143771, 1980, 3201, 700.0" ;;
   *=name*) echo "NVIDIA H200" ;;
-  *=memory.used*) echo 4 ;;
+  *=memory.used*) echo "4, 1755, 3201, [N/A]" ;;
+  *counters*) echo "0, 0, 0, 0" ;;
   *=driver_version*) echo 595.1 ;;
   *) echo "| Driver Version: 595.1    CUDA Version: 13.2 |" ;;
 esac""",
@@ -60,8 +62,10 @@ class CliTests(LocalMachineTestCase):
         self.laptop = self.root / "laptop-bench"
         self.enterContext(mock.patch.object(stored_references, "LAPTOP", self.laptop))
 
-    def cli(self, *argv: str, engine: str = "fake") -> str:
-        selection = ["--workload", "smoke", "--engines", engine]
+    def cli(
+        self, *argv: str, engine: str = "fake", workloads: Sequence[str] = ("smoke",)
+    ) -> str:
+        selection = ["--workload", *workloads, "--engines", engine]
         args = cli.parse_args([*argv, *(selection if argv[0] != "stop" else [])])
         with contextlib.redirect_stdout(io.StringIO()) as shown:
             args.function(args)
@@ -100,6 +104,29 @@ class CliTests(LocalMachineTestCase):
         )
         (metrics,) = json.loads((run_dir / "metrics.json").read_text())
         self.assertEqual(metrics["cases"][0]["peak_gpu_memory_bytes"], 4 << 20)
+        self.assertEqual(metrics["cases"][0]["throttled_fraction"]["sw_power_cap"], 0)
+
+    def test_several_workloads_run_until_an_output_is_wrong(self) -> None:
+        """A wrong kernel must not go on to use a billed machine."""
+        workloads = ("smoke", "quick")
+        self.cli("run", "--host", "gpu", workloads=workloads)
+        (run_dir,) = self.results.iterdir()
+        for name in workloads:
+            self.assertIn("fake", (run_dir / name / "summary.md").read_text())
+        shutil.rmtree(run_dir)
+
+        broken = [{"engine": {"name": "fake"}, "error": "wrong output"}]
+        with (
+            mock.patch.object(EngineConfig, "is_checked", True),
+            mock.patch.object(cli, "_set_up", return_value=[]),
+            mock.patch.object(cli, "load_results", return_value=broken),
+            mock.patch.object(cli, "show_results"),
+            self.assertRaisesRegex(SystemExit, "smoke: fake failed"),
+        ):
+            self.cli("run", "--host", "gpu", workloads=workloads)
+        self.assertEqual(
+            [p.parent.name for p in self.results.glob("*/*/summary.md")], ["smoke"]
+        )
 
     def test_reference_tokens_outlive_the_machine(self) -> None:
         """Generating them takes minutes of every new pod. Outdated ones would let a wrong kernel

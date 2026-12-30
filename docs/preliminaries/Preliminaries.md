@@ -4,13 +4,33 @@
 
 Topological order is a linear ordering of the vertices (nodes) of a directed acyclic graph (DAG) such that for every directed edge from vertex `x` to vertex `y`, `x` comes before `y` in the ordering.
 
-![Topological ordering](../assets/TopologicalOrder.tiff)
+![Topological ordering](../assets/TopologicalOrder.png)
 
 ## Common Compiler Optimizations
 
 ### Dead Code Elimination (DCE)
 
-TODO
+Dead Code Elimination (DCE) removes computations whose result nobody uses.
+
+```mlir
+// Before DCE
+v1 = mkg.matmul (x, w) : ...
+v2 = mkg.relu (v1)     : ...   // nobody reads v2
+v3 = mkg.silu (v1)     : ...
+mkg.output (v3)
+
+// After DCE
+v1 = mkg.matmul (x, w) : ...
+v3 = mkg.silu (v1)     : ...
+mkg.output (v3)
+```
+
+An op is dead if none of its results is used and it has no side effect, such as a write to memory.
+Removing one can make the ops that feed it dead too. Walking the graph backwards, from the outputs to the inputs, finds all of them in one pass, because every reader of a value is then seen before the op that produces it.
+
+In value semantics "nobody uses the result" is a look at the def-use chain. With buffers the compiler would also have to prove that nobody reads the memory that the op writes.
+
+Dead code matters twice in Obelisk. A dead op would become a kernel that reads and writes HBM for nothing. It would also count as a reader of its operands, and since a kernel with two readers is not fused with either, it would prevent the fusion of code that is alive. So `mkf` runs DCE before it lowers and before it fuses.
 
 ### Common Subexpression Elimination (CSE)
 

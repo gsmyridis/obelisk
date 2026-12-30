@@ -7,11 +7,25 @@ from harness.config import CONFIGS, EngineCatalog, Workload
 
 
 class ConfigTests(unittest.TestCase):
-    def test_the_workloads_run_on_every_engine(self) -> None:
-        engines = EngineCatalog.load(CONFIGS / "engines.toml").select(None)
+    def test_the_workloads_run_on_their_engines(self) -> None:
+        catalog = EngineCatalog.load(CONFIGS / "engines.toml")
         for path in (CONFIGS / "workloads").glob("*.toml"):
-            for engine in engines:
-                engine.check_workload(Workload.load(path))
+            workload = Workload.load(path)
+            for engine in catalog.select(workload.engines):
+                engine.check_workload(workload)
+
+    def test_mixed_lengths(self) -> None:
+        """A comparison with equal lengths only makes sense if there are as many tokens."""
+        workload = Workload.load(CONFIGS / "workloads" / "mixed.toml")
+        lengths = workload.prompt_lengths(16, 960)
+        self.assertEqual((len(lengths), sum(lengths)), (16, 16 * 960))
+        self.assertEqual(workload.longest_sequence, max(lengths) + workload.decode_len)
+        for changed in ({"batch_sizes": [1]}, {"prompt_lens": [1000]}):
+            with self.subTest(changed), self.assertRaisesRegex(SystemExit, "multiples"):
+                replace(workload, **changed)
+        torch = EngineCatalog.load(CONFIGS / "engines.toml").engines["torch-eager"]
+        with self.assertRaisesRegex(SystemExit, "one length"):
+            torch.check_workload(workload)
 
     def test_mpk_rejects_a_workload_that_it_cannot_run(self) -> None:
         workload = Workload.load(CONFIGS / "workloads" / "decode.toml")

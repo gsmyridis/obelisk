@@ -19,7 +19,7 @@ use dialect_mkf::{
     access::{AccessEntry, AccessMap},
     ops::{
         constant::ConstOp,
-        elementwise::{AddOp, CastOp, MulOp, ReluOp, RsqrtOp, SiluOp},
+        elementwise::CastOp,
         kernel::{KernelOp, YieldOp},
     },
     types::FieldType,
@@ -287,7 +287,7 @@ impl<'a> HostKernels<'a> {
             .operands()
             .zip(in_maps.accesses())
             .map(|(v, map)| element(&self.buffers[&v], map))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let args = args.join(", ");
         let params: Vec<String> = (0..op.get_num_operands())
             .map(|i| format!("x{i}"))
@@ -313,7 +313,10 @@ impl<'a> HostKernels<'a> {
                 buffer.name,
                 mojo::num_elems(&buffer)
             );
-            stores.push(format!("{} = {function}[1]({args})", element(&buffer, map)));
+            stores.push(format!(
+                "{} = {function}[1]({args})",
+                element(&buffer, map)?
+            ));
             self.buffers.insert(res, buffer);
         }
         let axes = kernel.axis_dims(ctx).ok_or_else(malformed)?;
@@ -364,23 +367,12 @@ fn define_field_math(
     scope: &mut ElementwiseScope,
     op: Ptr<Operation>,
 ) -> Option<()> {
-    let arg = |i| scope.get(op.deref(ctx).get_operand(i));
     let math = if let Some(c) = Operation::get_op::<ConstOp>(op, ctx) {
         ElementwiseOp::Const(c.value(ctx))
     } else if Operation::is_op::<CastOp>(op, ctx) {
-        ElementwiseOp::Cast(arg(0)?)
-    } else if Operation::is_op::<ReluOp>(op, ctx) {
-        ElementwiseOp::Relu(arg(0)?)
-    } else if Operation::is_op::<SiluOp>(op, ctx) {
-        ElementwiseOp::Silu(arg(0)?)
-    } else if Operation::is_op::<RsqrtOp>(op, ctx) {
-        ElementwiseOp::Rsqrt(arg(0)?)
-    } else if Operation::is_op::<AddOp>(op, ctx) {
-        ElementwiseOp::Add(arg(0)?, arg(1)?)
-    } else if Operation::is_op::<MulOp>(op, ctx) {
-        ElementwiseOp::Mul(arg(0)?, arg(1)?)
+        ElementwiseOp::Cast(scope.get(op.deref(ctx).get_operand(0))?)
     } else {
-        return None;
+        scope.apply(ctx, op)?
     };
     let res = op.deref(ctx).get_result(0);
     let dtype = FieldType::of_value(ctx, res).ok()?.dtype();
@@ -400,12 +392,16 @@ fn tensor_buffer(ctx: &Context, value: Value, name: String) -> Result<Buffer, Co
 
 /// The element of `buffer` that `map` reads at the loop variables `d0, d1, ...`, by its
 /// row-major index.
-fn element(buffer: &Buffer, map: &AccessMap) -> String {
+fn element(buffer: &Buffer, map: &AccessMap) -> Result<String, CodegenErr> {
     let mut index = String::new();
     for (entry, dim) in map.entries().iter().zip(&buffer.shape) {
         let at = match entry {
             AccessEntry::Axis(axis) => axis.to_string(),
             AccessEntry::PinnedZero => "0".to_string(),
+            // The host keeps every tensor of the init graph as a list of f32.
+            AccessEntry::Gathered { .. } => {
+                return Err(unsupported("it reads a tensor at computed positions"));
+            }
         };
         index = if index.is_empty() {
             at
@@ -418,5 +414,5 @@ fn element(buffer: &Buffer, map: &AccessMap) -> String {
     if index.is_empty() {
         index.push('0');
     }
-    format!("{}[{index}]", buffer.name)
+    Ok(format!("{}[{index}]", buffer.name))
 }

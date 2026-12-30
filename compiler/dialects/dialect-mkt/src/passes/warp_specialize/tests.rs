@@ -60,7 +60,7 @@ fn rejects_a_loop_that_drops_the_product() {
 #[test]
 fn swiglu_fits_the_smem_budget() {
     let ctx = &mut Context::new();
-    let (graph, _) = dialect_mkg::passes::swiglu_fixture(ctx);
+    let (graph, _) = dialect_mkg::test::swiglu_fixture(ctx);
     dialect_mkf::passes::lower_graph(ctx, graph, &Default::default()).expect_ok(ctx);
     dialect_mkf::passes::fuse_graph(ctx, graph).expect_ok(ctx);
     dialect_mks::passes::schedule_graph(ctx, graph, &Default::default()).expect_ok(ctx);
@@ -92,7 +92,7 @@ fn swiglu_fits_the_smem_budget() {
 #[test]
 fn loads_side_tiles_after_the_stream() {
     let ctx = &mut Context::new();
-    let (graph, _) = dialect_mkg::passes::swiglu_fixture(ctx);
+    let (graph, _) = dialect_mkg::test::swiglu_fixture(ctx);
     dialect_mkf::passes::lower_graph(ctx, graph, &Default::default()).expect_ok(ctx);
     dialect_mkf::passes::fuse_graph(ctx, graph).expect_ok(ctx);
     dialect_mks::passes::schedule_graph(ctx, graph, &Default::default()).expect_ok(ctx);
@@ -104,7 +104,7 @@ fn loads_side_tiles_after_the_stream() {
         let ops = tasks.get_body_block(ctx).deref(ctx).iter(ctx);
         let loader = ops
             .filter_map(|op| Operation::get_op::<RoleOp>(op, ctx))
-            .find(|role| role.get_attr_cfg(ctx).unwrap().kind() == RoleKind::Loader)
+            .find(|role| role.config(ctx).kind() == RoleKind::Loader)
             .expect("every Task has a loader");
         let mut stream_done = false;
         for op in loader.get_entry_block(ctx).deref(ctx).iter(ctx) {

@@ -21,10 +21,14 @@ class DecoderAttention(
 
     Args:
         config: The hyperparameters of the model.
+        sliding_window: How many tokens a query attends to at most, or ``None`` for all.
     """
 
     config: DecoderConfig
     """The hyperparameters of the model."""
+
+    sliding_window: int | None
+    """How many tokens a query attends to at most, or ``None`` for all."""
 
     qkv_proj: Linear
     """The projection to queries, keys and values, packed in that order."""
@@ -38,16 +42,28 @@ class DecoderAttention(
     o_proj: Linear
     """The projection of all heads back to ``hidden_size``."""
 
-    def __init__(self, config: DecoderConfig) -> None:
+    sinks: Tensor | None
+    """The score of each query head for attending to nothing, or ``None`` without
+    ``attention_sinks``."""
+
+    def __init__(self, config: DecoderConfig, *, sliding_window: int | None) -> None:
         self.config = config
-        self.qkv_proj = Linear(config.hidden_size, config.qkv_dim)
+        self.sliding_window = sliding_window
+        bias = config.attention_bias
+        self.qkv_proj = Linear(config.hidden_size, config.qkv_dim, bias=bias)
         self.o_proj = Linear(
-            config.num_attention_heads * config.head_dim, config.hidden_size
+            config.num_attention_heads * config.head_dim, config.hidden_size, bias=bias
         )
+        self.sinks = None
+        if config.attention_sinks:
+            self.sinks = Tensor.declare([config.num_attention_heads])
         self.q_norm = self.k_norm = None
         if config.qk_norm:
-            self.q_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
-            self.k_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
+            # In float32 the rotation that follows rounds the result, and only once.
+            self.q_norm, self.k_norm = (
+                RMSNorm(config.head_dim, config.rms_norm_eps, out_dtype=DType.float32)
+                for _ in range(2)
+            )
 
     def forward(
         self,
@@ -60,22 +76,35 @@ class DecoderAttention(
     ) -> Tensor:
         """Returns what each token gathers from the ones before it, and updates the caches.
 
-        See :func:`obelisk.graph.ops.attention` for the arguments after ``x``.
+        Args:
+            x: The representation of each new token, of shape ``[batch, hidden_size]``.
+            k_cache: The rotated keys of the tokens so far. See
+                :func:`obelisk.graph.ops.cache_append`.
+            v_cache: The values of the tokens so far.
+            cos: The first table of :func:`obelisk.nn.rope_tables`.
+            sin: The second one.
+            pos: The position of each new token, of shape ``[batch]``.
         """
+        config = self.config
+        batch = x.shape[0]
+        q_dim = config.num_attention_heads * config.head_dim
+        qkv = self.qkv_proj(x)
+        q, k, v = F.split(qkv, [q_dim, config.kv_dim, config.kv_dim])
+        q = F.reshape(q, [batch, config.num_attention_heads, config.head_dim])
+        k = F.reshape(k, [batch, config.num_key_value_heads, config.head_dim])
+        if self.q_norm is not None and self.k_norm is not None:
+            q, k = self.q_norm(q), self.k_norm(k)
+        q = F.rope(q, cos, sin, pos, out_dtype=qkv.dtype)
+        k = F.rope(k, cos, sin, pos, out_dtype=qkv.dtype)
+        k_cache = F.cache_append(k_cache, F.reshape(k, [batch, config.kv_dim]), pos)
+        v_cache = F.cache_append(v_cache, v, pos)
         heads = F.attention(
-            self.qkv_proj(x),
+            q,
             k_cache,
             v_cache,
-            cos,
-            sin,
             pos,
-            num_heads=self.config.num_attention_heads,
-            num_kv_heads=self.config.num_key_value_heads,
-            head_dim=self.config.head_dim,
-            rms_norm_eps=self.config.rms_norm_eps,
-            # The op normalizes the heads itself: it is the one that unpacks them.
-            q_norm=None if self.q_norm is None else self.q_norm.weight,
-            k_norm=None if self.k_norm is None else self.k_norm.weight,
+            sliding_window=self.sliding_window,
+            sinks=self.sinks,
         )
         return self.o_proj(heads)
 
@@ -85,6 +114,8 @@ class DecoderLayer(Module[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor], Tens
 
     Args:
         config: The hyperparameters of the model.
+        mlp: The feed-forward layer.
+        sliding_window: How many tokens a query attends to at most, or ``None`` for all.
     """
 
     input_layernorm: RMSNorm
@@ -96,14 +127,20 @@ class DecoderLayer(Module[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor], Tens
     post_attention_layernorm: RMSNorm
     """The normalization before the feed-forward layer."""
 
-    mlp: SwiGLU
+    mlp: Module[[Tensor], Tensor]
     """The feed-forward layer."""
 
-    def __init__(self, config: DecoderConfig) -> None:
+    def __init__(
+        self,
+        config: DecoderConfig,
+        mlp: Module[[Tensor], Tensor],
+        *,
+        sliding_window: int | None,
+    ) -> None:
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.self_attn = DecoderAttention(config)
+        self.self_attn = DecoderAttention(config, sliding_window=sliding_window)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.mlp = SwiGLU(config.hidden_size, config.intermediate_size)
+        self.mlp = mlp
 
     def forward(
         self,
@@ -122,7 +159,8 @@ class DecoderLayer(Module[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor], Tens
 class DecoderForCausalLM(Module[..., Tensor]):
     """A model that reads one token per sequence and predicts the next.
 
-    Each architecture has a subclass with its name, whose config says what differs.
+    Each architecture has a subclass with its name. What differs is in its config, or in a
+    method that the subclass overrides.
 
     Trace it with :meth:`trace_decode`, which knows the types of its inputs.
 
@@ -155,12 +193,19 @@ class DecoderForCausalLM(Module[..., Tensor]):
         self.return_logits = return_logits
         self.embed_tokens = Embedding(config.vocab_size, config.hidden_size)
         self.layers = ModuleList(
-            DecoderLayer(config) for _ in range(config.num_hidden_layers)
+            DecoderLayer(
+                config, self.make_mlp(), sliding_window=config.attention_window(i)
+            )
+            for i in range(config.num_hidden_layers)
         )
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.lm_head = None
         if not config.tie_word_embeddings:
             self.lm_head = Linear(config.hidden_size, config.vocab_size)
+
+    def make_mlp(self) -> Module[[Tensor], Tensor]:
+        """Returns a new feed-forward layer for one decoder layer."""
+        return SwiGLU(self.config.hidden_size, self.config.intermediate_size)
 
     def forward(
         self,

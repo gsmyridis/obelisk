@@ -16,8 +16,8 @@ Terms are defined in [`CONTEXT.md`](../../../../CONTEXT.md), the IR in [`Design.
 
 ## Where fusion runs
 
-1. **Lowering** (`LowerMkgToMkf`) turns each `mkg` op into a kernel and folds views (see below).
-2. **Fusion** (`FuseKernels`) applies SF1 to SF3.
+1. **Lowering** (`lower_graph`) turns each `mkg` op into a kernel and folds views (see below).
+2. **Fusion** (`fuse_graph`) applies SF1 to SF3, and copies producers with several users.
 3. **Scheduling** (`mks`) attaches a schedule to each kernel.
 
 Fusion needs lowering first, because `mkf.kernel` is the op that can hold several ops. It runs before
@@ -38,8 +38,20 @@ scheduling, because a fused kernel gets one schedule.
   producer, so the fused kernel can stand where the consumer stood and no cycle can arise.
 - **Both kernels are on one device.**
 
-A producer with several users would have to be duplicated, or its result kept as a second output of the
-fused kernel. Neither is implemented.
+### Several users
+
+If a producer has several users, each of them gets its own copy when all of this holds:
+
+- One of the rules fuses each user with the producer.
+- Each user already reads every operand of the producer, so the copies add no traffic to HBM.
+- The producer has no contraction. A repeated contraction costs as many FLOPs as a whole matmul, and
+  anything else only a few per element read.
+
+This is the case for the scale of an RMSNorm in front of a mixture of experts: the router and the experts
+both stream `x`, and both need its sum of squares. With a copy in each, the sum needs no Task, no buffer
+and no Event that the others wait for.
+
+The other way to share a value, a fused kernel with a second output, is not implemented.
 
 Ops that nobody reads are removed first. A dead reader would otherwise count as a use.
 
@@ -122,10 +134,16 @@ element. A rule runs only when no earlier one applies anywhere.
 
 - **In front of an elementwise op**, a view gets no kernel. The op's kernel reads the operand of the view,
   with an access map to match: `[d2]` for a gain, `[d0]` for a scale per row, `[d1, d0]` for a transpose. A
-  constant becomes an `mkf.const` in the body. This holds however many readers the view has.
-- **A transpose with another reader**, such as a matmul, or that is a result of the graph, becomes a kernel
-  whose body only yields its argument. Such a kernel is elementwise, so SF1 or SF2 can fuse it.
-- **A broadcast or a constant** in that position is an error (`LowerErr::UnsupportedOp`).
+  constant becomes an `mkf.const` in the body.
+- **In front of a matmul or a reduction**, a transpose gets no kernel either, because it only reorders the
+  access map of the operand.
+- **A transpose that a structured op reads**, or that is a result of the graph, becomes a kernel whose body
+  only yields its argument. Such a kernel is elementwise, so SF1 or SF2 can fuse it.
+- **A broadcast or a constant** that anything but an elementwise op reads is an error
+  (`LowerErr::UnsupportedOp`).
+
+This holds however many readers a view has. Fusion could not do the same for a transpose, because a producer
+with several readers is not fused, and the transposed tensor would be written to HBM.
 
 A general reshape cannot be an access map: its indices are quotients and remainders, and the part of a
 tensor that a Task reads would no longer be a box. There is no such op yet.

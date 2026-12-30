@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 
-use common::TypeExt;
+use common::{TypeExt, ir::AppendTo};
 use dialect_mkf::{axis::AxisId, ops::kernel::KernelOp};
 use dialect_mkg::{
     ops::{GraphOp as MkgGraphOp, OutputOp},
@@ -109,6 +109,9 @@ pub fn lower_mks_to_mkt(ctx: &mut Context, graph: MkgGraphOp) -> Result<GraphOp>
         } else {
             structured::lower_structured_op(ctx, entry, name, op, schedule, &buffers_and_events)?;
         }
+        let tasks = entry.deref(ctx).get_tail().expect("the Tasks were added");
+        let loc = op.deref(ctx).loc().clone();
+        tasks.deref_mut(ctx).set_loc(loc);
     }
 
     verify_mkt_graph(ctx, mkt_graph)?;
@@ -134,19 +137,20 @@ fn create_graph(
     };
     let outputs: Vec<Value> = output_op.get_operation().deref(ctx).operands().collect();
 
-    let tensors = inputs.iter().chain(&outputs);
-    let buffer_tys = tensors
-        .map(|&tensor| Ok(buffer_type(ctx, tensor)?.into()))
-        .collect::<Result<Vec<TypeHandle>>>()?;
+    let buffer_types = |tensors: &[Value]| -> Result<Vec<TypeHandle>> {
+        let tensors = tensors.iter();
+        tensors
+            .map(|&tensor| Ok(buffer_type(ctx, tensor)?.into()))
+            .collect()
+    };
+    let (input_tys, output_tys) = (buffer_types(&inputs)?, buffer_types(&outputs)?);
     let name = graph.get_symbol_name(ctx);
-    let mkt_graph = GraphOp::new(ctx, name, buffer_tys)?;
+    let mkt_graph = GraphOp::new(ctx, name, input_tys, output_tys)?;
     let entry = mkt_graph.get_entry_block(ctx);
 
-    let args: Vec<Value> = entry.deref(ctx).arguments().collect();
-    let (in_args, out_args) = args.split_at(inputs.len());
     let mut buffers: HashMap<Value, Value> =
-        inputs.into_iter().zip(in_args.iter().copied()).collect();
-    for (index, (&tensor, &buffer)) in outputs.iter().zip(out_args).enumerate() {
+        inputs.into_iter().zip(mkt_graph.inputs(ctx)).collect();
+    for (index, (tensor, buffer)) in outputs.into_iter().zip(mkt_graph.outputs(ctx)).enumerate() {
         // A tensor has one buffer. If a second output buffer stood for the same tensor, no Task
         // would write the first one, and the caller would read garbage from it.
         if buffers.insert(tensor, buffer).is_some() {
@@ -158,8 +162,7 @@ fn create_graph(
         for tensor in tensors {
             if let Entry::Vacant(slot) = buffers.entry(tensor) {
                 let buffer_ty = buffer_type(ctx, tensor)?;
-                let alloc = AllocBufferOp::new(ctx, buffer_ty);
-                alloc.get_operation().insert_at_back(entry, ctx);
+                let alloc = AllocBufferOp::new(ctx, buffer_ty).append_to(ctx, entry);
                 slot.insert(alloc.get_result_buf(ctx));
             }
         }
@@ -236,8 +239,7 @@ fn create_events(
         });
         let events_ty = EventsType::get(ctx, bounds.collect());
         let triggers = TriggerCountsAttr::new(dims.map(|dim| dim.trigger).collect());
-        let events_op = EventsOp::new(ctx, events_ty, triggers)?;
-        events_op.get_operation().insert_at_back(entry, ctx);
+        let events_op = EventsOp::new(ctx, events_ty, triggers)?.append_to(ctx, entry);
 
         let events = events_op.get_result_events(ctx);
         let edge = edge_events.edge;

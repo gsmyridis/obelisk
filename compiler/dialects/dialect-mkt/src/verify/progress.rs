@@ -118,11 +118,7 @@ fn collect_actions(
         } else if let Some(f) = Operation::get_op::<ForOp>(op, ctx) {
             let body = collect_actions(ctx, f.get_body_block(ctx), channels);
             if !body.is_empty() {
-                let bound = f
-                    .get_attr_bound(ctx)
-                    .expect("verified ForOp has bound")
-                    .bound()
-                    .clone();
+                let bound = f.bound(ctx);
                 actions.push(Action::Loop { bound, body });
             }
         }

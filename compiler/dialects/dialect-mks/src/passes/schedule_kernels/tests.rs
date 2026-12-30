@@ -1,5 +1,5 @@
-use dialect_mkf::passes::{LowerMkgToMkf, LowerOptions, lower_graph};
-use pliron::{pass::Passes, printable::Printable, result::ExpectOk};
+use dialect_mkf::passes::{LowerOptions, lower_graph};
+use pliron::{printable::Printable, result::ExpectOk};
 use rstest::rstest;
 
 use super::*;
@@ -27,13 +27,6 @@ const TASK_WAIT: fn() -> ScheduleConfig = || ScheduleConfig {
     "grid = [d0: 128, d1: 128], stream = [d2: 64]",
     "grid = [d0: 128, d1: 128], stream = [d2: 64]",
     [(EventSpan::Tiled(128), 1), (EventSpan::WholeDim, 32)],
-)]
-// Two SMs share a Task, but it still signals as one.
-#[case::cluster(
-    ScheduleConfig { tile_m: 256, tile_n: 256, cluster_m: 2, ..ScheduleConfig::default() },
-    "grid = [d0: 256, d1: 256], cluster = [d0: 2], stream = [d2: 64]",
-    "grid = [d0: 256, d1: 256], cluster = [d0: 2], stream = [d2: 64], wait = {in 0: stream_step}",
-    [(EventSpan::Tiled(256), 1), (EventSpan::Tiled(256), 1)],
 )]
 fn schedules_two_matmuls(
     #[case] config: ScheduleConfig,
@@ -77,15 +70,19 @@ fn schedules_two_matmuls(
 
 /// Catches narrow tiles for a product that should not have them: one with too many rows for the
 /// kernel, one whose tiles would be too long or need too much of the left operand for their width,
-/// and one whose right operand cannot be loaded before the wait, because the graph computes it. Also catches a last round of
-/// Tasks that keeps only some SMs busy.
+/// one whose right operand cannot be loaded before the wait, because the graph computes it, and one
+/// with enough columns for wide tiles. Also catches a last round of Tasks that keeps only some SMs
+/// busy, and 4-bit weights that are streamed in fewer steps than the group they are stored in,
+/// because their tiles are taken for as large as those of `f16`.
 #[rstest]
 #[case::few_rows(8, [128, 512], 148, "x, w", "grid = [d0: 4, d1: 32], stream = [d2: 128]")]
 #[case::several_tasks_per_sm(8, [128, 512], 3, "x, w", "grid = [d0: 4, d1: 240], stream = [d2: 32]")]
+#[case::packed_right_operand(8, [128, 512], 3, "x, p", "grid = [d0: 4, d1: 240], stream = [d2: 128]")]
 #[case::too_many_rows(3, [128, 512], 148, "x, w", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
 #[case::too_many_steps(8, [127, 512], 148, "x, w", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
 #[case::too_much_of_the_left_operand(8, [128, 511], 148, "x, w", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
 #[case::computed_right_operand(8, [128, 512], 148, "x, v", "grid = [d0: 128, d1: 128], stream = [d2: 64]")]
+#[case::many_columns(8, [128, 512], 2, "x, w", "grid = [d0: 128, d1: 192], stream = [d2: 64]")]
 fn products_with_few_rows_get_narrow_tasks(
     #[case] max_rows: i64,
     #[case] max_per_column: [i64; 2],
@@ -97,18 +94,24 @@ fn products_with_few_rows_get_narrow_tasks(
     let [max_steps_per_column, max_lhs_elems_per_column] = max_per_column;
     let ty = |rows: i64| format!("mkg.tensor <[{rows}, 4096], f16, gpu:0>");
     let (x, w) = (ty(4), ty(4096));
+    let p = w.replace("f16", "mxfp4");
+    let rhs = if operands == "x, p" { &p } else { &w };
     let text = format!(
-        "mkg.graph @g: builtin.function <({x}, {w}) -> ({x}, {w})>
+        "mkg.graph @g: builtin.function <({x}, {w}, {p}) -> ({x}, {w})>
         {{
-          ^entry(x: {x}, w: {w}):
+          ^entry(x: {x}, w: {w}, p: {p}):
             v = mkg.matmul (w, w) : ({w}, {w}) -> ({w});
-            y = mkg.matmul ({operands}) : ({x}, {w}) -> ({x});
+            y = mkg.matmul ({operands}) : ({x}, {rhs}) -> ({x});
             mkg.output (y, v)
         }}"
     );
     let graph = parse_graph(ctx, &text);
     lower_graph(ctx, graph, &LowerOptions::default()).expect_ok(ctx);
     let config = ScheduleConfig {
+        many_cols: Some(ManyColumnTiles {
+            min_cols: 1400 * num_sms,
+            tile_n: 192,
+        }),
         few_rows: Some(FewRowTiles {
             max_rows,
             max_lhs_elems: 1 << 16,
@@ -116,7 +119,7 @@ fn products_with_few_rows_get_narrow_tasks(
             tile_n_step: 16,
             max_tile_n: 256,
             max_tile_k: 128,
-            max_rhs_elems: 1 << 13,
+            max_rhs_bytes: 1 << 14,
             max_steps_per_column,
             max_lhs_elems_per_column,
         }),
@@ -173,33 +176,4 @@ fn rejects_unlowered_op_and_non_positive_tile() {
             value: 0,
         }
     );
-}
-
-/// A caller that tries one configuration after another must not start from an illegal graph.
-#[test]
-fn rejected_schedule_is_removed_again() {
-    let ctx = &mut Context::new();
-    // The second product reduces over the batch of the first one.
-    let graph = parse_graph(
-        ctx,
-        "mkg.graph @g: builtin.function <(mkg.tensor <[B, 4096], f16, gpu:0>, mkg.tensor <[4096, 4096], f16, gpu:0>, mkg.tensor <[128, B], f16, gpu:0>) -> (mkg.tensor <[128, 4096], f16, gpu:0>)>
-        {
-          ^entry(x: mkg.tensor <[B, 4096], f16, gpu:0>, w: mkg.tensor <[4096, 4096], f16, gpu:0>, v: mkg.tensor <[128, B], f16, gpu:0>):
-            h = mkg.matmul (x, w) : (mkg.tensor <[B, 4096], f16, gpu:0>, mkg.tensor <[4096, 4096], f16, gpu:0>) -> (mkg.tensor <[B, 4096], f16, gpu:0>);
-            y = mkg.matmul (v, h) : (mkg.tensor <[128, B], f16, gpu:0>, mkg.tensor <[B, 4096], f16, gpu:0>) -> (mkg.tensor <[128, 4096], f16, gpu:0>);
-            mkg.output (y)
-        }",
-    );
-    let mut passes = Passes::default();
-    passes.add_pass(LowerMkgToMkf::default());
-    let analyses = &mut AnalysisManager::default();
-    passes
-        .run(graph.get_operation(), ctx, analyses)
-        .expect_ok(ctx);
-
-    // Waiting for all of `h` at once would need a trigger count that depends on `B`.
-    schedule_graph(ctx, graph, &TASK_WAIT()).unwrap_err();
-    let ops: Vec<_> = graph.get_entry_block(ctx).iter(ctx).collect();
-    assert!(ops.iter().all(|&op| op_schedule(ctx, op).is_none()));
-    schedule_graph(ctx, graph, &ScheduleConfig::default()).expect_ok(ctx);
 }

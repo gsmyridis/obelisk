@@ -23,7 +23,7 @@ use pliron::{
 
 use super::{Boundary, KernelErr, KernelOp};
 use crate::{
-    access::{AccessEntry, AccessMap},
+    access::{AccessEntry, AccessMap, field_axes},
     attributes::AccessesAttr,
     axis::AxisId,
     types::FieldType,
@@ -92,7 +92,7 @@ fn check_side(
             tensors: types.len(),
         });
     }
-    let mut fields = Vec::with_capacity(types.len());
+    let mut dtypes = Vec::with_capacity(types.len());
     for (index, (ty, map)) in types.iter().zip(maps).enumerate() {
         let ty = ty.deref(ctx);
         let Some(tensor) = ty.downcast_ref::<TensorType>() else {
@@ -129,14 +129,52 @@ fn check_side(
                     });
                 }
                 AccessEntry::PinnedZero => {}
+                AccessEntry::Gathered { operand } => {
+                    if let Some(reason) = index_operand_error(ctx, side, maps, types, operand) {
+                        return Err(KernelErr::IllegalIndexOperand {
+                            side,
+                            index,
+                            dim_index,
+                            operand,
+                            reason,
+                        });
+                    }
+                }
             }
         }
-        fields.push(FieldType {
-            axes: map.axis_set(),
-            dtype: tensor.dtype(),
-        });
+        dtypes.push(tensor.dtype());
     }
-    Ok(fields)
+    let fields = dtypes.into_iter().enumerate().map(|(index, dtype)| {
+        let axes = field_axes(maps, index);
+        FieldType { axes, dtype }
+    });
+    Ok(fields.collect())
+}
+
+/// Why positions cannot be read from operand `operand`, if they cannot.
+fn index_operand_error(
+    ctx: &Context,
+    side: Boundary,
+    maps: &[AccessMap],
+    types: &[TypeHandle],
+    operand: usize,
+) -> Option<&'static str> {
+    if side == Boundary::Result {
+        // Two Tasks could write the same element.
+        return Some("but only an operand may be read at a position known at run time");
+    }
+    let (Some(map), Some(ty)) = (maps.get(operand), types.get(operand)) else {
+        return Some("which does not exist");
+    };
+    let ty = ty.deref(ctx);
+    let dtype = ty.downcast_ref::<TensorType>().map(TensorType::dtype);
+    if !dtype.is_some_and(|dtype| dtype.is_index()) {
+        Some("which is not a tensor of 32- or 64-bit integers")
+    } else if map.index_operands().next().is_some() {
+        Some("whose own positions are read from an operand")
+    } else {
+        None
+    }
 }
 
 /// The sizes of `d0..dN`, or an error naming the first axis below the last used one that no

@@ -24,7 +24,6 @@
 use super::family::LoweredFamily;
 use crate::{
     mojo,
-    plan::{TaskFamily, TaskKind},
     source::{SourceWriter, emit},
 };
 
@@ -185,7 +184,7 @@ pub fn emit_consumer_page_waits(w: &mut SourceWriter, family: &LoweredFamily) {
 pub fn emit_reservation(w: &mut SourceWriter, families: &[LoweredFamily]) {
     emit!(w, "var tasks_per_sm = 0");
     for family in families {
-        let tasks = num_tasks(family.task);
+        let tasks = mojo::num_tasks(&family.task.grid);
         if family.split > 1 {
             emit!(
                 w,
@@ -197,16 +196,4 @@ pub fn emit_reservation(w: &mut SourceWriter, families: &[LoweredFamily]) {
         emit!(w, "tasks_per_sm += ceildiv({tasks}, prepared.num_ctas)");
     }
     emit!(w, "prepared.reserve_records(ctx, tasks_per_sm)");
-}
-
-/// The number of Tasks before they are split, as Mojo source.
-fn num_tasks(task: &TaskFamily) -> String {
-    match &task.kind {
-        TaskKind::Gemm(g) => format!("{} * {}", mojo::bound(&g.grid[0]), mojo::bound(&g.grid[1])),
-        TaskKind::Attention(a) => {
-            format!("{} * {}", mojo::bound(&a.grid_m), a.config.num_kv_heads)
-        }
-        TaskKind::Gather(g) => mojo::bound(&g.grid_m),
-        TaskKind::Argmax(a) => mojo::bound(&a.grid_m),
-    }
 }

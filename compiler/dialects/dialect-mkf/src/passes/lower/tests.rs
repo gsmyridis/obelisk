@@ -132,6 +132,78 @@ fn transpose_folds_into_an_elementwise_reader() {
     }
 }
 
+/// Catches a product that reads the wrong weights: the batch axes must go to the positions, and `K`
+/// and `N` to the dimensions of one matrix. Also catches a second copy of `ids` for the bias.
+#[test]
+fn products_and_sums_read_through_a_selection() {
+    let ctx = &mut Context::new();
+    let graph = parse_graph(
+        ctx,
+        "mkg.graph @g: builtin.function <(X, W, C, I) -> (Y)> { ^entry(x: X, w: W, c: C, ids: I):
+            xs = mkg.broadcast (x) dims [0, 2] : (X) -> (XS);
+            we = mkg.take (w, ids) : (W, I) -> (WE);
+            ce = mkg.take (c, ids) : (C, I) -> (Y);
+            h = mkg.vecmat (xs, we) : (XS, WE) -> (Y);
+            y = mkg.add (h, ce) : Y;
+            mkg.output (y)
+        }",
+        &[
+            ("XS", "mkg.tensor <[B, 4, 64], f16, gpu:0>"),
+            ("X", "mkg.tensor <[B, 64], f16, gpu:0>"),
+            ("WE", "mkg.tensor <[B, 4, 64, 32], f16, gpu:0>"),
+            ("W", "mkg.tensor <[8, 64, 32], f16, gpu:0>"),
+            ("C", "mkg.tensor <[8, 32], f16, gpu:0>"),
+            ("I", "mkg.tensor <[B, 4], si32, gpu:0>"),
+            ("Y", "mkg.tensor <[B, 4, 32], f16, gpu:0>"),
+        ],
+    );
+    let lowered = lower(ctx, graph);
+    let accesses: Vec<_> = lowered.iter().map(|k| k.in_maps(ctx).to_vec()).collect();
+    let expected = [
+        "[[d0, d3], [d0, d1], [in1, d3, d2]]",
+        "[[d0, d1, d2], [d0, d1], [in1, d2]]",
+    ]
+    .map(|text| parse_from_str::<AccessesAttr>(ctx, text).expect_ok(ctx));
+    assert_eq!(accesses, expected.map(|attr| attr.accesses().to_vec()));
+
+    crate::passes::fuse_graph(ctx, graph).expect_ok(ctx);
+    verify(ctx, graph);
+    let fused = kernels(ctx, graph);
+    let maps: Vec<_> = fused.iter().map(|k| k.in_maps(ctx).to_vec()).collect();
+    let expected =
+        parse_from_str::<AccessesAttr>(ctx, "[[d0, d3], [d0, d1], [in1, d3, d2], [in1, d2]]")
+            .expect_ok(ctx);
+    assert_eq!(maps, [expected.accesses().to_vec()]);
+}
+
+/// Catches a transpose that is copied through HBM because two kernels read it, so that fusion cannot
+/// put it into either of them.
+#[test]
+fn transpose_folds_into_every_reader() {
+    let ctx = &mut Context::new();
+    let graph = parse_graph(
+        ctx,
+        "mkg.graph @g: builtin.function <(X, W) -> (Y, R)> { ^entry(x: X, w: W):
+            t = mkg.transpose (w) perm [1, 0] : (W) -> (T);
+            y = mkg.matmul (x, t) : (X, T) -> (Y);
+            r = mkg.reduce <add> (t) dims [0] : (T) -> (R);
+            mkg.output (y, r)
+        }",
+        &[
+            ("X", "mkg.tensor <[M, K], f16, gpu:0>"),
+            ("W", "mkg.tensor <[N, K], f16, gpu:0>"),
+            ("T", "mkg.tensor <[K, N], f16, gpu:0>"),
+            ("Y", "mkg.tensor <[M, N], f16, gpu:0>"),
+            ("R", "mkg.tensor <[N], f16, gpu:0>"),
+        ],
+    );
+    let lowered = lower(ctx, graph);
+    let accesses: Vec<_> = lowered.iter().map(|k| k.in_maps(ctx).to_vec()).collect();
+    let expected = ["[[d0, d2], [d1, d2]]", "[[d0, d1]]"]
+        .map(|text| parse_from_str::<AccessesAttr>(ctx, text).expect_ok(ctx));
+    assert_eq!(accesses, expected.map(|attr| attr.accesses().to_vec()));
+}
+
 /// Catches a field without the axis along which every operand is repeated.
 #[test]
 fn elementwise_op_on_repeated_values_only_is_rejected() {

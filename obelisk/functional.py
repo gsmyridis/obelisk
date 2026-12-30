@@ -23,10 +23,10 @@ The operators of :class:`~obelisk.tensor.Tensor` call these functions: ``a @ b``
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from .dtype import DType
-from .graph import DeviceRef, TensorValue, ops
+from .graph import DeviceRef, StrongTensorValueLike, TensorValue, ops
 from .tensor import Tensor, defaults
 
 __all__ = [
@@ -34,18 +34,27 @@ __all__ = [
     "argmax",
     "attention",
     "broadcast_to",
+    "cache_append",
     "cast",
     "constant",
     "functional",
     "gather",
     "matmul",
+    "max",
+    "min",
     "mul",
     "relu",
+    "reshape",
     "rms_norm",
+    "rope",
     "rsqrt",
     "silu",
+    "split",
     "sum",
+    "take",
+    "top_k_softmax",
     "transpose",
+    "vecmat",
 ]
 
 
@@ -82,16 +91,39 @@ add = functional(ops.add)
 argmax = functional(ops.argmax)
 attention = functional(ops.attention)
 broadcast_to = functional(ops.broadcast_to)
+cache_append = functional(ops.cache_append)
 cast = functional(ops.cast)
 gather = functional(ops.gather)
 matmul = functional(ops.matmul)
+max = functional(ops.max)
+min = functional(ops.min)
 mul = functional(ops.mul)
 relu = functional(ops.relu)
+reshape = functional(ops.reshape)
 rms_norm = functional(ops.rms_norm)
+rope = functional(ops.rope)
 rsqrt = functional(ops.rsqrt)
 silu = functional(ops.silu)
 sum = functional(ops.sum)
+take = functional(ops.take)
 transpose = functional(ops.transpose)
+vecmat = functional(ops.vecmat)
+
+
+def split(
+    x: StrongTensorValueLike, split_sizes: Sequence[int], axis: int = -1
+) -> list[Tensor]:
+    """Cuts a tensor into parts. See :func:`obelisk.graph.ops.split`."""
+    return [Tensor.from_graph_value(part) for part in ops.split(x, split_sizes, axis)]
+
+
+def top_k_softmax(x: StrongTensorValueLike, k: int) -> tuple[Tensor, Tensor]:
+    """Finds the ``k`` largest elements of each row, and the softmax over only those.
+
+    See :func:`obelisk.graph.ops.top_k_softmax`.
+    """
+    probs, indices = ops.top_k_softmax(x, k)
+    return Tensor.from_graph_value(probs), Tensor.from_graph_value(indices)
 
 
 def constant(

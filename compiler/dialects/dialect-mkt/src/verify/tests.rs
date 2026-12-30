@@ -76,7 +76,7 @@ fn shared_page(wait1: &str, wait2: &str) -> String {
         .replacen(push, &format!(
             "{push}
              c0 = mkt.ch_acquire (lc) : {PB};
-             c1, c_tok = mkt.load_async (lw, c0, k, lj) <offset = [c0 * 64, c1 * 128], pad = zero> : ({PB}, mkt.token );
+             c1, c_tok = mkt.load_async (lw, c0, k, lj) <offset = [c0 * 64, c1 * 128]> : ({PB}, mkt.token );
              mkt.ch_push_async (lc, c1, c_tok);"
         ), 1)
 }
@@ -191,7 +191,7 @@ fn accepts(#[case] edits: &[(&str, &str)]) {
 )]
 #[case::loader_pushes_two_a_pages_per_step(
     &[(LOAD_B, "c0_ = mkt.ch_acquire (la) : mkt.page <[128, 64], f16>;
-                c1_, c_tok = mkt.load_async (lx, c0_, li, k) <offset = [c0 * 128, c1 * 64], pad = zero> : (mkt.page <[128, 64], f16>, mkt.token );
+                c1_, c_tok = mkt.load_async (lx, c0_, li, k) <offset = [c0 * 128, c1 * 64]> : (mkt.page <[128, 64], f16>, mkt.token );
                 mkt.ch_push_async (la, c1_, c_tok);
                 b0 = mkt.ch_acquire (lb)")],
     "ChannelDeadlock"
@@ -207,6 +207,16 @@ fn accepts(#[case] edits: &[(&str, &str)]) {
 #[case::store_swaps_row_and_column(
     &[("(s0, sh, si, sj)", "(s0, sh, sj, si)")],
     "StoreNotAPartition"
+)]
+#[case::store_to_an_input(
+    &[("(x, w1, h, ev)", "(w3, w1, x, ev)"),
+      ("w2: mkt.gbuffer <[512, 512], f16, gpu:0>, y:", "w2: mkt.gbuffer <[512, 512], f16, gpu:0>, w3: mkt.gbuffer <[B, 512], f16, gpu:0>, y:"),
+      ("<inputs = 3>", "<inputs = 4>")],
+    "StoreToInput"
+)]
+#[case::output_nobody_writes(
+    &[("y: mkt.gbuffer <[B, 512], f16, gpu:0>):", "y: mkt.gbuffer <[B, 512], f16, gpu:0>, z: mkt.gbuffer <[B, 512], f16, gpu:0>):")],
+    "UnwrittenOutput"
 )]
 #[case::both_tasks_write_y(
     &[("(x, w1, h, ev)", "(x, w1, y, ev)")],
@@ -376,7 +386,7 @@ fn rejects_buffers_that_attention_would_misread(
 /// The kernel would take the bits of a float for a row number.
 #[test]
 fn rejects_gathering_by_float_indices() {
-    let text = "mkt.graph @g
+    let text = "mkt.graph @g <inputs = 2>
 {
   ^graph(table: mkt.gbuffer <[32, 16], f16, gpu:0>, idx: mkt.gbuffer <[1], f32, gpu:0>, out: mkt.gbuffer <[1, 16], f16, gpu:0>):
     mkt.tasks @gather (table, idx, out) <grid = [1]>
@@ -399,6 +409,7 @@ fn accepts_caches_that_only_attention_touches() {
 #[test]
 fn rejects_reading_a_cache_that_attention_updates() {
     let gather = ";
+    copy = mkt.alloca : mkt.gbuffer <[1, 16], f16, gpu:0>;
     mkt.tasks @gather (k, idx, copy) <grid = [1]>
     {
       ^gather(i: mkt.coord , k_: mkt.gbuffer <[32, 16], f16, gpu:0>, idx_: mkt.gbuffer <[1], si32, gpu:0>, copy_: mkt.gbuffer <[1, 16], f16, gpu:0>):
@@ -406,6 +417,18 @@ fn rejects_reading_a_cache_that_attention_updates() {
         mkt.yield ()
     }";
     let err = violation(&attention(gather));
+    assert_eq!(err, GraphVerifyErr::UpdatedBufferIsShared);
+}
+
+/// An output holds garbage before the graph runs, and attention would read it as the cache.
+#[test]
+fn rejects_updating_an_output_in_place() {
+    let text = attention("")
+        .replace("<inputs = 7>", "<inputs = 6>")
+        .replace("k: mkt.gbuffer <[32, 16], f16, gpu:0>, v:", "v:")
+        .replace("out: mkt.gbuffer <[1, 16], f16, gpu:0>):\n    mkt.tasks", "k: mkt.gbuffer <[32, 16], f16, gpu:0>, out: mkt.gbuffer <[1, 16], f16, gpu:0>):\n    mkt.tasks");
+    assert!(text.contains("k: mkt.gbuffer <[32, 16], f16, gpu:0>, out:"));
+    let err = violation(&text);
     assert_eq!(err, GraphVerifyErr::UpdatedBufferIsShared);
 }
 

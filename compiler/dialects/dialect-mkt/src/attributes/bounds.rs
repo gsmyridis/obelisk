@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use common::{Dim, ceil_div};
-use dialect_mks::{DimTriggerCount, attributes::keyword_parser};
+use common::{Dim, ceil_div, parse::keyword_parser};
+use dialect_mks::DimTriggerCount;
 use pliron::{
     combine::{Parser, attempt, choice, token},
     common_traits::Verify,

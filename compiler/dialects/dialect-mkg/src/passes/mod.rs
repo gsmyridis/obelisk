@@ -1,11 +1,18 @@
 //! Transforms from `mkg.graph` to `mkg.graph`, one file for each.
 //!
-//! [`rewrite_graph`] runs the algebraic rewrites, AR1 ([`hoist_scales`]) and AR2
-//! ([`fold_weight_scales`]). They change rounding, so a caller can turn each one
-//! off, and nothing below `mkg` may do what they do. [`split_init`](fn@split_init) runs after
-//! them and changes no result.
+//! [`fuse_attention`](fn@fuse_attention) runs first, and [`expand_rms_norms`] writes out the norms
+//! that it leaves. Neither changes a result. [`rewrite_graph`] then runs the algebraic rewrites, AR1
+//! ([`hoist_scales`]) and AR2 ([`fold_weight_scales`]). They change rounding, so a caller can turn
+//! each one off, and nothing below `mkg` may do what they do. [`split_init`](fn@split_init) runs
+//! after them and changes no result.
 //!
 //! `docs/AlgebraicRewrites.md` derives the rules.
+
+pub mod fuse_attention;
+pub use fuse_attention::fuse_attention;
+
+pub mod expand_rms_norm;
+pub use expand_rms_norm::expand_rms_norms;
 
 pub mod fold_weight_scale;
 pub use fold_weight_scale::fold_weight_scales;
@@ -16,20 +23,21 @@ pub use hoist_scale::{HoistScaleOptions, hoist_scales};
 pub mod split_init;
 pub use split_init::{InitSplit, InputSource, split_init};
 
+use common::{DType, ir::producer};
 use pliron::{
     context::{Context, Ptr},
-    input_error_noloc,
     irbuild::IRStatus,
-    op::Op,
+    op::{Op, op_cast, op_impls},
     operation::Operation,
     opts::dce::dce,
-    parsable::parse_from_str,
-    result::{ExpectOk, Result},
+    result::Result,
     value::Value,
 };
-use thiserror::Error;
 
-use crate::ops::{BroadcastOp, GraphOp, MulOp};
+use crate::{
+    interfaces::ProductOpInterface,
+    ops::{BroadcastOp, GraphOp, MulOp},
+};
 
 #[cfg(test)]
 mod tests;
@@ -80,47 +88,22 @@ pub fn rewrite_graph(
     Ok(changed)
 }
 
-/// Error from running a graph pass on an op that is not an `mkg.graph`.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("pass `{pass}` runs on an mkg.graph, got `{op_name}`")]
-pub struct NotAGraphErr {
-    pub pass: String,
-    pub op_name: String,
+/// Whether `op` is a matmul or another product of its two operands.
+fn is_product(ctx: &Context, op: Ptr<Operation>) -> bool {
+    op_impls::<dyn ProductOpInterface>(&*Operation::get_op_dyn(op, ctx))
 }
 
-/// `op` as the graph that the pass called `pass` runs on.
-///
-/// For the `Pass` impls of `mkg` and of the dialects that keep its graph.
-///
-/// # Errors
-///
-/// Returns [`NotAGraphErr`] if `op` is another op.
-pub fn expect_graph(ctx: &Context, op: Ptr<Operation>, pass: &str) -> Result<GraphOp> {
-    Operation::get_op::<GraphOp>(op, ctx).ok_or_else(|| {
-        input_error_noloc!(NotAGraphErr {
-            pass: pass.to_string(),
-            op_name: Operation::get_opid(op, ctx).to_string(),
-        })
-    })
-}
-
-/// The pre-norm SwiGLU block of Qwen3-1.7B as the front end traces it, after
-/// [`rewrite_graph`] and [`split_init`](fn@split_init): a shared starting point for the tests
-/// of every later stage.
-///
-/// # Panics
-///
-/// Panics if a pass fails.
-pub fn swiglu_fixture(ctx: &mut Context) -> (GraphOp, InitSplit) {
-    let text = include_str!("../../testdata/swiglu.mkg");
-    let op = parse_from_str(Operation::top_level_parser(), ctx, text).expect_ok(ctx);
-    let graph = Operation::get_op::<GraphOp>(op, ctx).expect("an mkg.graph");
-    let params = [false, true, true, true, true];
-    rewrite_graph(ctx, graph, &params, &RewriteOptions::default()).expect_ok(ctx);
-    let split = split_init(ctx, graph, &params)
-        .expect_ok(ctx)
-        .expect("the gain folds into the weights");
-    (graph, split)
+/// Creates the product `op` of other operands. See [`ProductOpInterface::with_operands`].
+fn product_of(
+    ctx: &mut Context,
+    op: Ptr<Operation>,
+    lhs: Value,
+    rhs: Value,
+    dtype: DType,
+) -> Result<Ptr<Operation>> {
+    let op = Operation::get_op_dyn(op, ctx);
+    let product = op_cast::<dyn ProductOpInterface>(&*op).expect("the caller checked `is_product`");
+    product.with_operands(ctx, lhs, rhs, dtype)
 }
 
 /// Inserts `op` before `mark` and gives it the source location of `like`, so
@@ -137,10 +120,7 @@ fn broadcast_factors(ctx: &Context, mul: MulOp) -> Vec<(Value, BroadcastOp)> {
     let (l, r) = (mul.get_operand_lhs(ctx), mul.get_operand_rhs(ctx));
     [(l, r), (r, l)]
         .into_iter()
-        .filter_map(|(other, b)| {
-            let b = Operation::get_op::<BroadcastOp>(b.defining_op()?, ctx)?;
-            Some((other, b))
-        })
+        .filter_map(|(other, b)| Some((other, producer::<BroadcastOp>(ctx, b)?)))
         .collect()
 }
 

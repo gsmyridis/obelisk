@@ -6,11 +6,11 @@
 
 use std::collections::HashMap;
 
-use common::TypeExt;
+use common::{DType, TypeExt, ir::producer};
 use dialect_mkt::{
     BoundExpr, ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp, ChannelReleaseOp,
-    ChannelTxType, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, PadFill, PartStepOp, RoleBudget,
-    RoleEndOp, RoleKind, RoleOp, StoreAsyncOp, TasksOp, WaitOp, YieldOp,
+    ChannelTxType, EventSignalOp, EventWaitOp, ForOp, LoadAsyncOp, PartStepOp, ReadIndexOp,
+    RoleBudget, RoleEndOp, RoleKind, RoleOp, StoreAsyncOp, TasksOp, WaitOp, YieldOp,
 };
 use pliron::{
     context::{Context, Ptr},
@@ -21,12 +21,15 @@ use pliron::{
 use super::{
     bindings::{Binding, Bindings},
     consumer::{StreamLoop, read_consumer},
-    set_once, unexpected_op,
+    mxfp4, set_once, unexpected_op,
 };
 use crate::{
     CodegenErr,
     elementwise::ElementwiseFn,
-    plan::{Channel, EventRef, GemmTask, TaskCoord, TaskFamily, TaskKind, TileInput, TileTransfer},
+    plan::{
+        Channel, EventRef, GemmTask, IndexRead, LhsMap, RhsFormat, TaskCoord, TaskFamily, TaskKind,
+        TileInput, TileTransfer,
+    },
 };
 
 pub fn read_task(
@@ -45,8 +48,8 @@ pub fn read_task(
     let storer = shell
         .storer
         .ok_or_else(|| unsupported("missing @storer role"))?;
-    let consumer = read_consumer(ctx, &name, shell.consumer.op, &shell.bindings)?;
     let mut loader = read_loader(ctx, &name, shell.loader.op, &shell.bindings, false)?;
+    let consumer = read_consumer(ctx, &name, shell.consumer.op, &shell.bindings, &loader)?;
     let stored = read_storer(ctx, &name, storer.op, &shell.bindings, consumer.out)?;
 
     let side = consumer
@@ -63,7 +66,6 @@ pub fn read_task(
     }
     .finish(
         &name,
-        [grid_m.clone(), grid_n.clone()],
         Epilogue {
             side,
             out: shell.channels[consumer.out].clone(),
@@ -75,6 +77,7 @@ pub fn read_task(
     Ok(TaskFamily {
         index,
         name,
+        grid: [grid_m.clone(), grid_n.clone()],
         task_waits,
         signals: stored.signals,
         kind: TaskKind::Gemm(Box::new(gemm)),
@@ -102,18 +105,21 @@ pub struct Epilogue {
 
 impl Products<'_> {
     /// Joins both halves of a Task, once the loads of all other channels are taken.
-    pub fn finish(
-        mut self,
-        name: &str,
-        grid: [BoundExpr; 2],
-        epilogue: Epilogue,
-    ) -> Result<GemmTask, CodegenErr> {
+    pub fn finish(mut self, name: &str, epilogue: Epilogue) -> Result<GemmTask, CodegenErr> {
         let unsupported =
             |detail: &str| CodegenErr::unsupported(format!("task `@{name}` {detail}"));
         let mut take = |channel| self.loader.take_input(name, self.channels, channel, true);
         let a = take(self.stream.a)?;
         let b = self.stream.b.iter().map(|&channel| take(channel));
         let b = b.collect::<Result<Vec<_>, _>>()?;
+        let lhs_map = match self.stream.lhs_map {
+            Some((function, channels)) => {
+                let factors = channels.into_iter().map(&mut take);
+                let factors = factors.collect::<Result<Vec<_>, _>>()?;
+                Some(LhsMap { function, factors })
+            }
+            None => None,
+        };
         if !self.loader.loads.is_empty() {
             return Err(unsupported("fills a channel that @consumer never pops"));
         }
@@ -121,26 +127,60 @@ impl Products<'_> {
         let Epilogue { side, out, .. } = &epilogue;
         let [bm, bk] = a.channel.shape;
         let bn = b[0].channel.shape[1];
-        let is_rhs =
-            |b: &TileInput| b.channel.shape == [bk, bn] && b.channel.dtype == a.channel.dtype;
-        let is_side = |s: &TileInput| s.channel.shape == [bm, bn];
+        let rhs_dtype = b[0].channel.dtype;
+        let is_rhs = |b: &TileInput| b.channel.shape == [bk, bn] && b.channel.dtype == rhs_dtype;
+        let is_side = |s: &TileInput| {
+            if s.is_per_column() {
+                s.channel.shape == [1, bn]
+                    && s.load.offsets == [None, Some((TaskCoord::GridColumn, bn))]
+            } else if s.is_per_row() {
+                s.channel.shape == [1, bm]
+            } else {
+                s.channel.shape == [bm, bn]
+            }
+        };
         if !b.iter().all(is_rhs) || !side.iter().all(is_side) || out.shape != [bm, bn] {
             return Err(unsupported("mixes tile shapes or product dtypes"));
         }
+        if let Some(map) = &lhs_map {
+            let is_factor = |f: &TileInput| {
+                f.channel.shape == [1, bk]
+                    && f.load.offsets == [None, Some((TaskCoord::StreamStep, bk))]
+            };
+            if !map.factors.iter().all(is_factor) || map.function.result_dtype() != a.channel.dtype
+            {
+                return Err(unsupported(
+                    "changes the left operand by more than a value per column, or changes its dtype",
+                ));
+            }
+        }
+        let (rhs, b) = if rhs_dtype == DType::MXFP4 {
+            let stored = b.iter().map(mxfp4::stored_tile).collect::<Option<_>>();
+            let stored = stored.ok_or_else(|| {
+                unsupported("streams 4-bit weights in tiles that are no multiple of 128 steps")
+            })?;
+            (RhsFormat::Mxfp4, stored)
+        } else if rhs_dtype == a.channel.dtype {
+            (RhsFormat::Plain, b)
+        } else {
+            return Err(unsupported("multiplies operands of two dtypes"));
+        };
         let [loader, consumer] = self.budgets;
         Ok(GemmTask {
-            grid,
             num_steps: self.stream.num_steps,
             bm,
             bn,
             bk,
             accum_dtype: self.stream.accum_dtype,
             a,
+            lhs_map,
             b,
+            rhs,
             side: epilogue.side,
             out: epilogue.out,
             row_sums: self.stream.row_sums,
             epilogue: epilogue.function,
+            index_reads: self.loader.index_reads,
             step_waits: self.loader.step_waits,
             store: epilogue.store,
             loader,
@@ -153,6 +193,16 @@ impl Products<'_> {
 // =======================================================================
 // Channels and Roles
 // =======================================================================
+
+/// The shape of a 1D or 2D tile as rows and columns. A 1D tile has one row, like the 1D buffers in
+/// [`TileTransfer`].
+pub fn matrix_shape(shape: &[i64]) -> Option<[i64; 2]> {
+    match *shape {
+        [cols] => Some([1, cols]),
+        [rows, cols] => Some([rows, cols]),
+        _ => None,
+    }
+}
 
 /// What the body of a warp-specialized Task declares.
 pub struct TaskShell {
@@ -189,21 +239,19 @@ pub fn read_shell(
             );
             let ty = ChannelTxType::of_value(ctx, tx)
                 .map_err(|_| CodegenErr::unsupported("invalid channel tx type"))?;
-            let &[rows, cols] = ty.shape() else {
-                return Err(CodegenErr::unsupported(format!(
-                    "task `@{name}` channel must be 2D, got rank {}",
+            let shape = matrix_shape(ty.shape()).ok_or_else(|| {
+                CodegenErr::unsupported(format!(
+                    "task `@{name}` channel must be 1D or 2D, got rank {}",
                     ty.shape().len()
-                )));
-            };
+                ))
+            })?;
             channels.push(Channel {
                 depth: ty.depth(),
-                shape: [rows, cols],
+                shape,
                 dtype: ty.dtype(),
             });
         } else if let Some(role) = Operation::get_op::<RoleOp>(op, ctx) {
-            let config = role
-                .get_attr_cfg(ctx)
-                .ok_or_else(|| CodegenErr::unsupported("role missing cfg"))?;
+            let config = role.config(ctx);
             let slot = match config.kind() {
                 RoleKind::Loader => &mut loader,
                 RoleKind::Consumer => &mut consumer,
@@ -235,11 +283,12 @@ pub fn read_shell(
 // Loader
 // =======================================================================
 
-/// What `@loader` does, in the order of its template: the waits of the Task, the stream loop, and
-/// then the loads that run once per Task.
+/// What `@loader` does, in the order of its template: the waits of the Task, the reads that say where
+/// tiles are, the stream loop, and then the loads that run once per Task.
 #[derive(Default)]
 pub struct Loader {
     pub task_waits: Vec<EventRef>,
+    index_reads: Vec<IndexRead>,
     step_waits: Vec<EventRef>,
     /// The one load that fills each channel.
     loads: HashMap<usize, Load>,
@@ -266,10 +315,18 @@ pub fn read_loader(
         if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {
             set_once(&mut stream, for_op, "mkt.for in @loader", task_name)?;
         } else if !Operation::is_op::<RoleEndOp>(op, ctx) {
-            if Operation::is_op::<EventWaitOp>(op, ctx) == stream.is_some() {
+            let read_index = Operation::get_op::<ReadIndexOp>(op, ctx);
+            let is_first = read_index.is_some() || Operation::is_op::<EventWaitOp>(op, ctx);
+            if is_first == stream.is_some() {
                 return Err(CodegenErr::unsupported(format!(
-                    "@loader of `@{task_name}` must wait before its mkt.for and load once-per-Task tiles after it"
+                    "@loader of `@{task_name}` must wait and read indices before its mkt.for and load once-per-Task tiles after it"
                 )));
+            }
+            if let Some(read) = read_index {
+                let index = Binding::Index(loader.index_reads.len());
+                loader.index_reads.push(bindings.index_read(ctx, read)?);
+                bindings.bind(read.get_result_index(ctx), index);
+                continue;
             }
             loader.read_op(ctx, task_name, op, &bindings, false)?;
         }
@@ -310,6 +367,11 @@ pub fn read_loader(
 }
 
 impl Loader {
+    /// The load that fills `channel`.
+    pub fn transfer(&self, channel: usize) -> Option<&TileTransfer> {
+        self.loads.get(&channel).map(|load| &load.transfer)
+    }
+
     /// Joins a channel with the load that fills it, which must run once per step or once per Task.
     fn take_input(
         &mut self,
@@ -346,28 +408,17 @@ impl Loader {
         let unsupported =
             |detail: &str| CodegenErr::unsupported(format!("@loader of `@{task_name}`: {detail}"));
         if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
-            let event = bindings.awaited_event(ctx, wait)?;
+            let event = bindings.event(ctx, &wait)?;
             if per_step {
                 self.step_waits.push(event);
             } else {
                 self.task_waits.push(event);
             }
         } else if let Some(load) = Operation::get_op::<LoadAsyncOp>(op, ctx) {
-            let channel = load
-                .page(ctx)
-                .defining_op()
-                .and_then(|def| Operation::get_op::<ChannelAcquireOp>(def, ctx))
+            let channel = producer::<ChannelAcquireOp>(ctx, load.page(ctx))
                 .and_then(|acquire| bindings.written_channel(acquire.get_operand_tx(ctx)))
                 .ok_or_else(|| unsupported("load_async uses unknown page"))?;
-            // TMA always fills what lies outside the tensor with zeros.
-            if load.get_attr_pad(ctx).map(|a| a.fill()) != Some(PadFill::Zero) {
-                return Err(unsupported("load_async must fill with zero"));
-            }
-            let transfer = bindings.transfer(
-                load.buffer(ctx),
-                &load.coord_operands(ctx),
-                load.get_attr_offset(ctx),
-            )?;
+            let transfer = bindings.transfer(ctx, &load)?;
             let load = Load { per_step, transfer };
             if self.loads.insert(channel, load).is_some() {
                 return Err(unsupported("more than one load_async per channel"));
@@ -413,14 +464,10 @@ fn read_storer(
                 return Err(unsupported("pops unexpected channel"));
             }
         } else if let Some(op) = Operation::get_op::<StoreAsyncOp>(op, ctx) {
-            let transfer = bindings.transfer(
-                op.buffer(ctx),
-                &op.coord_operands(ctx),
-                op.get_attr_offset(ctx),
-            )?;
+            let transfer = bindings.transfer(ctx, &op)?;
             set_once(&mut store, transfer, "store_async", task_name)?;
         } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
-            signals.push(bindings.signalled_event(ctx, signal)?);
+            signals.push(bindings.event(ctx, &signal)?);
         } else if !(Operation::is_op::<WaitOp>(op, ctx)
             || Operation::is_op::<ChannelReleaseOp>(op, ctx)
             || Operation::is_op::<RoleEndOp>(op, ctx))

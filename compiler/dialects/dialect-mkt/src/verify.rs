@@ -7,7 +7,7 @@
 //! | T1 | A Task is wholly in Stage A or wholly in Stage B. Roles share values only through channels, and each end of a channel belongs to one role. | here, and the verifiers of `mkt.tasks` and `mkt.role` |
 //! | T2 | A page or token is used exactly once, in order, and never while a transfer or an MMA still uses it. | `verify/linear.rs` |
 //! | T3 | The roles of a Task always finish and leave their channels empty. | `verify/progress.rs` |
-//! | T4 | A buffer has one writer, every Event fires, and a load waits for every tile that it touches. | `verify/hbm.rs`, on what `verify/accesses.rs` collects |
+//! | T4 | A buffer has one writer, which is the caller for an input and a Task for any other, every Event fires, and a load waits for every tile that it touches. | `verify/hbm.rs`, on what `verify/accesses.rs` collects |
 //! | T5 | Sizes, counts, strides, divisors and budgets are positive. | the verifiers of ops, types and attributes |
 //!
 //! A graph that passes is safe for every positive value of the symbolic sizes. This assumes that
@@ -22,7 +22,7 @@ mod progress;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use common::TypeExt;
 use dialect_mks::DimTriggerCount;
@@ -43,8 +43,8 @@ use crate::{
     ops::{
         AllocBufferOp, ChannelAcquireOp, ChannelOp, ChannelPopOp, ChannelPushAsyncOp,
         ChannelPushOp, ChannelReleaseOp, EventSignalOp, EventWaitOp, EventsOp, ForOp, GraphOp,
-        LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, PartStepOp, ReadPageOp, RoleEndOp, RoleOp,
-        StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TasksOp, TileZeroOp, WaitOp,
+        LoadAsyncOp, LoadTileOp, MmaAsyncOp, MmaOp, PartStepOp, ReadIndexOp, ReadPageOp, RoleEndOp,
+        RoleOp, StoreAsyncOp, StoreTileOp, StructuredTaskOpInterface, TasksOp, TileZeroOp, WaitOp,
         WritePageOp, YieldOp, is_tile_math,
     },
     types::ChannelTxType,
@@ -99,6 +99,10 @@ pub enum GraphVerifyErr {
     ChannelNotDrained { channel: usize },
 
     // -- T4: writes --
+    #[error("T4: a store writes to an input, which may only be read or updated in place")]
+    StoreToInput,
+    #[error("T4: no Task writes output {index} of the graph")]
+    UnwrittenOutput { index: usize },
     #[error("T4: an HBM buffer is written by more than one store")]
     MultipleWriters,
     #[error("T4: store tiles do not cover the buffer exactly once")]
@@ -140,6 +144,8 @@ pub enum GraphVerifyErr {
     UpdatedBufferIsShared,
     #[error("T4: an mkt.tasks cannot load from a buffer it also stores to")]
     TaskReadsOwnOutput,
+    #[error("T4: a position from mkt.read_index can only say where a load reads")]
+    MisusedReadIndex,
     #[error("T4: no earlier mkt.event_wait guarantees that every tile this load touches is stored")]
     LoadNotCovered,
 }
@@ -165,6 +171,17 @@ pub fn is_task_structured(ctx: &Context, tasks: TasksOp) -> bool {
     ops.any(|op| is_structured_task_op(ctx, op))
 }
 
+/// Whether the Tasks of `tasks`, in Stage A, multiply matrices. Warp specialization is for these.
+pub fn is_task_product(ctx: &Context, tasks: TasksOp) -> bool {
+    let is_mma = |op: Ptr<Operation>| Operation::is_op::<MmaOp>(op, ctx);
+    let body = tasks.get_body_block(ctx).deref(ctx);
+    body.iter(ctx)
+        .any(|op| match Operation::get_op::<ForOp>(op, ctx) {
+            Some(for_op) => for_op.get_body_block(ctx).deref(ctx).iter(ctx).any(is_mma),
+            None => is_mma(op),
+        })
+}
+
 fn is_structured_task_op(ctx: &Context, op: Ptr<Operation>) -> bool {
     op_impls::<dyn StructuredTaskOpInterface>(&*Operation::get_op_dyn(op, ctx))
 }
@@ -179,13 +196,13 @@ pub fn verify_mkt_graph(ctx: &Context, graph: GraphOp) -> Result<()> {
     verify_operation(graph.get_operation(), ctx)?;
 
     let mut events: Vec<EventsOp> = Vec::new();
-    let mut allocated: HashSet<Value> = HashSet::new();
     let mut tasks: Vec<TaskAccesses> = Vec::new();
 
     for op in graph.get_entry_block(ctx).deref(ctx).iter(ctx) {
-        if let Some(alloc) = Operation::get_op::<AllocBufferOp>(op, ctx) {
-            allocated.insert(alloc.get_result_buf(ctx));
-        } else if let Some(ev) = Operation::get_op::<EventsOp>(op, ctx) {
+        if Operation::is_op::<AllocBufferOp>(op, ctx) {
+            continue;
+        }
+        if let Some(ev) = Operation::get_op::<EventsOp>(op, ctx) {
             events.push(ev);
         } else if let Some(task) = Operation::get_op::<TasksOp>(op, ctx) {
             tasks.push(verify_task(ctx, task)?);
@@ -198,7 +215,7 @@ pub fn verify_mkt_graph(ctx: &Context, graph: GraphOp) -> Result<()> {
         }
     }
 
-    hbm::verify_hbm(ctx, &events, &allocated, &tasks)
+    hbm::verify_hbm(ctx, graph, &events, &tasks)
 }
 
 // =======================================================================
@@ -338,13 +355,14 @@ fn is_shared_op(ctx: &Context, op: Ptr<Operation>) -> bool {
         || Operation::is_op::<EventWaitOp>(op, ctx)
         || Operation::is_op::<EventSignalOp>(op, ctx)
         || Operation::is_op::<PartStepOp>(op, ctx)
+        || Operation::is_op::<ReadIndexOp>(op, ctx)
         || Operation::is_op::<StoreTileOp>(op, ctx)
+        || Operation::is_op::<MmaOp>(op, ctx)
 }
 
 fn is_stage_a_op(ctx: &Context, op: Ptr<Operation>) -> bool {
     is_shared_op(ctx, op)
         || Operation::is_op::<LoadTileOp>(op, ctx)
-        || Operation::is_op::<MmaOp>(op, ctx)
         || is_structured_task_op(ctx, op)
 }
 

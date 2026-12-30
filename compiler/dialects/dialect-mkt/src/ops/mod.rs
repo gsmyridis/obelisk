@@ -20,7 +20,7 @@ mod coords;
 pub use coords::CoordErr;
 
 mod events;
-pub use events::{EventOpErr, EventSignalOp, EventWaitOp, EventsOp};
+pub use events::{EventAccessOp, EventOpErr, EventSignalOp, EventWaitOp, EventsOp};
 
 mod graph;
 pub use graph::{AllocBufferOp, GraphOp, GraphOpErr, TasksOp};
@@ -31,7 +31,8 @@ pub use isolation::IsolationErr;
 mod math;
 pub use math::{
     TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMathErr, TileMathOpInterface,
-    TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp, is_tile_math,
+    TileMaxOp, TileMinOp, TileMulOp, TileReduceOp, TileReluOp, TileRsqrtOp, TileSiluOp, TileZeroOp,
+    build_elementwise, is_tile_math,
 };
 
 mod mma;
@@ -46,8 +47,10 @@ pub use role::{RoleEndOp, RoleErr, RoleOp};
 mod structured;
 pub use structured::{
     ArgmaxMergeOp, ArgmaxPartOp, ArgmaxRowsOp, DimFootprint, GatherRowsErr, GatherRowsOp,
-    HbmAccess, HbmAccessKind, StructuredTaskOpInterface,
+    HbmAccess, HbmAccessKind, StructuredTaskOpInterface, TopKSoftmaxRowsOp,
 };
 
 mod transfer;
-pub use transfer::{LoadAsyncOp, LoadTileOp, StoreAsyncOp, StoreTileOp, TransferErr};
+pub use transfer::{
+    LoadAsyncOp, LoadTileOp, ReadIndexOp, StoreAsyncOp, StoreTileOp, TransferErr, TransferOp,
+};

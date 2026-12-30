@@ -10,8 +10,8 @@ A megakernel is launched once and contains all the work, divided into Tasks.
 A Task starts as soon as the data that it needs is ready, no matter what the rest of the GPU is doing.
 Obelisk plans the tiles, the memory and the dependencies at compile time, and checks in the task graph that no Task reads data too early or waits forever.
 
-It targets NVIDIA Hopper (H100, H200) and Blackwell for data centers (B200), and can compile a whole decode step of Qwen3 (1.7B and 8B) and Llama 3.2 (1B and 3B).
-It is a research project: there is no prefill and no server, and nothing is tuned for Blackwell yet.
+It targets NVIDIA Hopper (H100, H200) and Blackwell for data centers (B200), and can compile a whole decode step of Qwen3 (1.7B and 8B), Llama 3.2 (1B and 3B) and GPT-OSS 20B, a mixture of experts.
+It is a research project: there is no prefill and no server, and only a few models and tile sizes [have run on GPUs](docs/Improvements.md#correctness).
 
 ## Example
 
@@ -35,7 +35,7 @@ All of this runs without a GPU.
 
 `graph.emit_mojo(target=Target.BLACKWELL)`, with `Target` from `obelisk.compiler`, emits it for a B200 instead of an H100.
 
-On a machine with an H100 or H200, a session builds the program and runs it:
+On a machine with an H100 or H200, a session builds the program and runs it. On a B200, compile what `emit_mojo` emitted for Blackwell instead of `graph`:
 
 ```python
 from obelisk.engine import InferenceSession
@@ -86,7 +86,18 @@ Tests that need no GPU:
 cargo test --workspace
 pixi run python -m unittest obelisk.tests.test_frontend obelisk.tests.test_engine \
     obelisk.tests.test_emitted_mojo obelisk.tests.test_architectures obelisk.tests.test_timeline
-uv run --no-project --python 3.12 --with rich python -m unittest discover -s bench/tests -t bench
+uv run --no-project --python 3.12 --with rich --with numpy python -m unittest discover -s bench/tests -t bench
+```
+
+Two mistakes only show when the kernels are assembled: registers that spill, and a register limit that
+is ignored. If `OBELISK_PTXAS` names the `ptxas` of CUDA, `test_emitted_mojo` checks for both. There is
+no `ptxas` for macOS, but the one for Linux runs in Docker. It is in the PyPI package `nvidia-cuda-nvcc`,
+and the variable then names a script such as this one:
+
+```sh
+#!/bin/sh
+exec docker run --rm --platform linux/amd64 -v "$PWD:/ptx" -w /ptx \
+    -v /path/to/folder/of/ptxas:/cuda:ro ubuntu:24.04 /cuda/ptxas "$@"
 ```
 
 The kernels themselves are tested on an H100, H200 or B200, and the tests are skipped elsewhere:
@@ -99,39 +110,26 @@ Before a commit: `cargo fmt`, `cargo clippy --workspace --all-targets` and `ruff
 
 ## Performance
 
-Median time per output token for Qwen3-1.7B on an H100 SXM (3.35 TB/s), with prompts of 64 tokens, 1024 generated tokens, greedy decoding and `bf16`:
+Median time per output token when generating 1024 tokens from prompts of 64, with greedy decoding and `bf16`.
+The dashed line is the limit set by the memory bandwidth: no engine can be faster than reading the weights and the caches once per token.
 
-| Batch size | 1 | 4 | 16 |
-| --- | --- | --- | --- |
-| Limit set by the memory bandwidth | 1.047 ms | 1.106 ms | 1.343 ms |
-| Obelisk, megakernel | 2.108 ms | 2.313 ms | 2.920 ms |
-| Obelisk, the same Tasks as separate kernels | 2.290 ms | 2.450 ms | 3.085 ms |
-| vLLM 0.35.0, two runs | 2.288 / 2.366 ms | 2.366 / 2.464 ms | 2.732 / 2.816 ms |
-| MPK | 2.676 ms | 2.696 ms | 2.905 ms |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/decode-h100-dark.svg">
+  <img alt="Bar graph of the time per output token on an H100. Obelisk is the fastest engine on Qwen3-1.7B at batch sizes 1, 4 and 16. On Llama 3.2 1B, MegaKittens is faster at batch size 1 and vLLM at 16." src="docs/assets/decode-h100-light.svg">
+</picture>
 
-Obelisk and the other engines ran on different machines of the same type, between which vLLM varied by 3 to 4%.
-MPK started from prompts of one token and decoded up to the same lengths.
-This is one model.
+All engines ran on the same H100 on 27 December 2026.
+Obelisk's kernels have become faster since then: on another H100, Qwen3-1.7B took 1.686, 1.837 and 2.257 ms on 28 December.
 
-The same workload on a B200 (8 TB/s).
-The other engines ran once on one machine on 27 December 2026, and Obelisk on another one a night later, with fewer repetitions.
-On that second machine, which has a slower CPU, SGLang took 1.583, 1.623 and 1.714 ms for Qwen3-1.7B, so differences of a few percent say little:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/decode-b200-dark.svg">
+  <img alt="Bar graph of the time per output token on a B200. On Qwen3-1.7B, Obelisk is ahead of SGLang by 1 to 3%, which is about level. On Llama 3.2 1B, Obelisk is the fastest engine at every batch size." src="docs/assets/decode-b200-light.svg">
+</picture>
 
-| Batch size | 1 | 4 | 16 |
-| --- | --- | --- | --- |
-| **Qwen3-1.7B**, limit set by the memory bandwidth | 0.438 ms | 0.463 ms | 0.562 ms |
-| Obelisk | 1.271 ms | 1.373 ms | 1.522 ms |
-| SGLang 1.0.1 | 1.280 ms | 1.347 ms | 1.448 ms |
-| vLLM 0.35.0 | 1.493 ms | 1.698 ms | 1.933 ms |
-| MPK | 2.109 ms | 2.114 ms | 2.548 ms |
-| PyTorch 2.16, compiled | 2.196 ms | 2.624 ms | 3.961 ms |
-| **Llama 3.2 1B**, limit set by the memory bandwidth | 0.311 ms | 0.318 ms | 0.347 ms |
-| Obelisk | 0.824 ms | 0.868 ms | 0.949 ms |
-| SGLang 1.0.1 | 1.260 ms | 1.295 ms | 1.332 ms |
-| vLLM 0.35.0 | 1.455 ms | 1.495 ms | 1.692 ms |
-| PyTorch 2.16, compiled | 1.338 ms | 1.654 ms | 2.437 ms |
+On the B200, Obelisk and SGLang ran on one machine for Qwen3-1.7B, and the other results come from several machines, so differences of a few percent say little.
 
-[Improvements](docs/Improvements.md) says where the time goes on a B200.
+[Results](docs/benchmarking/Results.md) has all numbers, for every supported model, and what limits each comparison.
+[Performance Choices](docs/performance/Choices.md) explains why the kernels are built as they are, and [Improvements](docs/Improvements.md#performance) where time is still lost.
 The time to the first token is not compared, because Obelisk feeds the prompt token by token.
 [Benchmarking](docs/benchmarking/Benchmarking.md) explains the method, and [bench/](bench/README.md) runs it.
 

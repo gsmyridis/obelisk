@@ -1,10 +1,10 @@
 //! Lowering of `mkg.reduce`.
 
-use common::TypeExt;
+use common::{TypeExt, ir::AppendTo};
 use dialect_mkg::{ops::ReduceOp as MkgReduceOp, types::TensorType};
-use pliron::{context::Context, op::Op, result::Result, r#type::Typed};
+use pliron::{context::Context, result::Result, r#type::Typed};
 
-use super::first_axes;
+use super::{first_axes, views::resolve_transposes};
 use crate::{
     access::{AccessEntry, AccessMap},
     attributes::AccessesAttr,
@@ -28,8 +28,10 @@ pub(super) fn lower_reduce(ctx: &mut Context, reduce: MkgReduceOp) -> Result<Ker
     for (&dim, &axis) in kept_dims.iter().chain(&reduced_dims).zip(&axes) {
         read[dim] = AccessEntry::Axis(axis);
     }
-    let written = kept_dims.iter().map(|&dim| read[dim]).collect();
+    let written: Vec<_> = kept_dims.iter().map(|&dim| read[dim]).collect();
     let reduced = AxisSet::from_axes(&axes[kept_dims.len()..]);
+
+    let (input, read) = resolve_transposes(ctx, input, read);
 
     let kernel = KernelOp::new(
         ctx,
@@ -40,8 +42,7 @@ pub(super) fn lower_reduce(ctx: &mut Context, reduce: MkgReduceOp) -> Result<Ker
     )?;
     let body = kernel.get_body_block(ctx);
     let arg = body.deref(ctx).get_argument(0);
-    let combined = ReduceOp::new(ctx, reduce.combiner(ctx), arg, reduced)?;
-    combined.get_operation().insert_at_back(body, ctx);
+    let combined = ReduceOp::new(ctx, reduce.combiner(ctx), arg, reduced)?.append_to(ctx, body);
     kernel.set_yield(ctx, vec![combined.get_result_res(ctx)])?;
     Ok(kernel)
 }

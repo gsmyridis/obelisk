@@ -11,7 +11,7 @@ use pliron::{
 };
 
 use super::remap::AxisRemap;
-use crate::{axis::AxisSet, interfaces::ReduceOpInterface, ops::KernelOp};
+use crate::{access::AccessMap, axis::AxisSet, interfaces::ReduceOpInterface, ops::KernelOp};
 
 /// Whether a producer and a consumer (in that order) may fuse over the consumer's operand with
 /// the given index, which is the producer's result.
@@ -23,18 +23,28 @@ pub(super) struct FusedAxes {
     pub(super) consumer: AxisRemap,
 }
 
-/// The conditions common to every rule. `producer` has one result with one use, so nothing
-/// between the two kernels can depend on it, and the fused kernel can stand where `consumer`
-/// does. Both kernels are complete and on one device.
+/// The conditions common to every rule, except that the producer's result must have no other use:
+/// then nothing between the two kernels can depend on it, and the fused kernel can stand where
+/// `consumer` does. Both kernels are complete and on one device.
+///
+/// `consumer` must not read positions from the shared tensor, its operand `opd_idx`: a position has
+/// to come from memory, and the fused kernel has no such tensor.
 ///
 /// TODO: relax the single-use condition with multi-output fusion.
-pub(super) fn is_fusible_edge(ctx: &Context, producer: KernelOp, consumer: KernelOp) -> bool {
+pub(super) fn is_fusible_edge(
+    ctx: &Context,
+    producer: KernelOp,
+    consumer: KernelOp,
+    opd_idx: usize,
+) -> bool {
     let op = producer.get_operation().deref(ctx);
+    let c_maps = consumer.in_maps(ctx);
+    let mut index_operands = c_maps.iter().flat_map(AccessMap::index_operands);
     op.get_num_results() == 1
-        && op.get_result(0).num_uses(ctx) == 1
         && producer.yield_op(ctx).is_some()
         && consumer.yield_op(ctx).is_some()
         && producer.device(ctx) == consumer.device(ctx)
+        && !index_operands.any(|operand| operand == opd_idx)
 }
 
 /// SF1: `consumer` is elementwise and has no axis beyond those of the shared

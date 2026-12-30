@@ -4,7 +4,7 @@
 //! `mkt.tile_zero` implement [`TileMathOpInterface`], and warp specialization copies those into
 //! the consumer role unchanged.
 
-use common::{Combiner, DType, TypeExt, impl_same_type_unary_op};
+use common::{Combiner, DType, TypeExt, impl_elementwise_ops, impl_same_type_unary_op};
 use pliron::{
     builtin::{
         attributes::FPDoubleAttr,
@@ -90,12 +90,47 @@ pub fn is_tile_math(ctx: &Context, op: Ptr<Operation>) -> bool {
 }
 
 // =======================================================================
-// Elementwise Ops That Keep the Type: ReLU, SiLU, rsqrt, Add and Mul
+// Elementwise Ops That Keep the Type
 // =======================================================================
 
-/// Implements `new(ctx, lhs, rhs)` for an op with two operands and one result of the same type.
-macro_rules! impl_same_type_binary_op {
-    ($op:ident) => {
+macro_rules! unary_op {
+    ($(#[$doc:meta])* $op:ident = $name:literal) => {
+        $(#[$doc])*
+        #[pliron_op(
+            name = $name,
+            format = "`(` $0 `) : ` type($0)",
+            operands = (input: TileType),
+            results = (res: TileType),
+            interfaces = [
+                OneOpdInterface, OneResultInterface, SameOperandsType, SameResultsType,
+                SameOperandsAndResultType, TileMathOpInterface,
+            ],
+            verifier = "succ",
+        )]
+        #[derive(Debug)]
+        pub struct $op;
+
+        impl_same_type_unary_op!($op, TileType);
+    };
+}
+
+macro_rules! binary_op {
+    ($(#[$doc:meta])* $op:ident = $name:literal) => {
+        $(#[$doc])*
+        #[pliron_op(
+            name = $name,
+            format = "`(` $0 `, ` $1 `) : ` type($0)",
+            operands = (lhs: TileType, rhs: TileType),
+            results = (res: TileType),
+            interfaces = [
+                NOpdsInterface<2>, OneResultInterface, SameOperandsType, SameResultsType,
+                SameOperandsAndResultType, TileMathOpInterface,
+            ],
+            verifier = "succ",
+        )]
+        #[derive(Debug)]
+        pub struct $op;
+
         impl $op {
             /// Creates the op. The result has the type of the operands.
             ///
@@ -113,90 +148,45 @@ macro_rules! impl_same_type_binary_op {
     };
 }
 
-/// `relu(x) = max(x, 0)` on every element.
-#[pliron_op(
-    name = "mkt.tile_relu",
-    format = "`(` $0 `) : ` type($0)",
-    operands = (input: TileType),
-    results = (res: TileType),
-    interfaces = [
-        OneOpdInterface, OneResultInterface, SameOperandsType, SameResultsType,
-        SameOperandsAndResultType, TileMathOpInterface,
-    ],
-    verifier = "succ",
-)]
-#[derive(Debug)]
-pub struct TileReluOp;
+unary_op! {
+    /// `relu(x) = max(x, 0)` on every element.
+    TileReluOp = "mkt.tile_relu"
+}
 
-impl_same_type_unary_op!(TileReluOp, TileType);
+unary_op! {
+    /// `silu(x) = x / (1 + exp(-x))` on every element.
+    TileSiluOp = "mkt.tile_silu"
+}
 
-/// `silu(x) = x / (1 + exp(-x))` on every element.
-#[pliron_op(
-    name = "mkt.tile_silu",
-    format = "`(` $0 `) : ` type($0)",
-    operands = (input: TileType),
-    results = (res: TileType),
-    interfaces = [
-        OneOpdInterface, OneResultInterface, SameOperandsType, SameResultsType,
-        SameOperandsAndResultType, TileMathOpInterface,
-    ],
-    verifier = "succ",
-)]
-#[derive(Debug)]
-pub struct TileSiluOp;
+unary_op! {
+    /// `rsqrt(x) = 1 / sqrt(x)` on every element.
+    TileRsqrtOp = "mkt.tile_rsqrt"
+}
 
-impl_same_type_unary_op!(TileSiluOp, TileType);
+binary_op! {
+    /// Elementwise sum of two tiles of one type.
+    TileAddOp = "mkt.tile_add"
+}
 
-/// `rsqrt(x) = 1 / sqrt(x)` on every element.
-#[pliron_op(
-    name = "mkt.tile_rsqrt",
-    format = "`(` $0 `) : ` type($0)",
-    operands = (input: TileType),
-    results = (res: TileType),
-    interfaces = [
-        OneOpdInterface, OneResultInterface, SameOperandsType, SameResultsType,
-        SameOperandsAndResultType, TileMathOpInterface,
-    ],
-    verifier = "succ",
-)]
-#[derive(Debug)]
-pub struct TileRsqrtOp;
+binary_op! {
+    /// Elementwise product of two tiles of one type.
+    TileMulOp = "mkt.tile_mul"
+}
 
-impl_same_type_unary_op!(TileRsqrtOp, TileType);
+binary_op! {
+    /// The smaller element of two tiles of one type.
+    TileMinOp = "mkt.tile_min"
+}
 
-/// Elementwise sum of two tiles of one type.
-#[pliron_op(
-    name = "mkt.tile_add",
-    format = "`(` $0 `, ` $1 `) : ` type($0)",
-    operands = (lhs: TileType, rhs: TileType),
-    results = (res: TileType),
-    interfaces = [
-        NOpdsInterface<2>, OneResultInterface, SameOperandsType, SameResultsType,
-        SameOperandsAndResultType, TileMathOpInterface,
-    ],
-    verifier = "succ",
-)]
-#[derive(Debug)]
-pub struct TileAddOp;
+binary_op! {
+    /// The larger element of two tiles of one type.
+    TileMaxOp = "mkt.tile_max"
+}
 
-impl_same_type_binary_op!(TileAddOp);
-
-/// Elementwise product of two tiles of one type.
-#[pliron_op(
-    name = "mkt.tile_mul",
-    format = "`(` $0 `, ` $1 `) : ` type($0)",
-    operands = (lhs: TileType, rhs: TileType),
-    results = (res: TileType),
-    interfaces = [
-        NOpdsInterface<2>, OneResultInterface, SameOperandsType, SameResultsType,
-        SameOperandsAndResultType, TileMathOpInterface,
-    ],
-    verifier = "succ",
-)]
-#[derive(Debug)]
-pub struct TileMulOp;
-
-impl_same_type_binary_op!(TileMulOp);
+impl_elementwise_ops! {
+    Unary { Relu => TileReluOp, Silu => TileSiluOp, Rsqrt => TileRsqrtOp }
+    Binary { Add => TileAddOp, Mul => TileMulOp, Min => TileMinOp, Max => TileMaxOp }
+}
 
 // =======================================================================
 // TileCastOp (`mkt.tile_cast`)

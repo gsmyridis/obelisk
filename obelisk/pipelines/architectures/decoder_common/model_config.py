@@ -1,4 +1,4 @@
-"""Hyperparameters that dense causal language models have in common."""
+"""Hyperparameters that causal language models have in common."""
 
 from __future__ import annotations
 
@@ -7,12 +7,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
-from obelisk.nn import Llama3RopeScaling
+from obelisk.nn import Llama3RopeScaling, RopeScaling, YarnRopeScaling
+
+ROPE_SCALINGS = (Llama3RopeScaling, YarnRopeScaling)
+"""The scalings of RoPE that a checkpoint may ask for."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DecoderConfig:
-    """Hyperparameters of a dense decoder-only model.
+    """Hyperparameters of a decoder-only model.
 
     Each architecture has a subclass, which gives defaults for what its published sizes have
     in common. The fields have the names of the checkpoint's ``config.json``.
@@ -24,6 +27,13 @@ class DecoderConfig:
     qk_norm: ClassVar[bool]
     """Whether each query and key head is RMS-normalized. A property of the architecture,
     which no ``config.json`` mentions."""
+
+    attention_bias: ClassVar[bool] = False
+    """Whether the projections of attention add a bias."""
+
+    attention_sinks: ClassVar[bool] = False
+    """Whether each query head has a learned score that takes part in its softmax without a token
+    behind it, so that a head can attend to nothing."""
 
     hidden_size: int
     """The size of the vector that represents a token between layers."""
@@ -56,7 +66,7 @@ class DecoderConfig:
     tie_word_embeddings: bool
     """Whether the LM head is the transpose of the embedding rather than its own weight."""
 
-    rope_scaling: Llama3RopeScaling | None = None
+    rope_scaling: RopeScaling | None = None
     """How the rotations are slowed down for long contexts, or ``None`` if they are not."""
 
     max_position_embeddings: int = 4096
@@ -73,16 +83,19 @@ class DecoderConfig:
         """The size of one row of a KV cache."""
         return self.num_key_value_heads * self.head_dim
 
+    def attention_window(self, layer: int) -> int | None:
+        """How many tokens a query of layer ``layer`` attends to at most, or ``None`` for all."""
+        return None
+
     @classmethod
     def from_dict(cls, values: Mapping[str, Any]) -> Self:
         """Returns the config that :func:`dataclasses.asdict` made ``values`` from."""
-        scaling = values["rope_scaling"]
-        return cls(
-            **{
-                **values,
-                "rope_scaling": scaling and Llama3RopeScaling(**scaling),
-            }
-        )
+        # A file has neither the class of the scaling, which its fields tell, nor tuples.
+        values = {name: _hashable(value) for name, value in values.items()}
+        if scaling := values["rope_scaling"]:
+            kind = next(c for c in ROPE_SCALINGS if _field_names(c) == set(scaling))
+            values["rope_scaling"] = kind(**scaling)
+        return cls(**values)
 
     def check_checkpoint(self, huggingface_config: Mapping[str, Any]) -> None:
         """Checks that a checkpoint has these hyperparameters.
@@ -100,36 +113,34 @@ class DecoderConfig:
         nested = huggingface_config.get("rope_parameters") or {}
         theirs = {
             "rope_theta": nested.get("rope_theta"),
-            **huggingface_config,
+            **{name: _hashable(value) for name, value in huggingface_config.items()},
             "rope_scaling": _rope_scaling(huggingface_config),
         }
         wrong = {
             name: (getattr(self, name), theirs.get(name))
-            for name in (
-                "hidden_size",
-                "intermediate_size",
-                "num_hidden_layers",
-                "num_attention_heads",
-                "num_key_value_heads",
-                "head_dim",
-                "vocab_size",
-                "rms_norm_eps",
-                "rope_theta",
-                "rope_scaling",
-                "tie_word_embeddings",
-            )
+            # The length of our caches is not a property of the checkpoint.
+            for name in sorted(_field_names(type(self)) - {"max_position_embeddings"})
             if getattr(self, name) != theirs.get(name)
         }
         if wrong:
             raise ValueError(f"(compiled, checkpoint) values differ: {wrong}")
 
 
+def _field_names(config: type) -> set[str]:
+    return {field.name for field in dataclasses.fields(config)}
+
+
+def _hashable(value: Any) -> Any:
+    """Lists of a JSON file as the tuples that a config has."""
+    return tuple(value) if isinstance(value, list) else value
+
+
 def _rope_scaling(
     huggingface_config: Mapping[str, Any],
-) -> Llama3RopeScaling | dict[str, Any] | None:
+) -> RopeScaling | dict[str, Any] | None:
     """The scaling of a ``config.json``, or its raw values if it is unsupported.
 
-    Raw values equal no :class:`~obelisk.nn.Llama3RopeScaling`, so the checkpoint is rejected.
+    Raw values equal none of :data:`ROPE_SCALINGS`, so the checkpoint is rejected.
     """
     # transformers 4 has `rope_scaling`, and transformers 5 `rope_parameters`.
     raw = (
@@ -141,7 +152,10 @@ def _rope_scaling(
     kind = raw.get("rope_type", raw.get("type", "default"))
     if kind == "default":
         return None
-    names = [field.name for field in dataclasses.fields(Llama3RopeScaling)]
-    if kind != "llama3" or not raw.keys() >= set(names):
+    if kind == "yarn" and raw.get("truncate", True):
         return dict(raw)
-    return Llama3RopeScaling(**{name: raw[name] for name in names})
+    for scaling in ROPE_SCALINGS:
+        names = _field_names(scaling)
+        if kind == scaling.rope_type and raw.keys() >= names:
+            return scaling(**{name: raw[name] for name in names})
+    return dict(raw)

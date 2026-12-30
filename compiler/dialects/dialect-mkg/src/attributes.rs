@@ -48,6 +48,34 @@ impl DimsAttr {
 }
 
 // =======================================================================
+// SliceAttr
+// =======================================================================
+
+/// The elements `start..start + size` of dimension `dim`: `<dim = 1, start = 0, size = 2048>`.
+#[pliron_attr(
+    name = "mkg.slice_range",
+    format = "`<dim = ` $dim `, start = ` $start `, size = ` $size `>`",
+    verifier = "succ"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SliceAttr {
+    pub dim: usize,
+    pub start: i64,
+    pub size: i64,
+}
+
+// =======================================================================
+// SlidingWindowAttr
+// =======================================================================
+
+/// How many tokens a query of `mkg.attention` attends to at most, the new one included.
+#[pliron_attr(name = "mkg.sliding_window", format = "$tokens", verifier = "succ")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SlidingWindowAttr {
+    pub tokens: i64,
+}
+
+// =======================================================================
 // CombinerAttr
 // =======================================================================
 
@@ -74,7 +102,7 @@ impl CombinerAttr {
 // AttentionConfigAttr
 // =======================================================================
 
-/// The hyperparameters of an `mkg.attention`, e.g.
+/// The hyperparameters of an `mkg.decode_attention`, e.g.
 /// `mkg.attn_config <heads = 16, kv_heads = 8, head_dim = 128, scale = 0.08838834764831845, eps = 1e-6>`.
 #[pliron_attr(name = "mkg.attn_config", format = "$config", verifier = "succ")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

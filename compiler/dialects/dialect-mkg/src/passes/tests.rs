@@ -5,7 +5,9 @@
 
 use super::*;
 use crate::{
-    ops::{AddOp, CastOp, ConstOp, MatmulOp, OutputOp, ReduceOp, RsqrtOp, SiluOp},
+    ops::{
+        AddOp, CastOp, ConstOp, MatmulOp, OutputOp, ReduceOp, RsqrtOp, SiluOp, TakeOp, VecmatOp,
+    },
     types::TensorType,
 };
 use common::{Combiner, Dim, TypeExt};
@@ -115,6 +117,22 @@ fn eval(ctx: &Context, graph: GraphOp, inputs: &[Tensor]) -> Vec<Tensor> {
                 (0..b.shape[0])
                     .map(|k| a.at(&[left, &[k]].concat()) * b.at(&[&[k], n].concat()))
                     .sum()
+            })
+        } else if Operation::is_op::<VecmatOp>(op, ctx) {
+            let (a, b) = (&opds[0], &opds[1]);
+            Tensor::build(shape, |ix| {
+                let (batch, n) = ix.split_at(a.shape.len() - 1);
+                (0..a.shape[batch.len()])
+                    .map(|k| a.at(&[batch, &[k]].concat()) * b.at(&[batch, &[k], n].concat()))
+                    .sum()
+            })
+        } else if Operation::is_op::<TakeOp>(op, ctx) {
+            let (x, indices) = (&opds[0], &opds[1]);
+            Tensor::build(shape, |ix| {
+                let (at, slice) = ix.split_at(indices.shape.len());
+                // The generated inputs are small numbers, so this makes a valid index of them.
+                let index = (indices.at(at).abs() * 1000.0) as usize % x.shape[0];
+                x.at(&[&[index], slice].concat())
             })
         } else {
             let f: fn(&[f64]) -> f64 = if Operation::is_op::<CastOp>(op, ctx) {
@@ -261,6 +279,58 @@ fn rewrites_and_split_preserve_norm_matmul() {
         .map(|m| m.get_operand_lhs(ctx))
         .collect();
     assert_eq!(lhs, [x, x]);
+}
+
+/// One expert per slot: normalized rows, repeated for each of 2 slots, times the weights that `a3`
+/// selects.
+const EXPERTS: &str = "
+    ib = mkg.broadcast (a1) dims [0] : (t[B]:f32 ) -> (t[B,8]:f32 );
+    xf = mkg.cast (a0) : (t[B,8]:bf16 ) -> (t[B,8]:f32 );
+    xn = mkg.mul (xf, ib) : t[B,8]:f32 ;
+    xb = mkg.cast (xn) : (t[B,8]:f32 ) -> (t[B,8]:bf16 );
+    gb = mkg.broadcast (a2) dims [1] : (t[8]:bf16 ) -> (t[B,8]:bf16 );
+    xg = mkg.mul (xb, gb) : t[B,8]:bf16 ;
+    xs = mkg.broadcast (xg) dims [0,2] : (t[B,8]:bf16 ) -> (t[B,2,8]:bf16 );
+    we = mkg.take (a4, a3) : (t[4,8,5]:bf16 , t[B,2]:si32 ) -> (t[B,2,8,5]:bf16 );
+    y = mkg.vecmat (xs, we) : (t[B,2,8]:bf16 , t[B,2,8,5]:bf16 ) -> (t[B,2,5]:bf16 );
+    mkg.output (y)";
+
+/// Catches a rewrite that stops at the broadcast or the selection, a scale that lands on the slots
+/// instead of the rows, and a gain that multiplies the experts instead of `K`.
+#[test]
+fn rewrites_reach_through_a_selection_of_weights() {
+    let ctx = &mut Context::new();
+    let types = [
+        "[B,8]:bf16",
+        "[B]:f32",
+        "[8]:bf16",
+        "[B,2]:si32",
+        "[4,8,5]:bf16",
+    ];
+    let g = parse_graph(ctx, &types, "[B,2,5]:bf16", EXPERTS);
+    let args = inputs(ctx, g);
+    let expected = eval(ctx, g, &args);
+    let params = [false, false, true, false, true];
+
+    rewrite_graph(ctx, g, &params, &RewriteOptions::default()).expect_ok(ctx);
+    g.get_operation().deref(ctx).verify(ctx).expect_ok(ctx);
+    assert_close(&eval(ctx, g, &args), &expected);
+
+    // The product reads the raw rows, and the gain is in the stored weight.
+    let split = split_init(ctx, g, &params)
+        .expect_ok(ctx)
+        .expect("a weight");
+    assert_eq!(split.init_inputs, [2, 4]);
+    let entry = g.get_entry_block(ctx);
+    let mut products = entry.iter(ctx).filter(|&op| is_product(ctx, op));
+    let lhs = products
+        .next()
+        .expect("one product")
+        .deref(ctx)
+        .get_operand(0);
+    let repeat = lhs.defining_op().expect("a broadcast");
+    let x = entry.deref(ctx).get_argument(0);
+    assert_eq!(repeat.deref(ctx).get_operand(0), x);
 }
 
 /// Every op of the rewritten graph keeps its attributes through its text form.

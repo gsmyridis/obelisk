@@ -11,11 +11,12 @@
 //! | [`dtype`]     | [`DType`]: element types                                                    |
 //! | [`device`]    | [`Device`]: where a tensor lives                                            |
 //! | [`combiner`]  | [`Combiner`]: how a reduction combines elements                             |
+//! | [`elementwise`] | [`ElementwiseKind`]: the elementwise functions, and which op computes which |
 //! | [`attention`] | [`AttentionConfig`]: the hyperparameters of decode attention                |
 //! | [`type`](mod@type) | [`TypeExt`]: reading an SSA value's type as a concrete IR type         |
 //! | [`math`]      | [`lcm`] and [`ceil_div`]                                                    |
-//! | [`ir`]        | def-use questions, and macros for the boilerplate of simple ops             |
-//! | [`parse`]     | parsing a whole string, and parsers for closed sets of keywords             |
+//! | [`ir`]        | def-use questions, building and copying ops, and macros for simple ops      |
+//! | [`parse`]     | parsing a whole string, and enums whose variants are keywords               |
 //! | [`viz`]       | Graphviz export of any IR, and the pass that snapshots a pipeline           |
 //! | [`test`](mod@test) | building types, shapes and values in tests                             |
 //!
@@ -31,8 +32,11 @@ pub use dtype::DType;
 pub mod combiner;
 pub use combiner::Combiner;
 
+pub mod elementwise;
+pub use elementwise::{BinaryKind, ElementwiseKind, UnaryKind, elementwise_kind};
+
 pub mod attention;
-pub use attention::AttentionConfig;
+pub use attention::{AttentionConfig, AttentionInputErr, OptionalInputs};
 
 pub mod device;
 pub use device::Device;

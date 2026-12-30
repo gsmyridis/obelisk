@@ -132,10 +132,14 @@ class Module[**P, R]:
     def dtype(self) -> DType:
         """The dtype of the parameters, or the default one if there are none.
 
+        Parameters of a packed dtype, such as ``mxfp4``, do not count: they are multiplied by
+        tensors of another one.
+
         Raises:
             ValueError: If the parameters have several dtypes.
         """
         dtypes = {tensor.dtype for _, tensor in self.parameters}
+        dtypes = {dtype for dtype in dtypes if not dtype.is_packed}
         if len(dtypes) > 1:
             raise ValueError(f"parameters have several dtypes: {dtypes}")
         return dtypes.pop() if dtypes else defaults()[0]

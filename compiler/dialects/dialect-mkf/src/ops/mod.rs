@@ -10,7 +10,9 @@ pub mod reduce;
 pub use reduce::{ReduceErr, ReduceOp};
 
 pub mod elementwise;
-pub use elementwise::{AddOp, CastOp, ElementwiseErr, MulOp, ReluOp, RsqrtOp, SiluOp};
+pub use elementwise::{
+    AddOp, CastOp, ElementwiseErr, MaxOp, MinOp, MulOp, ReluOp, RsqrtOp, SiluOp, build_elementwise,
+};
 
 pub mod constant;
 pub use constant::{ConstErr, ConstOp};

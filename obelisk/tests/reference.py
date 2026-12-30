@@ -1,4 +1,4 @@
-"""SwiGLU, Qwen3 and Llama 3 written out from their definitions, in float64 numpy.
+"""SwiGLU, Qwen3, Llama 3 and GPT-OSS written out from their definitions, in float64 numpy.
 
 They share nothing with the compiler: no rewrite, no fusion, no KV cache. The tests of emitted
 code compare with them, both on the host and on an H100.
@@ -6,12 +6,13 @@ code compare with them, both on the host and on an H100.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 import numpy as np
 
 from obelisk.artifact import BufferRole, EmittedMojo
 from obelisk.dtype import DType
+from obelisk.nn import YarnRopeScaling
 from obelisk.pipelines.architectures.decoder_common import DecoderConfig
 
 
@@ -24,6 +25,47 @@ def to_bf16(x: np.ndarray) -> np.ndarray:
 def from_bf16(bits: np.ndarray) -> np.ndarray:
     """The float64 values of the bits of bfloat16 numbers."""
     return (bits.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+
+
+def from_mxfp4(words: np.ndarray) -> np.ndarray:
+    """The float64 values of ``[..., 17 * groups, columns]`` words with 4-bit elements, of shape
+    ``[..., 128 * groups, columns]``."""
+    *stack, _, cols = words.shape
+    groups = words.reshape(*stack, -1, 17, 1, cols)
+    # Where a word has the bits of each of its codes, lowest first.
+    places = np.array(
+        [
+            [22, 23, 24, 31],
+            [26, 27, 28, 3],
+            [0, 1, 2, 9],
+            [4, 5, 6, 13],
+            [10, 11, 12, 19],
+            [16, 17, 18, 25],
+            [14, 7, 8, 15],
+            [20, 21, 30, 29],
+        ],
+        np.uint32,
+    )
+    codes = sum(
+        (groups[..., :16, :, :] >> place[:, None] & 1) << bit
+        for bit, place in enumerate(places.T)
+    )
+    scales = (
+        groups[..., 16:, :, :] >> np.arange(0, 32, 8, dtype=np.uint32)[:, None] & 255
+    )
+    magnitudes = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6])[codes & 7]
+    values = np.where(codes & 8, -magnitudes, magnitudes)
+    values = values.reshape(*stack, -1, 4, 32, cols)
+    scales = scales.reshape(*stack, -1, 4, 1, cols).astype(np.float64)
+    return (values * 2.0 ** (scales - 127)).reshape(*stack, -1, cols)
+
+
+def weight_values(bits: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """The float64 values of weights by name, given as the engine takes them."""
+    return {
+        name: from_mxfp4(array) if array.dtype == np.uint32 else from_bf16(array)
+        for name, array in bits.items()
+    }
 
 
 def assert_rows_close(got: np.ndarray, expected: np.ndarray, tol: float) -> None:
@@ -44,20 +86,43 @@ def assert_rows_close(got: np.ndarray, expected: np.ndarray, tol: float) -> None
 def random_weights(
     emitted: EmittedMojo, rng: np.random.Generator
 ) -> dict[str, np.ndarray]:
-    """Random bf16 weights: matrices around 0, the gains of norms around 1."""
+    """Random weights of bf16 or 4 bits: the gains of norms around 1, and everything else around 0.
+
+    Biases and the sinks of attention are of the size of what they are added to or compared with, so
+    that a result without them is far off.
+    """
     weights = {}
     for spec in (*emitted.buffers, *emitted.init_buffers):
         if spec.role is not BufferRole.WEIGHT:
             continue
-        assert spec.dtype is DType.bfloat16
         shape = tuple(int(d) for d in spec.shape)
-        low, high = (0.5, 1.5) if len(shape) == 1 else (-0.1, 0.1)
+        if spec.dtype is DType.uint32:
+            # Any codes, and scales for elements up to 0.1. The last word of 17 has the scales.
+            words = rng.integers(0, 1 << 32, shape, np.uint32)
+            scales = rng.integers(119, 122, (*shape, 4), np.uint8).view(np.uint32)
+            words[..., 16::17, :] = scales[..., 16::17, :, 0]
+            weights[spec.name] = words
+            continue
+        assert spec.dtype is DType.bfloat16
+        if spec.name.endswith("norm_weight"):
+            low, high = 0.5, 1.5
+        elif spec.name.endswith("weight"):
+            low, high = -0.1, 0.1
+        else:
+            low, high = -1.0, 1.0
         weights[spec.name] = to_bf16(rng.uniform(low, high, shape))
     return weights
 
 
 def rms_norm(x: np.ndarray, gain: np.ndarray, eps: float) -> np.ndarray:
     return x / np.sqrt((x**2).mean(-1, keepdims=True) + eps) * gain
+
+
+def biased_mlp(x: np.ndarray, bits: Mapping[str, np.ndarray]) -> np.ndarray:
+    """Two linear layers with a bias each and ReLU in between, in a ``Sequential``."""
+    w = weight_values(bits)
+    h = np.maximum(x @ w["p_0_weight"] + w["p_0_bias"], 0)
+    return h @ w["p_2_weight"] + w["p_2_bias"]
 
 
 def swiglu(
@@ -75,13 +140,64 @@ def swiglu_block(
     return x + swiglu(rms_norm(x, from_bf16(bits["norm_weight"]), eps), *parts)
 
 
+def mixture_of_experts(
+    x: np.ndarray, w: Mapping[str, np.ndarray], *, experts_per_token: int, clamp: float
+) -> np.ndarray:
+    """What the mixture of experts of GPT-OSS returns for each row of ``x``, one token and one
+    expert after the other. Matrices of 4-bit elements may have more rows, which are padding."""
+    scores = x @ w["router_weight"] + w["router_bias"]
+    out = np.zeros_like(x)
+    for row, token in enumerate(x):
+        best = np.argsort(-scores[row], kind="stable")[:experts_per_token]
+        weights = np.exp(scores[row, best] - scores[row, best].max())
+        weights /= weights.sum()
+        for weight, e in zip(weights, best, strict=True):
+            gate, up = (
+                token @ w[f"{part}_proj_weight"][e][: len(token)]
+                + w[f"{part}_proj_bias"][e]
+                for part in ("gate", "up")
+            )
+            gate, up = np.minimum(gate, clamp), np.clip(up, -clamp, clamp)
+            hidden = gate / (1 + np.exp(-1.702 * gate)) * (up + 1)
+            out[row] += weight * (
+                hidden @ w["down_proj_weight"][e][: len(hidden)]
+                + w["down_proj_bias"][e]
+            )
+    return out
+
+
+def expert_margins(
+    x: np.ndarray, w: Mapping[str, np.ndarray], *, experts_per_token: int
+) -> np.ndarray:
+    """By how much the lowest score of an expert that is used exceeds the highest of one that is
+    not, for each row of ``x``."""
+    scores = np.sort(x @ w["router_weight"] + w["router_bias"], -1)[:, ::-1]
+    return scores[:, experts_per_token - 1] - scores[:, experts_per_token]
+
+
+type Mlp = Callable[[np.ndarray, Mapping[str, np.ndarray]], np.ndarray]
+"""A feed-forward layer: its result from its input and its weights by name."""
+
+
 def rope_frequencies(config: DecoderConfig) -> np.ndarray:
-    """The angle per position of each pair of a head, by the case distinction that defines
-    the RoPE type ``llama3``."""
+    """The angle per position of each pair of a head, by the definition of the RoPE types
+    ``llama3``, a case distinction, and ``yarn``, a ramp over the positions of the pairs."""
     half = config.head_dim // 2
     frequencies = config.rope_theta ** (-np.arange(half) / half)
     if (scaling := config.rope_scaling) is None:
         return frequencies
+    if isinstance(scaling, YarnRopeScaling):
+
+        def pair_with_turns(turns: float) -> float:
+            context = scaling.original_max_position_embeddings
+            return (
+                half * np.log(context / (turns * 2 * np.pi)) / np.log(config.rope_theta)
+            )
+
+        low = pair_with_turns(scaling.beta_fast)
+        high = pair_with_turns(scaling.beta_slow)
+        ramp = np.clip((np.arange(half) - low) / (high - low), 0, 1)
+        return frequencies / scaling.factor * ramp + frequencies * (1 - ramp)
 
     def scaled(frequency: float) -> float:
         wavelength = 2 * np.pi / frequency
@@ -98,10 +214,17 @@ def rope_frequencies(config: DecoderConfig) -> np.ndarray:
 
 
 def decoder_logits(
-    config: DecoderConfig, bits: Mapping[str, np.ndarray], tokens: np.ndarray
+    config: DecoderConfig,
+    bits: Mapping[str, np.ndarray],
+    tokens: np.ndarray,
+    mlp: Mlp | None = None,
 ) -> np.ndarray:
-    """The logits after every token of ``tokens [batch, length]``, computed all at once."""
-    w = {name: from_bf16(value) for name, value in bits.items()}
+    """The logits after every token of ``tokens [batch, length]``, computed all at once.
+
+    ``mlp`` computes a feed-forward layer from its input ``[tokens, hidden_size]`` and its
+    weights by name. The default is a SwiGLU.
+    """
+    w = weight_values(bits)
     batch, length = tokens.shape
     heads, kv_heads, dim = (
         config.num_attention_heads,
@@ -112,6 +235,10 @@ def decoder_logits(
     half = dim // 2
     angles = np.outer(np.arange(length), rope_frequencies(config))
     cos, sin = np.cos(angles)[:, None], np.sin(angles)[:, None]
+    if isinstance(config.rope_scaling, YarnRopeScaling):
+        # The rotated queries and keys, and nothing else, are also made longer.
+        length_factor = 0.1 * np.log(config.rope_scaling.factor) + 1
+        cos, sin = cos * length_factor, sin * length_factor
 
     def rotate(v: np.ndarray) -> np.ndarray:
         a, b = v[..., :half], v[..., half:]
@@ -123,6 +250,8 @@ def decoder_logits(
         layer = f"layers_{i}"
         h = rms_norm(x, w[f"{layer}_input_layernorm_weight"], eps)
         qkv = h @ w[f"{layer}_self_attn_qkv_proj_weight"]
+        if config.attention_bias:
+            qkv = qkv + w[f"{layer}_self_attn_qkv_proj_bias"]
         qkv = qkv.reshape(batch, length, heads + 2 * kv_heads, dim)
         q, k, v = np.split(qkv, [heads, heads + kv_heads], axis=2)
         if config.qk_norm:
@@ -131,16 +260,37 @@ def decoder_logits(
         q, k = rotate(q), rotate(k)
         k, v = (np.repeat(t, heads // kv_heads, axis=2) for t in (k, v))
         scores = np.einsum("bqhd,bkhd->bhqk", q, k) / np.sqrt(dim)
-        scores = np.where(causal, scores, -np.inf)
+        seen = causal
+        if (window := config.attention_window(i)) is not None:
+            seen = causal & ~np.tril(causal, -window)
+        scores = np.where(seen, scores, -np.inf)
+        # One more column for the sink, which has no value to add.
+        sinks = np.full((heads, 1), -np.inf)
+        if config.attention_sinks:
+            sinks = w[f"{layer}_self_attn_sinks"][:, None]
+        sinks = np.broadcast_to(sinks, (batch, heads, length))[..., None]
+        scores = np.concatenate([scores, sinks], -1)
         scores = np.exp(scores - scores.max(-1, keepdims=True))
-        scores /= scores.sum(-1, keepdims=True)
+        scores = (scores / scores.sum(-1, keepdims=True))[..., :-1]
         out = np.einsum("bhqk,bkhd->bqhd", scores, v).reshape(
             batch, length, heads * dim
         )
         x = x + out @ w[f"{layer}_self_attn_o_proj_weight"]
+        if config.attention_bias:
+            x = x + w[f"{layer}_self_attn_o_proj_bias"]
         h = rms_norm(x, w[f"{layer}_post_attention_layernorm_weight"], eps)
-        names = (f"{layer}_mlp_{part}_proj_weight" for part in ("gate", "up", "down"))
-        x = x + swiglu(h, *(w[name] for name in names))
+        prefix = f"{layer}_mlp_"
+        parts = {
+            name.removeprefix(prefix): value
+            for name, value in w.items()
+            if name.startswith(prefix)
+        }
+        if mlp is None:
+            x = x + swiglu(
+                h, *(parts[f"{part}_proj_weight"] for part in ("gate", "up", "down"))
+            )
+        else:
+            x = x + mlp(h.reshape(-1, h.shape[-1]), parts).reshape(h.shape)
     head = (
         w["embed_tokens_weight"].T
         if config.tie_word_embeddings

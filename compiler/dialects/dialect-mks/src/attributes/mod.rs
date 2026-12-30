@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use common::keyword_enum;
 use dialect_mkf::axis::{AxisId, AxisSet};
 use pliron::{
     common_traits::Verify, context::Context, derive::pliron_attr, result::Result, verify_err_noloc,
@@ -14,10 +15,9 @@ use pliron::{
 use thiserror::Error;
 
 mod attach;
-pub use attach::{ATTR_KEY_SCHEDULE, op_schedule, remove_op_schedule, set_op_schedule};
+pub use attach::{ATTR_KEY_SCHEDULE, op_schedule, set_op_schedule};
 
 mod syntax;
-pub use syntax::keyword_parser;
 
 #[cfg(test)]
 mod tests;
@@ -35,18 +35,6 @@ pub enum ScheduleAttrErr {
     DuplicateAxis { axis: AxisId, clause: &'static str },
     #[error("axis `{axis}` appears in both schedule `grid` and `stream`")]
     AxisInBothGridAndStream { axis: AxisId },
-    #[error("cluster size for axis `{axis}` must be > 0, got {size}")]
-    NonPositiveClusterSize { axis: AxisId, size: i64 },
-    #[error("cluster axis `{axis}` must appear in schedule `grid`")]
-    ClusterAxisNotInGrid { axis: AxisId },
-    #[error(
-        "grid tile size {tile} for axis `{axis}` is not divisible by cluster size {cluster_size}"
-    )]
-    GridTileNotDivisibleByCluster {
-        axis: AxisId,
-        tile: i64,
-        cluster_size: i64,
-    },
 }
 
 // =======================================================================
@@ -64,20 +52,6 @@ impl AxisTile {
     /// Creates the entry `axis: tile_size`. [`ScheduleAttr`] rejects sizes that are not positive.
     pub const fn new(axis: AxisId, tile_size: i64) -> Self {
         Self { axis, tile_size }
-    }
-}
-
-/// One entry of `cluster`: how many cooperating SMs split a grid tile along an axis, e.g. `d0: 2`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AxisCluster {
-    pub axis: AxisId,
-    pub size: i64,
-}
-
-impl AxisCluster {
-    /// Creates the entry `axis: size`. [`ScheduleAttr`] rejects sizes that are not positive.
-    pub const fn new(axis: AxisId, size: i64) -> Self {
-        Self { axis, size }
     }
 }
 
@@ -99,47 +73,20 @@ impl AxisPlacement {
     }
 }
 
-/// When a Task waits for a gated operand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum WaitGranularity {
-    /// Once, before the Task reads anything, for all it will read of the operand.
-    #[default]
-    Task,
-    /// Before each stream step, for the tile that this step reads.
-    StreamStep,
-}
-
-impl WaitGranularity {
-    const ALL: [Self; 2] = [Self::Task, Self::StreamStep];
-
+keyword_enum! {
+    /// When a Task waits for a gated operand.
+    #[derive(Default)]
+    pub enum WaitGranularity {
+        /// Once, before the Task reads anything, for all it will read of the operand.
+        #[default]
+        Task = "task",
+        /// Before each stream step, for the tile that this step reads.
+        StreamStep = "stream_step",
+    }
     /// The word for this granularity in the textual IR.
-    pub const fn keyword(self) -> &'static str {
-        match self {
-            Self::Task => "task",
-            Self::StreamStep => "stream_step",
-        }
-    }
-}
-
-/// How an operand that several passes read gets from one pass to the next.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ReusePolicy {
-    /// Load it again in each pass. Costs HBM bandwidth.
-    Reload,
-    /// Keep all of it in SMEM between passes. Costs SMEM.
-    Retain,
-}
-
-impl ReusePolicy {
-    const ALL: [Self; 2] = [Self::Reload, Self::Retain];
-
-    /// The word for this policy in the textual IR.
-    pub const fn keyword(self) -> &'static str {
-        match self {
-            Self::Reload => "reload",
-            Self::Retain => "retain",
-        }
-    }
+    keyword;
+    from_keyword;
+    parse as "`task` or `stream_step`";
 }
 
 // =======================================================================
@@ -150,56 +97,37 @@ impl ReusePolicy {
 ///
 /// ```text
 /// mks.schedule <
-///   grid    = [d0: 256, d1: 256],
-///   cluster = [d0: 2],
-///   stream  = [d2: 64],
-///   wait    = { in 0: stream_step },
-///   reuse   = { in 0: reload }
+///   grid   = [d0: 256, d1: 256],
+///   stream = [d2: 64],
+///   wait   = { in 0: stream_step }
 /// >
 /// ```
 ///
 /// - `grid` is ordered: entry `i` is coordinate `i` of the Task grid.
-/// - `cluster` is optional. An axis it leaves out is not split between SMs.
 /// - `stream` is ordered from the outermost to the innermost axis that a Task walks through.
-/// - `wait` and `reuse` are optional. They name operands by index, because a Pliron attribute
-///   cannot hold an SSA value.
+/// - `wait` is optional. It names operands by index, because a Pliron attribute cannot hold an
+///   SSA value.
 #[pliron_attr(name = "mks.schedule")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScheduleAttr {
     grid: Vec<AxisTile>,
-    cluster: Vec<AxisCluster>,
     stream: Vec<AxisTile>,
     wait: BTreeMap<usize, WaitGranularity>,
-    reuse: BTreeMap<usize, ReusePolicy>,
 }
 
 impl ScheduleAttr {
-    /// Creates a schedule without the optional `cluster`, `wait` and `reuse` clauses.
+    /// Creates a schedule without the optional `wait` clause.
     pub fn new(grid: Vec<AxisTile>, stream: Vec<AxisTile>) -> Self {
         Self {
             grid,
-            cluster: Vec::new(),
             stream,
             wait: BTreeMap::new(),
-            reuse: BTreeMap::new(),
         }
-    }
-
-    /// Replaces the `cluster` clause.
-    pub fn with_cluster(mut self, cluster: Vec<AxisCluster>) -> Self {
-        self.cluster = cluster;
-        self
     }
 
     /// Sets when operand `operand_idx` is awaited.
     pub fn with_wait(mut self, operand_idx: usize, granularity: WaitGranularity) -> Self {
         self.wait.insert(operand_idx, granularity);
-        self
-    }
-
-    /// Sets how operand `operand_idx` gets from one pass to the next.
-    pub fn with_reuse(mut self, operand_idx: usize, policy: ReusePolicy) -> Self {
-        self.reuse.insert(operand_idx, policy);
         self
     }
 
@@ -214,7 +142,7 @@ impl ScheduleAttr {
     }
 
     /// The axes of [`grid`](Self::grid) as a set.
-    pub fn grid_tiles(&self) -> AxisSet {
+    pub fn grid_axes(&self) -> AxisSet {
         AxisSet::from_axes(self.grid.iter().map(|t| &t.axis))
     }
 
@@ -234,11 +162,6 @@ impl ScheduleAttr {
             .or_else(|| tile_in(&self.stream).map(|tile| AxisPlacement::Stream { tile }))
     }
 
-    /// Whether more than one SM cooperates on a Task.
-    pub fn has_nontrivial_cluster(&self) -> bool {
-        self.cluster.iter().any(|c| c.size > 1)
-    }
-
     /// The operands that the `wait` clause names.
     pub fn wait_overrides(&self) -> &BTreeMap<usize, WaitGranularity> {
         &self.wait
@@ -248,48 +171,20 @@ impl ScheduleAttr {
     pub fn wait_granularity(&self, operand_idx: usize) -> WaitGranularity {
         self.wait.get(&operand_idx).copied().unwrap_or_default()
     }
-
-    /// The operands that the `reuse` clause names.
-    pub fn reuse_policies(&self) -> &BTreeMap<usize, ReusePolicy> {
-        &self.reuse
-    }
 }
 
 impl Verify for ScheduleAttr {
     fn verify(&self, _ctx: &Context) -> Result<()> {
-        let mut grid_tiles = AxisSet::EMPTY;
+        let mut grid_axes = AxisSet::EMPTY;
         for &AxisTile { axis, tile_size } in &self.grid {
-            verify_entry(&mut grid_tiles, "grid", axis, tile_size)?;
+            verify_entry(&mut grid_axes, "grid", axis, tile_size)?;
         }
 
         let mut stream_axes = AxisSet::EMPTY;
         for &AxisTile { axis, tile_size } in &self.stream {
             verify_entry(&mut stream_axes, "stream", axis, tile_size)?;
-            if grid_tiles.contains(axis) {
+            if grid_axes.contains(axis) {
                 return verify_err_noloc!(ScheduleAttrErr::AxisInBothGridAndStream { axis });
-            }
-        }
-
-        let mut cluster_axes = AxisSet::EMPTY;
-        for &AxisCluster { axis, size } in &self.cluster {
-            if size <= 0 {
-                return verify_err_noloc!(ScheduleAttrErr::NonPositiveClusterSize { axis, size });
-            }
-            if !cluster_axes.insert(axis) {
-                return verify_err_noloc!(ScheduleAttrErr::DuplicateAxis {
-                    axis,
-                    clause: "cluster",
-                });
-            }
-            let Some(AxisPlacement::Grid { tile }) = self.placement(axis) else {
-                return verify_err_noloc!(ScheduleAttrErr::ClusterAxisNotInGrid { axis });
-            };
-            if tile % size != 0 {
-                return verify_err_noloc!(ScheduleAttrErr::GridTileNotDivisibleByCluster {
-                    axis,
-                    tile,
-                    cluster_size: size,
-                });
             }
         }
 

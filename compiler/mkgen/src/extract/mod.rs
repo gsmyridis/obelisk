@@ -7,11 +7,16 @@
 //!
 //! This file reads the graph and the shell of every Task family. `gemm.rs` and `consumer.rs`
 //! read the roles of a warp-specialized Task, and `structured.rs` the single op of a structured
-//! one. `split.rs` reads a family whose Tasks are shared by several SMs. `bindings.rs` keeps track of what a value inside them stands for.
+//! one. `elementwise.rs` reads a Task that has neither roles nor such an op, and `split.rs` a family
+//! whose Tasks are shared by several SMs.
+//! `mxfp4.rs` says how 4-bit weights are stored, and `bindings.rs` keeps track of what a value
+//! inside a Task stands for.
 
 mod bindings;
 mod consumer;
+mod elementwise;
 mod gemm;
+mod mxfp4;
 mod split;
 mod structured;
 
@@ -20,7 +25,7 @@ use std::collections::BTreeSet;
 use common::{Dim, TypeExt};
 use dialect_mkt::{
     AllocBufferOp, BoundExpr, EventsOp, EventsType, GraphOp, HbmBufferType, TasksOp,
-    is_task_structured, is_task_warp_specialized, verify_mkt_graph,
+    is_task_product, is_task_structured, is_task_warp_specialized, verify_mkt_graph,
 };
 use pliron::{
     builtin::op_interfaces::SymbolOpInterface,
@@ -36,7 +41,7 @@ use self::{
 };
 use crate::{
     CodegenErr,
-    plan::{Buffer, BufferId, EventFamily, MegakernelPlan, TaskFamily, TaskKind},
+    plan::{Buffer, BufferId, EventFamily, MegakernelPlan, TaskCoord, TaskFamily},
 };
 
 /// Verifies `graph` and reads it into a plan.
@@ -69,8 +74,7 @@ pub fn extract_plan(ctx: &Context, graph: GraphOp) -> Result<MegakernelPlan, Cod
             outer.bind(decl.get_result_events(ctx), Binding::Events(events.len()));
             events.push(read_events(ctx, decl)?);
         } else if let Some(task) = Operation::get_op::<TasksOp>(op, ctx) {
-            let rank = task.get_attr_grid(ctx).map_or(0, |g| g.bounds().len());
-            let family = if rank == 3 {
+            let family = if task.get_attr_split_from(ctx).is_some() {
                 let merge = ops.next();
                 let merge = merge.and_then(|op| Operation::get_op::<TasksOp>(op, ctx));
                 let merge = merge.ok_or_else(|| {
@@ -115,10 +119,11 @@ fn read_buffer(ctx: &Context, value: Value, name: String) -> Result<Buffer, Code
     if ty.shape().is_empty() {
         return Err(CodegenErr::unsupported(format!("`{name}` has rank 0")));
     }
+    let (shape, dtype) = mxfp4::stored(&name, ty.shape(), ty.dtype())?;
     Ok(Buffer {
         name,
-        shape: ty.shape().to_vec(),
-        dtype: ty.dtype(),
+        shape,
+        dtype,
         device: ty.device(),
     })
 }
@@ -126,12 +131,9 @@ fn read_buffer(ctx: &Context, value: Value, name: String) -> Result<Buffer, Code
 fn read_events(ctx: &Context, decl: EventsOp) -> Result<EventFamily, CodegenErr> {
     let ty = EventsType::of_value(ctx, decl.get_result_events(ctx))
         .map_err(|_| CodegenErr::unsupported("mkt.events result is not mkt.events"))?;
-    let triggers = decl
-        .get_attr_triggers(ctx)
-        .ok_or_else(|| CodegenErr::unsupported("mkt.events missing triggers attribute"))?;
     Ok(EventFamily {
         bounds: ty.bounds().to_vec(),
-        triggers: triggers.triggers().to_vec(),
+        triggers: decl.triggers(ctx),
     })
 }
 
@@ -143,21 +145,44 @@ fn read_task(
     outer: &Bindings,
 ) -> Result<TaskFamily, CodegenErr> {
     let name = task.get_symbol_name(ctx).to_string();
-    let is_structured = is_task_structured(ctx, task);
-    if !is_structured && !is_task_warp_specialized(ctx, task) {
-        return Err(CodegenErr::NotWarpSpecialized { task: name });
-    }
-    let grid = task
-        .get_attr_grid(ctx)
-        .ok_or_else(|| CodegenErr::unsupported(format!("task `@{name}` missing grid attribute")))?
-        .bounds()
-        .to_vec();
-    let bindings = outer.enter_task(ctx, task, grid.len(), &name)?;
-    if is_structured {
+    let (grid, coords) = as_matrix_grid(&name, task.grid(ctx))?;
+    let bindings = outer.enter_task(ctx, task, &coords, &name)?;
+    if is_task_structured(ctx, task) {
         structured::read_task(ctx, index, name, task, &grid, &bindings)
-    } else {
+    } else if is_task_warp_specialized(ctx, task) {
         gemm::read_task(ctx, index, name, task, &grid, bindings)
+    } else if is_task_product(ctx, task) {
+        Err(CodegenErr::NotWarpSpecialized { task: name })
+    } else {
+        elementwise::read_task(ctx, index, name, task, &grid, bindings)
     }
+}
+
+/// `grid` as at most rows and columns, with what each of its coordinates then stands for. The result
+/// of a 3D grid `[b, n, _]` counts as a matrix of `b * n` rows.
+fn as_matrix_grid(
+    task_name: &str,
+    grid: Vec<BoundExpr>,
+) -> Result<(Vec<BoundExpr>, Vec<Binding>), CodegenErr> {
+    use TaskCoord::{GridColumn, GridRow, RowQuotient, RowRemainder};
+    let (grid, coords) = match &grid[..] {
+        [_] | [_, _] => {
+            let coords = [GridRow, GridColumn];
+            let coords = coords[..grid.len()].to_vec();
+            (grid, coords)
+        }
+        [BoundExpr::Static(b), BoundExpr::Static(n), cols] => (
+            vec![BoundExpr::Static(b * n), cols.clone()],
+            vec![RowQuotient(*n), RowRemainder(*n), GridColumn],
+        ),
+        _ => {
+            return Err(CodegenErr::unsupported(format!(
+                "task `@{task_name}` has a {}D grid; it must be 1D or 2D, or 3D with static rows",
+                grid.len()
+            )));
+        }
+    };
+    Ok((grid, coords.into_iter().map(Binding::Coord).collect()))
 }
 
 /// Every symbolic size the plan mentions, sorted.
@@ -172,13 +197,12 @@ fn symbols(
         Dim::Symbolic(sym) => Some(sym.to_string()),
         Dim::Static(_) => None,
     });
-    let task_bounds = tasks.iter().flat_map(|task| match &task.kind {
-        TaskKind::Gemm(g) => vec![&g.grid[0], &g.grid[1], &g.num_steps],
-        TaskKind::Gather(g) => vec![&g.grid_m],
-        TaskKind::Attention(a) => vec![&a.grid_m],
-        TaskKind::Argmax(a) => vec![&a.grid_m],
-    });
-    let bounds = events.iter().flat_map(|e| &e.bounds).chain(task_bounds);
+    let steps = tasks.iter().filter_map(TaskFamily::as_gemm);
+    let steps = steps.map(|gemm| gemm.num_steps.clone());
+    let event_bounds = events.iter().flat_map(|e| e.bounds.iter().cloned());
+    let bounds = event_bounds
+        .chain(tasks.iter().flat_map(|task| task.grid.clone()))
+        .chain(steps);
     let in_bounds = bounds.filter_map(|bound| match bound {
         BoundExpr::CeilDiv { sym, .. } => Some(sym.to_string()),
         BoundExpr::Static(_) => None,

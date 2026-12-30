@@ -27,9 +27,13 @@
 //! simulation with such late arrivals and two Tasks in a row, a third of the runs without the drain
 //! read a wrong page or hung, and none with it did.
 
-use super::limits::{MAX_REGS_PER_THREAD, MAX_TENSOR_MEMORY_COLUMNS, MIN_TENSOR_MEMORY_COLUMNS};
+use super::{
+    limits::{MAX_REGS_PER_THREAD, MAX_TENSOR_MEMORY_COLUMNS, MIN_TENSOR_MEMORY_COLUMNS, NUM_SMS},
+    policy::choose_configs,
+};
 use crate::{
     CodegenErr, mojo,
+    pipeline::ChooseConfigs,
     plan::{GemmTask, MegakernelPlan, TaskFamily},
     source::{SourceWriter, emit},
     target::nvidia::{
@@ -54,6 +58,22 @@ impl Generation for Blackwell {
             mojo: "sm_100a",
             mma: "tcgen05",
         }
+    }
+
+    // =======================================================================
+    // Defaults
+    // =======================================================================
+
+    fn num_sms(&self) -> u32 {
+        NUM_SMS
+    }
+
+    fn choose_configs(&self) -> ChooseConfigs {
+        choose_configs
+    }
+
+    fn loads_in_flight(&self) -> u32 {
+        16
     }
 
     // =======================================================================
@@ -108,6 +128,18 @@ impl Generation for Blackwell {
             )));
         }
         Ok(())
+    }
+
+    /// Whether a swapped product takes less time than the consumer's threads.
+    ///
+    /// The threads take time for each weight that they read, and then for each row. A swapped product
+    /// takes the same time for any tile that fits, so it pays for tiles that are wide or high enough.
+    /// The numbers are thousandths of a clock per element of the inner dimension. They were fitted to
+    /// the timelines of Qwen3-1.7B on a B200, with 1 and 4 rows and tiles of 16 to 48 columns.
+    fn swaps_few_rows(&self, t: &GemmTask) -> bool {
+        let plain = t.bn * (49 + 15 * t.bm);
+        let swapped = 2300 * (t.bn as u64).div_ceil(128) as i64;
+        swapped < plain
     }
 
     fn streams_caches(&self) -> bool {

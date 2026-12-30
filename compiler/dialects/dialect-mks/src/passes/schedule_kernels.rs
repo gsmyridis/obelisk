@@ -1,4 +1,4 @@
-//! `ScheduleKernels`: gives every op of a graph a schedule built from a few numbers.
+//! Gives every op of a graph a schedule built from a few numbers.
 //!
 //! The pass decides which axes go to `grid` and which to `stream`. The tile sizes come from the
 //! caller in a [`ScheduleConfig`], because the best ones depend on the GPU and the batch size.
@@ -6,10 +6,11 @@
 
 use std::collections::HashMap;
 
-use common::{Dim, TypeExt, ceil_div};
+use common::{DType, Dim, TypeExt, ceil_div};
 use dialect_mkf::{
     axis::{AxisId, AxisSet},
     ops::{ContractOp, kernel::KernelOp},
+    types::FieldType,
 };
 use dialect_mkg::{
     interfaces::{GridTile, StructuredOpInterface},
@@ -22,7 +23,6 @@ use pliron::{
     irbuild::IRStatus,
     op::{Op, op_cast},
     operation::Operation,
-    pass::{AnalysisManager, Pass, PassResult},
     result::Result,
     verify_err, verify_error,
 };
@@ -31,12 +31,9 @@ use thiserror::Error;
 use crate::{
     analysis::{
         events::align_edge,
-        footprint::{GatedEdge, reduced_axes, streams_over_producer_tiles},
+        footprint::{GatedEdge, position_axes, reduced_axes, streams_over_producer_tiles},
     },
-    attributes::{
-        AxisCluster, AxisTile, ScheduleAttr, WaitGranularity, op_schedule, remove_op_schedule,
-        set_op_schedule,
-    },
+    attributes::{AxisTile, ScheduleAttr, WaitGranularity, op_schedule, set_op_schedule},
     verify::verify_scheduled_graph,
 };
 
@@ -47,11 +44,9 @@ mod tests;
 // Errors & Configuration
 // =======================================================================
 
-/// Reasons why [`schedule_graph`] and [`ScheduleKernels`] cannot build a schedule.
+/// Reasons why [`schedule_graph`] cannot build a schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ScheduleKernelsErr {
-    #[error("ScheduleKernels expects an mkg.graph op, got `{op_name}`")]
-    NotAGraphOp { op_name: String },
     #[error("op `{op_name}` inside mkg.graph is not a lowered mkf.kernel")]
     UnloweredOpInGraph { op_name: String },
     #[error("mkf.kernel header is malformed (cannot derive axis extents or accesses)")]
@@ -80,15 +75,26 @@ pub struct ScheduleConfig {
     pub tile_row: i64,
     /// Tile size of every stream axis, such as the reduction axis `K` of a matrix product.
     pub tile_k: i64,
-    /// How many SMs split a Task's tile along `M`. 1 means a Task runs on one SM.
-    pub cluster_m: i64,
-    /// How many SMs split a Task's tile along `N`.
-    pub cluster_n: i64,
     /// Whether to wait per stream step wherever the Events allow it. Otherwise each Task waits
     /// once for everything it reads.
     pub enable_stream_step_wait: bool,
-    /// Tiles for the matrix products that have few rows, if they get tiles of their own.
+    /// Wider tiles for kernels that have enough columns, if there are any.
+    pub many_cols: Option<ManyColumnTiles>,
+    /// Tiles for the matrix products that have few rows, if they get tiles of their own. A kernel
+    /// that `many_cols` applies to does not get them.
     pub few_rows: Option<FewRowTiles>,
+}
+
+/// The width of Tasks in kernels with many columns.
+///
+/// Narrow Tasks give more SMs something to do. A kernel with enough columns keeps all SMs busy
+/// with wider ones too, and then has fewer of them to start and to finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManyColumnTiles {
+    /// The fewest columns, known at compile time, of such a kernel.
+    pub min_cols: i64,
+    /// Tile size of `N`.
+    pub tile_n: i64,
 }
 
 /// Tiles for matrix products with so few rows that the left operand of a whole Task fits in SMEM.
@@ -113,8 +119,9 @@ pub struct FewRowTiles {
     pub max_tile_n: i64,
     /// The most steps of the reduction axis that are streamed at once.
     pub max_tile_k: i64,
-    /// The most elements of a tile of the right operand. Wide Tasks stream fewer steps at once.
-    pub max_rhs_elems: i64,
+    /// The most bytes of a tile of the right operand. Wide Tasks stream half of `max_tile_k` at
+    /// once, or a quarter, until a tile fits.
+    pub max_rhs_bytes: usize,
     /// The most steps for each column of a Task.
     ///
     /// A Task with few columns and many steps loads and multiplies its weights in small pieces,
@@ -127,7 +134,7 @@ pub struct FewRowTiles {
 }
 
 impl Default for ScheduleConfig {
-    /// `128 × 128` tiles streamed 64 at a time, on one SM.
+    /// `128 × 128` tiles streamed 64 at a time.
     ///
     /// `tile_n` is a multiple of `tile_k`, so a kernel that streams over the columns of another
     /// one waits for a single Task per stream step, whatever the batch size. Both operands of a
@@ -139,9 +146,8 @@ impl Default for ScheduleConfig {
             tile_n: 128,
             tile_row: 1,
             tile_k: 64,
-            cluster_m: 1,
-            cluster_n: 1,
             enable_stream_step_wait: true,
+            many_cols: None,
             few_rows: None,
         }
     }
@@ -155,10 +161,14 @@ impl ScheduleConfig {
             ("tile_n", self.tile_n),
             ("tile_row", self.tile_row),
             ("tile_k", self.tile_k),
-            ("cluster_m", self.cluster_m),
-            ("cluster_n", self.cluster_n),
         ]
         .into_iter()
+        .chain(self.many_cols.iter().flat_map(|many| {
+            [
+                ("many_cols.min_cols", many.min_cols),
+                ("many_cols.tile_n", many.tile_n),
+            ]
+        }))
         .chain(self.few_rows.iter().flat_map(|few| {
             [
                 ("few_rows.max_rows", few.max_rows),
@@ -167,7 +177,7 @@ impl ScheduleConfig {
                 ("few_rows.tile_n_step", few.tile_n_step),
                 ("few_rows.max_tile_n", few.max_tile_n),
                 ("few_rows.max_tile_k", few.max_tile_k),
-                ("few_rows.max_rhs_elems", few.max_rhs_elems),
+                ("few_rows.max_rhs_bytes", few.max_rhs_bytes as i64),
                 ("few_rows.max_steps_per_column", few.max_steps_per_column),
                 (
                     "few_rows.max_lhs_elems_per_column",
@@ -187,7 +197,7 @@ impl ScheduleConfig {
 }
 
 // =======================================================================
-// Pass
+// Scheduling a Graph
 // =======================================================================
 
 /// Attaches a schedule to every kernel and structured op of `graph` and verifies the result.
@@ -197,8 +207,8 @@ impl ScheduleConfig {
 /// # Errors
 ///
 /// Returns an error if `config` has a size that is not positive, if `graph` still has `mkg` ops
-/// that `mkf` lowers, or if [`verify_scheduled_graph`] rejects the schedules. The ops then keep
-/// the schedules they had, so the caller can try another `config`.
+/// that `mkf` lowers, or if [`verify_scheduled_graph`] rejects the schedules. After a rejection the
+/// ops have the rejected schedules. Another call replaces them.
 pub fn schedule_graph(
     ctx: &mut Context,
     graph: GraphOp,
@@ -227,65 +237,17 @@ pub fn schedule_graph(
         schedules.insert(op, schedule);
     }
 
-    let mut replaced: Vec<(Ptr<Operation>, Option<ScheduleAttr>)> = Vec::new();
+    let mut status = IRStatus::Unchanged;
     for op in ops {
         let schedule = schedules.remove(&op).expect("inserted above");
-        let current = op_schedule(ctx, op);
-        if current.as_ref() != Some(&schedule) {
+        if op_schedule(ctx, op).as_ref() != Some(&schedule) {
             set_op_schedule(ctx, op, schedule);
-            replaced.push((op, current));
+            status = IRStatus::Changed;
         }
     }
 
-    if let Err(err) = verify_scheduled_graph(ctx, graph) {
-        for (op, previous) in replaced {
-            match previous {
-                Some(schedule) => set_op_schedule(ctx, op, schedule),
-                None => remove_op_schedule(ctx, op),
-            }
-        }
-        return Err(err);
-    }
-
-    Ok(if replaced.is_empty() {
-        IRStatus::Unchanged
-    } else {
-        IRStatus::Changed
-    })
-}
-
-/// Pass that runs [`schedule_graph`] on an `mkg.graph`. It comes after kernels are fused.
-#[derive(Debug, Default)]
-pub struct ScheduleKernels {
-    pub config: ScheduleConfig,
-}
-
-impl ScheduleKernels {
-    /// Creates the pass with the given sizes.
-    pub const fn new(config: ScheduleConfig) -> Self {
-        Self { config }
-    }
-}
-
-impl Pass for ScheduleKernels {
-    fn name(&self) -> &str {
-        "schedule-mkf-kernels"
-    }
-
-    fn run(
-        &mut self,
-        op: Ptr<Operation>,
-        ctx: &mut Context,
-        _analyses: &mut AnalysisManager,
-    ) -> Result<PassResult> {
-        let Some(graph) = Operation::get_op::<GraphOp>(op, ctx) else {
-            let op_name = Operation::get_opid(op, ctx).to_string();
-            return input_err_noloc!(ScheduleKernelsErr::NotAGraphOp { op_name });
-        };
-        let mut result = PassResult::default();
-        result.ir_changed = schedule_graph(ctx, graph, &self.config)?;
-        Ok(result)
-    }
+    verify_scheduled_graph(ctx, graph)?;
+    Ok(status)
 }
 
 // =======================================================================
@@ -314,14 +276,15 @@ fn build_schedule(
 
 /// Puts every axis into `grid` that may go there, and the others into `stream`.
 ///
-/// A grid axis must be in every output (rule S3) and must not be reduced (rule S2).
+/// A grid axis must be in every output (rule S3) and must not be reduced (rule S2). One that selects
+/// a position read at run time has tile size 1 (rule S6).
 fn build_kernel_schedule(
     ctx: &Context,
     kernel: KernelOp,
     config: &ScheduleConfig,
 ) -> Result<ScheduleAttr> {
     let malformed = || verify_error!(kernel.loc(ctx), ScheduleKernelsErr::MalformedKernel);
-    let num_axes = kernel.axis_dims(ctx).ok_or_else(malformed)?.len();
+    let dims = kernel.axis_dims(ctx).ok_or_else(malformed)?;
     let out_accesses = kernel.get_attr_out_accesses(ctx).ok_or_else(malformed)?;
     let output_axes = out_accesses.accesses().iter().map(|a| a.axis_set());
     let in_every_output = output_axes.reduce(AxisSet::intersection);
@@ -330,56 +293,75 @@ fn build_kernel_schedule(
         grid_set = grid_set.difference(reduced_axes(ctx, op));
     }
 
-    let axes = (0..).take(num_axes);
+    let axes = (0..).take(dims.len());
     let axes = axes.map(|i| AxisId::new(i).expect("a verified kernel has few enough axes"));
-    let (grid_tiles, stream_axes): (Vec<AxisId>, Vec<AxisId>) =
+    let (grid_axes, stream_axes): (Vec<AxisId>, Vec<AxisId>) =
         axes.partition(|&axis| grid_set.contains(axis));
 
-    if let Some(few) = &config.few_rows
-        && let ([m, n], [k]) = (&grid_tiles[..], &stream_axes[..])
-        && let Some(tiles) = few_row_tiles(ctx, kernel, [*m, *n, *k], few)
+    let many_cols = config.many_cols.filter(|many| {
+        matches!(grid_axes[..], [.., _, n]
+            if matches!(dims[n.index()], Dim::Static(cols) if cols >= many.min_cols))
+    });
+    if many_cols.is_none()
+        && let Some(few) = &config.few_rows
+        && let ([rows @ .., n], [k]) = (&grid_axes[..], &stream_axes[..])
+        && let Some((grid, k)) = few_row_tiles(ctx, kernel, rows, [*n, *k], few)
     {
-        let [m, n, k] = tiles;
-        return Ok(ScheduleAttr::new(vec![m, n], vec![k]));
+        return Ok(ScheduleAttr::new(grid, vec![k]));
     }
+    let single = position_axes(ctx, kernel);
 
-    let mut grid = Vec::with_capacity(grid_tiles.len());
-    let mut cluster = Vec::new();
-    for (i, &axis) in grid_tiles.iter().enumerate() {
-        let (tile, sms) = match grid_tiles.len() - i {
-            1 if i > 0 => (config.tile_n, config.cluster_n),
-            1 | 2 => (config.tile_m, config.cluster_m),
-            _ => (config.tile_batch, 1),
+    let tile_n = many_cols.map_or(config.tile_n, |many| many.tile_n);
+    let mut grid = Vec::with_capacity(grid_axes.len());
+    for (i, &axis) in grid_axes.iter().enumerate() {
+        let tile = match grid_axes.len() - i {
+            _ if single.contains(axis) => 1,
+            1 if i > 0 => tile_n,
+            1 | 2 => config.tile_m,
+            _ => config.tile_batch,
         };
         grid.push(AxisTile::new(axis, tile));
-        if sms > 1 {
-            cluster.push(AxisCluster::new(axis, sms));
-        }
     }
     let stream = stream_axes.into_iter();
     let stream = stream.map(|axis| AxisTile::new(axis, config.tile_k));
 
-    Ok(ScheduleAttr::new(grid, stream.collect()).with_cluster(cluster))
+    Ok(ScheduleAttr::new(grid, stream.collect()))
 }
 
-/// The tiles of the axes `[M, N, K]` of `kernel`, if it is a matrix product that `few` applies to.
+/// The tiles of `kernel`, for its grid and for its stream axis `k`, if it is a matrix product that
+/// `few` applies to. Its grid axes are `rows` and then `n`.
+///
+/// If each row has a right operand of its own, at a position that is read at run time, a Task
+/// computes one row. Otherwise there must be a single axis of rows, and a Task computes all of them.
 fn few_row_tiles(
     ctx: &Context,
     kernel: KernelOp,
-    [m, n, k]: [AxisId; 3],
+    rows: &[AxisId],
+    [n, k]: [AxisId; 2],
     few: &FewRowTiles,
-) -> Option<[AxisTile; 3]> {
+) -> Option<(Vec<AxisTile>, AxisTile)> {
+    let single = position_axes(ctx, kernel);
+    let is_single = !single.is_empty() && rows.iter().all(|&axis| single.contains(axis));
+    if rows.is_empty() || (rows.len() > 1 && !is_single) {
+        return None;
+    }
     let op = kernel.get_operation();
     let body = kernel.get_body_block(ctx).iter(ctx);
-    let products = body.filter(|op| Operation::is_op::<ContractOp>(*op, ctx));
-    if products.count() == 0 {
+    let products = body.filter_map(|op| Operation::get_op::<ContractOp>(op, ctx));
+    let rhs_dtypes = products
+        .map(|product| FieldType::of_value(ctx, product.get_operand_rhs(ctx)).map(|ty| ty.dtype()))
+        .collect::<Result<Vec<DType>>>()
+        .ok()?;
+    if rhs_dtypes.is_empty() {
         return None;
     }
     // Whatever is streamed without the rows is a right operand.
     let accesses = kernel.get_attr_in_accesses(ctx)?;
     let mut inputs = accesses.accesses().iter().map(|a| a.axis_set()).enumerate();
     if inputs.any(|(i, axes)| {
-        axes.contains(k) && !axes.contains(m) && GatedEdge::into_operand(ctx, op, i).is_some()
+        axes.contains(k)
+            && !rows.iter().any(|&row| axes.contains(row))
+            && GatedEdge::into_operand(ctx, op, i).is_some()
     }) {
         return None;
     }
@@ -389,27 +371,41 @@ fn few_row_tiles(
         Dim::Static(extent) => Some(extent),
         Dim::Symbolic(_) => None,
     };
-    let (rows, cols, steps) = (extent(m)?, extent(n)?, extent(k)?);
+    let (cols, steps) = (extent(n)?, extent(k)?);
+    let num_rows = rows
+        .iter()
+        .try_fold(1i64, |product, &row| product.checked_mul(extent(row)?))?;
+    let (rows_per_task, row_tiles) = if is_single {
+        (1, num_rows)
+    } else {
+        (num_rows, 1)
+    };
     let ceil_div = |num: i64, den: i64| ceil_div(num.into(), den.into()) as i64;
-    if rows > few.max_rows || rows.checked_mul(steps)? > few.max_lhs_elems {
+    if rows_per_task > few.max_rows || rows_per_task.checked_mul(steps)? > few.max_lhs_elems {
         return None;
     }
     // Rounds up, so that the last round of Tasks is not only for the columns that are left over.
-    let tasks_per_sm = ceil_div(cols, few.max_tile_n.checked_mul(few.num_sms)?);
-    let tile_n = ceil_div(cols, tasks_per_sm * few.num_sms);
+    let all_cols = cols.checked_mul(row_tiles)?;
+    let tasks_per_sm = ceil_div(all_cols, few.max_tile_n.checked_mul(few.num_sms)?);
+    let tile_n = ceil_div(all_cols, tasks_per_sm * few.num_sms);
     let tile_n = ceil_div(tile_n, few.tile_n_step) * few.tile_n_step;
     if steps > few.max_steps_per_column.checked_mul(tile_n)?
-        || rows * steps > few.max_lhs_elems_per_column.checked_mul(tile_n)?
+        || rows_per_task * steps > few.max_lhs_elems_per_column.checked_mul(tile_n)?
     {
         return None;
     }
-    // The largest power of two that keeps a tile of the right operand within its limit.
-    let tile_k = 1 << (few.max_rhs_elems / tile_n).max(1).ilog2();
-    Some([
-        AxisTile::new(m, rows),
-        AxisTile::new(n, tile_n),
-        AxisTile::new(k, few.max_tile_k.min(tile_k)),
-    ])
+    let fits = |tile_k: i64| {
+        let elements = (tile_n * tile_k) as usize;
+        let mut dtypes = rhs_dtypes.iter();
+        dtypes.all(|dtype| dtype.bytes_of(elements) <= few.max_rhs_bytes)
+    };
+    let mut tile_k = few.max_tile_k;
+    while tile_k > 1 && !fits(tile_k) {
+        tile_k /= 2;
+    }
+    let rows = rows.iter().map(|&row| AxisTile::new(row, rows_per_task));
+    let grid = rows.chain([AxisTile::new(n, tile_n)]).collect();
+    Some((grid, AxisTile::new(k, tile_k)))
 }
 
 /// Builds the schedule of a structured op, which has one grid axis per result dimension and no

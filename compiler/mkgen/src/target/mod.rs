@@ -12,6 +12,7 @@ use dialect_mkg::passes::InitSplit;
 use dialect_mkt::GraphOp;
 use pliron::context::Context;
 
+use self::nvidia::generation::Generation;
 use crate::{CodegenErr, EmittedMojo, pipeline::ChooseConfigs};
 
 /// A GPU generation.
@@ -34,20 +35,21 @@ impl Target {
         }
     }
 
+    fn generation(self) -> &'static dyn Generation {
+        match self {
+            Self::Hopper => &hopper::Hopper,
+            Self::Blackwell => &blackwell::Blackwell,
+        }
+    }
+
     /// SMs of the largest common GPU of the generation: an H100 SXM5 or a B200.
     pub fn num_sms(self) -> u32 {
-        match self {
-            Self::Hopper => hopper::limits::NUM_SMS,
-            Self::Blackwell => blackwell::limits::NUM_SMS,
-        }
+        self.generation().num_sms()
     }
 
     /// The target's policy: the tile sizes, pipeline depth and register budgets for a graph.
     pub fn choose_configs(self) -> ChooseConfigs {
-        match self {
-            Self::Hopper => hopper::choose_configs,
-            Self::Blackwell => blackwell::choose_configs,
-        }
+        self.generation().choose_configs()
     }
 
     /// Lowers a verified Stage-B (warp-specialized) [`GraphOp`] into Mojo source. The graph should
@@ -66,9 +68,6 @@ impl Target {
         init: Option<&InitSplit>,
         config: &MegakernelConfig,
     ) -> Result<EmittedMojo, CodegenErr> {
-        match self {
-            Self::Hopper => nvidia::emit_mojo(ctx, &hopper::Hopper, graph, init, config),
-            Self::Blackwell => nvidia::emit_mojo(ctx, &blackwell::Blackwell, graph, init, config),
-        }
+        nvidia::emit_mojo(ctx, self.generation(), graph, init, config)
     }
 }

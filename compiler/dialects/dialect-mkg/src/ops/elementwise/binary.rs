@@ -1,4 +1,4 @@
-//! Elementwise ops on two tensors of the same type: `add` and `mul`.
+//! Elementwise ops on two tensors of the same type: `add`, `mul`, `min` and `max`.
 
 use common::{TypeExt, impl_no_side_effects};
 use pliron::{
@@ -20,11 +20,28 @@ use super::ElementwiseErr;
 use crate::{interfaces::SingleDeviceInterface, types::TensorType};
 
 // =======================================================================
-// Shared Constructor
+// What the Ops Share
 // =======================================================================
 
-macro_rules! same_type_binary {
-    ($op:ident) => {
+macro_rules! binary_op {
+    ($(#[$doc:meta])* $op:ident = $name:literal) => {
+        $(#[$doc])*
+        #[pliron_op(
+            name = $name,
+            format = "`(` $0 `, ` $1 `) : ` type($0)",
+            operands = (lhs: TensorType, rhs: TensorType),
+            results = (res: TensorType),
+            interfaces = [
+                NOpdsInterface<2>, OneResultInterface, SingleDeviceInterface,
+                SameOperandsType, SameResultsType, SameOperandsAndResultType,
+            ],
+            verifier = "succ"
+        )]
+        #[derive(Debug)]
+        pub struct $op;
+
+        impl_no_side_effects!($op);
+
         impl $op {
             /// Creates the op. The result takes the operands' type. The new op is not
             /// inserted into any block.
@@ -51,53 +68,33 @@ macro_rules! same_type_binary {
 }
 
 // =======================================================================
-// AddOp (`mkg.add`)
+// Ops
 // =======================================================================
 
-/// Elementwise sum of two tensors of the same type.
-///
-/// ```text
-/// v2 = mkg.add (v0, v1) : mkg.tensor <[B, 2048], bf16, gpu:0>
-/// ```
-#[pliron_op(
-    name = "mkg.add",
-    format = "`(` $0 `, ` $1 `) : ` type($0)",
-    operands = (lhs: TensorType, rhs: TensorType),
-    results = (res: TensorType),
-    interfaces = [
-        NOpdsInterface<2>, OneResultInterface, SingleDeviceInterface,
-        SameOperandsType, SameResultsType, SameOperandsAndResultType,
-    ],
-    verifier = "succ"
-)]
-#[derive(Debug)]
-pub struct AddOp;
+binary_op! {
+    /// Elementwise sum of two tensors of the same type.
+    ///
+    /// ```text
+    /// v2 = mkg.add (v0, v1) : mkg.tensor <[B, 2048], bf16, gpu:0>
+    /// ```
+    AddOp = "mkg.add"
+}
 
-impl_no_side_effects!(AddOp);
-same_type_binary!(AddOp);
+binary_op! {
+    /// Elementwise product of two tensors of the same type.
+    ///
+    /// ```text
+    /// v2 = mkg.mul (v0, v1) : mkg.tensor <[B, 2048], bf16, gpu:0>
+    /// ```
+    MulOp = "mkg.mul"
+}
 
-// =======================================================================
-// MulOp (`mkg.mul`)
-// =======================================================================
+binary_op! {
+    /// The smaller element of two tensors of the same type.
+    MinOp = "mkg.min"
+}
 
-/// Elementwise product of two tensors of the same type.
-///
-/// ```text
-/// v2 = mkg.mul (v0, v1) : mkg.tensor <[B, 2048], bf16, gpu:0>
-/// ```
-#[pliron_op(
-    name = "mkg.mul",
-    format = "`(` $0 `, ` $1 `) : ` type($0)",
-    operands = (lhs: TensorType, rhs: TensorType),
-    results = (res: TensorType),
-    interfaces = [
-        NOpdsInterface<2>, OneResultInterface, SingleDeviceInterface,
-        SameOperandsType, SameResultsType, SameOperandsAndResultType,
-    ],
-    verifier = "succ"
-)]
-#[derive(Debug)]
-pub struct MulOp;
-
-impl_no_side_effects!(MulOp);
-same_type_binary!(MulOp);
+binary_op! {
+    /// The larger element of two tensors of the same type.
+    MaxOp = "mkg.max"
+}

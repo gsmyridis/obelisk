@@ -1,7 +1,11 @@
 //! `audit_<graph>`, for tests: cross-compiles every kernel to the PTX of its target, on any
 //! host, and has `runtime.testing` check it, for example for spills.
 
-use super::{Emission, bool_literal, family::LoweredFamily, gemm::few_rows};
+use super::{
+    Emission, bool_literal,
+    family::LoweredFamily,
+    gemm::{GemmForm, few_rows::FewRowProducts},
+};
 use crate::source::{SourceWriter, emit};
 
 /// A kernel and what its PTX must contain.
@@ -15,14 +19,14 @@ struct AuditedKernel {
 pub fn emit_audit(w: &mut SourceWriter, e: &Emission) {
     let graph = &e.plan.graph_name;
     let arch = e.generation.architecture();
-    // A GEMM that is split or has few rows writes its result without TMA.
-    let stores_by_tma = |family: &LoweredFamily| {
+    let form = |family: &LoweredFamily| {
         let gemm = family.task.as_gemm();
-        gemm.is_some_and(|g| !few_rows::applies(g)) && family.split == 1
+        gemm.map(|g| GemmForm::of(family.generation, family.task, g))
     };
+    // A GEMM that is split or has few rows writes its result without TMA.
+    let stores_by_tma = |family: &LoweredFamily| form(family) == Some(GemmForm::Whole);
     let multiplies_on_tensor_cores = |family: &LoweredFamily| {
-        let gemm = family.task.as_gemm();
-        gemm.is_some_and(|g| !few_rows::applies(g) || few_rows::is_swapped(g))
+        form(family).is_some_and(|form| form != GemmForm::FewRows(FewRowProducts::Plain))
     };
     let mut kernels = vec![AuditedKernel {
         name: format!("{graph}_megakernel"),

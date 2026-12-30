@@ -1,0 +1,199 @@
+# Results
+
+How fast Obelisk decodes each model that it supports, next to other engines.
+[Benchmarking](./Benchmarking.md) explains what is measured and why.
+
+All times are the median **time per output token in milliseconds**, so lower is better.
+Unless a table says otherwise, prompts have 64 tokens, 1024 tokens are generated greedily in `bf16`, and a median is over 5 repetitions after 2 that are discarded.
+MPK starts from prompts of one token and decodes up to the same lengths.
+The *memory limit* is the time to read the weights and the caches once at the peak bandwidth of the GPU.
+
+## At a glance
+
+| Model | H100 SXM | B200 |
+| --- | --- | --- |
+| Qwen3-1.7B | fastest of the engines at every batch size | level with SGLang: 3% less time at batch 1, 1% less at 4 and 16 |
+| Llama 3.2 1B | fastest at batch 4, MegaKittens is faster at 1, level with vLLM and SGLang at 16 | fastest at every batch size, 29 to 35% less time than SGLang |
+| Llama 3.2 3B | timed, but not against other engines | not run |
+| GPT-OSS 20B | timed, but not against other engines | timed, but not against other engines |
+| Qwen3-8B | not run | not run |
+
+Three things limit what these numbers say:
+
+- **The comparisons on an H100 are of older kernels.** The kernels of 28 December 2026 take 13 to 19% less time on Qwen3-1.7B, but ran on another H100, without other engines beside them.
+- **On the B200, only Obelisk and SGLang on Qwen3-1.7B ran on one machine.** The other numbers come from several.
+- **Most numbers come from one start of an engine.** Two starts of the same Obelisk kernels differed by up to 3.3%, so read differences of 1 to 3% as a tie.
+
+## Qwen3-1.7B
+
+### H100 SXM, all engines on one machine
+
+27 December 2026.
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| *Memory limit* | *1.047* | *1.106* | *1.343* |
+| **Obelisk** (`6afb02e`) | **2.083** | **2.148** | **2.586** |
+| *Obelisk, 28 December, another machine* | *1.686* | *1.837* | *2.257* |
+| SGLang 1.0.1 | 2.221 | 2.399 | 2.740 |
+| vLLM 0.35.0 | 2.341 | 2.442 | 2.826 |
+| MPK | 2.642 | 2.667 | 2.860 |
+| PyTorch 2.16, compiled | 2.947 | 3.847 | 6.372 |
+| MAX 26.7.0 | 3.477 | 3.713 | 4.279 |
+
+MAX varied by up to 8% around its median between repetitions. This is its second run, because the first varied more.
+
+### B200
+
+Obelisk and SGLang on one machine on 28 December 2026, the other engines on another one the day before.
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| *Memory limit* | *0.438* | *0.463* | *0.562* |
+| **Obelisk** | **1.229** | **1.330** | **1.469** |
+| SGLang 1.0.1 | 1.270 | 1.344 | 1.484 |
+| vLLM 0.35.0 | 1.493 | 1.698 | 1.933 |
+| MPK | 2.109 | 2.114 | 2.548 |
+| PyTorch 2.16, compiled | 2.196 | 2.624 | 3.961 |
+
+- SGLang's times depend on the machine: 1.280, 1.347 and 1.448 ms on that of the other engines, and 1.583, 1.623 and 1.714 ms on one with a slower CPU. At batch 16 its best time is 1% below Obelisk's.
+- MAX took 10.3 to 13.4 ms, three times as long as on the H100. The cause is unknown and probably lies in our setup, so it is not in the table.
+
+## Llama 3.2 1B
+
+### H100 SXM, all engines on one machine
+
+27 December 2026.
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| *Memory limit* | *0.743* | *0.760* | *0.828* |
+| **Obelisk** (`6afb02e`) | 1.408 | **1.425** | 1.645 |
+| MegaKittens, first version | **1.203** | — | — |
+| vLLM 0.35.0 | 1.429 | 1.509 | **1.615** |
+| SGLang 1.0.1 | 1.471 | 1.520 | 1.646 |
+| PyTorch 2.16, compiled | 1.921 | 2.357 | 3.744 |
+| MAX 26.7.0 | 1.430 | 2.256 | 3.259 |
+
+- MegaKittens' kernels are written by hand for this model at batch 1. In a run right beside it, Obelisk took 1.392 ms.
+- One repetition of MAX at batch 1 took 1.958 ms.
+
+### B200
+
+27 December 2026, the other engines on one machine and Obelisk on another.
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| *Memory limit* | *0.311* | *0.318* | *0.347* |
+| **Obelisk**, 3 repetitions after 1 | **0.824** | **0.868** | **0.949** |
+| SGLang 1.0.1 | 1.260 | 1.295 | 1.332 |
+| PyTorch 2.16, compiled | 1.338 | 1.654 | 2.437 |
+| vLLM 0.35.0 | 1.455 | 1.495 | 1.692 |
+
+MAX was not run.
+
+## Llama 3.2 3B
+
+Only Obelisk has been timed, on one H100 SXM on 27 December 2026, with one start of each version.
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| *Memory limit* | *1.938* | *1.997* | *2.234* |
+| Obelisk `abeb449`, the newer one | 3.373 | 3.678 | 3.841 |
+| Obelisk `9ff7017` | 3.419 | 3.416 | 3.982 |
+
+Batch 4 became 8% slower between the two. Whether that is real is open ([Improvements](../Improvements.md#llama-32-3b-at-batch-4)).
+
+## GPT-OSS 20B
+
+Only Obelisk has been timed, on 29 December 2026. Prompts have 128 tokens, 256 tokens are generated, and the weights of the experts have 4 bits.
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| H100 SXM | 2.380 | 5.840 | 13.420 |
+| B200 | 2.107 | 4.380 | 11.972 |
+
+These are medians of a script that calls the compiled model directly, not of the benchmark. Before the last change of the kernels, the benchmark measured 2.535 and 4.777 ms at batch 1 and 4 on the same B200, and the script 2.532 and 4.778.
+All predictions were checked against HuggingFace ([Improvements](../Improvements.md#correctness)).
+The arithmetic of the experts limits both GPUs, not memory: at batch 1, reading the weights takes 1.115 ms on the H100 and 0.467 on the B200.
+
+## Qwen3-8B
+
+It compiles, but no GPU has run its current kernels, so there is no time to report.
+
+## How Obelisk changed
+
+### On one H100
+
+27 December 2026, on another machine than the comparison with other engines. `9ff7017` and `abeb449` are averages of two starts.
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| Qwen3-1.7B, `268ac20` | 2.156 | 2.300 | 2.916 |
+| Qwen3-1.7B, `9ff7017` | 2.076 | 2.198 | 2.609 |
+| Qwen3-1.7B, `abeb449` | 2.028 | 2.251 | 2.599 |
+| Llama 3.2 1B, `268ac20` | 1.489 | 1.525 | 1.870 |
+| Llama 3.2 1B, `9ff7017` | 1.412 | 1.413 | 1.671 |
+| Llama 3.2 1B, `abeb449` | 1.411 | 1.409 | 1.653 |
+
+On 28 December 2026, on a third H100, with [tiles for few rows, early loads, fewer pages and wider last projections](../performance/Choices.md#few-rows-tasks-are-as-wide-as-it-takes).
+"Before" is the same code with the old tiles and no early loads, timed on that machine with weights of zero and the next step started early:
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| Qwen3-1.7B, before | 2.010 | 2.089 | 2.459 |
+| Qwen3-1.7B, after | 1.698 | 1.860 | 2.355 |
+| Llama 3.2 1B, before | 1.376 | 1.334 | 1.463 |
+| Llama 3.2 1B, after | 1.126 | 1.215 | 1.421 |
+
+### On B200s
+
+`e42bd14` ran on the machine of the other engines, the kernels of 27 December on the one with the slower CPU, and those of 28 December beside SGLang.
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| Qwen3-1.7B, 27 December | 1.271 | 1.373 | 1.522 |
+| Qwen3-1.7B, 28 December | 1.229 | 1.330 | 1.469 |
+
+### One machine, older Obelisk
+
+The first run on a B200, `e42bd14`, was on the machine of the other engines:
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| Qwen3-1.7B, Obelisk `e42bd14` | 1.862 | 2.101 | 2.717 |
+| Qwen3-1.7B, SGLang | 1.280 | 1.347 | 1.448 |
+| Llama 3.2 1B, Obelisk `e42bd14` | 1.179 | 1.200 | 1.537 |
+| Llama 3.2 1B, SGLang | 1.260 | 1.295 | 1.332 |
+
+### Megakernel or separate kernels
+
+The same Tasks as one megakernel and as one kernel each, on Qwen3-1.7B on 25 December 2026, with older kernels than above.
+Each of the three runs was on another H100, with both forms on the same one:
+
+| Batch size | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| First run, megakernel | 5.566 | 5.984 | 5.980 |
+| First run, separate kernels | 4.787 | 5.069 | 4.846 |
+| Second run, megakernel | 2.448 | 2.600 | 3.642 |
+| Second run, separate kernels | 2.382 | 2.543 | 3.629 |
+| Third run, megakernel | 2.108 | 2.313 | 2.920 |
+| Third run, separate kernels | 2.290 | 2.450 | 3.085 |
+
+The kernels of the first run were patched by hand to make them run.
+Before the second run, tiles became smaller, reductions were split, and waiting SMs began to pause.
+Before the third, Tasks waited once instead of in every stream step, steps became longer, and all warps computed attention.
+[Performance Choices](../performance/Choices.md#one-megakernel-instead-of-one-kernel-per-operation) says why we think the first megakernel was the slower form.
+
+## Correctness
+
+In every run above of 27 and 28 December, Obelisk was fed HuggingFace's text and predicted the next token at every position.
+No prediction was beyond the allowed margin.
+MPK and MegaKittens passed a weaker check, up to the first difference between the texts.
+The output of the other engines is not checked.
+
+## Where the numbers come from
+
+[`decode.toml`](./decode.toml) names the run of each number in the README's graphs, and `bench/plot_results.py` draws them.
+The runs themselves are in `bench/results/`, which is not in the repository.
+SGLang's times on the B200 with the slower CPU are not among the saved runs.

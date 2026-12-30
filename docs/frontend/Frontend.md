@@ -48,8 +48,10 @@ A `Tensor` here never holds numbers.
 It is either the *declaration* of a parameter ("there will be a weight of shape `[2048, 6144]`"), or a *symbol* for the result of an operation in a graph that is being built.
 
 Generic building blocks, such as linear layers and normalizations, live in `obelisk.nn`.
-Complete models, such as Qwen3 and Llama 3, live in `obelisk.pipelines.architectures`.
+Complete models, such as Qwen3, Llama 3 and GPT-OSS, live in `obelisk.pipelines.architectures`.
 Many models are the same decoder with other sizes and small variations, so what they share is written once, and an architecture only says what differs: Qwen3 normalizes the heads of queries and keys, and Llama 3.2 slows down some of the rotations that encode positions.
+
+A parameter may have another dtype than the rest of the model. GPT-OSS declares the weights of its experts as `DType.mxfp4`, with 4 bits per element. Only a product can read these, and `obelisk.mxfp4.pack` brings those of a checkpoint into the form that kernels read.
 
 ## Tracing
 
@@ -77,8 +79,8 @@ Multiplying `[B, 2048]` by `[4096, 6144]` fails in the line that says so.
 
 ## What the graph looks like
 
-The traced graph contains no `RMSNorm`.
-The module has dissolved into the operations that define it (value names and types shortened):
+The traced graph contains no modules, only operations.
+One of the first passes also writes the norm, `mkg.rms_norm`, out in the smaller operations that define it. The graph is then (value names and types shortened):
 
 ```mlir
 mkg.graph @project {
@@ -97,12 +99,24 @@ mkg.graph @project {
 
 `r_b` and `g_b` are `r` and `g`, repeated to the shape `[B, 2048]` by explicit broadcasts.
 
-One could keep `rms_norm` as a single operation.
-Then every pass would need to know what it means, and a normalization that differs a little would need a new operation.
+If the norm stayed whole, every pass would need to know what it means, and a normalization that differs a little would need a new operation.
 Written out, the compiler sees that it is a sum along rows, a function of one value per row, and two products, and it already knows how to handle each of them.
+Only one pass runs before the norm is written out. It fuses attention with the steps in front of it. The attention kernel has a place for exactly this norm, and the pass would otherwise have to recognize it in the smaller operations.
 
 A few operations stay whole: looking up rows of an embedding, attention over a cache, and the search for the largest value.
 They address memory in ways that the smaller operations cannot express.
+
+Attention itself is kept small. Splitting queries, keys and values into heads, normalizing and rotating them, and appending to the cache are operations of their own, so a model shows every step:
+
+```python
+q = F.rope(q_norm(q), cos, sin, pos, out_dtype=dtype)
+k = F.rope(k_norm(k), cos, sin, pos, out_dtype=dtype)
+y = F.attention(q, F.cache_append(k_cache, k, pos), F.cache_append(v_cache, v, pos), pos)
+```
+
+The reshapes are left out here. The compiler fuses all of this into one operation again, because the steps before attention touch a single token.
+It knows only this sequence of steps, with or without the norms, and refuses any other with an error.
+Two options change what a query attends to: `sliding_window` limits it to the last tokens, and `sinks` give every head one more score whose value is zero, so that it can attend to nothing in particular.
 
 ## Symbolic dimensions
 
@@ -190,7 +204,8 @@ The mathematics is in [AlgebraicRewrites](../compiler/01-mkg/AlgebraicRewrites.m
 Generating text needs a memory of earlier tokens, the **KV cache**.
 Values in the graph never change, so how can a cache be updated?
 
-The caches are inputs of the graph, and the attention operation is allowed to write into them.
+The caches are inputs of the graph, and one operation, `cache_append`, is allowed to write into them.
+It returns the cache with the new row, and attention reads that.
 To keep everything else pure, the exception is narrow: a cache must be an input of the graph, and no other operation may use it.
 Nobody can then observe the difference between the old and the new contents within a run.
 The position at which to write is an ordinary input.

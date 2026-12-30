@@ -1,19 +1,19 @@
 //! Reads the two `mkt.tasks` that [`split_reductions`](mod@dialect_mkt::passes::split_reductions) makes
-//! of one: the parts, which have a third grid axis, and the merges right after them.
+//! of one: the parts, which have a third grid axis, and the merges right after them. Both name the one
+//! that they were `split_from`.
 //!
 //! The plan has a single family for both, whose kernel template fixes everything about the way in
 //! which partial results travel. So most of this file checks that the IR says the same: where each
 //! partial result is, that the merge adds the parts to its accumulators one by one, and which Event
 //! announces them.
 
-use common::{DType, Dim, TypeExt};
+use common::{DType, Dim, TypeExt, ir::producer};
 use dialect_mkt::{
     ArgmaxMergeOp, ArgmaxPartOp, AttentionMergeOp, AttentionPartOp, BoundExpr, DimTileOffset,
-    EventSignalOp, EventWaitOp, ForOp, LoadTileOp, PadFill, RoleEndOp, StoreTileOp, TasksOp,
-    TileAddOp, TileOffsetAttr, TileType, TileZeroOp, YieldOp, is_task_structured, is_tile_math,
+    EventSignalOp, EventWaitOp, ForOp, LoadTileOp, RoleEndOp, StoreTileOp, TasksOp, TileAddOp,
+    TileType, TileZeroOp, TransferOp, YieldOp, is_task_structured, is_tile_math,
 };
 use pliron::{
-    builtin::op_interfaces::SymbolOpInterface,
     context::{Context, Ptr},
     op::Op,
     operation::Operation,
@@ -23,17 +23,17 @@ use pliron::{
 use super::{
     bindings::{Binding, Bindings},
     consumer::{
-        Carried, ConsumerBody, StreamLoop, define_accums, define_input_tile, define_tile_math,
-        read_consumer_loop,
+        Carried, ConsumerBody, StreamLoop, TileScope, axis_of_1d, define_accums, define_input_tile,
+        define_tile_math, read_consumer_loop,
     },
-    gemm::{Epilogue, Products, read_loader, read_shell},
+    gemm::{Epilogue, Products, matrix_shape, read_loader, read_shell},
     set_once,
-    structured::attention_inputs,
+    structured::{attention_inputs, read_only_op},
     unexpected_op,
 };
 use crate::{
     CodegenErr,
-    elementwise::{ElementwiseFn, ElementwiseScope},
+    elementwise::ElementwiseFn,
     plan::{
         ArgmaxTask, AttentionTask, Buffer, BufferId, Channel, EventFamily, EventRef, GemmTask,
         Split, TaskCoord, TaskFamily, TaskKind, TileInput, TileTransfer,
@@ -54,23 +54,27 @@ pub struct SplitTasks<'a> {
 impl SplitTasks<'_> {
     /// Reads both as the family with this index.
     pub fn read(&self, ctx: &Context, index: usize) -> Result<TaskFamily, CodegenErr> {
-        let parts_name = self.parts.get_symbol_name(ctx).to_string();
-        let name = parts_name.strip_suffix("_parts").unwrap_or(&parts_name);
-        let grid = |tasks: TasksOp| {
-            let grid = tasks.get_attr_grid(ctx);
-            grid.expect("verified TasksOp has grid").bounds().to_vec()
-        };
-        let parts_grid = grid(self.parts);
+        let [whole, whole_of_merge] = [self.parts, self.merge].map(|tasks| split_from(ctx, tasks));
+        let name = whole.as_deref().unwrap_or_default();
+        if whole_of_merge != whole {
+            return Err(unsupported(name, "must be followed by its merge"));
+        }
+        let parts_grid = self.parts.grid(ctx);
         let [m, n, BoundExpr::Static(num_parts)] = &parts_grid[..] else {
             return Err(unsupported(name, "must have a static number of parts"));
         };
         let num_parts = *num_parts;
-        if grid(self.merge) != [m.clone(), n.clone()] {
+        if self.merge.grid(ctx) != [m.clone(), n.clone()] {
             return Err(unsupported(name, "needs one merge per Task"));
         }
 
-        let parts = self.outer.enter_task(ctx, self.parts, 3, name)?;
-        let merge = self.outer.enter_task(ctx, self.merge, 2, name)?;
+        let coords = [
+            Binding::Coord(TaskCoord::GridRow),
+            Binding::Coord(TaskCoord::GridColumn),
+            Binding::Part,
+        ];
+        let parts = self.outer.enter_task(ctx, self.parts, &coords, name)?;
+        let merge = self.outer.enter_task(ctx, self.merge, &coords[..2], name)?;
         let grid = [m.clone(), n.clone()];
         let is_structured = [self.parts, self.merge].map(|tasks| is_task_structured(ctx, tasks));
         let halves = match is_structured {
@@ -98,6 +102,12 @@ impl SplitTasks<'_> {
             BufferId::Internal(i) => &self.internal[i],
         }
     }
+}
+
+/// The name of the Tasks that `tasks` is one half of.
+fn split_from(ctx: &Context, tasks: TasksOp) -> Option<String> {
+    let name = tasks.get_attr_split_from(ctx)?;
+    Some(name.as_ref().to_string())
 }
 
 fn unsupported(name: &str, detail: &str) -> CodegenErr {
@@ -156,6 +166,7 @@ impl Halves {
         Ok(TaskFamily {
             index,
             name: name.to_string(),
+            grid: self.grid,
             task_waits: self.part_waits,
             signals: self.merge_signals,
             kind: self.kind,
@@ -210,7 +221,6 @@ impl SplitTasks<'_> {
         }
         Ok(Halves {
             kind: TaskKind::Attention(AttentionTask {
-                grid_m: grid[0].clone(),
                 tile_m: 1,
                 config,
                 inputs: attention_inputs(parts, &part_op.inputs(ctx))?,
@@ -256,7 +266,6 @@ impl SplitTasks<'_> {
         }
         Ok(Halves {
             kind: TaskKind::Argmax(ArgmaxTask {
-                grid_m: grid[0].clone(),
                 tile_m: 1,
                 logits: parts.buffer(part_op.get_operand_logits(ctx))?,
                 out: merge.buffer(merge_op.get_operand_out(ctx))?,
@@ -278,20 +287,9 @@ fn read_structured<O: Op + Clone>(
     tasks: TasksOp,
     bindings: &Bindings,
 ) -> Result<(Vec<EventRef>, O, Vec<EventRef>), CodegenErr> {
-    let (mut waits, mut signals, mut structured) = (Vec::new(), Vec::new(), None);
-    for op in tasks.get_body_block(ctx).iter(ctx) {
-        if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
-            waits.push(bindings.awaited_event(ctx, wait)?);
-        } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
-            signals.push(bindings.signalled_event(ctx, signal)?);
-        } else if let Some(op) = Operation::get_op::<O>(op, ctx) {
-            set_once(&mut structured, op, "structured op", name)?;
-        } else if !Operation::is_op::<YieldOp>(op, ctx) {
-            return Err(unexpected_op(ctx, op, &format!("split task `@{name}`")));
-        }
-    }
-    let structured = structured.ok_or_else(|| unsupported(name, "has no structured op"))?;
-    Ok((waits, structured, signals))
+    let place = format!("split task `@{name}`");
+    let read = |op| Ok(Operation::get_op::<O>(op, ctx));
+    read_only_op(ctx, [name, &place], tasks, bindings, read)
 }
 
 // =======================================================================
@@ -310,13 +308,12 @@ impl PartialTiles<'_> {
     /// c0 * bm, c1 * bn]` for a product and `[part, c0, c1, all]` for a row sum.
     fn buffer(
         &self,
+        ctx: &Context,
         bindings: &Bindings,
         carried: Carried,
-        buffer: Value,
-        coords: &[Value],
-        offset: Option<TileOffsetAttr>,
+        op: &impl TransferOp,
     ) -> Result<BufferId, CodegenErr> {
-        let offset = offset.expect("a verified transfer has an offset");
+        let (coords, offset) = (op.coord_operands(ctx), op.offset(ctx));
         let [bm, bn] = self.tile;
         let is_index = |entry: DimTileOffset, wanted: TaskCoord| match entry {
             DimTileOffset::Index { arg_idx } => bindings.coord(coords[arg_idx]) == Ok(wanted),
@@ -350,7 +347,7 @@ impl PartialTiles<'_> {
             let detail = "has a partial result at an unexpected place";
             return Err(unsupported(self.name, detail));
         }
-        bindings.buffer(buffer)
+        bindings.buffer(op.buffer(ctx))
     }
 }
 
@@ -400,17 +397,11 @@ impl SplitTasks<'_> {
                 let carried = accum.map(|at| stream.carried[at]);
                 let carried = carried
                     .ok_or_else(|| unsupported(name, "has a part that stores a changed sum"))?;
-                let buffer = tiles.buffer(
-                    &consumer_bindings,
-                    carried,
-                    store.buffer(ctx),
-                    &store.coord_operands(ctx),
-                    store.get_attr_offset(ctx),
-                )?;
+                let buffer = tiles.buffer(ctx, &consumer_bindings, carried, &store)?;
                 let slot = &mut partials[stream.input(carried)];
                 set_once(slot, buffer, "store of one partial result", name)?;
             } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
-                part_signals.push(consumer_bindings.signalled_event(ctx, signal)?);
+                part_signals.push(consumer_bindings.event(ctx, &signal)?);
             } else if !Operation::is_op::<RoleEndOp>(op, ctx) {
                 return Err(unexpected_op(ctx, op, &format!("the parts of `@{name}`")));
             }
@@ -428,7 +419,7 @@ impl SplitTasks<'_> {
             channels: &shell.channels,
             budgets: [shell.loader.budget, shell.consumer.budget],
         };
-        let gemm = products.finish(name, grid.clone(), merged.epilogue)?;
+        let gemm = products.finish(name, merged.epilogue)?;
         self.check_layout(name, &gemm, &partials)?;
         Ok(Halves {
             grid,
@@ -453,12 +444,16 @@ impl SplitTasks<'_> {
             Some((TaskCoord::GridRow, t.bm)),
             Some((TaskCoord::GridColumn, t.bn)),
         ];
-        let sides = t.side.iter().map(|side| &side.load);
+        let sides = t.side.iter();
         let result = &self.buffer(t.store.buffer).shape;
         let has_size = |id: BufferId, size: &[Dim]| self.buffer(id).shape.ends_with(size);
         let is_epilogue_tile = |transfer: &TileTransfer| {
             transfer.offsets == own_tile && has_size(transfer.buffer, result)
         };
+        // `Products::finish` has checked where the tiles with a value per column are.
+        let sides = sides
+            .filter(|side| !side.is_per_column())
+            .map(|side| &side.load);
         let products = &partials[..t.b.len()];
         if !sides.chain([&t.store]).all(is_epilogue_tile)
             || !products.iter().all(|&id| has_size(id, result))
@@ -493,14 +488,14 @@ fn read_merge(
     let (mut waits, mut signals) = (Vec::new(), Vec::new());
     let mut zeros: Vec<Value> = Vec::new();
     let mut sums: Option<ForOp> = None;
-    let mut scope = ElementwiseScope::default();
+    let mut scope = TileScope::default();
     let mut side: Vec<TileInput> = Vec::new();
     let mut stored: Option<(TileTransfer, ElementwiseFn, DType)> = None;
     for op in tasks.get_body_block(ctx).iter(ctx) {
         if let Some(wait) = Operation::get_op::<EventWaitOp>(op, ctx) {
-            waits.push(bindings.awaited_event(ctx, wait)?);
+            waits.push(bindings.event(ctx, &wait)?);
         } else if let Some(signal) = Operation::get_op::<EventSignalOp>(op, ctx) {
-            signals.push(bindings.signalled_event(ctx, signal)?);
+            signals.push(bindings.event(ctx, &signal)?);
         } else if let Some(zero) = Operation::get_op::<TileZeroOp>(op, ctx) {
             zeros.push(zero.get_result_res(ctx));
         } else if let Some(for_op) = Operation::get_op::<ForOp>(op, ctx) {
@@ -513,34 +508,21 @@ fn read_merge(
             define_accums(ctx, &mut scope, stream, for_op);
             set_once(&mut sums, for_op, "loop over its parts", name)?;
         } else if let Some(load) = Operation::get_op::<LoadTileOp>(op, ctx) {
-            if load.get_attr_pad(ctx).map(|pad| pad.fill()) != Some(PadFill::Zero) {
-                return Err(unsupported(
-                    name,
-                    "loads a tile that is not padded with zeros",
-                ));
-            }
             let tile = load.get_result_tile(ctx);
             let input = stream.num_accums() + side.len();
-            define_input_tile(ctx, &mut scope, tile, input)
+            let transfer = bindings.transfer(ctx, &load)?;
+            define_input_tile(ctx, &mut scope, tile, input, axis_of_1d(&transfer))
                 .ok_or_else(|| unsupported(name, "loads something else than a tile"))?;
             side.push(TileInput {
                 channel: channel_without_pages(ctx, name, tile)?,
-                load: bindings.transfer(
-                    load.buffer(ctx),
-                    &load.coord_operands(ctx),
-                    load.get_attr_offset(ctx),
-                )?,
+                load: transfer,
             });
         } else if let Some(store) = Operation::get_op::<StoreTileOp>(op, ctx) {
             let tile = store.tile(ctx);
             let function = scope
                 .function(tile)
                 .ok_or_else(|| unsupported(name, "stores an unknown tile"))?;
-            let transfer = bindings.transfer(
-                store.buffer(ctx),
-                &store.coord_operands(ctx),
-                store.get_attr_offset(ctx),
-            )?;
+            let transfer = bindings.transfer(ctx, &store)?;
             let dtype = channel_without_pages(ctx, name, tile)?.dtype;
             set_once(&mut stored, (transfer, function, dtype), "result", name)?;
         } else if is_tile_math(ctx, op) {
@@ -596,19 +578,9 @@ fn check_sums(
         return Err(unexpected());
     }
     for ((sum, &accum), &carried) in last.operands().zip(&accums).zip(&stream.carried) {
-        let add = sum.defining_op();
-        let add = add.and_then(|op| Operation::get_op::<TileAddOp>(op, ctx));
-        let add = add.ok_or_else(unexpected)?;
-        let load = add.get_operand_rhs(ctx).defining_op();
-        let load = load.and_then(|op| Operation::get_op::<LoadTileOp>(op, ctx));
-        let load = load.ok_or_else(unexpected)?;
-        let buffer = tiles.buffer(
-            bindings,
-            carried,
-            load.buffer(ctx),
-            &load.coord_operands(ctx),
-            load.get_attr_offset(ctx),
-        )?;
+        let add = producer::<TileAddOp>(ctx, sum).ok_or_else(unexpected)?;
+        let load = producer::<LoadTileOp>(ctx, add.get_operand_rhs(ctx)).ok_or_else(unexpected)?;
+        let buffer = tiles.buffer(ctx, bindings, carried, &load)?;
         if add.get_operand_lhs(ctx) != accum || buffer != partials[stream.input(carried)] {
             return Err(unexpected());
         }
@@ -620,12 +592,11 @@ fn check_sums(
 fn channel_without_pages(ctx: &Context, name: &str, tile: Value) -> Result<Channel, CodegenErr> {
     let ty = TileType::of_value(ctx, tile)
         .map_err(|_| unsupported(name, "moves something else than a tile"))?;
-    let &[rows, cols] = ty.shape() else {
-        return Err(unsupported(name, "moves a tile that is not 2D"));
-    };
+    let shape = matrix_shape(ty.shape())
+        .ok_or_else(|| unsupported(name, "moves a tile that is neither 1D nor 2D"))?;
     Ok(Channel {
         depth: 0,
-        shape: [rows, cols],
+        shape,
         dtype: ty.dtype(),
     })
 }

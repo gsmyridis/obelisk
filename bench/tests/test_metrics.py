@@ -1,9 +1,12 @@
 """The edge cases that METRICS.md defines: where a metric must be None, and what does not count."""
 
 import math
+import random
 import unittest
 
-from harness.measure import RequestTrace
+from harness import measure
+from harness.config import Case, Workload
+from harness.measure import BatchTiming, Engine, RequestTrace, measure_case
 from harness.metrics import (
     case_metrics,
     distribution,
@@ -164,3 +167,52 @@ class RatioTests(unittest.TestCase):
         ratio = tpot_ratio([2.0], [1.0])
         self.assertIsNone(ratio.low)
         self.assertFalse(ratio.is_significant)
+
+
+class ScriptedEngine(Engine):
+    """Its full runs take the given times, and then the last of them forever."""
+
+    vocab_size = 32_000
+    streams = False
+
+    def __init__(self, times_s: list[float]) -> None:
+        self.times_s = times_s
+        self.full_runs = 0
+
+    def generate(self, prompts: list[list[int]], new_tokens: int) -> BatchTiming:
+        if new_tokens == 1:
+            return BatchTiming(0.1, [8])
+        elapsed_s = self.times_s[min(self.full_runs, len(self.times_s) - 1)]
+        self.full_runs += 1
+        return BatchTiming(elapsed_s, [8])
+
+
+class ConditionTests(unittest.TestCase):
+    WORKLOAD = Workload(["m"], [1], [8], 2, 16, 0, 2, 1, 0, 60)
+
+    def measure(self, times_s: list[float]) -> dict:
+        return measure_case(
+            ScriptedEngine(times_s), Case(1, 8), self.WORKLOAD, random.Random(0)
+        )
+
+    def test_the_warmup_lasts_until_the_times_are_stable(self) -> None:
+        """A compile in the third repetition would otherwise be timed."""
+        point = self.measure([9.0, 5.0, 2.0, 1.0, 1.01])
+        (conditions,) = point["conditions"]
+        self.assertEqual(conditions["warmup_s"], [9.0, 5.0, 2.0, 1.0, 1.01])
+        self.assertEqual(case_metrics(point, 2, None).unstable_warmups, 0)
+
+    def test_a_warmup_that_never_settles_ends_and_is_reported(self) -> None:
+        point = self.measure([float(2**i) for i in range(20)])
+        (conditions,) = point["conditions"]
+        self.assertEqual(len(conditions["warmup_s"]), measure.MAX_WARMUP)
+        self.assertEqual(case_metrics(point, 2, None).unstable_warmups, 1)
+
+    def test_throttling_is_a_share_of_the_timed_pass(self) -> None:
+        """The counters are in microseconds, and each round has its own."""
+        rounds = [
+            {"warmup_s": [], "gpu_samples": [], "timed_s": s, "throttled_us": {"x": us}}
+            for s, us in ((1.0, 500_000), (3.0, 0))
+        ]
+        m = case_metrics({**point(), "conditions": rounds}, 2, None)
+        self.assertEqual(m.throttled_fraction, {"x": 0.125})

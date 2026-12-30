@@ -5,11 +5,13 @@
 //! flips each time it completes, so a role that goes around the ring keeps a *cursor*: the
 //! current page (`<label>_stage`) and the phase it waits for (`<label>_phase`).
 
+use std::collections::HashSet;
+
 use crate::{
     mojo,
-    plan::{Channel, GemmTask, TileTransfer},
+    plan::{BufferId, Channel, GemmTask, TaskCoord, TileInput, TileTransfer},
     source::{SourceWriter, emit},
-    target::nvidia::generation::Generation,
+    target::nvidia::{generation::Generation, limits::TMA_PAGE_ALIGN},
 };
 
 /// What the pages of a channel hold, which decides their layout and how often they are loaded.
@@ -34,6 +36,13 @@ pub enum ChannelUse {
     Out,
 }
 
+impl ChannelUse {
+    /// Whether it carries the right operand of a product.
+    pub fn is_rhs(self) -> bool {
+        matches!(self, Self::Rhs | Self::PlainRhs | Self::SwappedRhs)
+    }
+}
+
 /// A channel with its place in the page pool, its mbarriers and its TMA descriptor.
 pub struct PlacedChannel<'a> {
     /// `a`, `b0`, `b1`, ..., `s0`, ..., `out`: part of the name of every variable about it.
@@ -43,6 +52,8 @@ pub struct PlacedChannel<'a> {
     /// Pages of the ring. At least as many as the plan asks for, which cannot cause a deadlock.
     pub depth: u32,
     pub transfer: &'a TileTransfer,
+    /// Whether it loads weights, which no Task writes.
+    pub is_weight: bool,
     /// Position among the family's TMA descriptors.
     pub descriptor: usize,
     /// Offset of its first page in the pool. In bytes, because the channels of one CTA may hold
@@ -56,84 +67,77 @@ pub struct PlacedChannel<'a> {
     pub id: usize,
 }
 
-/// Places the channels of `task` that have pages one after another, `out` last.
-pub fn place_channels(task: &GemmTask, id: usize) -> Vec<PlacedChannel<'_>> {
-    let mut channels = vec![(
-        "a".to_string(),
-        ChannelUse::Lhs,
-        &task.a.channel,
-        &task.a.load,
-    )];
+/// Places the channels of `task` that the plan gives pages one after another, `out` last. `written`
+/// are the buffers that a Task writes.
+pub fn place_channels<'a>(
+    task: &'a GemmTask,
+    id: usize,
+    written: &HashSet<BufferId>,
+) -> Vec<PlacedChannel<'a>> {
+    place(
+        task,
+        id,
+        written,
+        [ChannelUse::Lhs, ChannelUse::Rhs],
+        |_, channel| {
+            // The plan counts pages without gaps. With tiles of at least 64 rows there are none.
+            let has_gap = channel.depth > 0 && page_stride(channel) != channel.page_bytes();
+            assert!(!has_gap, "a gap");
+            (channel.depth, channel.total_bytes())
+        },
+    )
+}
+
+/// Places the channels of `task` that have pages one after another, `out` last. `uses` are those of
+/// the left and the right operands, and `written` the buffers that a Task writes. `pages` returns
+/// how many pages of a channel have mbarriers, and the bytes that it takes in the pool.
+pub fn place<'a>(
+    task: &'a GemmTask,
+    id: usize,
+    written: &HashSet<BufferId>,
+    uses: [ChannelUse; 2],
+    pages: impl Fn(ChannelUse, &Channel) -> (u32, usize),
+) -> Vec<PlacedChannel<'a>> {
+    let [lhs, rhs] = uses;
+    let mut channels = vec![("a".to_string(), lhs, &task.a.channel, &task.a.load)];
     for (i, b) in task.b.iter().enumerate() {
-        channels.push((format!("b{i}"), ChannelUse::Rhs, &b.channel, &b.load));
+        channels.push((format!("b{i}"), rhs, &b.channel, &b.load));
     }
     for (i, s) in task.side.iter().enumerate() {
         channels.push((format!("s{i}"), ChannelUse::Side, &s.channel, &s.load));
     }
     channels.push(("out".to_string(), ChannelUse::Out, &task.out, &task.store));
-    channels.retain(|(_, _, channel, _)| channel.depth > 0);
 
     let (mut pool_offset, mut mbarrier) = (0, 0);
     let mut placed = Vec::with_capacity(channels.len());
-    for (descriptor, (label, usage, channel, transfer)) in channels.into_iter().enumerate() {
+    for (label, usage, channel, transfer) in channels {
+        let (depth, bytes) = pages(usage, channel);
+        if depth == 0 {
+            continue;
+        }
         placed.push(PlacedChannel {
             label,
             usage,
             channel,
-            depth: channel.depth,
-            transfer,
-            descriptor,
-            pool_offset,
-            first_full: mbarrier,
-            first_empty: mbarrier + channel.depth,
-            id,
-        });
-        pool_offset += channel.total_bytes();
-        mbarrier += 2 * channel.depth;
-    }
-    placed
-}
-
-/// Places the channels that a Task with few rows uses: the left operand, of which SMEM holds all
-/// `num_steps` tiles, and then the right operands in rings of `depth` pages.
-pub fn place_few_row_channels(
-    task: &GemmTask,
-    id: usize,
-    [lhs, rhs]: [ChannelUse; 2],
-    lhs_bytes: usize,
-    depth: u32,
-) -> Vec<PlacedChannel<'_>> {
-    let mut placed = vec![PlacedChannel {
-        label: "a".to_string(),
-        usage: lhs,
-        channel: &task.a.channel,
-        depth: 1,
-        transfer: &task.a.load,
-        descriptor: 0,
-        pool_offset: 0,
-        first_full: 0,
-        first_empty: 1,
-        id,
-    }];
-    let mut pool_offset = lhs_bytes;
-    let mut mbarrier = 2;
-    for (i, b) in task.b.iter().enumerate() {
-        placed.push(PlacedChannel {
-            label: format!("b{i}"),
-            usage: rhs,
-            channel: &b.channel,
             depth,
-            transfer: &b.load,
-            descriptor: 1 + i,
+            transfer,
+            is_weight: usage.is_rhs() && !written.contains(&transfer.buffer),
+            descriptor: placed.len(),
             pool_offset,
             first_full: mbarrier,
             first_empty: mbarrier + depth,
             id,
         });
-        pool_offset += depth as usize * b.channel.page_bytes();
+        pool_offset += bytes;
         mbarrier += 2 * depth;
     }
     placed
+}
+
+/// Bytes from one page of `channel` to the next, which is more than a page has if TMA could not write
+/// to the byte after it.
+pub fn page_stride(channel: &Channel) -> usize {
+    channel.page_bytes().next_multiple_of(TMA_PAGE_ALIGN)
 }
 
 /// The channels that move one page per stream step.
@@ -148,6 +152,26 @@ pub fn sides<'c, 'a>(
     channels: &'c [PlacedChannel<'a>],
 ) -> impl Iterator<Item = &'c PlacedChannel<'a>> {
     channels.iter().filter(|c| c.usage == ChannelUse::Side)
+}
+
+/// Where the epilogue finds `side` in its buffer, which has `cols` columns, without SMEM: the element
+/// that belongs to row `gr` and column `gc` of the result, whose own element is `goff`. The row in the
+/// tile is `lr`.
+pub fn side_element(side: &TileInput, cols: &str) -> String {
+    let [row, col] = mojo::tile_origin(&side.load);
+    if side.is_per_row() {
+        format!("({row}) * {cols} + {col} + lr")
+    } else if side.is_per_column() {
+        match side.load.matrix {
+            Some(_) => format!("({row}) * {cols} + gc"),
+            None => "gc".to_string(),
+        }
+    } else {
+        match side.load.offsets[0] {
+            Some((TaskCoord::GridRow, _)) => "goff".to_string(),
+            _ => format!("({row} + lr) * {cols} + gc"),
+        }
+    }
 }
 
 impl PlacedChannel<'_> {
@@ -167,10 +191,9 @@ impl PlacedChannel<'_> {
     pub fn page_offset_at(&self, stage: &str) -> String {
         if self.is_streamed() || self.usage == ChannelUse::ResidentLhs {
             format!(
-                "{} + {stage} * K{}_PAGE_{}_BYTES",
+                "{} + {stage} * {}",
                 self.pool_offset,
-                self.id,
-                self.upper()
+                page_stride(self.channel)
             )
         } else {
             self.pool_offset.to_string()
@@ -313,11 +336,19 @@ impl PlacedChannel<'_> {
     pub fn emit_load(&self, w: &mut SourceWriter) {
         emit!(w, "{}.wait({}_phase)", self.empty(), self.label);
         self.emit_tile(w);
+        // The next step reads a weight again only after it has long left L2, so L2 should drop it first
+        // and keep the results that other Tasks are about to read. Tasks that read the same weights at
+        // about the same time, such as rows that pick the same expert, were still faster this way.
+        let policy = if self.is_weight {
+            "[eviction_policy=CacheEviction.EVICT_FIRST]"
+        } else {
+            ""
+        };
         emit!(
             w,
             r#"
             {full}.expect_bytes(K{id}_PAGE_{up}_BYTES)
-            {descriptor}.async_copy(smem_{label}, {full}, {at})
+            {descriptor}.async_copy{policy}(smem_{label}, {full}, {at})
             "#,
             full = self.full(),
             id = self.id,

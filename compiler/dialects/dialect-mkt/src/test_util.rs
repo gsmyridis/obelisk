@@ -26,9 +26,9 @@ pub fn attention(more: &str) -> String {
     const ANGLES: &str = "mkt.gbuffer <[32, 4], f32, gpu:0>";
     const POS: &str = "mkt.gbuffer <[1], si32, gpu:0>";
     format!(
-        "mkt.graph @attention
+        "mkt.graph @attention <inputs = 7>
 {{
-  ^graph(qkv: {QKV}, k: {CACHE}, v: {CACHE}, cos: {ANGLES}, sin: {ANGLES}, pos: {POS}, out: {ROW}, idx: {POS}, copy: {ROW}):
+  ^graph(qkv: {QKV}, k: {CACHE}, v: {CACHE}, cos: {ANGLES}, sin: {ANGLES}, pos: {POS}, idx: {POS}, out: {ROW}):
     mkt.tasks @attention (qkv, k, v, cos, sin, pos, out) <grid = [1, 2]>
     {{
       ^attention(i: mkt.coord , j: mkt.coord , qkv_: {QKV}, k_: {CACHE}, v_: {CACHE}, cos_: {ANGLES}, sin_: {ANGLES}, pos_: {POS}, out_: {ROW}):
@@ -83,7 +83,12 @@ pub fn scheduled_matmuls(
         vec![x; outputs.len()].join(", "),
         outputs.join(", "),
     );
-    let op = parse_from_str(Operation::top_level_parser(), ctx, &text).expect_ok(ctx);
+    parse_scheduled(ctx, &text, config)
+}
+
+/// Parses an `mkg.graph`, lowers it to fused kernels and schedules them.
+pub fn parse_scheduled(ctx: &mut Context, text: &str, config: &ScheduleConfig) -> MkgGraphOp {
+    let op = parse_from_str(Operation::top_level_parser(), ctx, text).expect_ok(ctx);
     let graph = Operation::get_op::<MkgGraphOp>(op, ctx).expect("the text is an mkg.graph");
     lower_graph(ctx, graph, &LowerOptions::default()).expect_ok(ctx);
     fuse_graph(ctx, graph).expect_ok(ctx);

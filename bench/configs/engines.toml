@@ -46,6 +46,7 @@ command = "max serve --model {model} --port {port} --max-batch-size {max_batch} 
 kind = "huggingface"
 env = "torch"
 packages = ["torch==2.16.0", "transformers==5.27.1", "accelerate"]
+install_script = "harness/engines/finish_torch.sh"
 report_versions = ["torch", "transformers", "triton"]
 compile = true           # static KV cache + torch.compile(mode="reduce-overhead") (CUDA graphs)
 
@@ -53,6 +54,7 @@ compile = true           # static KV cache + torch.compile(mode="reduce-overhead
 kind = "huggingface"
 env = "torch"
 packages = ["torch==2.16.0", "transformers==5.27.1", "accelerate"]
+install_script = "harness/engines/finish_torch.sh"
 report_versions = ["torch", "transformers"]
 compile = false          # dynamic KV cache, no compile: the floor every compiler should beat
 

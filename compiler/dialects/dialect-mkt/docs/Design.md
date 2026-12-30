@@ -30,7 +30,7 @@ mks: scheduled mkf.kernels, with their phases and EventPlan
   ▼  planned: buffer reuse
      • buffers whose lifetimes do not overlap share memory, kept safe by release Events
   │
-  ▼  WarpSpecialize                                                 ──► Stage B
+  ▼  warp_specialize_graph                                          ──► Stage B
      • splits each sequential body into a loader, a consumer and a storer
      • connects them by channels of pages, and makes transfers and MMAs asynchronous
   │
@@ -40,14 +40,14 @@ mks: scheduled mkf.kernels, with their phases and EventPlan
   ▼  mkgen: instructions of one GPU, assignment of Tasks to SMs, Mojo source
 ```
 
-`lower_mks_to_mkt`, `WarpSpecialize` and `split_reductions` all run the verifier (§5) on their result.
+`lower_mks_to_mkt`, `warp_specialize_graph` and `split_reductions` all run the verifier (§5) on their result.
 
 **Why two stages, and why in one dialect?**
 
 - **No raising (Criterion 1).** Stage A already has the final Events, buffers and tile accesses. Stage B only
   refines the inside of each `mkt.tasks`.
 - **Buffer reuse is simpler before roles exist.** The planned pass will see plain `load_tile` and `store_tile`
-  ops. A release Event that it adds is placed into the right role by `WarpSpecialize`.
+  ops. A release Event that it adds is placed into the right role by `warp_specialize_graph`.
 - **Specialization is optional per Task.** Structured ops stay in Stage A, and so can small kernels. A graph
   without specialization is also the baseline to measure the pass against (Criterion 8). `mkgen` decides
   which forms it can emit.
@@ -81,22 +81,28 @@ and `mkgen` read them directly and never have to recognize a pattern of scalar o
 | Rust type | Syntax | Meaning |
 |---|---|---|
 | `BoundExpr` | `32`, `cdiv(B, 128)` | A number of tiles. Used for the grid of `mkt.tasks`, the shape of `mkt.events` and the trip count of `mkt.for` |
-| `TileOffsetAttr` | `[c0 * 128, 0]` | Where a tile starts in each buffer dimension: a coordinate operand times a stride, or 0 for a dimension of size 1 |
+| `TileOffsetAttr` | `[c0 * 128, 0]`, `[c0, c1 * 64]` | Where a tile starts in each buffer dimension: a coordinate operand times a stride, 0 for a dimension of size 1, or a position that `mkt.read_index` read, without a stride |
 | `EventCoordAttr` | `[c0 / 1, c1 / 2]` | Which Event along each dimension: a coordinate operand divided by a constant, or 0 if one Event covers the dimension |
 | `TriggerCountsAttr` | `[uniform(1), with_tail(2, 1)]` | How many signals an Event takes, per dimension: the same everywhere, or fewer for the last Event |
-| `PadFillAttr` | `zero`, `neg_inf`, `undef` | What a load puts into the part of a tile past the end of the buffer. The lowering from `mks` always uses `zero` today |
+
+What a load reads past the end of the buffer is zero, in the last tile of an axis whose size is not a multiple
+of the tile size. A sum ignores zeros. A maximum would need another fill.
 
 ### Tile Math
 
 The math around `mkt.mma` works on tiles. These ops are pure, mean the same in both stages, and
-implement `TileMathOpInterface`, so `WarpSpecialize` moves them into the consumer without a case for each.
+implement `TileMathOpInterface`, so `warp_specialize_graph` moves them into the consumer without a case for each.
 
 | Op | Meaning |
 |---|---|
-| `mkt.tile_cast`, `tile_relu`, `tile_silu`, `tile_rsqrt`, `tile_add`, `tile_mul` | Elementwise; the operands have one type |
+| `mkt.tile_cast`, `tile_relu`, `tile_silu`, `tile_rsqrt`, `tile_add`, `tile_mul`, `tile_min`, `tile_max` | Elementwise; the operands have one type |
 | `mkt.tile_const <v>` | A tile filled with one constant |
 | `mkt.tile_broadcast (s) <dims = [0]>` | `res[m, n] = s[m]`. Says how `s` is indexed; no copy is made |
 | `mkt.tile_reduce (t, acc) <op = add, dims = [1]>` | `acc + sum of t over dims`: one step of a streamed reduction |
+
+`mkt.read_index (ids, b) <offset = [c0 * 1]>` reads one integer, a `mkt.coord`, that a later load uses as a
+position. So a Task can take its tiles from the weights of an expert that the router picked. It may only say where a
+load reads: an Event coordinate or the place of a store that depended on it could not be checked.
 
 `mkt.read_page (page) : (page, tile)` (Stage B) reads a page as a tile and hands the page back. It lets
 the consumer sum `x^2` over the same page of `x` that the tensor cores are reading, so RMSNorm costs no
@@ -112,7 +118,7 @@ The listings leave out the types of some block arguments and results.
 ### Stage A: after `lower_mks_to_mkt`
 
 ```text
-mkt.graph @mlp {
+mkt.graph @mlp <inputs = 3> {
   ^entry(
       x: mkt.gbuffer <[B, 4096], f16, gpu:0>,
       w1: mkt.gbuffer <[4096, 4096], f16, gpu:0>,
@@ -127,9 +133,9 @@ mkt.graph @mlp {
         acc0 = mkt.tile_zero : mkt.tile <[128, 128], f32>
         acc = mkt.for (acc0) <bound = 64> {
           ^loop(k: mkt.coord, a_cur: mkt.tile <[128, 128], f32>):
-            ta = mkt.load_tile (x, ti, k) <offset = [c0 * 128, c1 * 64], pad = zero>
+            ta = mkt.load_tile (x, ti, k) <offset = [c0 * 128, c1 * 64]>
                  : mkt.tile <[128, 64], f16>
-            tb = mkt.load_tile (w1, k, tj) <offset = [c0 * 64, c1 * 128], pad = zero>
+            tb = mkt.load_tile (w1, k, tj) <offset = [c0 * 64, c1 * 128]>
                  : mkt.tile <[64, 128], f16>
             a_nxt = mkt.mma (ta, tb, a_cur) : mkt.tile <[128, 128], f32>
             mkt.yield (a_nxt)
@@ -147,9 +153,9 @@ mkt.graph @mlp {
         acc = mkt.for (acc0) <bound = 64> {
           ^loop(k: mkt.coord, a_cur: mkt.tile <[128, 128], f32>):
             mkt.event_wait (ev_r, ti, k) <coord = [c0 / 1, c1 / 2]>
-            ta = mkt.load_tile (r, ti, k) <offset = [c0 * 128, c1 * 64], pad = zero>
+            ta = mkt.load_tile (r, ti, k) <offset = [c0 * 128, c1 * 64]>
                  : mkt.tile <[128, 64], f16>
-            tb = mkt.load_tile (w2, k, tj) <offset = [c0 * 64, c1 * 128], pad = zero>
+            tb = mkt.load_tile (w2, k, tj) <offset = [c0 * 64, c1 * 128]>
                  : mkt.tile <[64, 128], f16>
             a_nxt = mkt.mma (ta, tb, a_cur) : mkt.tile <[128, 128], f32>
             mkt.yield (a_nxt)
@@ -161,7 +167,7 @@ mkt.graph @mlp {
 }
 ```
 
-### Stage B: after `WarpSpecialize`
+### Stage B: after `warp_specialize_graph`
 
 The sequential body becomes channels and three roles:
 
@@ -177,11 +183,11 @@ mkt.tasks @k0 (x, w1, r, ev_r) <grid = [cdiv(B, 128), 32]> {
         mkt.for () <bound = 64> {
           ^loop(k: mkt.coord):
             pa0 = mkt.ch_acquire (tx_a) : mkt.page <[128, 64], f16>
-            pa1, tok_a = mkt.load_async (x, pa0, ti, k) <offset = [c0 * 128, c1 * 64], pad = zero>
+            pa1, tok_a = mkt.load_async (x, pa0, ti, k) <offset = [c0 * 128, c1 * 64]>
             mkt.ch_push_async (tx_a, pa1, tok_a)
 
             pb0 = mkt.ch_acquire (tx_b) : mkt.page <[64, 128], f16>
-            pb1, tok_b = mkt.load_async (w1, pb0, k, tj) <offset = [c0 * 64, c1 * 128], pad = zero>
+            pb1, tok_b = mkt.load_async (w1, pb0, k, tj) <offset = [c0 * 64, c1 * 128]>
             mkt.ch_push_async (tx_b, pb1, tok_b)
             mkt.yield ()
         }
@@ -244,19 +250,30 @@ wait (t1, b1', up');  wait (t2, a3, b2', gate')
   channels to do, which hides the latency. Filling it first would be worse on a target whose loader runs
   ahead into the next Task: that page is in use until the epilogue is done, and the loader would wait for it
   with the stream channels empty.
+  A bias is a 1D tile, `[n]`, that `tile_broadcast` with `dims = [1]` repeats along the rows. Split Tasks
+  accept both kinds: the merge loads the tile of the result, or its columns.
+- **Computed left operands.** If the left operand of a product is not a loaded tile but computed from some in the
+  same step, such as `x` times the gains of a norm, there is no page to start `mma_async` on. The consumer then
+  keeps the `mkt.mma` of Stage A: it reads the pages as tiles, computes, and multiplies.
 - **`WarpSpecializeConfig::smem_budget`.** Many deep channels can exceed SMEM. With a budget, each Task gets
   the deepest stream channels whose pages fit, up to the configured depth. If depth 1 does not fit either,
-  `WarpSpecialize` fails. The driver passes the size of the target's page pool, and `None` means no limit.
+  `warp_specialize_graph` fails. The driver passes the size of the target's page pool, and `None` means no limit.
 
 ### Structured Tasks
 
-`mkt.gather_rows`, `mkt.decode_attn` and `mkt.argmax_rows` are the whole body of their Task, apart from its
-waits and signals. They read and write HBM buffers directly. `WarpSpecialize` leaves them alone, so they
+`mkt.gather_rows`, `mkt.decode_attn`, `mkt.argmax_rows` and `mkt.top_k_softmax_rows` are the whole body of their Task, apart from its
+waits and signals. They read and write HBM buffers directly. `warp_specialize_graph` leaves them alone, so they
 have no roles, channels or asynchronous loads, and do not overlap with the Task before or after them.
 
 `StructuredTaskOpInterface::hbm_accesses` lists every buffer that the op loads, stores or updates, and which
 tile of it, so the verifier treats them like any `load_tile` or `store_tile`. An index that is only known at
 run time, such as a cache position, counts as the whole dimension.
+
+### Tasks Without a Matrix Product
+
+A kernel that only adds up an axis or does elementwise math stays in Stage A too: warp specialization
+overlaps loads with the tensor cores, and these Tasks do not use them. The sum over the experts of a row is
+one.
 
 ### Shared Tasks: `split_reductions`
 
@@ -269,12 +286,15 @@ With a small batch there are fewer Tasks than SMs. `split_reductions` then turns
 @k_merge <grid = [M, N]>       waits for all S parts, adds them in the order 0..S, finishes and signals
 ```
 
+Both halves say `split_from @k`, which is how `mkgen` knows that they belong together.
+
 - **Split-K** shares the stream loop of a matrix product. Part `s` runs steps `s * n .. (s + 1) * n`, and
   `mkt.part_step` computes the step of the whole Task from `s` and the step of the part. Partial results are
   `f32`, and the epilogue runs in the merge.
 - **Split-KV** shares the cached tokens of `mkt.decode_attn`, as `mkt.decode_attn_part` and
   `mkt.decode_attn_merge`.
-- **Split-Argmax** shares the columns of a row of `mkt.argmax_rows`. Each part stores the value and the column
+- **Split-Argmax** shares the columns of a row of `mkt.argmax_rows`, as `mkt.argmax_part` and
+  `mkt.argmax_merge`. Each part stores the value and the column
   of its largest element, and the merge picks the largest. The smaller column wins a tie, so the result is
   that of the whole Task. `SplitConfig` limits the number of parts and the columns of each from below.
 - The partial results are an ordinary `mkt.alloca` and the counters an ordinary `mkt.events`, so the verifier
@@ -336,9 +356,10 @@ each SM runs its Tasks of one `mkt.tasks` before those of the next, which code g
      found it. By induction this covers every trip count, also a symbolic one.
    - Every channel is empty when all roles have finished.
 4. **T4: Loads from HBM see finished data, and Events fire.**
-   - **One writer:** a buffer has at most one store op, outside of any loop. Its tiles cover the buffer exactly
-     once. An `mkt.tasks` cannot load from a buffer that it stores to, and an `mkt.alloca` that is loaded must
-     be stored.
+   - **One writer:** the caller fills the inputs of the graph, the first `inputs` arguments of `mkt.graph`, and
+     no op stores to them. Any other buffer has at most one store op, outside of any loop, whose tiles cover the
+     buffer exactly once. An output must have one, and so must an `mkt.alloca` that is loaded. An `mkt.tasks`
+     cannot load from a buffer that it stores to.
    - **Events fire:** an `mkt.events` has one signal op, outside of any loop. Its bounds and trigger counts are the
      ones that the grid of the signalling Tasks implies. Those Tasks come before every waiting Task in program
      order, so the earliest unfinished `mkt.tasks` never waits for an unfinished one.
@@ -349,7 +370,7 @@ each SM runs its Tasks of one `mkt.tasks` before those of the next, which code g
      when `r * t == q * s`. A load of a whole dimension needs an Event that counts all of its tiles.
      The same holds for the partial results of a shared Task: the merge reads the slices of all parts, so its
      Event has to count all parts.
-   - **In-place updates:** a buffer that an op updates must be an argument of the graph that nothing else
-     touches, and the Tasks must update disjoint tiles.
+   - **In-place updates:** a buffer that an op updates must be an input of the graph that nothing else
+     touches, and the Tasks must update disjoint tiles. An output would hold garbage where it is not updated.
 5. **T5: Sizes are positive.** This covers the dimensions of tiles and pages, warps and registers of a role,
    and every static bound, stride and divisor. The verifiers of the types, attributes and ops check it.

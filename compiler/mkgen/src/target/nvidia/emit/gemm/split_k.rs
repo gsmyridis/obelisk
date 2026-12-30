@@ -4,7 +4,6 @@
 //! HBM. The merge adds the parts and runs the epilogue on plain loads and stores, without TMA or
 //! SMEM pages.
 
-use common::DType;
 use dialect_mkt::BoundExpr;
 
 use super::{
@@ -12,10 +11,10 @@ use super::{
         events::{
             emit_cta_signals, emit_if_events, emit_part_signal, emit_parts_wait, emit_task_waits,
         },
-        family::{Address, LoweredFamily, address_pointer},
+        family::{Address, LoweredFamily},
         recording,
     },
-    channels::streamed,
+    channels::{side_element, streamed},
     stream::{emit_early_loads, emit_load_step, emit_mbarrier_init, emit_prefetches},
 };
 use crate::{
@@ -49,7 +48,7 @@ pub fn emit_loops(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let split = family.split;
     let num_steps = static_bound(&t.num_steps);
     let steps_per_part = num_steps / split;
-    let [grid_m, grid_n] = t.grid.each_ref().map(mojo::bound);
+    let [grid_m, grid_n] = family.task.grid.each_ref().map(mojo::bound);
     emit!(
         w,
         r#"
@@ -89,17 +88,18 @@ fn result_size(family: &LoweredFamily, t: &GemmTask) -> [String; 2] {
 }
 
 /// Emits the pointers to the partial products, which both phases use.
-fn emit_partial_products(w: &mut SourceWriter, t: &GemmTask) {
-    for i in 0..t.b.len() {
-        emit!(w, "var pprod{i} = {}", address_pointer(DType::F32, i));
+fn emit_partial_products(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
+    let products = family.partial_pointers().into_iter().take(t.b.len());
+    for (i, pointer) in products.enumerate() {
+        emit!(w, "var pprod{i} = {pointer}");
     }
 }
 
 /// Emits the pointers to the partial row sums, which both phases use.
-fn emit_partial_row_sums(w: &mut SourceWriter, t: &GemmTask) {
-    for i in 0..t.row_sums.len() {
-        let entry = t.b.len() + i;
-        emit!(w, "var prsum{i} = {}", address_pointer(DType::F32, entry));
+fn emit_partial_row_sums(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
+    let row_sums = family.partial_pointers().into_iter().skip(t.b.len());
+    for (i, pointer) in row_sums.enumerate() {
+        emit!(w, "var prsum{i} = {pointer}");
     }
 }
 
@@ -162,7 +162,7 @@ fn emit_part_loader(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask, 
 }
 
 fn emit_store_products(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
-    emit_partial_products(w, t);
+    emit_partial_products(w, family, t);
     let [rows, cols] = result_size(family, t);
     let body = PartialProducts {
         id: family.id,
@@ -210,7 +210,7 @@ impl ElementBody for PartialProducts {
 fn emit_store_row_sums(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask) {
     let id = family.id;
     let [rows, _] = result_size(family, t);
-    emit_partial_row_sums(w, t);
+    emit_partial_row_sums(w, family, t);
     let generation = family.generation;
     generation.emit_for_summed_rows(w, family, t, &|w, row| {
         let condition = row.condition.map_or(String::new(), |c| format!("{c} and "));
@@ -259,11 +259,10 @@ fn emit_merge_elements(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTas
         family.plan.buffer(t.store.buffer).shape[0],
         common::Dim::Static(1)
     );
-    let side_entry = t.b.len() + t.row_sums.len();
-    emit_partial_products(w, t);
-    emit_partial_row_sums(w, t);
+    emit_partial_products(w, family, t);
+    emit_partial_row_sums(w, family, t);
     for (i, s) in t.side.iter().enumerate() {
-        let pointer = address_pointer(s.channel.dtype, side_entry + i);
+        let pointer = family.pointer(s.load.buffer);
         emit!(w, "var side_ptr{i} = {pointer}");
     }
     emit!(
@@ -279,7 +278,7 @@ fn emit_merge_elements(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTas
         var idx = worker
         while idx < total_vecs:
         "#,
-        out = address_pointer(t.out.dtype, side_entry + t.side.len()),
+        out = family.pointer(t.store.buffer),
     );
     w.indented(|w| {
         if single_row {
@@ -339,8 +338,9 @@ fn emit_merge_element(w: &mut SourceWriter, family: &LoweredFamily, t: &GemmTask
         );
         args.push(format!("SIMD[DType.float32, 4](rsum{i})"));
     }
-    for i in 0..t.side.len() {
-        emit!(w, "var side{i} = widen(load_aligned[4](side_ptr{i}, goff))");
+    for (i, side) in t.side.iter().enumerate() {
+        let at = side_element(side, &cols);
+        emit!(w, "var side{i} = widen(load_aligned[4](side_ptr{i}, {at}))");
         args.push(format!("side{i}"));
     }
     emit!(

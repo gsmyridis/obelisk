@@ -48,7 +48,7 @@ fn verify_mma_types(
     (rhs, rhs_dtype): (&[i64], DType),
     accum: &[i64],
 ) -> Result<()> {
-    if lhs_dtype != rhs_dtype {
+    if !lhs_dtype.multiplies(rhs_dtype) {
         return verify_err!(
             loc,
             MmaErr::DTypeMismatch {

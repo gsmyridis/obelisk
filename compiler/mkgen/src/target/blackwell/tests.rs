@@ -11,7 +11,10 @@ use super::{Blackwell, policy::many_row_configs};
 use crate::{
     extract::extract_plan,
     plan::{GemmTask, TaskFamily},
-    target::nvidia::{emit::gemm::few_rows, generation::Generation},
+    target::nvidia::{
+        emit::gemm::few_rows::{self, FewRowProducts},
+        generation::Generation,
+    },
 };
 
 /// Two chained matrix products. The first Task family has the roles of a Hopper GPU, and the
@@ -64,7 +67,11 @@ fn refuses_what_products_with_few_rows_cannot_do(#[case] change: fn(&mut GemmTas
     task.bn = 32;
     task.num_steps = BoundExpr::Static(8);
     task.step_waits.clear();
-    few_rows::check("second", &task, &written).unwrap();
+    let check = |task: &GemmTask| {
+        let products = FewRowProducts::of(&Blackwell, task).expect("4 rows are few");
+        few_rows::check(products, "second", task, &written)
+    };
+    check(&task).unwrap();
     change(&mut task);
-    assert!(few_rows::check("second", &task, &written).is_err());
+    assert!(check(&task).is_err());
 }

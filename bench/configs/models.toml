@@ -3,6 +3,7 @@
 [revisions]
 "Qwen/Qwen3-1.7B" = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
 "Qwen/Qwen3-8B" = "b968826d9c46dd6066d109eabc6255188de91218"
+"openai/gpt-oss-20b" = "6cee5e81ee83917806bbde320786a8fb61efebee"
 # Gated: accept the license on HuggingFace and set HF_TOKEN.
 "meta-llama/Llama-3.2-1B-Instruct" = "9213176726f574b556790deb65791e0c5aa438b6"
 "meta-llama/Llama-3.2-3B-Instruct" = "0cb88a4f764b7a12671c53f0838cd831a0843b95"

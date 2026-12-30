@@ -3,8 +3,8 @@
 use pliron::{
     builtin::op_interfaces::{NOpdsInterface, OneResultInterface},
     common_traits::Verify,
-    context::Context,
-    derive::pliron_op,
+    context::{Context, Ptr},
+    derive::{op_interface_impl, pliron_op},
     input_err_noloc, input_error_noloc,
     op::Op,
     operation::Operation,
@@ -15,7 +15,10 @@ use thiserror::Error;
 
 use common::{DType, Dim, TypeExt, fmt_shape, impl_no_side_effects};
 
-use crate::{interfaces::SingleDeviceInterface, types::TensorType};
+use crate::{
+    interfaces::{ProductOpInterface, SingleDeviceInterface},
+    types::TensorType,
+};
 
 // =======================================================================
 // Errors
@@ -80,6 +83,19 @@ pub enum MatmulErr {
 pub struct MatmulOp;
 
 impl_no_side_effects!(MatmulOp);
+
+#[op_interface_impl]
+impl ProductOpInterface for MatmulOp {
+    fn with_operands(
+        &self,
+        ctx: &mut Context,
+        lhs: Value,
+        rhs: Value,
+        dtype: DType,
+    ) -> pliron::result::Result<Ptr<Operation>> {
+        Ok(Self::new(ctx, lhs, rhs, dtype)?.get_operation())
+    }
+}
 
 impl MatmulOp {
     /// Creates `lhs @ rhs`, inferring the result shape from the operands.

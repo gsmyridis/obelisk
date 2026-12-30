@@ -1,0 +1,58 @@
+# The measured times that docs/benchmarking/Results.md reports and `bench/plot_results.py` draws.
+#
+# `ms` is the median time per output token in milliseconds at the batch sizes of `batch_sizes`.
+# nan marks a case that did not run. `run` is the folder of the run in bench/results/, which is not
+# in the repository. `limit_ms` is the time to read weights and caches at the peak bandwidth.
+
+batch_sizes = [1, 4, 16]
+
+[[gpus]]
+id = "h100"
+name = "H100 SXM (3.35 TB/s)"
+
+[[gpus.models]]
+name = "Qwen3-1.7B"
+limit_ms = [1.047, 1.106, 1.343]
+engines = [
+    { name = "Obelisk", ms = [2.083, 2.148, 2.586], run = "20261227-150523" },
+    { name = "SGLang", ms = [2.221, 2.399, 2.740], run = "20261227-150523" },
+    { name = "vLLM", ms = [2.341, 2.442, 2.826], run = "20261227-150523" },
+    { name = "MPK", ms = [2.642, 2.667, 2.860], run = "20261227-154144" },
+    { name = "PyTorch", ms = [2.947, 3.847, 6.372], run = "20261227-155154" },
+]
+
+[[gpus.models]]
+name = "Llama 3.2 1B"
+limit_ms = [0.743, 0.760, 0.828]
+engines = [
+    { name = "Obelisk", ms = [1.408, 1.425, 1.645], run = "20261227-150523" },
+    { name = "SGLang", ms = [1.471, 1.520, 1.646], run = "20261227-150523" },
+    { name = "vLLM", ms = [1.429, 1.509, 1.615], run = "20261227-150523" },
+    { name = "MegaKittens", ms = [1.203, nan, nan], run = "20261227-154857" },
+    { name = "PyTorch", ms = [1.921, 2.357, 3.744], run = "20261227-155154" },
+]
+
+[[gpus]]
+id = "b200"
+name = "B200 (8 TB/s)"
+
+[[gpus.models]]
+name = "Qwen3-1.7B"
+limit_ms = [0.438, 0.463, 0.562]
+engines = [
+    { name = "Obelisk", ms = [1.229, 1.330, 1.469], run = "20261228-032452" },
+    { name = "SGLang", ms = [1.270, 1.344, 1.484], run = "20261228-032452" },
+    { name = "vLLM", ms = [1.493, 1.698, 1.933], run = "20261227-170521" },
+    { name = "MPK", ms = [2.109, 2.114, 2.548], run = "20261227-170521" },
+    { name = "PyTorch", ms = [2.196, 2.624, 3.961], run = "20261227-175040" },
+]
+
+[[gpus.models]]
+name = "Llama 3.2 1B"
+limit_ms = [0.311, 0.318, 0.347]
+engines = [
+    { name = "Obelisk", ms = [0.824, 0.868, 0.949], run = "20261227-233331" },
+    { name = "SGLang", ms = [1.260, 1.295, 1.332], run = "20261227-174259" },
+    { name = "vLLM", ms = [1.455, 1.495, 1.692], run = "20261227-173019" },
+    { name = "PyTorch", ms = [1.338, 1.654, 2.437], run = "20261227-175040" },
+]

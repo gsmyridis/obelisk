@@ -169,7 +169,7 @@ Now it is a buffer, and somebody has to make sure that it is written before it i
 In the first stage, each kernel becomes a family of Tasks, and each edge between kernels a family of **Events**, counters that a Task advances and others wait for:
 
 ```mlir
-mkt.graph @mlp {
+mkt.graph @mlp <inputs = 3> {
   ^entry(x: mkt.gbuffer <[B, 4096], bf16, gpu:0>, w1: ..., w2: ..., y: ...):
     r  = mkt.alloca : mkt.gbuffer <[B, 4096], bf16, gpu:0>;
     ev = mkt.events <trigger = [uniform(1), uniform(1)]> : mkt.events <[cdiv(B, 128), 32]>;
@@ -179,8 +179,8 @@ mkt.graph @mlp {
         zero = mkt.tile_zero : mkt.tile <[128, 128], f32>;
         acc = mkt.for (zero) <bound = 64> {
           ^loop(k: mkt.coord, a_cur: mkt.tile <[128, 128], f32>):
-            ta = mkt.load_tile (x,  ti, k) <offset = [c0 * 128, c1 * 64], pad = zero> : mkt.tile <[128, 64], bf16>;
-            tb = mkt.load_tile (w1, k, tj) <offset = [c0 * 64, c1 * 128], pad = zero> : mkt.tile <[64, 128], bf16>;
+            ta = mkt.load_tile (x,  ti, k) <offset = [c0 * 128, c1 * 64]> : mkt.tile <[128, 64], bf16>;
+            tb = mkt.load_tile (w1, k, tj) <offset = [c0 * 64, c1 * 128]> : mkt.tile <[64, 128], bf16>;
             a_nxt = mkt.mma (ta, tb, a_cur) : mkt.tile <[128, 128], f32>;
             mkt.yield (a_nxt)
         };
@@ -195,7 +195,7 @@ mkt.graph @mlp {
 ```
 
 `cdiv(B, 128)` is `B / 128` rounded up.
-For `B = 300` there are 3 rows of 32 Tasks, and the last row is mostly padding, which `pad = zero` fills.
+For `B = 300` there are 3 rows of 32 Tasks, and the last row is mostly padding, which a load fills with zeros.
 
 The loop of `@task_1` begins with
 
@@ -231,7 +231,7 @@ The loader's loop shows how loading and waiting have come apart:
 ```mlir
 ^loop(k: mkt.coord):
   pa = mkt.ch_acquire (tx_a) : mkt.page <[128, 64], bf16>;
-  pa_full, tok = mkt.load_async (x, pa, ti, k) <offset = [c0 * 128, c1 * 64], pad = zero> : (mkt.page <[128, 64], bf16>, mkt.token);
+  pa_full, tok = mkt.load_async (x, pa, ti, k) <offset = [c0 * 128, c1 * 64]> : (mkt.page <[128, 64], bf16>, mkt.token);
   mkt.ch_push_async (tx_a, pa_full, tok);
   ...
 ```
@@ -272,7 +272,7 @@ These numbers are checked before any source is written.
 ## What the example leaves out
 
 - **Rewrites and derived weights.** With a normalization in front of the product, the first level has real work to do. See [Frontend](../frontend/Frontend.md) and [AlgebraicRewrites](./01-mkg/AlgebraicRewrites.md).
-- **Operations that are not kernels.** Looking up an embedding, attention over a cache, and taking the largest logit have no iteration space of the simple kind that `mkf` describes. They pass through `mkf` as they are and become one Task family each.
+- **Operations that are not kernels.** Looking up an embedding, attention over a cache (fused with the steps that prepare the new token), and taking the largest logit have no iteration space of the simple kind that `mkf` describes. They pass through `mkf` as they are and become one Task family each.
 - **Small batches.** With one row of tiles there can be fewer Tasks than SMs. A pass on the task graph then shares the sum of a Task among several SMs and adds a Task that merges the parts. [mkgen](./05-mkgen/mkgen.md) explains why and how.
 - **Reuse of buffers.** Every intermediate tensor has its own buffer today. Sharing them safely, with Events that protect old contents until the last reader is done, is planned inside `mkt`.
 - **Searching for a schedule.** Tile sizes come from a fixed rule today: small tiles for a small, known batch and larger ones otherwise. An autotuner is planned.

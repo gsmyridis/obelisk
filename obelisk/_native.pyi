@@ -43,6 +43,14 @@ class NativeContext:
         result_dtype: str | None = None,
         loc_name: str | None = None,
     ) -> int: ...
+    def add_vecmat(
+        self,
+        graph_handle: int,
+        lhs_handle: int,
+        rhs_handle: int,
+        result_dtype: str | None = None,
+        loc_name: str | None = None,
+    ) -> int: ...
     def add_unary(
         self,
         graph_handle: int,
@@ -104,22 +112,66 @@ class NativeContext:
         indices_handle: int,
         loc_name: str | None = None,
     ) -> int: ...
-    def add_attention(
+    def add_take(
         self,
         graph_handle: int,
-        qkv_handle: int,
-        k_cache_handle: int,
-        v_cache_handle: int,
+        input_handle: int,
+        indices_handle: int,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_slice(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        dim: int,
+        start: int,
+        size: int,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_reshape(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        type_handle: int,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_rms_norm(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        gain_handle: int,
+        eps: float,
+        dtype: str,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_rope(
+        self,
+        graph_handle: int,
+        input_handle: int,
         cos_handle: int,
         sin_handle: int,
         pos_handle: int,
-        num_heads: int,
-        num_kv_heads: int,
-        head_dim: int,
+        dtype: str,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_cache_append(
+        self,
+        graph_handle: int,
+        cache_handle: int,
+        row_handle: int,
+        pos_handle: int,
+        loc_name: str | None = None,
+    ) -> int: ...
+    def add_attention(
+        self,
+        graph_handle: int,
+        q_handle: int,
+        k_handle: int,
+        v_handle: int,
+        pos_handle: int,
+        sinks_handle: int | None,
         scale: float,
-        rms_norm_eps: float,
-        q_norm_handle: int | None = None,
-        k_norm_handle: int | None = None,
+        sliding_window: int | None,
         loc_name: str | None = None,
     ) -> int: ...
     def add_argmax(
@@ -128,6 +180,13 @@ class NativeContext:
         input_handle: int,
         loc_name: str | None = None,
     ) -> int: ...
+    def add_top_k_softmax(
+        self,
+        graph_handle: int,
+        input_handle: int,
+        k: int,
+        loc_name: str | None = None,
+    ) -> tuple[int, int]: ...
     def set_output(self, graph_handle: int, outputs: Sequence[int]) -> None: ...
     def verify_graph(self, graph_handle: int) -> None: ...
     def print_ir(self, graph_handle: int) -> str: ...

@@ -55,6 +55,10 @@ mkg.tensor <[], f32, cpu:0>             // rank 0
   or that a symbol is 1 ([ADR 1](#adr-1-ranks-are-known-and-symbols-are-never-guessed)).
 - **The parser accepts a negative size** and the verifier rejects it. That way the error says which
   dimension is wrong, instead of where the text stopped making sense.
+- **`mxfp4` is an element type for weights only.** Its elements are real numbers of 4 bits, but 32 of them along
+  the second-to-last dimension share a scale, so none can be read alone. The graph's verifier accepts such a
+  tensor only as the right operand of a product, directly or after a `take`. The type says nothing about where
+  the scales are stored: that is a layout, and belongs to `mkgen`.
 - **A size of 0 is valid here.** An empty tensor is sound mathematics; `mks` requires positive sizes for
   what it schedules.
 
@@ -72,9 +76,9 @@ only at the end. So the builder has two steps: `GraphOp::new` takes the inputs, 
 A verified graph promises, and expects, three things:
 
 1. **Every result is a fresh buffer.** No result aliases an input.
-2. **Inputs are read-only, except those that an op updates in place.** Today these are the two KV caches
-   of `mkg.attention`. The op names them in `StructuredOpInterface::updated_operands`, whose verifier
-   requires each to be an input of the graph with no other use. Then no other op can observe the change,
+2. **Inputs are read-only, except those that an op updates in place.** Today these are KV
+   caches: `mkg.cache_append` writes one row into its cache, and `mkg.decode_attention`, which replaces
+   it, into two. The verifiers of both require a cache to be an input of the graph with no other use. Then no other op can observe the change,
    and values stay immutable as far as the graph can tell. The caller sees the new contents after a run.
 3. **Every symbol appears in the type of an input.** If two inputs use `B`, their sizes must be equal.
    The host checks this once at launch, so a kernel never checks a shape.
@@ -114,11 +118,19 @@ shaped them:
   they are written once. Three things do: the value an accumulator starts from, the rewrites that may
   move an op past the reduction, and the emitted code. `mkf.reduce` and `mkt.tile_reduce` carry the same
   attribute. `mkg.argmax` is its own op, because it returns a position and not a combined element.
-- **`gather`, `attention` and `argmax` are structured ops.** No `mkf.kernel` can express them, so they
+- **`gather`, `decode_attention`, `argmax` and `top_k_softmax` are structured ops.** No `mkf.kernel` can express them, so they
   describe how they split into Tasks through `StructuredOpInterface` and keep their form down to `mks`.
 
-`mkg` grows when a workload needs it. `reduce <max>` is planned. Dynamic routing for mixture-of-experts
-models will be a region op with static shapes at its boundary (Criterion 6).
+- **Attention is written as separate ops and compiled as one** (ADR 7). `slice`, `reshape`, `rope`,
+  `cache_append` and `attention` exist for the front end, and `fuse_attention` replaces them.
+
+- **A mixture of experts is written with `take` and `vecmat`.** `take` selects slices along the first dimension
+  by a tensor of positions, and is a view: lowering folds it into the access map of the kernel that reads it, as a
+  [gathered entry](../../dialect-mkf/docs/Design.md). `vecmat` multiplies each row by a matrix of its own, which
+  `matmul` cannot say without a dimension of size 1 per row. Both are general, and nothing in the compiler knows
+  about experts. `gather` stays for copying rows of a table.
+
+`mkg` grows when a workload needs it. `reduce <max>` is planned.
 
 ### Verification
 
@@ -177,3 +189,43 @@ of interfaces are the whole check.
 - **Decision:** `MatmulOp::new` has a `result_dtype` argument.
 - **Why:** tensor cores compute mixed products such as `bf16 @ bf16 -> f32` directly. With the dtype on
   the op, the graph does not need a `cast` behind every matmul to say so.
+
+### ADR 7: Attention is several ops in the graph and one Task on the GPU
+
+- **Decision:** a model writes the split into heads, the norms of queries and keys, the rotation, the
+  appends to the caches and attention as separate ops. The first pass, `fuse_attention`, turns them into
+  one `mkg.decode_attention`, which keeps its form down to `mkt`.
+- **Why separate:** the graph says what a model computes, and where it rounds. The norm in the kernel
+  stays in `f32` until after the rotation, while a norm elsewhere is rounded to `bf16`. With one op this
+  difference was written only in the kernel.
+- **Why fused:** the steps before attention touch one token. As Tasks of their own they would add Event
+  waits to every layer
+  ([Performance Choices](../../../../docs/performance/Choices.md#prepare-the-new-token-inside-the-attention-task)).
+- **Why an error if it fails:** the kernel has exactly one sequence of steps. A graph with another one
+  is refused with the reason and the line of the model, never computed differently.
+- **How the norm is found:** it is one op, `mkg.rms_norm`, until this pass has run (ADR 8).
+- **What this leaves open** is in [Improvements](../../../../docs/Improvements.md#structure).
+- **Rejected:** one attention op with an option for each step. Each new model would add an option, and
+  every level down to the kernel would have to carry it.
+- **Rejected for now:** a fused op that carries the steps as a body of ops, from which `mkgen` emits their
+  code. It would accept other steps on the heads of one Task without a new slot. But
+  no model that we compile needs other steps. What GPT-OSS added, a sliding window and sinks, belongs to
+  the softmax and not to the steps before it. A norm over all heads, as in OLMo 2, would not fit
+  either, because a Task sees one KV head. In return, `mkt`, the split of Tasks, `mkgen` and the CPU
+  reference would each have to handle the body, with values spread over the lanes of a warp. A layer
+  without RoPE needs only an optional input. Reconsider when two models need different steps on the heads
+  of one Task.
+
+### ADR 8: A norm is one op until attention is fused
+
+- **Decision:** the front end writes `mkg.rms_norm`. `fuse_attention` takes the norms of queries and keys,
+  and `expand_rms_norms` then writes the others out in sums, products and functions of an element.
+- **Why one op:** the attention kernel has a place for this norm. A pass that had to recognize it in the
+  written-out form would recover structure that the model had (Criterion 1), and would break when the
+  form changes.
+- **Why written out so early:** the rewrites and all dialects below then need no rule for norms. Moving
+  the scale past a matmul asks only whether a factor is constant along a row.
+- **Rejected:** keeping the op down to `mkf`, where every pass would need to know it, and writing it out in
+  the front end, which is what forced the recognition.
+- **Other norms** are written with the small ops from the start and need no op, as long as they are not
+  steps of attention.

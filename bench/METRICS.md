@@ -44,6 +44,8 @@ the client, and it may bring several tokens.
 | requests/s | B / wall time of the batch | batch |
 | tokens per arrival | N / number of arrivals, mean over the requests | case |
 | peak GPU memory | most memory in use on the GPU, sampled during warmup | case |
+| SM clock, memory clock, power | median of the samples (every 0.5 s) of the last warmup repetition | case |
+| clocks lowered | time for which the driver lowered the clocks, by reason, / time of the differential pass | case |
 
 ## Rules
 
@@ -110,10 +112,28 @@ example, claim most of the GPU at start and manage it themselves.
 In-process engines (transformers, Obelisk) note an arrival when the tokens of a step are on the host.
 The latencies of servers include HTTP on the local machine.
 
-## Not measured yet
+**Batches of mixed lengths** (`mixed_lengths` in a workload). Of each four prompts one has 8/15 of the
+tokens, and the others 4/15, 2/15 and 1/15, so there are as many tokens as with equal lengths. Input
+tokens and the roofline count the average.
 
-**Clocks, power and throttling** are not recorded next to the samples, and the number of warmup
-repetitions is fixed instead of lasting until the times are stable.
+- *Obelisk* aligns the prompts at their ends: shorter ones begin later, and all sequences generate
+  their first token in the same step. Every timed step has the whole batch.
+- *Servers* may generate for a short prompt while they still process a long one. The differential TPOT
+  assumes that the prefill cancels, which was not checked for them with mixed lengths.
+- MPK, MegaKittens and transformers need equal prompts, and the tool refuses such a workload for them.
+
+## Warmup and the state of the GPU
+
+The warmup discards at least as many repetitions as the workload says, and goes on until two in a row
+differ by less than 3%, or until it has done 8. The table "State of the GPU" in the summary has "**no**"
+under "warm" if the times were still changing then.
+
+Clocks and power are sampled during the warmup and not during the timed repetitions, because every sample
+starts a process on the host. Throttling is read from counters of the driver, before and after the timed
+repetitions, so it covers all of them. An SM clock below the GPU's maximum without a reason is normal: the
+driver chooses it.
+
+## Not measured yet
 
 **Goodput**, the rate of requests that meet latency targets, only makes sense when requests arrive on
 their own schedule and may have to queue (an open-loop benchmark). Obelisk cannot run one: its batch

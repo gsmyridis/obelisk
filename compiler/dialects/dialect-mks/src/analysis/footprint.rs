@@ -7,7 +7,10 @@
 
 use common::ir::find_producer_in_block;
 use dialect_mkf::{
-    access::AccessEntry, axis::AxisSet, interfaces::ReduceOpInterface, ops::kernel::KernelOp,
+    access::{AccessEntry, AccessMap},
+    axis::AxisSet,
+    interfaces::ReduceOpInterface,
+    ops::kernel::KernelOp,
 };
 use dialect_mkg::interfaces::{DimRead, StructuredOpInterface};
 use pliron::{
@@ -26,6 +29,16 @@ use crate::attributes::{AxisPlacement, ScheduleAttr, WaitGranularity};
 pub fn is_schedulable_op(ctx: &Context, op: Ptr<Operation>) -> bool {
     Operation::is_op::<KernelOp>(op, ctx)
         || op_impls::<dyn StructuredOpInterface>(&*Operation::get_op_dyn(op, ctx))
+}
+
+/// The axes that index the operands which `kernel` reads positions from. Each combination of them
+/// has a position of its own.
+pub fn position_axes(ctx: &Context, kernel: KernelOp) -> AxisSet {
+    let maps = kernel.in_maps(ctx);
+    let index_operands = maps.iter().flat_map(AccessMap::index_operands);
+    index_operands.fold(AxisSet::EMPTY, |axes, operand| {
+        axes.union(maps[operand].axis_set())
+    })
 }
 
 /// The axes that `op`, from the body of a kernel, reduces. Empty for an op that is not a
@@ -147,7 +160,10 @@ fn kernel_footprint(
     entries
         .iter()
         .map(|&entry| match entry {
-            AccessEntry::PinnedZero => Some(DimAccessPattern::Untiled),
+            // A position that is read at run time can be any of the dimension.
+            AccessEntry::PinnedZero | AccessEntry::Gathered { .. } => {
+                Some(DimAccessPattern::Untiled)
+            }
             AccessEntry::Axis(axis) => match (schedule.placement(axis)?, wait) {
                 (AxisPlacement::Grid { tile }, _)
                 | (AxisPlacement::Stream { tile }, WaitGranularity::StreamStep) => {

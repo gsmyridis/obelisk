@@ -26,7 +26,7 @@ use pliron::{
 use thiserror::Error;
 
 use crate::{
-    attributes::GridBoundsAttr,
+    attributes::{BoundExpr, GridBoundsAttr, NumInputsAttr},
     ops::{control::YieldOp, isolation::verify_isolated},
     types::{CoordType, HbmBufferType},
 };
@@ -40,6 +40,10 @@ use crate::{
 pub enum GraphOpErr {
     #[error("mkt.graph entry block argument {index} must have type mkt.gbuffer")]
     NonBufferGraphArg { index: usize },
+    #[error("mkt.graph does not say how many of its arguments are inputs")]
+    MissingNumInputs,
+    #[error("mkt.graph has {inputs} inputs but only {args} arguments")]
+    TooManyInputs { inputs: usize, args: usize },
     #[error("mkt.tasks is missing its grid")]
     MissingTaskGrid,
     #[error("mkt.tasks grid rank ({grid}) + operands ({operands}) != body args ({args})")]
@@ -61,11 +65,13 @@ pub enum GraphOpErr {
 /// The program of one megakernel.
 ///
 /// The arguments of its only block are the buffers that the caller provides: first the inputs of
-/// the graph, then its outputs. The block holds `mkt.alloca`, `mkt.events` and `mkt.tasks` ops.
+/// the graph, as many as `inputs` says, then its outputs. The two differ in who writes them. The
+/// caller fills an input, which Tasks may only read or update in place, and Tasks have to fill an
+/// output, which holds garbage before. The block holds `mkt.alloca`, `mkt.events` and `mkt.tasks` ops.
 /// Every SM runs its Tasks of one `mkt.tasks` after those of the previous one.
 ///
 /// ```text
-/// mkt.graph @mlp
+/// mkt.graph @mlp <inputs = 3>
 /// {
 ///   ^entry(x: mkt.gbuffer <[B, 512], f16, gpu:0>, ..., y: mkt.gbuffer <[B, 512], f16, gpu:0>):
 ///     h = mkt.alloca : mkt.gbuffer <[B, 512], f16, gpu:0>;
@@ -76,7 +82,8 @@ pub enum GraphOpErr {
 /// ```
 #[pliron_op(
     name = "mkt.graph",
-    format = "`@` attr($builtin_sym_name, $IdentifierAttr) ` ` region($0)",
+    format = "`@` attr($builtin_sym_name, $IdentifierAttr) ` <inputs = ` attr($num_inputs, $NumInputsAttr) `> ` region($0)",
+    attributes = (num_inputs: NumInputsAttr),
     interfaces = [
         OneRegionInterface,
         SingleBlockRegionInterface,
@@ -91,18 +98,26 @@ pub enum GraphOpErr {
 pub struct GraphOp;
 
 impl GraphOp {
-    /// Creates an empty graph. `buffer_types` are the types of the caller's buffers, inputs first.
+    /// Creates an empty graph that takes buffers of the types `inputs` and `outputs`.
     ///
     /// # Errors
     ///
-    /// Returns an error if one of `buffer_types` is not an [`HbmBufferType`].
-    pub fn new(ctx: &mut Context, name: Identifier, buffer_types: Vec<TypeHandle>) -> Result<Self> {
+    /// Returns an error if one of the types is not an [`HbmBufferType`].
+    pub fn new(
+        ctx: &mut Context,
+        name: Identifier,
+        inputs: Vec<TypeHandle>,
+        outputs: Vec<TypeHandle>,
+    ) -> Result<Self> {
+        let num_inputs = inputs.len();
+        let buffer_types = [inputs, outputs].concat();
         if let Some(index) = first_non_buffer(ctx, &buffer_types) {
             return input_err_noloc!(GraphOpErr::NonBufferGraphArg { index });
         }
         let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], vec![], vec![], 1);
         let graph = Self { op };
         graph.set_symbol_name(ctx, name);
+        graph.set_attr_num_inputs(ctx, NumInputsAttr::new(num_inputs));
 
         let entry = BasicBlock::new(ctx, Some(ident!("entry")), buffer_types);
         entry.insert_at_front(graph.get_region(ctx), ctx);
@@ -113,11 +128,35 @@ impl GraphOp {
     pub fn get_entry_block(&self, ctx: &Context) -> Ptr<BasicBlock> {
         self.get_body(ctx, 0)
     }
+
+    /// The buffers that the caller fills.
+    pub fn inputs(&self, ctx: &Context) -> Vec<Value> {
+        let entry = self.get_entry_block(ctx).deref(ctx);
+        entry.arguments().take(self.num_inputs(ctx)).collect()
+    }
+
+    /// The buffers that the graph fills for the caller.
+    pub fn outputs(&self, ctx: &Context) -> Vec<Value> {
+        let entry = self.get_entry_block(ctx).deref(ctx);
+        entry.arguments().skip(self.num_inputs(ctx)).collect()
+    }
+
+    fn num_inputs(&self, ctx: &Context) -> usize {
+        let num_inputs = self.get_attr_num_inputs(ctx);
+        num_inputs.expect("verified GraphOp has inputs").count()
+    }
 }
 
 impl Verify for GraphOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let args = arg_types(ctx, self.get_entry_block(ctx));
+        let Some(inputs) = self.get_attr_num_inputs(ctx).map(|attr| attr.count()) else {
+            return verify_err!(self.loc(ctx), GraphOpErr::MissingNumInputs);
+        };
+        if inputs > args.len() {
+            let args = args.len();
+            return verify_err!(self.loc(ctx), GraphOpErr::TooManyInputs { inputs, args });
+        }
         if let Some(index) = first_non_buffer(ctx, &args) {
             return verify_err!(self.loc(ctx), GraphOpErr::NonBufferGraphArg { index });
         }
@@ -168,10 +207,13 @@ impl AllocBufferOp {
 /// The arguments of the body are one [`CoordType`] per grid axis, followed by one argument per
 /// operand, which are HBM buffers and Events. In Stage A the body is one sequential program. In
 /// Stage B it holds channels and roles, and a role is what runs sequentially.
+///
+/// `split_from` names the grid of Tasks that [`split_reductions`](mod@crate::passes::split_reductions)
+/// replaced by this one and another. It is on both, the parts and the merges right after them.
 #[pliron_op(
     name = "mkt.tasks",
-    format = "`@` attr($builtin_sym_name, $IdentifierAttr) ` (` operands(CharSpace(`,`)) `) <grid = ` attr($grid, $GridBoundsAttr) `> ` region($0)",
-    attributes = (grid: GridBoundsAttr),
+    format = "`@` attr($builtin_sym_name, $IdentifierAttr) ` (` operands(CharSpace(`,`)) `) <grid = ` attr($grid, $GridBoundsAttr) `> ` opt_attr($split_from, $IdentifierAttr, label($split_from)) ` ` region($0)",
+    attributes = (grid: GridBoundsAttr, split_from: IdentifierAttr),
     interfaces = [
         OneRegionInterface,
         SingleBlockRegionInterface,
@@ -208,6 +250,17 @@ impl TasksOp {
         let body = BasicBlock::new(ctx, Some(ident!("body")), arg_tys);
         body.insert_at_front(task.get_region(ctx), ctx);
         Ok(task)
+    }
+
+    /// The number of Tasks along each axis of the grid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the op has no `grid`, which its verifier rejects.
+    pub fn grid(&self, ctx: &Context) -> Vec<BoundExpr> {
+        let grid = self.get_attr_grid(ctx);
+        let grid = grid.expect("a verified TasksOp has a grid");
+        grid.bounds().to_vec()
     }
 
     /// The block that each Task runs.

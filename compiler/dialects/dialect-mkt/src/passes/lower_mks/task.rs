@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use common::Dim;
+use common::{Dim, ir::AppendTo};
 use dialect_mkf::axis::AxisId;
 use dialect_mks::{EdgeEvents, EventSpan, ScheduleAttr, WaitGranularity};
 use pliron::{
@@ -11,7 +11,6 @@ use pliron::{
     context::{Context, Ptr},
     identifier::Identifier,
     input_error_noloc,
-    op::Op,
     operation::Operation,
     result::Result,
     value::Value,
@@ -57,8 +56,8 @@ impl<'a> TaskBuilder<'a> {
             .map(|(at, extent)| BoundExpr::tiles_in(extent, at.tile_size))
             .collect();
         let operands = graph.task_operands(ctx, source);
-        let tasks = TasksOp::new(ctx, name, operands.clone(), GridBoundsAttr::new(grid))?;
-        tasks.get_operation().insert_at_back(entry, ctx);
+        let tasks = TasksOp::new(ctx, name, operands.clone(), GridBoundsAttr::new(grid))?
+            .append_to(ctx, entry);
 
         let body = tasks.get_body_block(ctx);
         let mut body_args = body.deref(ctx).arguments().collect::<Vec<_>>().into_iter();
@@ -102,8 +101,7 @@ impl<'a> TaskBuilder<'a> {
             && edge.wait_granularity == granularity
         {
             let (coords, coord) = self.event_coords(edge, axes, coords)?;
-            let wait = EventWaitOp::new(ctx, self.args[events], coords, coord)?;
-            wait.get_operation().insert_at_back(block, ctx);
+            EventWaitOp::new(ctx, self.args[events], coords, coord)?.append_to(ctx, block);
         }
         Ok(())
     }
@@ -118,16 +116,14 @@ impl<'a> TaskBuilder<'a> {
     ) -> Result<()> {
         for (edge, events) in self.graph.outgoing_events(self.source, index) {
             let (coords, coord) = self.event_coords(edge, axes, &self.grid_coords)?;
-            let signal = EventSignalOp::new(ctx, self.args[events], coords, coord)?;
-            signal.get_operation().insert_at_back(self.body, ctx);
+            EventSignalOp::new(ctx, self.args[events], coords, coord)?.append_to(ctx, self.body);
         }
         Ok(())
     }
 
     /// Ends the body.
     pub(super) fn finish(self, ctx: &mut Context) {
-        let end = YieldOp::new(ctx, vec![]);
-        end.get_operation().insert_at_back(self.body, ctx);
+        YieldOp::new(ctx, vec![]).append_to(ctx, self.body);
     }
 
     /// The Event of `edge` that covers the tile at `coords`: its coordinate operands, and how to

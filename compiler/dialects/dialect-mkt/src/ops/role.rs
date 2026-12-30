@@ -104,6 +104,15 @@ impl RoleOp {
         Ok(role)
     }
 
+    /// The kind of the role and its budget.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the op has no `cfg`, which its verifier rejects.
+    pub fn config(&self, ctx: &Context) -> RoleConfigAttr {
+        *self.get_attr_cfg(ctx).expect("a verified RoleOp has a cfg")
+    }
+
     /// The block that the role runs.
     pub fn get_entry_block(&self, ctx: &Context) -> Ptr<BasicBlock> {
         self.get_body(ctx, 0)

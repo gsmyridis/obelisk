@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 412" width="880" height="412" fill="none" font-size="13" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<title>H100 SXM (3.35 TB/s): milliseconds per output token, lower is better</title>
+<text x="0.0" y="14.0" fill="#9c9c9c" >H100 SXM (3.35 TB/s): milliseconds per output token, lower is better</text>
+<text x="0.0" y="49.0" fill="#efefef" font-size="15" font-weight="600">Qwen3-1.7B</text>
+<text x="96.0" y="72.0" fill="#efefef" font-weight="600">Batch size 1</text>
+<text x="0.0" y="115.0" fill="#efefef" font-weight="600">Obelisk</text>
+<path fill="#338ced" d="M96.0 104.0h65.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-65.7z"/>
+<text x="171.7" y="115.0" fill="#efefef" font-weight="600">2.083</text>
+<text x="0.0" y="137.0" fill="#efefef" >SGLang</text>
+<path fill="#666666" d="M96.0 126.0h70.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-70.4z"/>
+<text x="176.4" y="137.0" fill="#efefef" >2.221</text>
+<text x="0.0" y="159.0" fill="#efefef" >vLLM</text>
+<path fill="#666666" d="M96.0 148.0h74.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-74.4z"/>
+<text x="180.4" y="159.0" fill="#efefef" >2.341</text>
+<text x="0.0" y="181.0" fill="#efefef" >MPK</text>
+<path fill="#666666" d="M96.0 170.0h84.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-84.5z"/>
+<text x="190.5" y="181.0" fill="#efefef" >2.642</text>
+<text x="0.0" y="203.0" fill="#efefef" >PyTorch</text>
+<path fill="#666666" d="M96.0 192.0h94.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-94.7z"/>
+<text x="200.7" y="203.0" fill="#efefef" >2.947</text>
+<path stroke="#474747" d="M96.0 100.0V210.0"/>
+<path stroke="#9c9c9c" stroke-width="1.5" stroke-dasharray="6 4" d="M131.1 96.0V210.0"/>
+<text x="96.0" y="91.0" fill="#9c9c9c" font-size="11">memory limit 1.047</text>
+<text x="357.3" y="72.0" fill="#efefef" font-weight="600">Batch size 4</text>
+<path fill="#338ced" d="M357.3 104.0h67.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-67.9z"/>
+<text x="435.2" y="115.0" fill="#efefef" font-weight="600">2.148</text>
+<path fill="#666666" d="M357.3 126.0h76.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-76.3z"/>
+<text x="443.7" y="137.0" fill="#efefef" >2.399</text>
+<path fill="#666666" d="M357.3 148.0h77.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-77.8z"/>
+<text x="445.1" y="159.0" fill="#efefef" >2.442</text>
+<path fill="#666666" d="M357.3 170.0h85.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-85.3z"/>
+<text x="452.6" y="181.0" fill="#efefef" >2.667</text>
+<path fill="#666666" d="M357.3 192.0h124.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-124.8z"/>
+<text x="492.1" y="203.0" fill="#efefef" >3.847</text>
+<path stroke="#474747" d="M357.3 100.0V210.0"/>
+<path stroke="#9c9c9c" stroke-width="1.5" stroke-dasharray="6 4" d="M394.4 96.0V210.0"/>
+<text x="357.3" y="91.0" fill="#9c9c9c" font-size="11">memory limit 1.106</text>
+<text x="618.7" y="72.0" fill="#efefef" font-weight="600">Batch size 16</text>
+<path fill="#338ced" d="M618.7 104.0h82.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-82.6z"/>
+<text x="711.2" y="115.0" fill="#efefef" font-weight="600">2.586</text>
+<path fill="#666666" d="M618.7 126.0h87.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-87.7z"/>
+<text x="716.4" y="137.0" fill="#efefef" >2.740</text>
+<path fill="#666666" d="M618.7 148.0h90.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-90.6z"/>
+<text x="719.3" y="159.0" fill="#efefef" >2.826</text>
+<path fill="#666666" d="M618.7 170.0h91.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-91.8z"/>
+<text x="720.4" y="181.0" fill="#efefef" >2.860</text>
+<path fill="#666666" d="M618.7 192.0h209.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-209.3z"/>
+<text x="838.0" y="203.0" fill="#efefef" >6.372</text>
+<path stroke="#474747" d="M618.7 100.0V210.0"/>
+<path stroke="#9c9c9c" stroke-width="1.5" stroke-dasharray="6 4" d="M663.6 96.0V210.0"/>
+<text x="618.7" y="91.0" fill="#9c9c9c" font-size="11">memory limit 1.343</text>
+<text x="0.0" y="247.0" fill="#efefef" font-size="15" font-weight="600">Llama 3.2 1B</text>
+<text x="96.0" y="270.0" fill="#efefef" font-weight="600">Batch size 1</text>
+<text x="0.0" y="313.0" fill="#efefef" font-weight="600">Obelisk</text>
+<path fill="#338ced" d="M96.0 302.0h43.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-43.1z"/>
+<text x="149.1" y="313.0" fill="#efefef" font-weight="600">1.408</text>
+<text x="0.0" y="335.0" fill="#efefef" >SGLang</text>
+<path fill="#666666" d="M96.0 324.0h45.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-45.2z"/>
+<text x="151.2" y="335.0" fill="#efefef" >1.471</text>
+<text x="0.0" y="357.0" fill="#efefef" >vLLM</text>
+<path fill="#666666" d="M96.0 346.0h43.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-43.8z"/>
+<text x="149.8" y="357.0" fill="#efefef" >1.429</text>
+<text x="0.0" y="379.0" fill="#efefef" >MegaKittens</text>
+<path fill="#666666" d="M96.0 368.0h36.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-36.3z"/>
+<text x="142.3" y="379.0" fill="#efefef" >1.203</text>
+<text x="0.0" y="401.0" fill="#efefef" >PyTorch</text>
+<path fill="#666666" d="M96.0 390.0h60.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-60.3z"/>
+<text x="166.3" y="401.0" fill="#efefef" >1.921</text>
+<path stroke="#474747" d="M96.0 298.0V408.0"/>
+<path stroke="#9c9c9c" stroke-width="1.5" stroke-dasharray="6 4" d="M120.9 294.0V408.0"/>
+<text x="96.0" y="289.0" fill="#9c9c9c" font-size="11">memory limit 0.743</text>
+<text x="357.3" y="270.0" fill="#efefef" font-weight="600">Batch size 4</text>
+<path fill="#338ced" d="M357.3 302.0h43.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-43.7z"/>
+<text x="411.0" y="313.0" fill="#efefef" font-weight="600">1.425</text>
+<path fill="#666666" d="M357.3 324.0h46.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-46.9z"/>
+<text x="414.2" y="335.0" fill="#efefef" >1.520</text>
+<path fill="#666666" d="M357.3 346.0h46.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-46.5z"/>
+<text x="413.9" y="357.0" fill="#efefef" >1.509</text>
+<text x="388.8" y="379.0" fill="#9c9c9c" >not run</text>
+<path fill="#666666" d="M357.3 390.0h74.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-74.9z"/>
+<text x="442.2" y="401.0" fill="#efefef" >2.357</text>
+<path stroke="#474747" d="M357.3 298.0V408.0"/>
+<path stroke="#9c9c9c" stroke-width="1.5" stroke-dasharray="6 4" d="M382.8 294.0V408.0"/>
+<text x="357.3" y="289.0" fill="#9c9c9c" font-size="11">memory limit 0.760</text>
+<text x="618.7" y="270.0" fill="#efefef" font-weight="600">Batch size 16</text>
+<path fill="#338ced" d="M618.7 302.0h51.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-51.1z"/>
+<text x="679.7" y="313.0" fill="#efefef" font-weight="600">1.645</text>
+<path fill="#666666" d="M618.7 324.0h51.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-51.1z"/>
+<text x="679.8" y="335.0" fill="#efefef" >1.646</text>
+<path fill="#666666" d="M618.7 346.0h50.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-50.1z"/>
+<text x="678.7" y="357.0" fill="#efefef" >1.615</text>
+<text x="652.4" y="379.0" fill="#9c9c9c" >not run</text>
+<path fill="#666666" d="M618.7 390.0h121.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-121.3z"/>
+<text x="750.0" y="401.0" fill="#efefef" >3.744</text>
+<path stroke="#474747" d="M618.7 298.0V408.0"/>
+<path stroke="#9c9c9c" stroke-width="1.5" stroke-dasharray="6 4" d="M646.4 294.0V408.0"/>
+<text x="618.7" y="289.0" fill="#9c9c9c" font-size="11">memory limit 0.828</text>
+</svg>

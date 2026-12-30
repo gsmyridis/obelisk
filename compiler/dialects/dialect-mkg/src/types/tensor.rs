@@ -131,7 +131,10 @@ mod tests {
     fn rejects_malformed_text() {
         let mut ctx = Context::new();
         for (text, reason) in [
-            ("mkg.tensor <[3], f31, cpu:0>", "unknown dtype `f31`"),
+            (
+                "mkg.tensor <[3], f31, cpu:0>",
+                "expected a dtype, got `f31`",
+            ),
             ("mkg.tensor <[3], f32, lpu:0>", ""),
             ("mkg.tensor <[3,], f32, cpu:0>", ""),
         ] {

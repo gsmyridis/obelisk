@@ -1,4 +1,4 @@
-mkt.graph @two_layer
+mkt.graph @two_layer <inputs = 3>
 {
   ^graph(x: mkt.gbuffer <[B, 512], f16, gpu:0>, w1: mkt.gbuffer <[512, 512], f16, gpu:0>, w2: mkt.gbuffer <[512, 512], f16, gpu:0>, y: mkt.gbuffer <[B, 512], f16, gpu:0>):
     h = mkt.alloca : mkt.gbuffer <[B, 512], f16, gpu:0>;
@@ -16,10 +16,10 @@ mkt.graph @two_layer
             {
               ^load_loop(k: mkt.coord ):
                 a0 = mkt.ch_acquire (la) : mkt.page <[128, 64], f16>;
-                a1, a_tok = mkt.load_async (lx, a0, li, k) <offset = [c0 * 128, c1 * 64], pad = zero> : (mkt.page <[128, 64], f16>, mkt.token );
+                a1, a_tok = mkt.load_async (lx, a0, li, k) <offset = [c0 * 128, c1 * 64]> : (mkt.page <[128, 64], f16>, mkt.token );
                 mkt.ch_push_async (la, a1, a_tok);
                 b0 = mkt.ch_acquire (lb) : mkt.page <[64, 128], f16>;
-                b1, b_tok = mkt.load_async (lw, b0, k, lj) <offset = [c0 * 64, c1 * 128], pad = zero> : (mkt.page <[64, 128], f16>, mkt.token );
+                b1, b_tok = mkt.load_async (lw, b0, k, lj) <offset = [c0 * 64, c1 * 128]> : (mkt.page <[64, 128], f16>, mkt.token );
                 mkt.ch_push_async (lb, b1, b_tok);
                 mkt.yield ()
             };
@@ -67,8 +67,8 @@ mkt.graph @two_layer
         {
           ^loop(k: mkt.coord , acc: mkt.tile <[128, 128], f32>):
             mkt.event_wait (ev_, i, k) <coord = [c0 / 1, c1 / 2]>;
-            a = mkt.load_tile (h_, i, k) <offset = [c0 * 128, c1 * 64], pad = zero> : mkt.tile <[128, 64], f16>;
-            b = mkt.load_tile (w2_, k, j) <offset = [c0 * 64, c1 * 128], pad = zero> : mkt.tile <[64, 128], f16>;
+            a = mkt.load_tile (h_, i, k) <offset = [c0 * 128, c1 * 64]> : mkt.tile <[128, 64], f16>;
+            b = mkt.load_tile (w2_, k, j) <offset = [c0 * 64, c1 * 128]> : mkt.tile <[64, 128], f16>;
             next = mkt.mma (a, b, acc) : mkt.tile <[128, 128], f32>;
             mkt.yield (next)
         };

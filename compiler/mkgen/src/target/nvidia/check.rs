@@ -10,7 +10,7 @@ use common::{DType, Device, Dim};
 
 use super::{
     cta::CtaLayout,
-    emit::gemm::few_rows,
+    emit::gemm::few_rows::{self, FewRowProducts},
     generation::Generation,
     limits::{
         MAX_SMEM_BYTES, MBARRIER_BYTES, SWIZZLE_SPAN, THREADS_PER_WARP, TMA_MAX_BOX,
@@ -18,8 +18,11 @@ use super::{
     },
 };
 use crate::{
-    CodegenErr,
-    plan::{AttentionTask, Buffer, BufferId, GemmTask, MegakernelPlan, TaskKind},
+    CodegenErr, mojo,
+    plan::{
+        AttentionTask, Buffer, BufferId, GemmTask, MegakernelPlan, RhsFormat, TaskKind, TileInput,
+        TopKSoftmaxTask,
+    },
 };
 
 /// Checks every buffer and Task family, then sizes the one CTA they all share.
@@ -44,11 +47,11 @@ pub fn check_plan(
             TaskKind::Attention(a) => {
                 check_attention(&task.name, a)?;
                 check_early_loads(&task.name, a, &written)?;
-                written.extend([a.inputs.k_cache, a.inputs.v_cache]);
             }
-            TaskKind::Gather(_) | TaskKind::Argmax(_) => {}
+            TaskKind::TopKSoftmax(t) => check_top_k_softmax(plan, &task.name, t)?,
+            TaskKind::Elementwise(_) | TaskKind::Gather(_) | TaskKind::Argmax(_) => {}
         }
-        written.insert(task.output());
+        written.extend(task.written());
     }
     CtaLayout::for_tasks(generation, plan)
 }
@@ -117,6 +120,25 @@ fn check_early_loads(
     Ok(())
 }
 
+/// One warp keeps a whole row in registers, and a lane of it for each position of the result.
+fn check_top_k_softmax(
+    plan: &MegakernelPlan,
+    task_name: &str,
+    task: &TopKSoftmaxTask,
+) -> Result<(), CodegenErr> {
+    // 16 values per lane. Never measured: the routers of known models have 8 to 256 columns.
+    const MAX_COLS: i64 = 512;
+    let [_, cols] = mojo::static_matrix(plan.buffer(task.logits));
+    let [_, k] = mojo::static_matrix(plan.buffer(task.probs));
+    let lanes = i64::from(THREADS_PER_WARP);
+    if cols.is_none_or(|cols| cols > MAX_COLS) || k.is_none_or(|k| k > lanes) {
+        return Err(CodegenErr::unsupported(format!(
+            "task `@{task_name}` looks for the largest of too many columns; the kernel takes the {lanes} largest of at most {MAX_COLS}, both known at compile time"
+        )));
+    }
+    Ok(())
+}
+
 fn check_gemm(
     generation: &dyn Generation,
     task_name: &str,
@@ -125,9 +147,19 @@ fn check_gemm(
 ) -> Result<(), CodegenErr> {
     check_dtypes(generation, task_name, t)?;
     check_roles(task_name, t)?;
-    if few_rows::applies(t) {
-        few_rows::check(task_name, t, written)?;
+    if let Some(products) = FewRowProducts::of(generation, t) {
+        few_rows::check(products, task_name, t, written)?;
         return CtaLayout::for_gemm(t).check(generation, task_name);
+    }
+    if !t.index_reads.is_empty() || t.side.iter().any(TileInput::is_per_row) {
+        return Err(CodegenErr::unsupported(format!(
+            "task `@{task_name}` reads weights chosen at run time, or a value per row, which takes tiles with few rows"
+        )));
+    }
+    if t.rhs != RhsFormat::Plain || t.lhs_map.is_some() {
+        return Err(CodegenErr::unsupported(format!(
+            "task `@{task_name}` has 4-bit weights, or changes its left operand before it multiplies, which takes tiles with few rows"
+        )));
     }
     check_tile(task_name, t)?;
     generation.check_gemm(task_name, t)?;
@@ -148,10 +180,10 @@ fn check_gemm(
 /// The mbarriers of a GEMM Task: for every page one that says it is full and one that says it is
 /// empty, and then those of the generation.
 pub fn num_mbarriers(generation: &dyn Generation, t: &GemmTask) -> u32 {
-    if few_rows::applies(t) {
-        return few_rows::num_mbarriers(t);
+    match FewRowProducts::of(generation, t) {
+        Some(products) => few_rows::num_mbarriers(products, t),
+        None => t.num_page_mbarriers() + generation.extra_mbarriers(t),
     }
-    t.num_page_mbarriers() + generation.extra_mbarriers(t)
 }
 
 fn check_dtypes(
@@ -179,7 +211,9 @@ fn check_dtypes(
     if !is_float(t.out.dtype) {
         return unsupported("output", t.out.dtype, "f16, bf16 or f32");
     }
-    match t.side.iter().find(|s| !is_float(s.channel.dtype)) {
+    let factors = t.lhs_map.iter().flat_map(|map| &map.factors);
+    let mut read_in_f32 = t.side.iter().chain(factors);
+    match read_in_f32.find(|s| !is_float(s.channel.dtype)) {
         Some(s) => unsupported("side input", s.channel.dtype, "f16, bf16 or f32"),
         None => Ok(()),
     }

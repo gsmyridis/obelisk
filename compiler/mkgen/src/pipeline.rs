@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! Mkg            whole-tensor math, as the front end built it
-//! MkgRewritten   algebraic rewrites; what depends only on parameters moves to an init graph
+//! MkgRewritten   attention fused with its steps; other norms written out; algebraic rewrites;
+//!                what depends only on parameters moves to an init graph
 //! Mkf            one kernel per op
 //! MkfFused       fused kernels
 //! Mks            each kernel carries its schedule
@@ -16,26 +17,24 @@
 
 use std::path::Path;
 
-use common::viz::DumpDot;
+use common::{ir::clone_op, viz::DumpDot};
 use dialect_mkf::{
     passes::{LowerOptions, fuse_graph, lower_graph},
     viz::kernel_bindings,
 };
 use dialect_mkg::{
     ops::GraphOp,
-    passes::{InitSplit, RewriteOptions, rewrite_graph, split_init},
+    passes::{
+        InitSplit, RewriteOptions, expand_rms_norms, fuse_attention, rewrite_graph, split_init,
+    },
 };
-use dialect_mks::{ScheduleConfig, passes::schedule_graph, verify_scheduled_graph};
+use dialect_mks::{ScheduleConfig, passes::schedule_graph};
 use dialect_mkt::{
     WarpSpecializeConfig, lower_mks_to_mkt, verify_mkt_graph, warp_specialize_graph,
 };
 use pliron::{
     context::{Context, Ptr},
-    irbuild::{
-        cloning::{IrMapping, clone_operation},
-        listener::DummyListener,
-        rewriter::IRRewriter,
-    },
+    irbuild::cloning::IrMapping,
     op::Op,
     operation::{Operation, verify_operation},
     pass::{AnalysisManager, Pass},
@@ -217,6 +216,8 @@ fn compile_with(
         return Ok(compiled);
     }
 
+    fuse_attention(ctx, main)?;
+    expand_rms_norms(ctx, main)?;
     rewrite_graph(ctx, main, options.params, &options.rewrites)?;
     compiled.init = split_init(ctx, main, options.params)?;
     if finish(ctx, Stage::MkgRewritten, &compiled)? {
@@ -240,7 +241,6 @@ fn compile_with(
 
     let configs = (options.choose_configs)(ctx, main);
     schedule_graph(ctx, main, &configs.schedule)?;
-    verify_scheduled_graph(ctx, main)?;
     if finish(ctx, Stage::Mks, &compiled)? {
         return Ok(compiled);
     }
@@ -258,8 +258,6 @@ fn compile_with(
 
 /// Copies a graph of any dialect. The copy belongs to no block.
 pub(crate) fn clone_graph<G: Op>(ctx: &mut Context, graph: G) -> G {
-    let mut rewriter = IRRewriter::<DummyListener>::default();
-    let mut mapping = IrMapping::default();
-    let clone = clone_operation(graph.get_operation(), ctx, &mut rewriter, &mut mapping);
+    let clone = clone_op(ctx, graph.get_operation(), &mut IrMapping::default());
     Operation::get_op::<G>(clone, ctx).expect("a copy is of the same kind")
 }

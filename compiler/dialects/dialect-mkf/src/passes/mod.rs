@@ -1,15 +1,13 @@
 //! The passes of `mkf`, in the order they run. Neither knows anything about a GPU.
 //!
-//! 1. [`LowerMkgToMkf`] turns each `mkg` op into a kernel of its own.
-//! 2. [`FuseKernels`] combines kernels, so that fewer tensors travel through HBM.
-//!
-//! Each is also a plain function on a graph: [`lower_graph`] and [`fuse_graph`].
+//! 1. [`lower_graph`] turns each `mkg` op into a kernel of its own.
+//! 2. [`fuse_graph`] combines kernels, so that fewer tensors travel through HBM.
 
 pub mod lower;
-pub use lower::{LowerErr, LowerMkgToMkf, LowerOptions, lower_graph};
+pub use lower::{LowerErr, LowerOptions, lower_graph};
 
 pub mod fuse;
-pub use fuse::{FuseKernels, fuse_graph};
+pub use fuse::fuse_graph;
 
 use dialect_mkg::ops::GraphOp;
 use pliron::{context::Context, irbuild::IRStatus, op::Op, opts::dce::dce, result::Result};

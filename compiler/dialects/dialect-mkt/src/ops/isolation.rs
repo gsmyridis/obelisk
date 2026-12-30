@@ -1,5 +1,6 @@
 //! The check that a region uses no value from outside, shared by graphs, Tasks and roles.
 
+use common::ir::is_defined_inside;
 use pliron::{
     common_traits::Named,
     context::{Context, Ptr},
@@ -57,16 +58,4 @@ pub(super) fn verify_isolated(ctx: &Context, root: Ptr<Operation>) -> Result<()>
         ),
         None => Ok(()),
     }
-}
-
-fn is_defined_inside(ctx: &Context, value: Value, root: Ptr<Operation>) -> bool {
-    let mut region = value.get_parent_region(ctx);
-    while let Some(r) = region {
-        let parent_op = r.deref(ctx).get_parent_op();
-        if parent_op == root {
-            return true;
-        }
-        region = parent_op.deref(ctx).get_parent_region(ctx);
-    }
-    false
 }

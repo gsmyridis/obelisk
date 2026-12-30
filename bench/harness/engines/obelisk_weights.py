@@ -14,22 +14,34 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import numpy as np
+from obelisk import mxfp4
 from obelisk.nn import rope
 from obelisk.pipelines.architectures.decoder_common import weight_adapters
+from obelisk.pipelines.architectures.gpt_oss import GptOssConfig
+from obelisk.pipelines.architectures.gpt_oss import weight_adapters as gpt_oss
 from obelisk.pipelines.architectures.llama3 import Llama3Config
 from obelisk.pipelines.architectures.qwen3 import Qwen3Config
 
-CONFIGS = {config.architecture: config for config in (Llama3Config, Qwen3Config)}
+ARCHITECTURES = {
+    config.architecture: (config, adapter)
+    for config, adapter in (
+        (GptOssConfig, gpt_oss),
+        (Llama3Config, weight_adapters),
+        (Qwen3Config, weight_adapters),
+    )
+}
+"""The config of each architecture, and the module that converts its checkpoints."""
+
+DTYPES = {"BF16": np.dtype(np.uint16), "U8": np.dtype(np.uint8)}
+"""What the tensors of a checkpoint are read as. Numpy has no bf16, so such a tensor is the uint16
+array of its bits. Weights of 4 bits are stored as bytes."""
 
 
 class SafetensorsCheckpoint(Mapping[str, np.ndarray]):
-    """The bf16 tensors of a downloaded checkpoint, memory-mapped.
-
-    Numpy has no bf16, so each is the uint16 array of its bits.
-    """
+    """The tensors of a downloaded checkpoint, memory-mapped. See `DTYPES`."""
 
     def __init__(self, snapshot: Path) -> None:
-        self._tensors: dict[str, tuple[Path, int, tuple[int, ...]]] = {}
+        self._tensors: dict[str, tuple[Path, np.dtype, int, tuple[int, ...]]] = {}
         for path in sorted(snapshot.glob("*.safetensors")):
             with path.open("rb") as f:
                 (n,) = struct.unpack("<Q", f.read(8))
@@ -37,16 +49,21 @@ class SafetensorsCheckpoint(Mapping[str, np.ndarray]):
             for name, meta in header.items():
                 if name == "__metadata__":
                     continue
-                if meta["dtype"] != "BF16":
+                if meta["dtype"] not in DTYPES:
                     raise RuntimeError(
-                        f"{name} is {meta['dtype']}; the megakernel expects BF16"
+                        f"{name} is {meta['dtype']}; the megakernel expects one of {list(DTYPES)}"
                     )
                 start = 8 + n + meta["data_offsets"][0]
-                self._tensors[name] = (path, start, tuple(meta["shape"]))
+                self._tensors[name] = (
+                    path,
+                    DTYPES[meta["dtype"]],
+                    start,
+                    tuple(meta["shape"]),
+                )
 
     def __getitem__(self, name: str) -> np.ndarray:
-        path, offset, shape = self._tensors[name]
-        return np.memmap(path, dtype=np.uint16, mode="r", offset=offset, shape=shape)
+        path, dtype, offset, shape = self._tensors[name]
+        return np.memmap(path, dtype=dtype, mode="r", offset=offset, shape=shape)
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._tensors)
@@ -81,19 +98,19 @@ def convert(manifest: dict, snapshot: Path, out: Path) -> None:
     stamp = out / ".complete"
     # The code is part of it, so that a machine that is used again does not keep the arrays of an
     # older conversion.
-    code = [inspect.getsource(module) for module in (weight_adapters, rope)]
+    config_class, adapter = ARCHITECTURES[manifest["architecture"]]
+    modules = (weight_adapters, adapter, rope, mxfp4)
+    code = [inspect.getsource(module) for module in modules]
     want = json.dumps([snapshot.name, max_seq_len, manifest["config"], code])
     if stamp.exists() and stamp.read_text() == want:
         return
-    config = CONFIGS[manifest["architecture"]].from_dict(manifest["config"])
+    config = config_class.from_dict(manifest["config"])
     config.check_checkpoint(json.loads((snapshot / "config.json").read_text()))
     out.mkdir(parents=True, exist_ok=True)
     for stale in [stamp, *out.glob("*.npy")]:
         stale.unlink(missing_ok=True)
     checkpoint = SafetensorsCheckpoint(snapshot)
-    arrays = weight_adapters.convert_state_dict(
-        checkpoint, config, max_seq_len=max_seq_len
-    )
+    arrays = adapter.convert_state_dict(checkpoint, config, max_seq_len=max_seq_len)
     for name, array in arrays.items():
         np.save(out / f"{name}.npy", np.ascontiguousarray(array))
     stamp.write_text(want)

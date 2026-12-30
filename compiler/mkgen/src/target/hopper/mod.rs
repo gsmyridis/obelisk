@@ -9,7 +9,6 @@ pub use generation::Hopper;
 pub mod limits;
 
 pub mod policy;
-pub use policy::choose_configs;
 
 #[cfg(test)]
 mod tests;

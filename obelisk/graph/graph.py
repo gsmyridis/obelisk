@@ -330,12 +330,25 @@ class Graph:
             *args: The arguments of ``build`` between the graph and the name. Tensors
                 are replaced by their handles.
         """
+        return TensorValue._from_handle(self, self._build_op(name, build, *args))
+
+    def _add_op_with_two_results(
+        self, name: str, build: Callable[..., tuple[int, int]], *args: Any
+    ) -> tuple[TensorValue, TensorValue]:
+        """Appends one operation that has two results. See :meth:`_add_op`."""
+        first, second = self._build_op(name, build, *args)
+        return (
+            TensorValue._from_handle(self, first),
+            TensorValue._from_handle(self, second),
+        )
+
+    def _build_op[T](self, name: str, build: Callable[..., T], *args: Any) -> T:
+        """Appends one operation and returns the handles of its results."""
         self._check_open()
         lowered = [
             a._handle_in(self) if isinstance(a, TensorValue) else a for a in args
         ]
-        handle = build(self._handle, *lowered, self._unique_name(name))
-        return TensorValue._from_handle(self, handle)
+        return build(self._handle, *lowered, self._unique_name(name))
 
     def _unique_name(self, op: str) -> str:
         """Returns a name for an operation in the current scope, numbering repeats."""

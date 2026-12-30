@@ -1,4 +1,4 @@
-//! Elementwise ops on two fields, broadcasting by axis: `add` and `mul`.
+//! Elementwise ops on two fields, broadcasting by axis: `add`, `mul`, `min` and `max`.
 
 use common::{TypeExt, impl_no_side_effects};
 use pliron::{
@@ -18,11 +18,26 @@ use super::ElementwiseErr;
 use crate::{interfaces::ElementwiseOpInterface, types::FieldType};
 
 // =======================================================================
-// Shared Constructor & Verifier
+// What the Ops Share
 // =======================================================================
 
-macro_rules! impl_binary_op {
-    ($op:ident) => {
+macro_rules! binary_op {
+    ($(#[$doc:meta])* $op:ident = $name:literal) => {
+        $(#[$doc])*
+        #[pliron_op(
+            name = $name,
+            format = "`(` $0 `, ` $1 `) : ` type($0)",
+            operands = (lhs: FieldType, rhs: FieldType),
+            results = (res: FieldType),
+            interfaces = [
+                NOpdsInterface<2>, OneResultInterface, ElementwiseOpInterface
+            ],
+        )]
+        #[derive(Debug)]
+        pub struct $op;
+
+        impl_no_side_effects!($op);
+
         impl $op {
             /// Creates the op. The result's axes are the union of the operands' axes.
             /// The new op is not inserted into any block.
@@ -69,46 +84,34 @@ macro_rules! impl_binary_op {
 }
 
 // =======================================================================
-// AddOp (`mkf.add`)
+// Ops
 // =======================================================================
 
-/// Elementwise sum, broadcasting by axis.
-///
-/// ```text
-/// v2 = mkf.add (v0, v1) : mkf.field <{d0, d1}, bf16>
-/// ```
-#[pliron_op(
-    name = "mkf.add",
-    format = "`(` $0 `, ` $1 `) : ` type($0)",
-    operands = (lhs: FieldType, rhs: FieldType),
-    results = (res: FieldType),
-    interfaces = [NOpdsInterface<2>, OneResultInterface, ElementwiseOpInterface],
-)]
-#[derive(Debug)]
-pub struct AddOp;
+binary_op! {
+    /// Elementwise sum, broadcasting by axis.
+    ///
+    /// ```text
+    /// v2 = mkf.add (v0, v1) : mkf.field <{d0, d1}, bf16>
+    /// ```
+    AddOp = "mkf.add"
+}
 
-impl_no_side_effects!(AddOp);
-impl_binary_op!(AddOp);
+binary_op! {
+    /// Elementwise product, broadcasting by axis.
+    ///
+    /// ```text
+    /// // scale every row d0 of an accumulator by one number
+    /// v2 = mkf.mul (acc, inv_rms) : mkf.field <{d0, d1}, f32>
+    /// ```
+    MulOp = "mkf.mul"
+}
 
-// =======================================================================
-// MulOp (`mkf.mul`)
-// =======================================================================
+binary_op! {
+    /// The smaller element of two fields, broadcasting by axis.
+    MinOp = "mkf.min"
+}
 
-/// Elementwise product, broadcasting by axis.
-///
-/// ```text
-/// // scale every row d0 of an accumulator by one number
-/// v2 = mkf.mul (acc, inv_rms) : mkf.field <{d0, d1}, f32>
-/// ```
-#[pliron_op(
-    name = "mkf.mul",
-    format = "`(` $0 `, ` $1 `) : ` type($0)",
-    operands = (lhs: FieldType, rhs: FieldType),
-    results = (res: FieldType),
-    interfaces = [NOpdsInterface<2>, OneResultInterface, ElementwiseOpInterface],
-)]
-#[derive(Debug)]
-pub struct MulOp;
-
-impl_no_side_effects!(MulOp);
-impl_binary_op!(MulOp);
+binary_op! {
+    /// The larger element of two fields, broadcasting by axis.
+    MaxOp = "mkf.max"
+}

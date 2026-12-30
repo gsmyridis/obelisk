@@ -30,8 +30,3 @@ pub fn set_op_schedule(ctx: &mut Context, op: Ptr<Operation>, schedule: Schedule
         .attributes
         .set(ATTR_KEY_SCHEDULE.clone(), schedule);
 }
-
-/// Detaches the schedule of `op`, if it has one.
-pub fn remove_op_schedule(ctx: &mut Context, op: Ptr<Operation>) {
-    op.deref_mut(ctx).attributes.0.remove(&ATTR_KEY_SCHEDULE);
-}

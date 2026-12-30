@@ -23,6 +23,8 @@ bench/cli.py run --new-pod --dry-run               # the request and every step;
 bench/cli.py run --new-pod --workload smoke        # the shortest real run
 bench/cli.py run --new-pod --engines vllm obelisk --models Qwen/Qwen3-1.7B
 bench/cli.py run --new-pod --workload context      # the headline table, takes hours
+# Several workloads on one machine. They stop when an engine whose output is checked fails.
+bench/cli.py run --new-pod --workload gpt-oss llama equal mixed
 bench/cli.py run --new-pod --gpu b200 --engines obelisk vllm      # another GPU than in runpod.toml
 
 # The same pod for many runs. Only the first one installs anything.
@@ -76,6 +78,7 @@ configs/runpod.toml         the pod
 machine/                    laptop: ssh, RunPod, check and install, their display, compiling megakernels,
                             keeping the reference tokens
 harness/                    GPU machine: engines, timing, metrics, report
+plot_results.py             laptop: draws the graphs of the README from docs/benchmarking/decode.toml
 tests/                      run on the laptop, see tests/__init__.py for the command
 ```
 
@@ -86,18 +89,49 @@ tests/                      run on the laptop, see tests/__init__.py for the com
 | `single` | 1.7B | 1 | 64 + 1024 | all | `decode` for engines that cannot run a batch |
 | `quick` | 1.7B | 1, 16 | 128, 2048 + 256 | Obelisk | after each change of the compiler, on a kept pod |
 | `smoke` | 1.7B | 1, 4 | 16 + 32 | all | whether everything runs |
+| `gpt-oss` | GPT-OSS 20B | 1, 4, 16 | 128, 2048 + 256 | Obelisk, with timelines | the first runs of a mixture of experts |
+| `llama` | Llama 3.2 1B, 3B | 1, 4, 16 | 2048 + 256 | Obelisk | comparing them with HuggingFace over a long context |
+| `mixed` | 1.7B, GPT-OSS 20B | 16 | 960 on average + 256 | Obelisk, with timelines | sequences of 2048, 1024, 512 and 256 tokens in one batch (issue 30) |
+| `equal` | as `mixed` | 16 | 960 + 256 | Obelisk, with timelines | the same number of tokens in equal sequences |
+
+The 1.7B and 8B are Qwen3.
 
 - **Another engine behind an OpenAI-compatible server**: a table in `engines.toml`.
 - **Another kind of engine**: a subclass of `Engine` (`harness/measure.py`) in `harness/engines/`, its
   options in `harness/config.py`, and a case in `harness/engines/__init__.py`.
 - **Another GPU**: a profile in `gpus.toml`.
 - **Another checkpoint for Obelisk**: `MODELS` in `machine/compile_megakernels.py` and its revision in
-  `configs/models.toml`. Another architecture also needs its config in `CONFIGS` of
-  `harness/engines/obelisk_weights.py`.
+  `configs/models.toml`. Another architecture also needs its config and its adapter in
+  `ARCHITECTURES` of `harness/engines/obelisk_weights.py`.
 
-No workload names Llama 3.2, so ask for it with `--models meta-llama/Llama-3.2-1B-Instruct` (or `3B`).
-The repositories are gated: accept the license on HuggingFace and set `HF_TOKEN`. MPK's demo only
-runs Qwen3, so name the other engines with `--engines`.
+The repositories of Llama 3.2 are gated: accept the license on HuggingFace and set `HF_TOKEN`. Without
+it the setup fails on a machine that is already billed, so leave out the workload `llama` then. MPK's
+demo only runs Qwen3, so name the other engines with `--engines` if you ask for Llama with `--models`.
+
+### Several workloads
+
+`--workload` takes several names. The machine is set up once for all of them, and they run in that
+order, each with its own directory `results/<run-id>/<workload>/`. Obelisk compares its output with
+HuggingFace before it times a batch size. If that fails in one workload, the next ones do not run, and
+a new pod is terminated. The predictions are fetched too (`*-b<batch>.json` next to the driver's log),
+so the wrong tokens can be studied without a GPU.
+
+### Which engines run GPT-OSS 20B
+
+Read in the source of the pinned versions, unless it says otherwise. None of them has been timed on it
+here yet. HuggingFace's model has run, for the reference tokens.
+
+| engine | GPT-OSS 20B |
+|---|---|
+| vLLM 0.35.0, SGLang 1.0.1 | yes, with the published 4-bit weights. Not tried: whether `--dtype bfloat16`, which we pass, goes with them |
+| MAX 26.7.0 | probably: a later nightly has the architecture, 26.7.0 was not looked at |
+| `torch-eager` | yes, with the weights converted to `bf16` (about 42 GB). It writes the reference tokens |
+| `torch-compile` | unknown: the experts are a loop whose work depends on the data |
+| MPK, MegaKittens | no, their demos are for one model each |
+
+transformers would download kernels for the 4-bit weights when it loads the model, which fails offline.
+`harness/engines/finish_torch.sh` removes the package that does so, and transformers converts the
+weights instead.
 
 On the machine everything is in `~/obelisk-bench`, except the caches in `~/hf` (or `$HF_HOME`) and
 `~/.cache/uv`. Every engine has its own venv, because each pins its own torch and CUDA stack.
@@ -161,7 +195,8 @@ the working tree. The GPU machine gets the emitted Mojo and the `obelisk` Python
   `check_margin` of the best is as good. Wrong output is a failure, not a result.
 - **No prefill graph yet.** Prompts are fed token by token. That cancels in the differential TPOT, but
   the time to first token is not comparable with the other engines.
-- **Every step is synchronised**: the host reads each token before it launches the next step.
+- **The next step starts early**: it is queued with its token still on the GPU, and only then does
+  the host read that token. SGLang and MAX do the same.
 - **Hopper and Blackwell** (H100, H200, B200). Megakernels are compiled for the GPU in `runpod.toml`,
   or for that of `--gpu`, before the machine is reached. The tool refuses machines with a GPU of
   another architecture, and Mojo versions that differ from `pixi.lock`.

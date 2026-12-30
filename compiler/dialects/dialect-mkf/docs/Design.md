@@ -79,13 +79,15 @@ tensor" is not the name of the type, because some of these values are stored in 
 
 ### 2.4 Access maps are projected permutations
 
-Each dimension of a tensor is indexed by one axis or by a pinned `0`, and no axis occurs twice in a map:
+Each dimension of a tensor is indexed by one axis, by a pinned `0` or by a value that another operand
+holds, and no axis occurs twice in a map:
 
 | Map                     | Example, for a kernel over `d0, d1, d2` | Allowed |
 | ----------------------- | ---------------------------------------- | ------- |
 | some of the axes        | `[d0, d1]`                               | yes     |
 | in another order        | `[d2, d1]`                               | yes     |
 | a size-1 dimension      | `[0, d1]`, `[d0, 0]`                     | yes     |
+| a position read at run time | `[in1, d2, d1]`                      | yes, in an input |
 | a diagonal              | `[d0, d0]`                               | no      |
 | a window                | `[d0 + d1]`                              | no      |
 | a reshape               | `[d0 / 64, d0 % 64]`                     | no      |
@@ -96,6 +98,21 @@ always a box. That covers the ops of a transformer without a polyhedral solver. 
 
 A pinned `0` is dropped from the field. Otherwise a size-1 dimension would add an axis that every later
 stage has to skip.
+
+**A gathered entry `inN`** says that operand `N`, a tensor of integers, holds the position. The weights of
+one expert per row are the example, where operand 1 has the experts `[d0, d1]` of each row:
+
+```text
+in_accesses: [[d0, d3], [d0, d1], [in1, d3, d2]]      x, ids, W: y[d0, d1, d2] = Σ x[d0, d3] W[ids[d0, d1], d3, d2]
+```
+
+The field of `W` has the axes `{d0, d1, d2, d3}`, because its elements depend on the axes of the positions too.
+The body does not see where they came from. An operand that holds positions is an input with an integer
+dtype, its own map has axes only, and it is not itself gathered.
+
+A Task still touches a box, but where it starts along that dimension is known at run time only. So `mks` treats
+the whole dimension as read when it plans Events, and gives a Task one position (rule S6). Which Tasks exist
+and what they wait for does not depend on the values (Criterion 6).
 
 The result maps are in the header too, although the yielded fields nearly determine them, because fusion
 and Event analysis then never look into a body, and because only a map can say where a pinned `0` goes.
@@ -169,9 +186,12 @@ The three reductions of the first kernel share `x` (SF3). Everything behind them
 
 ## 4. Dynamic routing
 
-`mkf.kernel` stays static. When routing to experts is added, it will be enclosed in a region op of its own,
-over rows that are already gathered into contiguous segments, so the rest of the graph keeps static
-Event counts (Criterion 6).
+Routing to experts picks a fixed number of experts per row, so the amount of work is static and only the
+address of a weight is not. A gathered entry (§2.4) is all it takes, and Tasks and Event counts stay static
+(Criterion 6).
+
+Grouping the rows by expert would read each weight once, but then the amount of work per expert depends on the
+data ([idea](../../../../docs/Improvements.md#group-rows-by-expert)). That would need a region op of its own.
 
 ---
 

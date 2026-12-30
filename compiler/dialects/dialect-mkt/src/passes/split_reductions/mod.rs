@@ -17,37 +17,30 @@
 //! Adding in a fixed order makes the result independent of which part finishes first.
 //!
 //! What is shared depends on the Task. For a matrix product it is the stream loop over the summed
-//! axis (Split-K, `split_k.rs`). For decode attention it is the cached tokens (Split-KV,
-//! `split_kv.rs`). For wide argmax rows it is the columns (`split_argmax.rs`). Tasks of any other
+//! axis (Split-K, `split_k.rs`). For decode attention it is the cached tokens (Split-KV), and for
+//! wide argmax rows the columns (Split-Argmax), both in `split_structured.rs`. Tasks of any other
 //! form stay whole.
 //!
 //! **Requires** a graph that passes [`verify_mkt_graph`], with matrix products in Stage B.
 //! **Guarantees** that the result passes it too, so races between parts and merges are ruled out
-//! like all others. `@k_merge` directly follows `@k_parts`, and is in Stage A: it reads and writes
-//! HBM without SMEM pages.
+//! like all others. `@k_merge` directly follows `@k_parts`, both say that they are `split_from @k`,
+//! and the merge is in Stage A: it reads and writes HBM without SMEM pages.
 
-mod split_argmax;
 mod split_k;
-mod split_kv;
+mod split_structured;
 
 #[cfg(test)]
 mod tests;
 
-use common::{DType, Device, Dim};
+use common::{DType, Device, Dim, ir::AppendTo};
 use pliron::{
     basic_block::BasicBlock,
-    builtin::op_interfaces::SymbolOpInterface,
+    builtin::{attributes::IdentifierAttr, op_interfaces::SymbolOpInterface},
     context::{Context, Ptr},
     identifier::Identifier,
     input_err_noloc,
-    irbuild::{
-        IRStatus,
-        cloning::{IrMapping, clone_operation},
-        listener::DummyListener,
-        rewriter::IRRewriter,
-    },
+    irbuild::{IRStatus, cloning::IrMapping},
     linked_list::ContainsLinkedList,
-    location::Location,
     op::Op,
     operation::Operation,
     result::Result,
@@ -82,6 +75,10 @@ pub struct SplitConfig {
     pub min_split_k_rows: u32,
     /// The most parts of one attention Task. `1` turns Split-KV off.
     pub max_split_kv: u32,
+    /// How many cached tokens a part of an attention Task loads at once. If a sliding window limits
+    /// the tokens, there are no more parts than it takes to load all of them at once: further ones
+    /// would start no load earlier.
+    pub kv_tokens_at_once: u32,
     /// The most parts of one argmax Task. `1` turns Split-Argmax off.
     pub max_split_argmax: u32,
     /// The fewest columns that a part of an argmax Task scans.
@@ -101,6 +98,7 @@ impl SplitConfig {
             ("num_sms", self.num_sms),
             ("max_split_k", self.max_split_k),
             ("max_split_kv", self.max_split_kv),
+            ("kv_tokens_at_once", self.kv_tokens_at_once),
             ("max_split_argmax", self.max_split_argmax),
             ("min_argmax_cols", self.min_argmax_cols),
         ];
@@ -147,10 +145,7 @@ pub fn split_reductions(
         .collect();
     let mut status = IRStatus::Unchanged;
     for tasks in all_tasks {
-        if split_k::split(ctx, tasks, config)?
-            || split_kv::split(ctx, tasks, config)?
-            || split_argmax::split(ctx, tasks, config)?
-        {
+        if split_k::split(ctx, tasks, config)? || split_structured::split(ctx, tasks, config)? {
             Operation::erase(tasks.get_operation(), ctx);
             status = IRStatus::Changed;
         }
@@ -201,11 +196,13 @@ impl NewTasks {
             .filter(|(arg, _)| kept.contains(arg))
             .unzip();
 
-        let name = format!("{}_{suffix}", old.get_symbol_name(ctx));
+        let old_name = old.get_symbol_name(ctx);
+        let name = format!("{old_name}_{suffix}");
         let name = Identifier::try_from(name).expect("a suffix keeps an identifier valid");
         let rank = grid.len();
         let operands = [&kept_operands[..], added].concat();
         let op = TasksOp::new(ctx, name, operands, GridBoundsAttr::new(grid))?;
+        op.set_attr_split_from(ctx, IdentifierAttr::new(old_name));
         op.get_operation().insert_before(ctx, old.get_operation());
 
         let body = op.get_body_block(ctx);
@@ -226,35 +223,13 @@ impl NewTasks {
         })
     }
 
-    /// Ends the body. Ops without a location get that of `old`, so that an error about them leads to
-    /// the same line of the model.
+    /// Ends the body. The Tasks get the location of `old`, so that an error about them leads to the
+    /// same line of the model.
     fn finish(self, ctx: &mut Context, old: TasksOp) {
-        let end = YieldOp::new(ctx, vec![]);
-        end.get_operation().insert_at_back(self.body, ctx);
+        YieldOp::new(ctx, vec![]).append_to(ctx, self.body);
         let loc = old.loc(ctx);
-        locate(ctx, self.op.get_operation(), &loc);
+        self.op.get_operation().deref_mut(ctx).set_loc(loc);
     }
-}
-
-/// Gives `op` and the ops inside of it the location `loc`, unless they have one.
-fn locate(ctx: &Context, op: Ptr<Operation>, loc: &Location) {
-    if op.deref(ctx).loc().is_unknown() {
-        op.deref_mut(ctx).set_loc(loc.clone());
-    }
-    for region in op.deref(ctx).regions() {
-        for block in region.deref(ctx).iter(ctx) {
-            for inner in block.deref(ctx).iter(ctx) {
-                locate(ctx, inner, loc);
-            }
-        }
-    }
-}
-
-/// Copies `op` to the end of `block`. `map` says what stands for its operands there, and learns what
-/// stands for its results.
-fn copy(ctx: &mut Context, block: Ptr<BasicBlock>, op: Ptr<Operation>, map: &mut IrMapping) {
-    let mut rewriter = IRRewriter::<DummyListener>::default();
-    clone_operation(op, ctx, &mut rewriter, map).insert_at_back(block, ctx);
 }
 
 /// What `ops` and the loops among them use, each value once.
@@ -290,7 +265,7 @@ fn add_buffer(
     let alloca = AllocBufferOp::new(ctx, ty);
     let op = alloca.get_operation();
     op.insert_before(ctx, tasks.get_operation());
-    locate(ctx, op, &tasks.loc(ctx));
+    op.deref_mut(ctx).set_loc(tasks.loc(ctx));
     alloca.get_result_buf(ctx)
 }
 
@@ -311,7 +286,7 @@ fn add_part_events(
     let events = EventsOp::new(ctx, ty, TriggerCountsAttr::new(triggers.into()))?;
     let op = events.get_operation();
     op.insert_before(ctx, tasks.get_operation());
-    locate(ctx, op, &tasks.loc(ctx));
+    op.deref_mut(ctx).set_loc(tasks.loc(ctx));
     Ok(events.get_result_events(ctx))
 }
 
@@ -330,8 +305,7 @@ fn signal_part(
     events: Value,
     [row, col]: [Value; 2],
 ) -> Result<()> {
-    let signal = EventSignalOp::new(ctx, events, vec![row, col], part_event_coord())?;
-    signal.get_operation().insert_at_back(block, ctx);
+    EventSignalOp::new(ctx, events, vec![row, col], part_event_coord())?.append_to(ctx, block);
     Ok(())
 }
 
@@ -341,13 +315,11 @@ fn wait_for_parts(
     events: Value,
     [row, col]: [Value; 2],
 ) -> Result<()> {
-    let wait = EventWaitOp::new(ctx, events, vec![row, col], part_event_coord())?;
-    wait.get_operation().insert_at_back(block, ctx);
+    EventWaitOp::new(ctx, events, vec![row, col], part_event_coord())?.append_to(ctx, block);
     Ok(())
 }
 
 /// The grid of `tasks` if it has two axes.
 fn grid_2d(ctx: &Context, tasks: TasksOp) -> Option<[BoundExpr; 2]> {
-    let grid = tasks.get_attr_grid(ctx).expect("verified TasksOp has grid");
-    grid.bounds().to_vec().try_into().ok()
+    tasks.grid(ctx).try_into().ok()
 }

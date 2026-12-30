@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 
-from .measure import RequestTrace
+from .measure import RequestTrace, is_stable
 
 SAME_ARRIVAL_S = 1e-4
 """Output that arrives closer together than this left the engine together: the network stack split
@@ -146,6 +146,12 @@ class CaseMetrics:
     incomplete_batches: int
     failure_reasons: list[str]
     peak_gpu_memory_bytes: int | None
+    sm_clock_mhz: float | None
+    memory_clock_mhz: float | None
+    power_w: float | None
+    throttled_fraction: dict[str, float] | None
+    """By reason. Several reasons can hold at once, so the fractions do not add up."""
+    unstable_warmups: int
 
 
 def case_metrics(
@@ -185,10 +191,10 @@ def case_metrics(
         # when a request for one token returns.
         source = "whole batch"
         ttft, end_to_end = [r["t_short_s"] for r in runs], [r["t_full_s"] for r in runs]
-        walls, inputs = (
-            end_to_end,
-            [batch * point["prompt_tokens_observed"]["max"]] * len(runs),
-        )
+        # Files from before 29 December 2026 have no mean. Their prompts had one length.
+        observed = point["prompt_tokens_observed"]
+        inputs = [batch * observed.get("mean", observed["max"])] * len(runs)
+        walls = end_to_end
 
     failed = [why for batch_reasons in reasons for why in batch_reasons if why]
     return CaseMetrics(
@@ -216,7 +222,31 @@ def case_metrics(
         incomplete_batches=len(traces) - len(complete),
         failure_reasons=sorted(set(failed)),
         peak_gpu_memory_bytes=point["peak_gpu_memory_bytes"],
+        **_condition_metrics(point.get("conditions", [])),
     )
+
+
+def _condition_metrics(conditions: list[dict]) -> dict:
+    """What the GPU did during a case, from one entry per round. Older files have none."""
+    samples = [s for c in conditions for s in c["gpu_samples"]]
+
+    def median(key: str) -> float | None:
+        values = [s[key] for s in samples if s[key] is not None]
+        return statistics.median(values) if values else None
+
+    throttled = [c["throttled_us"] for c in conditions]
+    fractions = None
+    if throttled and all(throttled):
+        timed_us = sum(c["timed_s"] for c in conditions) * 1e6
+        fractions = {r: sum(t[r] for t in throttled) / timed_us for r in throttled[0]}
+    warmups = [c["warmup_s"] for c in conditions if c["warmup_s"]]
+    return {
+        "sm_clock_mhz": median("sm_clock_mhz"),
+        "memory_clock_mhz": median("memory_clock_mhz"),
+        "power_w": median("power_w"),
+        "throttled_fraction": fractions,
+        "unstable_warmups": sum(not is_stable(w) for w in warmups),
+    }
 
 
 def differential_tpot(t_short_s: float, t_full_s: float, decode_len: int) -> float:

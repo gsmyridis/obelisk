@@ -1,5 +1,6 @@
 //! `mkg.graph` and its terminator `mkg.output`.
 
+use common::DType;
 use pliron::{
     basic_block::BasicBlock,
     builtin::{
@@ -60,6 +61,10 @@ pub enum GraphErr {
     UnboundSymbol { symbol: Identifier },
     #[error("mkg.graph body uses `{value}`, which is defined outside the graph")]
     UsesOuterValue { value: String },
+    #[error(
+        "`{dtype}` holds weights in groups, so only a product can read them, as its right operand, directly or after an mkg.take"
+    )]
+    PackedValue { dtype: DType },
     #[error("mkg.output must be directly inside an mkg.graph")]
     OutputOutsideGraph,
 }
@@ -92,7 +97,7 @@ pub enum GraphErr {
 /// Contract with the caller:
 /// - Every result is a fresh buffer. No result aliases an input.
 /// - Inputs are read-only, except those that an op updates in place, as
-///   [`AttentionOp`](super::AttentionOp) does with its caches. The caller sees
+///   [`CacheAppendOp`](super::CacheAppendOp) does with its cache. The caller sees
 ///   their new contents after a run.
 /// - Dimension symbols are bound by the inputs. A symbol used by two inputs
 ///   denotes one size, and the caller must pass equal sizes; the host checks

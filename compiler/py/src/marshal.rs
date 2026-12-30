@@ -2,7 +2,7 @@
 //!
 //! `obelisk/_native.pyi` documents the same tuples from the Python side.
 
-use common::{Combiner, DType, Device, Dim};
+use common::{BinaryKind, Combiner, DType, Device, Dim, UnaryKind};
 use dialect_mkg::passes::{InitSplit, InputSource, RewriteOptions};
 use dialect_mkg::types::TensorType;
 use mkgen::{BufferAccess, BufferSpec, EmittedMojo, target::Target};
@@ -57,6 +57,16 @@ pub fn parse_dtype(keyword: &str) -> PyResult<DType> {
 pub fn parse_combiner(keyword: &str) -> PyResult<Combiner> {
     Combiner::from_keyword(keyword)
         .ok_or_else(|| VerificationError::new_err(format!("unknown combiner `{keyword}`")))
+}
+
+pub fn parse_unary_kind(name: &str) -> PyResult<UnaryKind> {
+    UnaryKind::from_name(name)
+        .ok_or_else(|| GraphBuildError::new_err(format!("unknown op `{name}`")))
+}
+
+pub fn parse_binary_kind(name: &str) -> PyResult<BinaryKind> {
+    BinaryKind::from_name(name)
+        .ok_or_else(|| GraphBuildError::new_err(format!("unknown op `{name}`")))
 }
 
 pub fn parse_device(kind: &str, id: u32) -> PyResult<Device> {

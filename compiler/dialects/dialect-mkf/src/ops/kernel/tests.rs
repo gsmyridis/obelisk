@@ -4,6 +4,7 @@ use rstest::rstest;
 
 use super::*;
 use crate::{
+    access::AccessEntry,
     ops::ReluOp,
     test_util::{kernels, parse_graph, verify as verify_graph},
 };
@@ -178,6 +179,65 @@ fn verify_rejects(#[case] changes: &[(&str, &str)], #[case] expected: KernelErr)
     let ctx = &mut Context::new();
     let kernel = relu_kernel(ctx, changes);
     assert_eq!(kernel_err(ctx, kernel), expected);
+}
+
+/// `y[b, n] = relu(x[ids[b], n])`. The capitalised words are placeholders.
+const SELECT: &str = "
+    mkg.graph @g: builtin.function <(X, IDS) -> (Y)> { ^entry(x: X, ids: IDS):
+        y = mkf.kernel (x, ids) [in_accesses: mkf.accesses IN, out_accesses: mkf.accesses OUT]
+            : (X, IDS) -> (Y) { ^body(a: mkf.field <{d0, d1}, f16>, i: mkf.field <{d0}, DT>):
+            r = mkf.relu (a) : mkf.field <{d0, d1}, f16>;
+            mkf.yield (r)
+        };
+        mkg.output (y)
+    }";
+
+fn select_graph(ctx: &mut Context, changes: &[(&str, &str)]) -> dialect_mkg::ops::GraphOp {
+    let defaults = [
+        ("X", "mkg.tensor <[32, 64], f16, gpu:0>"),
+        ("IDS", "mkg.tensor <[B], DT, gpu:0>"),
+        ("Y", "mkg.tensor <[B, 64], f16, gpu:0>"),
+        ("DT", "si32"),
+        ("IN", "[[in1, d1], [d0]]"),
+        ("OUT", "[[d0, d1]]"),
+    ];
+    parse_graph(ctx, SELECT, &[changes, &defaults].concat())
+}
+
+/// Catches a gathered dimension that loses its operand in the text form, and one whose size is
+/// taken for that of the axis that chooses the position.
+#[test]
+fn gathered_dimension_roundtrips() {
+    let ctx = &mut Context::new();
+    let graph = select_graph(ctx, &[]);
+    let printed = graph.get_operation().disp(ctx).to_string();
+    let parsed = parse_from_str(Operation::top_level_parser(), ctx, &printed).expect_ok(ctx);
+    let parsed = Operation::get_op::<dialect_mkg::ops::GraphOp>(parsed, ctx).expect("a graph");
+    verify_graph(ctx, parsed);
+    let kernel = kernels(ctx, parsed)[0];
+    assert_eq!(
+        kernel.axis_dims(ctx),
+        Some(vec![Dim::sym("B"), Dim::Static(64)])
+    );
+    let expected = AccessEntry::Gathered { operand: 1 };
+    assert_eq!(kernel.in_maps(ctx)[0].entries()[0], expected);
+}
+
+/// One case per thing that a gathered dimension must not do.
+#[rstest]
+#[case::missing_operand(&[("IN", "[[in2, d1], [d0]]")])]
+#[case::positions_of_a_float_dtype(&[("IDS", "mkg.tensor <[B], f32, gpu:0>"), ("DT", "f32")])]
+#[case::positions_at_computed_positions(&[("IN", "[[in1, d1], [in1]]")])]
+#[case::written(&[("OUT", "[[in1, d1]]")])]
+fn verify_rejects_gathered_dimension(#[case] changes: &[(&str, &str)]) {
+    let ctx = &mut Context::new();
+    let graph = select_graph(ctx, changes);
+    let kernel = kernels(ctx, graph)[0];
+    let err = kernel_err(ctx, kernel);
+    assert!(
+        matches!(err, KernelErr::IllegalIndexOperand { .. }),
+        "{err}"
+    );
 }
 
 /// The parser resolves names per kernel, so only a builder can make this mistake.

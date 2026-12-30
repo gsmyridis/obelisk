@@ -7,7 +7,7 @@ pub mod events;
 pub use events::{DimEvents, EdgeEvents, EventPlan, EventPlanErr, EventSpan};
 
 pub mod footprint;
-pub use footprint::{GatedEdge, is_schedulable_op};
+pub use footprint::{GatedEdge, is_schedulable_op, position_axes};
 
 pub mod phases;
 pub use phases::{PhaseBody, StreamPass, StreamPhases, derive_phases};

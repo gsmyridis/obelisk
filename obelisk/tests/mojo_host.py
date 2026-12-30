@@ -7,9 +7,12 @@ none of its tiling and synchronisation, and an audit of the kernels' PTX.
 
 from __future__ import annotations
 
+import os
+import re
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -19,12 +22,17 @@ from obelisk.dtype import DType
 from obelisk.tests.reference import from_bf16
 
 MOJO = shutil.which("mojo")
+
+PTXAS = os.environ.get("OBELISK_PTXAS")
+"""The assembler of CUDA, or a script that runs it. Only Linux and Windows have one, so on a Mac
+this is a script around a container. Without it, what the assembler reports is not checked."""
+
 TESTS_DIR = Path(__file__).resolve().parent
 
 type Arrays = Mapping[str, np.ndarray]
 
 
-def run_mojo(program: Path) -> str:
+def run_mojo(program: Path, env: Mapping[str, str] | None = None) -> str:
     """Runs a Mojo program in its own directory and returns what it prints."""
     assert MOJO is not None
     done = subprocess.run(
@@ -33,15 +41,24 @@ def run_mojo(program: Path) -> str:
         capture_output=True,
         text=True,
         timeout=300,
+        env={**os.environ, **(env or {})},
     )
     assert done.returncode == 0, done.stdout + done.stderr
     return done.stdout
 
 
-def audit_ptx(emitted: EmittedMojo, directory: Path) -> None:
+def audit_ptx(
+    emitted: EmittedMojo, directory: Path, *, registers_fit: bool = True
+) -> None:
     """Compiles every kernel to the PTX of its target and checks what it consists of.
 
-    `runtime/testing/ptx.mojo` has the checks, such as that no accumulator is spilled.
+    `runtime/testing/ptx.mojo` has the checks, such as that no accumulator is spilled. With
+    `OBELISK_PTXAS`, the kernels are assembled too.
+
+    Args:
+        emitted: The graph with its kernels.
+        directory: Where to write the program and the PTX.
+        registers_fit: Whether every warpgroup needs at most the registers that it asks for.
     """
     name = emitted.graph_name
     program = emitted.save(directory) / "audit.mojo"
@@ -49,8 +66,45 @@ def audit_ptx(emitted: EmittedMojo, directory: Path) -> None:
         f"from {name} import audit_{name}\n\n\ndef main() raises:\n    audit_{name}()\n",
         encoding="utf-8",
     )
-    printed = run_mojo(program)
+    ptx_dir = directory / "ptx"
+    if PTXAS:
+        # Several targets of one test share the directory.
+        shutil.rmtree(ptx_dir, ignore_errors=True)
+        ptx_dir.mkdir()
+    printed = run_mojo(program, {"OBELISK_PTX_DIR": str(ptx_dir)} if PTXAS else None)
     assert f"PTX Audit: {name}_megakernel" in printed, printed
+    if PTXAS:
+        check_assembly(ptx_dir, registers_fit=registers_fit)
+
+
+def check_assembly(ptx_dir: Path, *, registers_fit: bool) -> None:
+    """Assembles PTX and checks what only the assembler knows, because it allocates registers.
+
+    A spill makes a kernel slow. So does an ignored `setmaxnreg`, with which a warpgroup asks for
+    another number of registers than the kernel was launched with.
+    """
+
+    def assemble(ptx: Path) -> str:
+        assert PTXAS is not None
+        arch = ptx.suffixes[0].removeprefix(".")
+        done = subprocess.run(
+            [PTXAS, f"-arch={arch}", "-v", ptx.name, "-o", "/dev/null"],
+            cwd=ptx_dir,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        report = f"{ptx.name}:\n{done.stdout}{done.stderr}"
+        assert done.returncode == 0, report
+        return report
+
+    with ThreadPoolExecutor(4) as pool:
+        reports = list(pool.map(assemble, sorted(ptx_dir.glob("*.ptx"))))
+    assert reports, "no kernel was written"
+    for report in reports:
+        assert "0 bytes spill stores, 0 bytes spill loads" in report, report
+    ignored = [r for r in reports if re.search("'setmaxnreg' ignored", r)]
+    assert bool(ignored) != registers_fit, "\n".join(ignored or reports)
 
 
 def run_reference(
@@ -81,8 +135,12 @@ def run_reference(
     (output,) = (spec for spec in emitted.buffers if spec.role is BufferRole.OUTPUT)
 
     def write(file: str, spec: BufferSpec, array: np.ndarray) -> None:
-        values = from_bf16(array) if spec.dtype is DType.bfloat16 else array
-        values.astype(np.float32).tofile(directory / file)
+        if spec.dtype is DType.uint32:
+            # Words with 4-bit weights, which the reference takes bit by bit.
+            values = array.view(np.float32)
+        else:
+            values = from_bf16(array) if spec.dtype is DType.bfloat16 else array
+        values.astype(np.float32, copy=False).tofile(directory / file)
 
     for i, spec in enumerate(emitted.init_buffers):
         write(f"param_{i}", spec, weights[spec.name])

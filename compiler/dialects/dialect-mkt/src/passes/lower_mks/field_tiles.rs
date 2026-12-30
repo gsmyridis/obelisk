@@ -3,24 +3,26 @@
 //! A field says which axes it has but not their order. A tile is an array, so it needs an order.
 //! [`FieldTiles`] decides it for every field before any op is lowered: the inputs take it from their
 //! access maps, and the results of ops from their operands.
+//!
+//! If a Task reads a position at run time, as in `W[ids[d0, d1], d2, d3]`, it does so for a single
+//! element of `ids`. All axes of `ids` then have one position per Task, so tiles have one
+//! dimension of size 1 for them together. A Task that multiplies `x[d0, k]` by
+//! `W[ids[d0, d1], k, n]` therefore has the same tiles as one that multiplies matrices.
 
 use std::collections::HashMap;
 
-use common::TypeExt;
+use common::{TypeExt, elementwise_kind, ir::AppendTo};
 use dialect_mkf::{
     access::AccessMap,
     axis::{AxisId, AxisSet},
     interfaces::ReduceOpInterface,
     ops::{
-        constant::ConstOp,
-        contract::ContractOp,
-        elementwise::{AddOp, CastOp, MulOp, ReluOp, RsqrtOp, SiluOp},
-        kernel::KernelOp,
+        constant::ConstOp, contract::ContractOp, elementwise::CastOp, kernel::KernelOp,
         reduce::ReduceOp,
     },
     types::FieldType,
 };
-use dialect_mks::ScheduleAttr;
+use dialect_mks::{ScheduleAttr, position_axes};
 use pliron::{
     basic_block::BasicBlock,
     context::{Context, Ptr},
@@ -34,16 +36,16 @@ use pliron::{
 
 use super::{LowerMksErr, task::tile_size, unsupported};
 use crate::{
-    ops::{
-        MmaOp, TileAddOp, TileBroadcastOp, TileCastOp, TileConstOp, TileMulOp, TileReduceOp,
-        TileReluOp, TileRsqrtOp, TileSiluOp,
-    },
+    ops::{MmaOp, TileBroadcastOp, TileCastOp, TileConstOp, TileReduceOp, build_elementwise},
     types::TileType,
 };
 
 /// The tile that holds each `mkf.field` of one kernel body.
 pub(super) struct FieldTiles {
     schedule: ScheduleAttr,
+    /// The axes that select the positions which are read at run time. The first one stands for all
+    /// of them in tiles.
+    position_axes: AxisSet,
     /// The axis of each tile dimension, for every field of the body.
     axes: HashMap<Value, Vec<AxisId>>,
     /// The tiles of the fields that have been lowered so far.
@@ -64,11 +66,13 @@ impl FieldTiles {
         in_accesses: &[AccessMap],
         schedule: &ScheduleAttr,
     ) -> Result<Self> {
+        let position_axes = position_axes(ctx, kernel);
         let body = kernel.get_body_block(ctx);
+        let in_axes = in_accesses.iter().map(AccessMap::axis_ids);
         let mut axes: HashMap<Value, Vec<AxisId>> = body
             .deref(ctx)
             .arguments()
-            .zip(in_accesses.iter().map(AccessMap::axis_ids))
+            .zip(in_axes.map(|axes| tile_axes(&axes, position_axes)))
             .collect();
         let mut consts = HashMap::new();
         for op in body.iter(ctx) {
@@ -98,7 +102,8 @@ impl FieldTiles {
                 if let Some(c) = Operation::get_op::<ConstOp>(op, ctx) {
                     consts.insert(res, c.value(ctx));
                 }
-                let wanted = FieldType::of_value(ctx, res)?.axes();
+                let wanted: Vec<AxisId> = FieldType::of_value(ctx, res)?.axes().iter().collect();
+                let wanted = AxisSet::from_axes(&tile_axes(&wanted, position_axes));
                 // Keep the order of an operand that has every axis of the result.
                 match operands
                     .iter()
@@ -112,6 +117,7 @@ impl FieldTiles {
         }
         Ok(Self {
             schedule: schedule.clone(),
+            position_axes,
             axes,
             tiles: HashMap::new(),
             consts,
@@ -136,8 +142,8 @@ impl FieldTiles {
         Ok(TileType::get(ctx, self.shape(&self.axes[&field])?, dtype))
     }
 
-    /// Returns `field` as a tile with exactly the dimensions `axes`. Adds a constant or a broadcast
-    /// to `block` if it takes one.
+    /// Returns `field` as the tile of a tensor with the dimensions `axes`. Adds a constant or a
+    /// broadcast to `block` if it takes one.
     ///
     /// # Errors
     ///
@@ -149,11 +155,11 @@ impl FieldTiles {
         field: Value,
         axes: &[AxisId],
     ) -> Result<Value> {
+        let axes = &tile_axes(axes, self.position_axes)[..];
         let shape = self.shape(axes)?;
         if let Some(&value) = self.consts.get(&field) {
             let dtype = FieldType::of_value(ctx, field)?.dtype();
-            let op = TileConstOp::new(ctx, value, shape, dtype)?;
-            op.get_operation().insert_at_back(block, ctx);
+            let op = TileConstOp::new(ctx, value, shape, dtype)?.append_to(ctx, block);
             return Ok(op.get_result_res(ctx));
         }
         let tile = self.tiles[&field];
@@ -168,8 +174,7 @@ impl FieldTiles {
         let Some(dims) = dims else {
             return unsupported("a tile has an axis that its user does not have");
         };
-        let op = TileBroadcastOp::new(ctx, tile, shape, dims)?;
-        op.get_operation().insert_at_back(block, ctx);
+        let op = TileBroadcastOp::new(ctx, tile, shape, dims)?.append_to(ctx, block);
         Ok(op.get_result_res(ctx))
     }
 
@@ -198,16 +203,8 @@ impl FieldTiles {
         let tile_op = if Operation::is_op::<CastOp>(op, ctx) {
             let dtype = FieldType::of_value(ctx, res)?.dtype();
             TileCastOp::new(ctx, args[0], dtype)?.get_operation()
-        } else if Operation::is_op::<ReluOp>(op, ctx) {
-            TileReluOp::new(ctx, args[0])?.get_operation()
-        } else if Operation::is_op::<SiluOp>(op, ctx) {
-            TileSiluOp::new(ctx, args[0])?.get_operation()
-        } else if Operation::is_op::<RsqrtOp>(op, ctx) {
-            TileRsqrtOp::new(ctx, args[0])?.get_operation()
-        } else if Operation::is_op::<AddOp>(op, ctx) {
-            TileAddOp::new(ctx, args[0], args[1])?.get_operation()
-        } else if Operation::is_op::<MulOp>(op, ctx) {
-            TileMulOp::new(ctx, args[0], args[1])?.get_operation()
+        } else if let Some(kind) = elementwise_kind(ctx, op) {
+            build_elementwise(ctx, kind, &args)?
         } else {
             let op_name = Operation::get_opid(op, ctx).to_string();
             return input_err_noloc!(LowerMksErr::UnsupportedOp { op_name });
@@ -250,4 +247,18 @@ impl FieldTiles {
         tile_op.insert_at_back(block, ctx);
         Ok(tile_op.deref(ctx).get_result(0))
     }
+}
+
+/// The dimensions of the tile for a tensor with the dimensions `axes`. Those in `position_axes`
+/// become one, at the place of the last of them, and the first of all `position_axes` stands for it.
+fn tile_axes(axes: &[AxisId], position_axes: AxisSet) -> Vec<AxisId> {
+    let last = axes.iter().rposition(|&axis| position_axes.contains(axis));
+    let kept = axes.iter().enumerate().filter_map(|(dim, &axis)| {
+        if Some(dim) == last {
+            position_axes.iter().next()
+        } else {
+            (!position_axes.contains(axis)).then_some(axis)
+        }
+    });
+    kept.collect()
 }

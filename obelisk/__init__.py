@@ -25,6 +25,7 @@ The package has one module per concern:
 - :mod:`obelisk.engine`: builds emitted megakernels and runs them on the GPU.
 - :mod:`obelisk.timeline`: where the time of a run went, for graphs that record it.
 - :mod:`obelisk.dtype`: element types.
+- :mod:`obelisk.mxfp4`: how weights of 4 bits are handed to the engine.
 - :mod:`obelisk.errors`: exceptions.
 
 Importing any of them does not load the compiler, which is a native extension. Creating a

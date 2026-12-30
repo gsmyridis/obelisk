@@ -6,19 +6,29 @@
 //! cases, not a search.
 
 use dialect_mkg::ops::GraphOp;
-use dialect_mks::ScheduleConfig;
+use dialect_mks::{ManyColumnTiles, ScheduleConfig};
 use dialect_mkt::{RoleBudget, WarpSpecializeConfig};
 use pliron::context::Context;
 
-use super::limits::WGMMA_ROWS;
+use super::limits::NUM_SMS;
 use crate::{
     pipeline::StageConfigs,
-    target::nvidia::{limits::PAGE_POOL_BYTES, rows::has_few_rows},
+    target::nvidia::{
+        limits::{MIN_MMA_ROWS, PAGE_POOL_BYTES},
+        rows::{few_row_tiles, has_few_rows},
+    },
 };
+
+/// The most rows that the threads of an SM multiply as fast as its weights arrive.
+///
+/// An SM's share of the memory bandwidth is 3.35 TB/s / 132 = 25 GB/s, or 6.4 weights of bf16 per
+/// clock at 1.98 GHz. The threads take `(49 + 15 * rows) / 1000` clocks per weight, which was fitted
+/// on a B200 (`swaps_few_rows` of Blackwell).
+const MAX_PLAIN_ROWS: i64 = 7;
 
 /// Chooses the schedule and the warp specialization of a graph of fused `mkf.kernel`s.
 pub fn choose_configs(ctx: &Context, graph: GraphOp) -> StageConfigs {
-    if has_few_rows(ctx, graph, WGMMA_ROWS) {
+    if has_few_rows(ctx, graph, MIN_MMA_ROWS) {
         few_row_configs()
     } else {
         many_row_configs()
@@ -44,7 +54,7 @@ fn many_row_configs() -> StageConfigs {
     }
 }
 
-/// For small-batch decode, where every result has at most [`WGMMA_ROWS`] rows: smaller tiles
+/// For small-batch decode, where every result has at most [`MIN_MMA_ROWS`] rows: smaller tiles
 /// and one consumer warpgroup.
 fn few_row_configs() -> StageConfigs {
     // The service warpgroup also runs attention and argmax on all 8 warps, which must not spill.
@@ -54,7 +64,7 @@ fn few_row_configs() -> StageConfigs {
     StageConfigs {
         schedule: ScheduleConfig {
             // The fewest rows one warpgroup can compute. More would only be padding.
-            tile_m: WGMMA_ROWS,
+            tile_m: MIN_MMA_ROWS,
             // The narrowest tile that `check.rs` accepts, which gives the most Tasks. Tiles that
             // are too large leave SMs idle (§3.5 of `TileSelection.md`).
             tile_n: 64,
@@ -64,6 +74,15 @@ fn few_row_configs() -> StageConfigs {
             // `event_wait_acquire` + `fence.proxy.async.global` inside the K-loop, draining
             // Hopper's TMA async proxy on every step.
             enable_stream_step_wait: false,
+            // The last projection, where every SM still has at least two Tasks with twice the
+            // columns. A decode step of Qwen3-1.7B became 5, 37 and 56 us shorter on an H100 at
+            // batch 1, 4 and 16. At 1 and 4 the alternative were tiles for few rows, whose Tasks
+            // do not overlap on an SM. On a B200, those are the faster ones.
+            many_cols: Some(ManyColumnTiles {
+                min_cols: 2 * 128 * i64::from(NUM_SMS),
+                tile_n: 128,
+            }),
+            few_rows: Some(few_row_tiles(MAX_PLAIN_ROWS, NUM_SMS)),
             ..ScheduleConfig::default()
         },
         warps: WarpSpecializeConfig {

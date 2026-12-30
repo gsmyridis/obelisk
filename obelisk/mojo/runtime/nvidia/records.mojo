@@ -5,7 +5,7 @@ A megakernel emitted with `profile` writes one record per Task to HBM, and
 is called.
 
     records of one SM    [ header | Task | Task | Task | ... | zeros ]
-    a Task record        [ id | started | inputs_ready | ... | page_wait ]
+    a Task record        [ id | started | inputs_ready | ... | started_ns ]
 
 Every SM writes only its own part, in the order in which it starts its Tasks, so no atomic
 operation is needed. The roles of a Task stamp different fields of the same record. They may run
@@ -15,9 +15,10 @@ ahead of each other, so the records of an SM's consecutive Tasks can overlap in 
 but every SM counts from another start. `%globaltimer` is shared by all SMs, but it only advances
 in steps, whose size depends on the GPU and its settings (32 ns and about 1 us are both
 reported). So the header has both clocks at the first and at the last moment of the kernel, each
-time read right after the timer advanced. The host draws a line through the two points to
-convert the cycles of an SM to the shared time. This assumes that the SM's clock rate does not
-change during one run.
+time read right after the timer advanced. Every Task also reads both when it starts, without waiting
+for the timer. The host interpolates between these points to convert the cycles of an SM to the
+shared time. One line for the whole run was not enough: during a decode step the clocks of some SMs
+changed their rate, and drifted up to 11 us apart.
 """
 
 from std.sys._assembly import inlined_assembly
@@ -44,7 +45,8 @@ struct HeaderField:
 
 
 struct RecordField:
-    """The words of a Task record. All but `ID` are cycles, and 0 if the Task has no such stage."""
+    """The words of a Task record. All but `ID` and `STARTED_NS` are cycles, and 0 if the Task has no
+    such stage."""
 
     comptime ID = 0
     """`family << 40 | is_merge << 32 | task`, plus `1 << 63` to tell it from an unused record."""
@@ -66,7 +68,9 @@ struct RecordField:
     """A duration: how long the Task waited for Events."""
     comptime PAGE_WAIT = 9
     """A duration: how long the consumer waited for pages after those of the first step."""
-    comptime COUNT = 10
+    comptime STARTED_NS = 10
+    """`%globaltimer` at `STARTED`, up to one step of the timer too low."""
+    comptime COUNT = 11
 
 
 # =======================================================================
@@ -192,6 +196,7 @@ struct TaskRecorder(TrivialRegisterPassable):
                 id |= UInt64(1) << 32
             self._write(RecordField.ID, id)
             self.stamp[RecordField.STARTED]()
+            self._write(RecordField.STARTED_NS, _global_ns())
 
     @inline(.always)
     def end_task(mut self, tid: Int):

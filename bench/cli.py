@@ -31,12 +31,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import urllib.error
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -82,21 +83,47 @@ class Selection:
     """The part of configs/ that the command line selects."""
 
     workload_name: str
+    """That of the only workload, or of all of them if it is the union."""
     workload: Workload
     catalog: EngineCatalog
     engines: list[EngineConfig]
     models: list[str]
 
     @classmethod
-    def of(cls, args: argparse.Namespace) -> Selection:
-        workload = Workload.load(CONFIGS / "workloads" / f"{args.workload}.toml")
+    def all_of(cls, args: argparse.Namespace) -> list[Selection]:
+        """What each of the workloads selects, in the order of the command line."""
+        return [cls.of(args, name) for name in args.workload]
+
+    @classmethod
+    def union(cls, selections: Sequence[Selection]) -> Selection:
+        """What a machine needs for all of these. Its workload is not one to run."""
+        workloads = [s.workload for s in selections]
+        first = selections[0]
+        models = _unique(m for s in selections for m in s.models)
+        return cls(
+            " ".join(s.workload_name for s in selections),
+            replace(
+                first.workload,
+                models=models,
+                batch_sizes=sorted({b for w in workloads for b in w.batch_sizes}),
+                max_model_len=max(w.max_model_len for w in workloads),
+                mixed_lengths=False,
+            ),
+            first.catalog,
+            list({e.name: e for s in selections for e in s.engines}.values()),
+            models,
+        )
+
+    @classmethod
+    def of(cls, args: argparse.Namespace, name: str) -> Selection:
+        workload = Workload.load(CONFIGS / "workloads" / f"{name}.toml")
         if args.models:
             workload = replace(workload, models=args.models)
         catalog = EngineCatalog.load(CONFIGS / "engines.toml")
         engines = catalog.select(args.engines or workload.engines)
         for engine in engines:
             engine.check_workload(workload)
-        return cls(args.workload, workload, catalog, engines, workload.models)
+        return cls(name, workload, catalog, engines, workload.models)
 
     def check_gpu(self, profile: GpuProfile) -> None:
         for engine in self.engines:
@@ -142,6 +169,11 @@ class Selection:
 
     def remote_command(self, run_id: str) -> str:
         return shlex.join(self.harness_command("envs/harness/bin/python", run_id))
+
+
+def _unique(names: Iterable[str]) -> list[str]:
+    """The names without repetitions, in their order."""
+    return list(dict.fromkeys(names))
 
 
 def compile_command(selection: Selection, profile: GpuProfile) -> list[str]:
@@ -304,7 +336,7 @@ def _recorded(path: Path) -> Iterator[None]:
 
 def cmd_check(args: argparse.Namespace) -> None:
     """Prints what is missing on a machine, which it does not change."""
-    selection = Selection.of(args)
+    selection = Selection.union(Selection.all_of(args))
     with _recorded(LOGS / f"{_now()}-check.md"), reach_machine(args) as machine:
         profile = expected_gpu(args, machine)
         selection.check_gpu(profile)
@@ -314,7 +346,7 @@ def cmd_check(args: argparse.Namespace) -> None:
 
 def cmd_setup(args: argparse.Namespace) -> None:
     """Installs what is missing. A pod is kept, since setting it up is all that this does."""
-    selection = Selection.of(args)
+    selection = Selection.union(Selection.all_of(args))
     with _recorded(LOGS / f"{_now()}-setup.md"), reach_machine(args) as machine:
         _fail_if_missing(_set_up(args, selection, machine))
 
@@ -343,63 +375,97 @@ def _fail_if_missing(results: Sequence[CheckResult]) -> None:
 
 def cmd_run(args: argparse.Namespace) -> None:
     """Sets a machine up, benchmarks on it and fetches the results."""
-    selection = Selection.of(args)
+    selections = Selection.all_of(args)
     run_id = _now()
     if args.dry_run:
-        _dry_run(args, selection, run_id)
+        _dry_run(args, selections, run_id)
         return
     with _recorded(harness_run.RESULTS / run_id / "log.md"):
-        _run(args, selection, run_id)
+        _run(args, selections, run_id)
 
 
-def _run(args: argparse.Namespace, selection: Selection, run_id: str) -> None:
+def _with_run_ids(
+    selections: Sequence[Selection], run_id: str
+) -> list[tuple[Selection, str]]:
+    """Gives each workload its own results: with several, a directory in that of the run."""
+    if len(selections) == 1:
+        return [(selections[0], run_id)]
+    return [(s, f"{run_id}/{s.workload_name}") for s in selections]
+
+
+def _run(args: argparse.Namespace, selections: list[Selection], run_id: str) -> None:
+    runs = _with_run_ids(selections, run_id)
     if args.local:
-        # A process of its own, so that its output can be logged like that of a remote run.
-        command = selection.harness_command(sys.executable, run_id)
-        run_log.section("Run")
-        _run_logged(command, "run", BENCH_DIR, only_status=True)
-        _finish(harness_run.RESULTS / run_id)
+        for selection, of_workload in runs:
+            # A process of its own, so that its output can be logged like that of a remote run.
+            command = selection.harness_command(sys.executable, of_workload)
+            run_log.section(f"Run {selection.workload_name}")
+            _run_logged(command, "run", BENCH_DIR, only_status=True)
+            _finish(harness_run.RESULTS / of_workload)
         return
     # Everything that can fail without a machine comes before one is billed.
+    everything = Selection.union(selections)
     if args.new_pod:
-        selection.check_gpu(_pod_config(args)[1])
+        everything.check_gpu(_pod_config(args)[1])
         RunPod.from_environment()
     if args.pod:
         RunPod.from_environment().find_own(args.pod)
-    if selection.uses_obelisk:
+    if everything.uses_obelisk:
         run_log.section("Compilation on the laptop")
         # The GPU of a machine is only known after connecting, and that may bill it.
         compiled_for = _pod_config(args)[1]
-        compile_megakernels(selection, compiled_for)
+        compile_megakernels(everything, compiled_for)
 
     run_log.section("Machine")
     with reach_machine(args) as machine:
-        if selection.uses_obelisk:
+        if everything.uses_obelisk:
             _check_compiled_for(compiled_for, expected_gpu(args, machine))
-        _drop_blocked(selection, _set_up(args, selection, machine))
-        if selection.uses_obelisk:
+        _drop_blocked(everything, _set_up(args, everything, machine))
+        if everything.uses_obelisk:
             machine.upload([(ARTIFACTS, "artifacts"), (REPO / "obelisk", "obelisk")])
-        run_log.section("Run")
-        log(f"run {run_id}")
-        try:
-            output = OutputLog("host" if args.host else "pod", only_status=True)
-            status = machine.run_job(
-                selection.remote_command(run_id),
-                f"results/{run_id}/run.log",
-                on_output=output.feed,
-            )
-            output.close(failed=status != 0)
-        except KeyboardInterrupt:
-            if args.host or _keeps_pod(args):
-                where = f"--host {args.host}" if args.host else "--pod last"
-                log("the run goes on without this laptop")
-                log(f"  stop it:           bench/cli.py stop {where}")
-                log(f"  fetch its results: bench/cli.py fetch {where} {run_id}")
-            raise
-        run_dir = machine.download(f"results/{run_id}", harness_run.RESULTS)
-        _finish(run_dir)
-        if status != 0:
-            raise SystemExit(f"the run ended with status {status}")
+        for selection, of_workload in runs:
+            _run_on(args, machine, selection, of_workload)
+
+
+def _run_on(
+    args: argparse.Namespace, machine: RemoteMachine, selection: Selection, run_id: str
+) -> None:
+    """Runs one workload on a machine that is set up, and fetches its results.
+
+    Raises:
+        SystemExit: If the harness broke, or an engine that is checked failed. The workloads after
+            this one do not run then: a kernel with wrong output is not worth a billed hour.
+    """
+    run_log.section(f"Run {selection.workload_name}")
+    log(f"run {run_id}")
+    try:
+        output = OutputLog("host" if args.host else "pod", only_status=True)
+        status = machine.run_job(
+            selection.remote_command(run_id),
+            f"results/{run_id}/run.log",
+            on_output=output.feed,
+        )
+        output.close(failed=status != 0)
+    except KeyboardInterrupt:
+        if args.host or _keeps_pod(args):
+            where = f"--host {args.host}" if args.host else "--pod last"
+            log("the run goes on without this laptop")
+            log(f"  stop it:           bench/cli.py stop {where}")
+            log(f"  fetch its results: bench/cli.py fetch {where} {run_id}")
+        raise
+    into = (harness_run.RESULTS / run_id).parent
+    run_dir = machine.download(f"results/{run_id}", into)
+    _finish(run_dir)
+    if status != 0:
+        raise SystemExit(f"the run ended with status {status}")
+    checked = {e.name for e in selection.engines if e.is_checked}
+    failed = _unique(
+        r["engine"]["name"]
+        for r in load_results(run_dir)
+        if r["error"] and r["engine"]["name"] in checked
+    )
+    if failed:
+        raise SystemExit(f"{selection.workload_name}: {', '.join(failed)} failed")
 
 
 def _check_compiled_for(compiled_for: GpuProfile, found: GpuProfile) -> None:
@@ -436,8 +502,11 @@ def _drop_blocked(selection: Selection, results: Sequence[CheckResult]) -> None:
         log(f"these engines lack something and will probably fail: {sorted(blocked)}")
 
 
-def _dry_run(args: argparse.Namespace, selection: Selection, run_id: str) -> None:
+def _dry_run(
+    args: argparse.Namespace, selections: list[Selection], run_id: str
+) -> None:
     """Prints what `run` would do. Needs neither the network nor a key."""
+    selection = Selection.union(selections)
     if args.local:
         print("machine: this one")
     elif args.host:
@@ -468,15 +537,17 @@ def _dry_run(args: argparse.Namespace, selection: Selection, run_id: str) -> Non
             )
     if args.new_pod or args.pod:
         print("\nafterwards the pod is", "kept" if _keeps_pod(args) else "terminated")
-    print("\nrun:", selection.remote_command(run_id))
+    for of_workload, its_id in _with_run_ids(selections, run_id):
+        print("\nrun:", of_workload.remote_command(its_id))
 
 
 def cmd_fetch(args: argparse.Namespace) -> None:
     """Fetches the results of a run that this laptop did not wait for."""
-    if Path(args.run_id).name != args.run_id:
+    if not re.fullmatch(r"[\w-]+(/[\w-]+)?", args.run_id):
         raise SystemExit(f"{args.run_id!r} is not a run id")
     with reach_machine(args) as machine:
-        print(machine.download(f"results/{args.run_id}", harness_run.RESULTS))
+        into = (harness_run.RESULTS / args.run_id).parent
+        print(machine.download(f"results/{args.run_id}", into))
 
 
 def cmd_stop(args: argparse.Namespace) -> None:
@@ -505,7 +576,7 @@ def cmd_report(args: argparse.Namespace) -> None:
 
 def cmd_compile(args: argparse.Namespace) -> None:
     """Compiles the megakernels, for example to see that they compile before a run."""
-    selection = Selection.of(args)
+    selection = Selection.union(Selection.all_of(args))
     if not selection.uses_obelisk:
         raise SystemExit("no Obelisk engine is selected")
     with _recorded(LOGS / f"{_now()}-compile.md"):
@@ -545,8 +616,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     selection = argparse.ArgumentParser(add_help=False)
     selection.add_argument(
         "--workload",
-        default="decode",
-        help="a file in configs/workloads, without .toml",
+        nargs="+",
+        default=["decode"],
+        help="files in configs/workloads, without .toml. They run in this order on one machine, "
+        "until an engine whose output is checked fails",
     )
     selection.add_argument(
         "--engines",

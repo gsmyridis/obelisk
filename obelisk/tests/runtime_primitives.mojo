@@ -3,9 +3,16 @@
 Each says which mistake it catches. `test_engine.py` runs this file.
 """
 
+from std.memory import bitcast
 from std.testing import assert_equal, assert_raises, assert_true, TestSuite
 from runtime.nvidia import (
+    SUM_COLUMNS,
+    FewRowSums,
     dim_trigger_count,
+    LHS_COLUMNS,
+    lhs_column,
+    lhs_vecs_per_thread,
+    load_lhs_factor,
     half_row_offset,
     row_sum_lane,
     summed_row,
@@ -22,6 +29,7 @@ from runtime.nvidia import (
 from runtime.testing import (
     assert_rows_close,
     reference_matmul_row,
+    reference_mxfp4_row,
     sample_rows,
 )
 
@@ -147,6 +155,59 @@ def test_shares_of_row_sums_cover_the_page() raises:
     """An element that is summed twice, not at all or for another row changes a norm."""
     check_shares_cover_the_page[64, 128]()
     check_shares_cover_the_page[128, 64]()
+
+
+def check_mxfp4_products[rows: Int, cols: Int, own_columns: Int]() raises:
+    comptime STEPS = 128
+    comptime Sums = FewRowSums[rows, cols, STEPS, 1, steps_at_once=8, own_columns=own_columns]
+    var lhs = [Float32(i * 7 % 19 - 9) for i in range(rows * STEPS)]
+    var page = List[UInt32](length=17 * cols, fill=0)
+    for i in range(len(page)):
+        # Any codes, and scales between 2^-1 and 2^2.
+        var bits = UInt32(i + 1) * 2654435761
+        bits ^= bits >> 15
+        page[i] = bits if i < 16 * cols else (bits & 0x03030303) + 0x7E7E7E7E
+    var result = List[Float32](length=rows * cols, fill=0)
+    for tid in range(128):
+        var sums = Sums(tid)
+        sums.add_mxfp4_page[i=0](lhs.unsafe_ptr(), page.unsafe_ptr())
+        if sums.share < Sums.num_shares:
+            for row in range(rows):
+                for c in range(min(own_columns, cols - sums.vec * own_columns)):
+                    result[row * cols + sums.vec * own_columns + c] += sums.sums[0][row][c]
+    var words = [bitcast[.float32](word) for word in page]
+    for row in range(rows):
+        var expected = reference_mxfp4_row(lhs, words, STEPS, cols, row)
+        for c in range(cols):
+            # The scales and the left operand are such that no sum is rounded.
+            assert_equal(result[row * cols + c], expected[c])
+
+
+def test_mxfp4_products() raises:
+    """A wrong bit, scale or share changes a sum. A thread has a word of codes, less than all that
+    share a scale, or several such blocks."""
+    check_mxfp4_products[1, 16, 2]()
+    check_mxfp4_products[3, 176, 3]()
+    check_mxfp4_products[1, 256, 4]()
+
+
+def test_threads_share_the_left_operand() raises:
+    """A column that two threads have would be multiplied by its factor twice, and one that no
+    thread has not at all. The last tile is wider than what is left of a row."""
+    comptime STEPS = 128
+    comptime NUM_STEPS = 23
+    comptime COLS = 2880
+    var factors = [Float32(col + 1) for col in range(COLS)]
+    var seen = List[Float32](length=STEPS * NUM_STEPS, fill=0)
+    for tid in range(128):
+        var own = load_lhs_factor[STEPS, NUM_STEPS](factors.unsafe_ptr(), COLS, tid)
+        for v in range(lhs_vecs_per_thread[STEPS, NUM_STEPS]()):
+            var first = lhs_column(v, tid)
+            if first < STEPS * NUM_STEPS:
+                for c in range(LHS_COLUMNS):
+                    seen[first + c] += own[v][c]
+    for col in range(STEPS * NUM_STEPS):
+        assert_equal(seen[col], Float32(col + 1) if col < COLS else 0)
 
 
 def test_steps_of_a_product_start_at_their_columns() raises:

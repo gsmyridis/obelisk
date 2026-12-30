@@ -30,7 +30,8 @@ We emit Mojo source instead, for three reasons.
 The price is a loss of control: we ask for a register budget, but the compiler below decides how many registers the code needs.
 So a budget is a request until the final binary has been inspected.
 The tests inspect PTX, the assembly language *before* registers are assigned, which catches values that were placed in memory on purpose but not a spill by the last compiler.
-The last compiler is part of the GPU's driver, so only a machine with the GPU can tell. There, `Model.kernels()` reports the registers and the spilled bytes of each kernel, and the GPU tests fail if anything was spilled.
+The last compiler is the assembler, `ptxas`. It also runs without a GPU, and the tests ask it where it is installed ([Register Spilling](../../preliminaries/RegisterSpilling.md)).
+What really runs is assembled by the GPU's driver. On a machine with the GPU, `Model.kernels()` reports the registers and the spilled bytes of each kernel, and the GPU tests fail if anything was spilled.
 
 Only code that depends on the graph is emitted.
 Everything else, such as how to signal an Event or how to run attention over a cache, is a library that the emitted source imports.
@@ -119,7 +120,7 @@ Two details make the result trustworthy.
 - **The parts are added in a fixed order.** The usual alternative is to let each SM add its part to the output atomically. This needs no scratch buffer, but the order then depends on who comes first. Floating-point addition is not associative, so the same input could give different outputs on two runs.
 - **The epilogue runs after the merge.** `relu(a + b)` is not `relu(a) + relu(b)`, so a fused nonlinearity cannot be applied to a partial sum.
 
-The compiler splits a product only if its Tasks do not fill the GPU, and on Blackwell only if it has [more than a few rows](#products-with-few-rows).
+The compiler splits a product only if its Tasks do not fill the GPU, and seldom if it has [few rows](#products-with-few-rows).
 The factor is the largest one, up to 8, for which the parts still fit on the SMs, the steps divide evenly, and each part keeps at least two steps.
 
 ### Split-KV
@@ -227,7 +228,7 @@ With only 40 registers they would spill.
 ### Attention over a cache
 
 At batch 16, an attention Task of Qwen3 reads far more cached tokens than registers can hold, and it has two enemies: the latency of HBM and the arithmetic per token.
-So a warp works on a *window* of tokens, 8 on Hopper and 16 on Blackwell (`loads_in_flight`).
+So a warp works on a *window* of tokens, 8 on Hopper and 16 on Blackwell (`loads_in_flight`), or fewer if many query heads share the keys and their products would not fit in registers.
 
 ```text
 load the keys and values of the first window
@@ -424,6 +425,12 @@ It would then count for a page of the next family.
 So the loader waits after its last Task until every page is empty.
 It has nothing else to do at that point.
 
+There is a second one, on both GPUs.
+A thread sets up an mbarrier with ordinary writes, but TMA completes it along another path of the hardware, the *async proxy*.
+Without a fence between the two, TMA may still see the old mbarrier, and whoever waits for the new one waits forever.
+`fence_new_mbarriers` is that fence, and every family calls it after setting up its mbarriers.
+Before it existed, attention with pages that were requested right after the setup hung on a B200.
+
 ### Two Tasks at once
 
 The epilogue reads a product from tensor memory, and the next product must not overwrite it meanwhile.
@@ -441,9 +448,8 @@ If two Tasks do not fit, there is one slot, and the products of a Task wait for 
 ### Weights before the wait
 
 A product with more rows waits for `x` too, and its weights could be on their way meanwhile.
-So on Blackwell the loader of every product that waits once per Task first fills all its pages of `w`, then waits, and then loads `x` along with the rest of `w` (`early_weight_loads`).
-It does so only if no Task writes `w`.
-Hopper has the same option, which is off until it has been measured.
+So the loader of a Task that waits once first fills all its pages of `w`, then waits, and then loads `x` along with the rest of `w` (`early_weight_loads`).
+It does so on both GPUs, but only if no Task writes `w`, and only for a Task with a single product: with two, it made a step slower on an H100.
 
 ### Tiles
 
@@ -460,14 +466,16 @@ With one row, 63 of the 64 rows that a tensor core computes are padding.
 That alone would not matter, because arithmetic is not the limit.
 The harm is in the columns: a tile cannot be narrower than 64, so there are too few Tasks, and Split-K has to add partial sums through HBM and an extra round of waiting.
 
-So on Blackwell a product with at most 16 rows gets Tasks that are as wide as it takes for every SM to have one, for example 48 columns for a result with 6144.
-Each Task computes in the cheaper of two ways, neither of which needs wide tiles:
+So a product with few rows, at most 7 on Hopper and 16 on Blackwell, gets Tasks that are as wide as it takes for every SM to have one, for example 48 columns for a result with 6144.
+On Hopper, threads compute it in plain arithmetic.
+On Blackwell, each Task computes in the cheaper of two ways, neither of which needs wide tiles:
 
 - **Plain arithmetic.** The 128 consumer threads divide the columns and the steps of a page among them, and add up through SMEM. The time grows with every column and every row.
 - **Swapped operands.** The tensor cores compute `wᵀ · xᵀ`, which is the transposed result. The columns of the tile are now the rows that a tensor core wants 64 or 128 of, and the few rows of `x` are the columns, of which 16 are enough. The time is the same for every tile of up to 128 columns and 16 rows.
 
 A tile of 16 columns and one row is cheaper in plain arithmetic, and one of 48 columns on the tensor cores.
-`is_swapped` in `few_rows.rs` compares the two with numbers that were fitted to a B200.
+`swaps_few_rows` compares the two with numbers that were fitted to a B200.
+Hopper's limit of 7 rows is where threads would become slower than the memory, by the same numbers.
 
 ```text
 loader      fill the pages of w      wait for x       load all of x      the rest of w
@@ -476,7 +484,7 @@ consumer                                                                barrier 
 ```
 
 - **`x` stays.** A row of 2048 numbers is 4 KB, so all of it fits in SMEM next to the pages of `w`.
-- **`w` comes early.** Weights depend on no other Task. The loader fills every free page before it waits for `x`, so the time of waiting is used for loading. The generator checks that no Task writes `w`, and refuses the graph otherwise.
+- **`w` comes early.** Weights depend on no other Task. The loader fills up to six pages before it waits for `x`, so the time of waiting is used for loading. The generator checks that no Task writes `w`, and refuses the graph otherwise.
 - **Nothing is split**, so there is no merge to wait for.
 
 The scheduler decides per product (`FewRowTiles`) and from its sizes whether it gets such tiles.
@@ -484,7 +492,43 @@ A tile can also be too narrow: the down-projection of Qwen3-1.7B would get 16 co
 Such a product keeps the general tiles, which are wider because they divide the steps among several Tasks and merge the results.
 On a B200 that made a step of the model 26 us shorter at batch 1, of about 1300.
 
-Hopper does not use this yet.
+On Hopper, a product with so many columns that every SM gets at least two Tasks of 128 columns keeps the general tiles too, with that width (`ManyColumnTiles`).
+That is the last projection.
+
+### A matrix of its own for every row
+
+In a mixture of experts, each row is multiplied by the weights of the experts that the router picked for it.
+All experts' weights are one tensor `[E, K, N]`, which the TMA sees as a matrix with `E * K` rows. A Task reads its expert `e` from HBM, and starts loading at row `e * K` instead of 0.
+A result `[B, S, N]`, for `S` experts per row, is a matrix of `B * S` rows with one Task row each, so these are products with few rows as above.
+
+Only the router's Event has to be there before the weights can come. The Event of the left operand is waited for after the first pages are on their way.
+
+If `K` is not a multiple of the step, the last page reaches into the weights of the next expert. The TMA fills the missing columns of the left operand with zeros, so those rows do not count.
+
+### Weights of 4 bits
+
+A weight of type `mxfp4` has 4 bits, and 32 of them along `K` share a scale of one byte.
+From here on such a tensor is a matrix of 32-bit words, so buffers, descriptors and pages need nothing new.
+128 steps of `K` take 17 rows of words, and that is always the step of the stream:
+
+```text
+rows 0..16    one word per column: the codes of 8 consecutive steps
+row  16       one word per column: the scales of steps 0..32, 32..64, 64..96 and 96..128
+```
+
+Only the code that multiplies knows what is in the words. The four bits of a code are not side by side in a word: they lie such that one rotation and one mask, or two for a quarter of the codes, turn it into an `f32`. The code then applies the scale to the sum of 32 products.
+`extract/mxfp4.rs` describes the format, `obelisk/mxfp4.py` packs a checkpoint into it, and `runtime/nvidia/mxfp4.mojo` decodes it.
+
+### A left operand that is changed first
+
+The gains of a norm are usually part of the weights by now, but 4-bit weights cannot take them.
+Then the Task has to multiply `gain * x` by the weights.
+When `x` is in SMEM, the threads first add up its squares for the norm, then replace each element by its product with the gain, wait for each other, and start with the weights.
+
+## Tasks without a matrix product
+
+The results of a row's experts still have to be added up. Such a Task has no use for tensor cores or pages: each thread loads elements straight from HBM, does the arithmetic and stores the result.
+The same template covers a kernel of nothing but elementwise math.
 
 ## Checks before anything is emitted
 
@@ -522,21 +566,24 @@ The GPU also has a timer that all SMs share, but it advances in steps, and how l
 We use both.
 Tasks read the counter of their SM.
 At the start and at the end of the megakernel, each SM waits for the shared timer to advance and reads its counter at that moment.
-Two such points give a line that converts cycles to shared time:
+Every Task also reads both when it starts, but does not wait, so its reading of the timer is up to one step old.
+Between two such points, a line converts cycles to shared time:
 
 ```text
 shared time = t0 + (cycles - c0) * (t1 - t0) / (c1 - c0)
 ```
 
-This assumes that the clock rate of the GPU does not change during one run.
+One line for a whole run was not enough, because the clock rate of an SM changes during a decode step.
+The timer advances by 32 ns on an H100 and on a B200.
 There is a check: a merge cannot start before its parts are done, so if it seems to, the conversion is off by at least that much.
 
-Recording takes time as well: 2.5 to 6.6% of a step of Qwen3-1.7B on an H100.
-It used to be less than 1%, before the Tasks of an SM overlapped.
+Recording takes time as well: 2.5 to 6.6% of a step of Qwen3-1.7B on an H100, and 2 to 5% of one of GPT-OSS 20B.
 A recorded megakernel shows where time goes, and the ordinary one shows how much there is.
 [Benchmarking](../../benchmarking/Benchmarking.md) explains how to read the result.
 
 ## What is planned
+
+[Improvements](../../Improvements.md#performance) has the whole list. Two entries concern `mkgen` most:
 
 - **More of Blackwell.** Pairs of SMs can cooperate on one tile. `mkgen` does not do that yet.
 - **Buffer reuse.** The emitted program allocates every intermediate tensor separately. Sharing them needs release Events, which `mkt` will insert.

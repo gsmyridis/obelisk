@@ -108,6 +108,24 @@ class EngineTests(unittest.TestCase):
         (y,) = model.execute()
         np.testing.assert_array_equal(y, -self.x * self.scaled)
 
+    def test_starts_runs_before_the_last_is_done(self) -> None:
+        """Catches runs that share host memory, so that one returns the result of another, and
+        an output that reaches the next run late or from the wrong buffer."""
+        model = self.session.init(
+            self.compiled, weights_registry=self.weights, dim_sizes={"N": 4}
+        )
+        runs = [model.start(self.x)]
+        for _ in range(3):
+            runs.append(model.start(runs[-1].outputs[0]))
+        with self.assertRaisesRegex(ValueError, "not from the last run"):
+            model.start(runs[0].outputs[0])
+        x, total = self.x, np.zeros(4, np.float32)
+        for run in runs:
+            total = total + x
+            x = total * self.scaled
+            (y,) = run.wait()
+            np.testing.assert_array_equal(y, x)
+
     def test_reads_task_records(self) -> None:
         """Catches records that are read with SMs and words swapped, or from another place."""
         model = self.session.init(

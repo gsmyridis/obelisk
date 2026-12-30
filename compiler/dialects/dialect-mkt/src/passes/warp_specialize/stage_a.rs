@@ -14,15 +14,15 @@ use super::unsupported;
 use crate::{
     attributes::BoundExpr,
     ops::{
-        EventSignalOp, EventWaitOp, ForOp, LoadTileOp, MmaOp, StoreTileOp, TasksOp, TileReduceOp,
-        TileZeroOp, YieldOp, is_tile_math,
+        EventSignalOp, EventWaitOp, ForOp, LoadTileOp, MmaOp, ReadIndexOp, StoreTileOp, TasksOp,
+        TileReduceOp, TileZeroOp, YieldOp, is_tile_math,
     },
 };
 
 /// The ops of a Stage A Task body, by what happens to them.
 ///
 /// ```text
-/// event_wait*                              -> loader
+/// event_wait*, read_index*                 -> loader
 /// load_tile* (once per Task)               -> loader, and the consumer pops them after the loop
 /// tile math*, tile_zero*                   -> consumer
 /// for { event_wait*, load_tile*            -> loader
@@ -32,6 +32,8 @@ use crate::{
 /// ```
 pub(super) struct StageATask {
     pub(super) waits: Vec<EventWaitOp>,
+    /// The positions that loads take from HBM. They are read after all `waits`.
+    pub(super) reads: Vec<ReadIndexOp>,
     pub(super) loads: Vec<LoadTileOp>,
     pub(super) zeros: Vec<TileZeroOp>,
     /// Tile math outside the loop, in program order.
@@ -61,6 +63,7 @@ impl StageATask {
     /// Returns an error if there is not exactly one stream loop, or an op that no role can take.
     pub(super) fn parse(ctx: &Context, task: TasksOp) -> Result<Self> {
         let mut waits = Vec::new();
+        let mut reads = Vec::new();
         let mut loads = Vec::new();
         let mut zeros = Vec::new();
         let mut math = Vec::new();
@@ -71,6 +74,8 @@ impl StageATask {
         for op in task.get_body_block(ctx).iter(ctx) {
             if let Some(o) = Operation::get_op::<EventWaitOp>(op, ctx) {
                 waits.push(o);
+            } else if let Some(o) = Operation::get_op::<ReadIndexOp>(op, ctx) {
+                reads.push(o);
             } else if let Some(o) = Operation::get_op::<LoadTileOp>(op, ctx) {
                 loads.push(o);
             } else if let Some(o) = Operation::get_op::<TileZeroOp>(op, ctx) {
@@ -96,6 +101,7 @@ impl StageATask {
         };
         Ok(Self {
             waits,
+            reads,
             loads,
             zeros,
             math,
@@ -178,7 +184,6 @@ impl StreamLoop {
 
     /// The number of steps.
     pub(super) fn bound(&self, ctx: &Context) -> BoundExpr {
-        let bound = self.op.get_attr_bound(ctx);
-        bound.expect("verified ForOp has bound").bound().clone()
+        self.op.bound(ctx)
     }
 }
