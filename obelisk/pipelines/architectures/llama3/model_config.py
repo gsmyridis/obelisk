@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import ClassVar
 
+from obelisk.dtype import DType
 from obelisk.nn import Llama3RopeScaling
 
 from ..decoder_common import DecoderConfig
@@ -50,6 +51,11 @@ class Llama3Config(DecoderConfig):
             tie_word_embeddings=True,
             rope_scaling=_LLAMA_3_2_ROPE_SCALING,
         )
+
+    @classmethod
+    def llama3_2_3b_4bit(cls) -> Llama3Config:
+        """Returns the hyperparameters of ``mlx-community/Llama-3.2-3B-Instruct-4bit``."""
+        return replace(cls.llama3_2_3b(), weight_dtype=DType.affine4)
 
 
 _LLAMA_3_2_ROPE_SCALING = Llama3RopeScaling(

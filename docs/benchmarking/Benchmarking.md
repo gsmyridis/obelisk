@@ -165,7 +165,7 @@ Two numbers can be compared if everything is equal except the thing in question:
 
 - **The same work.** The same model, element type and lengths. Each engine must produce exactly `N` tokens, and may not stop early at an end-of-text token.
 - **No memory of the previous run.** Many servers recognize a prompt that they have seen and skip its prefill. Each run gets new random prompts.
-- **The same hardware.** An H100 exists with 3.35 TB/s and with 2.0 TB/s. In a memory benchmark this difference is larger than any between engines.
+- **The same hardware.** An H100 exists with 3.35 TB/s and with 2.0 TB/s. In a memory benchmark this difference is larger than any between engines. Macs of one name differ too: an M4 Max has 32 or 40 GPU cores, so numbers that others publish [say little about ours](Results.md#against-metalrt).
 - **A fair configuration.** Each engine runs as its authors intend it for production, with its own optimizations on. A comparison with an engine that was set up badly says something about the setup.
 - **The same machine, or a measure of the variation.** Two rented H100s differ. Our reference engine varied by 3 to 4% between machines. A gap smaller than that is not a result.
 - **Several starts, in turns.** The same engine on the same machine is a little faster or slower after each start. So the engines take turns over several rounds, and every other round runs in reverse order. Each round gives one ratio between two engines, and from these we compute a 95% confidence interval. If it contains 1, a new start could explain the difference.

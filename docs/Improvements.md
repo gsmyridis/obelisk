@@ -20,7 +20,7 @@ Each entry says how sure we are.
    The stamp right after the barrier that ends a Task came up to 4 us too early, and it is not known why. The analysis ends a Task at its last other stamp instead, so a `store` time leaves out the barrier itself. Parts of a split Task stamp `STORED` after a barrier too, so the check of the clocks may miss an error.
    In a Task with two consumer warpgroups only the first is recorded, and the loads of attention are not told apart from its arithmetic.
 9. **A sum along a row also adds the zeros after the end of the row** (read). A page has 128 steps, and the last one of a row, or of a part of a split product, may reach past the end. If the summed function is not zero at zero, the sum is wrong. All our models sum squares, and nothing refuses other functions yet.
-10. **The Mac target has run on one machine.** An M4 Max with 32 cores matched HuggingFace on Llama 3.2 1B and 3B, Qwen3-1.7B and GPT-OSS 20B, and MLX on Qwen3 8B, Qwen3 30B-A3B and Qwen3.8 27B in 4 bits. Dory 2.0 has no released implementation to compare with, so its reference is our own PyTorch version of NVIDIA's definition. Other chips are refused if they are older than an M3, and untested otherwise. Its attention does not run on any other GPU, so an error there would not show elsewhere.
+10. **The Mac target has run on one machine.** An M4 Max with 32 cores matched HuggingFace on Llama 3.2 1B and 3B, Qwen3-1.7B and GPT-OSS 20B, and MLX on Qwen3 0.6B, 4B and 8B, Llama 3.2 3B, Qwen3 30B-A3B and Qwen3.8 27B in 4 bits. Dory 2.0 has no released implementation to compare with, so its reference is our own PyTorch version of NVIDIA's definition. Other chips are refused if they are older than an M3, and untested otherwise. Its attention does not run on any other GPU, so an error there would not show elsewhere.
 
 ## Performance
 
@@ -81,6 +81,7 @@ Marks say who does something similar: *MK* is [MegaKittens](./prior-work/MegaKit
 | **On a Mac** | | | |
 | [Waits only for what is needed](#waits-only-for-what-is-needed) | small batches | suspected | idea |
 | [Eight rows with 4-bit weights](#eight-rows-with-4-bit-weights) | batch 8 | loss measured | idea |
+| [Scales for 128 weights](#scales-for-128-weights) | Qwen's own 4-bit files | loss measured with MLX | idea |
 | [Task sizes for other Macs](#task-sizes-for-other-macs) | other chips | suspected | needs the machines |
 | [Split attention by its current length](#split-attention-by-its-current-length) | short contexts | measured | idea |
 | [Load 4-bit weights faster](#load-4-bit-weights-faster) | startup | loss measured | idea |
@@ -534,6 +535,14 @@ Seven other ways to load, decode and divide the work [gained nothing](./performa
 With one product alone, loads that turn bytes into numbers were 8.5% faster, so something in the real kernels takes that gain away.
 
 *First step:* find out what, by adding the parts of a real kernel to the single product one at a time.
+
+#### Scales for 128 weights
+
+Qwen publishes 4-bit weights in which 128 elements share a scale and an offset. The type `affine4` has one for every 64, so the benchmark repeats them, and a weight takes 4.5 bits instead of 4.25.
+On Qwen3 4B we are 1% behind MLX, most likely for that reason. MLX itself took 7.27 ms per token with groups of 128 and 7.64 with groups of 64, which is 5% more, and Obelisk took 7.55 with its groups of 64.
+The size of a group would become part of the type, as it changes what a weight is and not how it is scheduled.
+
+*First step:* let `affine4` carry the size of its groups, and time Qwen3 4B again.
 
 #### Task sizes for other Macs
 

@@ -7,16 +7,22 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from obelisk import affine4
 from obelisk.compiler import Rewrites
 from obelisk.engine import InferenceSession
 from obelisk.metal.model import MetalModel, MetalRun
 
 from harness.engines.obelisk_driver import AlignedSequences, predict
-from harness.engines.obelisk_weights import ARCHITECTURES, SafetensorsCheckpoint
+from harness.engines.obelisk_weights import (
+    ARCHITECTURES,
+    RegroupedCheckpoint,
+    SafetensorsCheckpoint,
+)
 from machine.compile_megakernels import MODELS, compiler_revision
 
 from .protocol import Decoded, arguments, serve
@@ -36,10 +42,15 @@ def load(
 ) -> MetalModel:
     """Compiles the decode graph of a checkpoint, and loads it with its weights."""
     module = MODELS[model]
-    module.config.check_checkpoint(json.loads((snapshot / "config.json").read_text()))
+    config = json.loads((snapshot / "config.json").read_text())
+    checkpoint: Mapping[str, np.ndarray] = SafetensorsCheckpoint(snapshot)
+    quantization = config.get("quantization", {})
+    if (group_size := quantization.get("group_size", affine4.GROUP)) > affine4.GROUP:
+        checkpoint = RegroupedCheckpoint(checkpoint, group_size=group_size)
+        config["quantization"] = quantization | {"group_size": affine4.GROUP}
+    module.config.check_checkpoint(config)
     graph = module.trace_decode(batch_size=batch, max_seq_len=max_len)
     emitted = graph.emit_metal(rewrites=rewrites)
-    checkpoint = SafetensorsCheckpoint(snapshot)
     _, adapter = ARCHITECTURES[module.config.architecture]
     weights = adapter.convert_state_dict(checkpoint, module.config, max_seq_len=max_len)
     session = InferenceSession()

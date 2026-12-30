@@ -11,7 +11,7 @@ A Task starts as soon as the data that it needs is ready, no matter what the res
 Obelisk plans the tiles, the memory and the dependencies at compile time, and checks in the task graph that no Task reads data too early or waits forever.
 
 It targets NVIDIA Hopper (H100, H200) and Blackwell for data centers (B200), and can compile a whole decode step of Qwen3 (1.7B and 8B), Llama 3.2 (1B and 3B) and GPT-OSS 20B, a mixture of experts.
-On a Mac with an M3 or later it runs the same models as a [megakernel in Metal](docs/apple/Design.md), and also Qwen3 8B, Qwen3 30B-A3B and Qwen3.8 27B with 4-bit weights, and Dory 2.0 4B, whose middle layers run 1 to 4 times per token.
+On a Mac with an M3 or later it runs the same models as a [megakernel in Metal](docs/apple/Design.md), and also Qwen3 0.6B, 4B and 8B, Llama 3.2 3B, Qwen3 30B-A3B and Qwen3.8 27B with 4-bit weights, and Dory 2.0 4B, whose middle layers run 1 to 4 times per token.
 It is a research project: there is no server, prompts are read in chunks only on a Mac, and only a few models and tile sizes [have run on GPUs](docs/Improvements.md#correctness).
 
 ## Example
@@ -146,11 +146,24 @@ On an M4 Max, with prompts of 64 tokens and one sequence, in milliseconds per to
 | Model | Obelisk | Best other engine |
 | --- | --- | --- |
 | Llama 3.2 1B | 6.56 | 6.91, lithos-metal |
+| Llama 3.2 3B, 4 bits | 5.76 | 6.03, MLX |
+| Qwen3 0.6B, 4 bits | 1.84 | 2.03, MLX |
+| Qwen3 4B, 4 bits | 7.55 | 7.46, MLX |
 | Qwen3 8B, 4 bits | 12.31 | 12.95, MLX |
 | Qwen3 30B-A3B, 4 bits | 6.86 | 8.24, MLX |
 | GPT-OSS 20B | 10.55 | 12.23, llama.cpp |
 | Qwen3.8 27B, 4 bits | 42.28 | 43.81, MLX |
 | Dory 2.0 4B, 2 loops | 28.10 | 32.28, MLX |
+
+[MetalRT](https://huggingface.co/blog/runanywhere/metalrt-fastest-inference-apple-silicon), a closed engine whose makers call it the fastest on Macs, runs three of these models. In median tokens per second on the same Mac:
+
+| Model, 4 bits | Obelisk | MLX | MetalRT |
+| --- | --- | --- | --- |
+| Qwen3 0.6B | **543** | 493 | 468 |
+| Qwen3 4B | 132 | **134** | 129 |
+| Llama 3.2 3B | **174** | 166 | 157 |
+
+Its makers report more, on an M4 Max with more memory. [The comparison](docs/benchmarking/Results.md#against-metalrt) says what else differs.
 
 [Results](docs/benchmarking/Results.md) has all numbers, for every supported model, and what limits each comparison.
 [Performance Choices](docs/performance/Choices.md) explains why the kernels are built as they are, and [Improvements](docs/Improvements.md#performance) where time is still lost.
